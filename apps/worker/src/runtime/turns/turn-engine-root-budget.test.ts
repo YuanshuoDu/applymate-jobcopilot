@@ -37,6 +37,14 @@ function sharedStepClient(input: { maxSteps: number; usedSteps: number; childRes
       turnBudgetSnapshot: { limits: { maxSteps: input.maxSteps } } }] }
     if (sql.includes('AS "invalidRows"')) return { rows: [{ invalidRows: "0" }] }
     if (sql.includes('AS "usedSteps"')) return { rows: [{ usedSteps: String(input.usedSteps) }] }
+    if (sql.includes('FROM "agent_child_step_reservations" AS reservation')) {
+      expect(values).toEqual(["user-1", "session-1", "turn-1", "root-1"])
+      return { rows: [], rowCount: 0 }
+    }
+    if (sql.includes('NOT EXISTS (SELECT 1 FROM "agent_child_step_reservations" AS reservation')) {
+      expect(values).toEqual(["user-1", "session-1", "turn-1", "root-1"])
+      return { rows: [], rowCount: 0 }
+    }
     if (sql.includes('AS "reservations"')) return { rows: [{ reservations: String(input.childReservations), currentTaskRows: "0",
       currentReservation: "0", invalidStatusRows: "0", invalidAttemptRows: "0", invalidParentRows: "0",
       invalidPausedRows: "0", invalidTerminalFenceRows: "0", activeTaskRows: input.existingPair ? "1" : "0",

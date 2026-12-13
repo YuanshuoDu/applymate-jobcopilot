@@ -5,12 +5,24 @@ import { Queue } from "bullmq"
 import { Redis } from "ioredis"
 import { Pool, type PoolClient } from "pg"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
-import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, validateTaskGraphVerificationContract } from "../planning/task-graph-verification.js"
+import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
+import { templatesForInteractiveScoutDelegation } from "../subagents/nested-scout-profile.js"
+import { TASK_GRAPH_ITEM_TYPE, parseTaskGraphSnapshot, taskGraphItemId, taskGraphProposalKey } from "../subagents/task-graph-snapshot.js"
+import { CHILD_STEP_RESERVATION_POLICY, taskGraphChildStepReservationPolicy } from "./turn-engine-child-step-reservation-ledger.js"
+import { redactJobReadOutput } from "../tools/job-read-output-redaction.js"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, readRootStepReservations } from "./turn-engine-root-step-reservations.js"
 import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
+import { turnJobId } from "./recovery-scanner-common.js"
+import { parseTurnJobPayload, renewTurnLease } from "./lease.js"
+import { sameRootBudgetWaitJsonSnapshot } from "./root-budget-wait-wake-store.js"
+import { toRepositoryJson } from "./turn-engine-types.js"
+import { createPgRootTaskStore } from "../subagents/root-task-store.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const fixturePath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture.mjs", import.meta.url))
 const workerCwd = fileURLToPath(new URL("../../..", import.meta.url))
+const ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS_ENV = "AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS"
 const childTimeoutMs = 8_000
 const workerOneWaitTimeoutMs = 70_000
 const workerTwoCompletionTimeoutMs = 150_000
@@ -20,14 +32,167 @@ const workerTwoTerminalTimeoutMs = 90_000
 const processRestartIntegrationTimeoutMs = 600_000
 
 type WorkerChild = ChildProcess & { output: string[]; errors: string[] }
-type FixtureIds = { suffix: string; userId: string; sessionId: string; turnId?: string; waitId?: string; rootTaskId?: string; childTaskId?: string }
-type WaitSnapshot = { waitId: string; waitStepId: string; rootTaskId: string; childTaskId: string }
+type FixtureIds = { suffix: string; userId: string; sessionId: string; jobId: string; turnId?: string; waitId?: string; rootTaskId?: string; childTaskId?: string }
+type WaitSnapshot = { waitId: string; waitStepId: string; rootTaskId: string; childTaskId: string; executionMode: null }
 type TestPausableQueue = { isPaused(): Promise<boolean>; pause(): Promise<unknown>; resume(): Promise<unknown> }
 type PauseOwnership = { mayBePausedByTest: boolean }
 type FixtureDiagnosticSource = Pick<WorkerChild, "output" | "errors">
+type JsonRecord = Record<string, unknown>
+
+function jsonRecord(value: unknown): JsonRecord | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : null
+}
+
+async function loadRootPlanFailureCategory(): Promise<(error: unknown) => string> {
+  const supportPath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture-support.mjs", import.meta.url))
+  const support = jsonRecord(await import(supportPath))
+  const classify = support?.rootBudgetPlanFailureCategory
+  if (typeof classify !== "function") throw new Error("root_budget_plan_failure_classifier_unavailable")
+  return classify as (error: unknown) => string
+}
+
+const ROOT_PLAN_FAILURE_CATEGORIES = new Set(["scout_contract", "scout_envelope", "reservation_history", "root_budget_history",
+  "continuation_budget", "template_policy", "dependency_verification", "event_outbox", "session_sequence",
+  "graph_item_revision", "database_failure", "other"])
+
+function safeRootPlanFailureCategory(lines: readonly string[]): string {
+  const marker = lines.find(line => line.startsWith("ROOT_PLAN_SCHEDULE_FAILURE "))
+  if (!marker) return "none"
+  const match = /^ROOT_PLAN_SCHEDULE_FAILURE ([a-z_]+)$/.exec(marker)
+  return match && ROOT_PLAN_FAILURE_CATEGORIES.has(match[1]!) ? match[1]! : "unavailable"
+}
+
+type PlanReceiptDiagnosticCounts = Readonly<{
+  planCalls: number; completedCalls: number; failedCalls: number; acceptedResults: number; failedResults: number;
+  reservationHistoryRejections: number; revisionRejections: number; proposalEvents: number; acceptedProposalEvents: number;
+  proposalStartEvents: number; proposalDeltaEvents: number; planFailureCategory: string | null
+}>
+
+function safePlanReceiptDiagnostic(counts: PlanReceiptDiagnosticCounts): string {
+  const values = Object.values(counts)
+  if (!values.filter((value): value is number => typeof value === "number").every(value => Number.isSafeInteger(value) && value >= 0)) {
+    return "plan_diagnostic=unavailable"
+  }
+  const categories = new Set(["schedule_failed", "continuation_budget", "scout_envelope", "objective_requirements",
+    "revision", "graph_capacity", "template_policy", "policy_denied", "tool_schema", "execution_failed",
+    "reservation_history", "root_budget_history", "other", "none"])
+  const failureCategory = counts.planFailureCategory && categories.has(counts.planFailureCategory)
+    ? counts.planFailureCategory : "unavailable"
+  return `plan_calls=${counts.planCalls};completed_calls=${counts.completedCalls};failed_calls=${counts.failedCalls}`
+    + `;accepted_results=${counts.acceptedResults};failed_results=${counts.failedResults}`
+    + `;reservation_history_rejections=${counts.reservationHistoryRejections};revision_rejections=${counts.revisionRejections}`
+    + `;proposal_events=${counts.proposalEvents};accepted_proposals=${counts.acceptedProposalEvents}`
+    + `;proposal_started=${counts.proposalStartEvents};proposal_delta=${counts.proposalDeltaEvents};failure_category=${failureCategory}`
+}
+
+async function readPlanReceiptDiagnostic(pool: Pool, ids: FixtureIds, rootTaskId: string, itemId: string, proposalKey: string): Promise<string> {
+  const result = await pool.query<PlanReceiptDiagnosticCounts>(`SELECT
+    (SELECT COUNT(*)::int FROM "agent_items" AS call JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan') AS "planCalls",
+    (SELECT COUNT(*)::int FROM "agent_items" AS call JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan' AND call."content"->>'status' = 'completed') AS "completedCalls",
+    (SELECT COUNT(*)::int FROM "agent_items" AS call JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan' AND call."content"->>'status' = 'failed') AS "failedCalls",
+    (SELECT COUNT(DISTINCT call."id")::int FROM "agent_items" AS call JOIN "agent_items" AS result
+      ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId" AND result."taskId" = call."taskId"
+        AND result."stepId" = call."stepId" AND result."type" = 'tool_result' AND result."status" = 'completed'
+        AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+      JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan'
+          AND result."content"->'output'->>'status' = 'accepted' AND result."content"->'errorCode' = 'null'::jsonb) AS "acceptedResults",
+    (SELECT COUNT(DISTINCT call."id")::int FROM "agent_items" AS call JOIN "agent_items" AS result
+      ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId" AND result."taskId" = call."taskId"
+        AND result."stepId" = call."stepId" AND result."type" = 'tool_result' AND result."status" = 'completed'
+        AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+      JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan'
+          AND result."content"->'errorCode' IS DISTINCT FROM 'null'::jsonb) AS "failedResults",
+    (SELECT COUNT(DISTINCT call."id")::int FROM "agent_items" AS call JOIN "agent_items" AS result
+      ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId" AND result."taskId" = call."taskId"
+        AND result."stepId" = call."stepId" AND result."type" = 'tool_result' AND result."status" = 'completed'
+        AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+      JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan'
+          AND result."content"->>'errorCode' = 'root_child_step_reservation_history_invalid') AS "reservationHistoryRejections",
+    (SELECT COUNT(DISTINCT call."id")::int FROM "agent_items" AS call JOIN "agent_items" AS result
+      ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId" AND result."taskId" = call."taskId"
+        AND result."stepId" = call."stepId" AND result."type" = 'tool_result' AND result."status" = 'completed'
+        AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+      JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan'
+          AND result."content"->>'errorCode' IN ('revision_mismatch', 'task_graph_revision_mismatch')) AS "revisionRejections",
+    (SELECT COUNT(*)::int FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $4
+          AND event."itemId" = $5 AND event."idempotencyKey" = $6 AND event."payload"->>'kind' = 'proposal') AS "proposalEvents",
+    (SELECT COUNT(*)::int FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $4
+          AND event."itemId" = $5 AND event."idempotencyKey" = $6 AND event."payload"->>'kind' = 'proposal'
+          AND event."payload"->'receipt'->>'status' = 'accepted') AS "acceptedProposalEvents",
+    (SELECT COUNT(*)::int FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $4
+          AND event."itemId" = $5 AND event."idempotencyKey" = $6 AND event."type" = 'item.started') AS "proposalStartEvents",
+    (SELECT COUNT(*)::int FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $4
+          AND event."itemId" = $5 AND event."idempotencyKey" = $6 AND event."type" = 'item.delta') AS "proposalDeltaEvents",
+    COALESCE((SELECT CASE result."content"->>'errorCode'
+      WHEN 'task_graph_schedule_failed' THEN 'schedule_failed'
+      WHEN 'task_graph_continuation_budget_required' THEN 'continuation_budget'
+      WHEN 'task_graph_registered_scout_envelope_invalid' THEN 'scout_envelope'
+      WHEN 'task_graph_objective_requirements_invalid' THEN 'objective_requirements'
+      WHEN 'revision_mismatch' THEN 'revision'
+      WHEN 'node_limit' THEN 'graph_capacity'
+      WHEN 'task_graph_template_policy_rejected' THEN 'template_policy'
+      WHEN 'policy_denied' THEN 'policy_denied'
+      WHEN 'invalid_input' THEN 'tool_schema'
+      WHEN 'tool_execution_failed' THEN 'execution_failed'
+      WHEN 'root_child_step_reservation_history_invalid' THEN 'reservation_history'
+      WHEN 'root_step_budget_history_invalid' THEN 'root_budget_history'
+      ELSE 'other' END
+      FROM "agent_items" AS call JOIN "agent_items" AS result
+        ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId" AND result."taskId" = call."taskId"
+          AND result."stepId" = call."stepId" AND result."type" = 'tool_result' AND result."status" = 'completed'
+          AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+      JOIN "agent_sessions" AS session ON session."id" = call."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = call."turnId" AND turn."sessionId" = call."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4 WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $4
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'agent.plan'
+      ORDER BY call."createdAt" DESC LIMIT 1), 'none') AS "planFailureCategory"`,
+    [ids.sessionId, ids.turnId, ids.userId, rootTaskId, itemId, proposalKey])
+  const counts = result.rows[0]
+  return counts ? safePlanReceiptDiagnostic(counts) : "plan_diagnostic=unavailable"
+}
+
+describe("Root budget disposable search fixture redaction", () => {
+  it("preserves a bare UUIDv4 Job ID in the production jobs.search redactor", () => {
+    const id = randomUUID()
+    const safe = redactJobReadOutput("jobs.search", { jobs: [{ id, source: "manual", url: null }], page: 1, hasMore: false })
+    expect(safe).not.toBe("[REDACTED]")
+    expect(safe).toMatchObject({ jobs: [{ id }] })
+  })
+})
 
 const FIXTURE_PROGRESS_MARKERS = new Map<string, string>([
   ["WORKER_READY one", "worker_ready_one"], ["WORKER_READY two", "worker_ready_two"],
+  ["ROOT_PRE_WAIT_MODEL_BARRIER", "root_pre_wait_model_barrier"],
+  ["CHILD_SEARCH_RESULT_BOUND", "child_search_result_bound"],
   ["ROOT_WAIT_PERSISTED", "root_wait_persisted"], ["ROOT_WAIT_CONTEXT_VERIFIED", "root_wait_context_verified"],
   ["ROOT_TURN_COMPLETED", "root_turn_completed"],
 ])
@@ -35,6 +200,8 @@ const FIXTURE_ERROR_CATEGORIES = new Map<string, string>([
   ["canonical_root_budget_wait_resolver_unavailable", "wait_resolver"],
   ["root_budget_process_fixture_flag_missing", "configuration"],
   ["root_budget_command_acceptance_requires_disposable_postgres", "configuration"],
+  ["root_budget_search_tool_unavailable", "fixture_model"],
+  ["root_budget_child_unexpected_model_request", "fixture_model"],
   ["root_budget_wait_process_fixture_timeout", "wait_persistence"],
   ["root_budget_worker_one_unexpected_model_request", "fixture_model"],
   ["root_budget_worker_two_duplicate_model_request", "fixture_model"],
@@ -48,6 +215,57 @@ const FIXTURE_ERROR_CATEGORIES = new Map<string, string>([
   ["root_budget_fixture_close_failed", "cleanup"],
   ["root_budget_fixture_redis_close_failed", "cleanup"],
 ])
+const SAFE_ROOT_BUDGET_WAIT_RESUME_STAGES = new Set([
+  "input", "prior_step", "owner_fence", "reservation_before", "wait_identity", "turn_lease", "root_task", "root_steps",
+  "wait_row", "wait_anchor", "wait_outcome", "reservation_after", "handoff_events", "completed_sequence", "candidate_phase",
+  "prior_step_start", "prior_agenda", "wait_step_start", "wait_step_outbox", "resume_event",
+])
+const SAFE_ROOT_BUDGET_WAIT_RESUME_GATE_STAGES = new Set([
+  "fence_validation_entered", "current_fence", "steer_resume_accepted", "ordinary_scope_missing",
+  "resume_capability_missing", "root_step_pair_missing", "prior_root_step_invalid", "prior_close_missing", "candidate_phase_detected",
+  "proof_started", "proof_accepted", "proof_rejected",
+])
+const SAFE_ROOT_WAIT_POST_PROOF_STAGES = new Set([
+  "state_load_entered", "state_load_returned", "state_load_failed", "model_runtime_factory_entered", "model_runtime_factory_returned",
+  "terminal_evaluation_entered", "terminal_evaluation_returned_started", "terminal_evaluation_returned_not_applicable",
+  "root_step_or_wait_entered", "root_step_or_wait_returned_waiting", "root_step_or_wait_returned_wake_candidate_required",
+  "root_step_or_wait_returned_candidate_replay_required", "root_step_or_wait_returned_terminal_recheck_required",
+  "root_step_or_wait_returned_started", "root_step_or_wait_returned_other", "wake_candidate_entered", "wake_candidate_returned",
+  "wake_binding_entered", "wake_binding_returned",
+])
+const SAFE_ROOT_WAIT_POST_PROOF_FAILURES = new Set([
+  "all_terminal_evidence", "child_pending", "continuation_missing", "anchor_missing", "turn_fenced", "root_fenced", "lease_expired",
+  "turn_not_owned", "lease_lost", "lease_not_available",
+  "wait_ambiguous", "wait_invalid", "step_start_missing", "candidate_input", "candidate_identity", "candidate_wait", "candidate_step",
+  "candidate_consumed", "candidate_ordinal", "candidate_insert", "candidate_outcome", "candidate_cause", "remaining_steps",
+  "context_invalid", "binding_scope", "candidate_fence", "binding_outcome", "context_mismatch", "binding_replay", "binding_consumed",
+  "binding_insert", "consume_conflict", "wait_step_complete", "candidate_start", "step_intent", "session_fenced", "step_corrupt",
+  "wait_stopped", "deadline_scope", "deadline_invalid", "target_deadline", "target_limit", "step_replay", "step_ordinal", "cause_missing",
+  "step_insert", "manifest_invalid", "wait_insert", "terminal_projection", "terminal_step_insert", "terminal_step_start",
+  "terminal_step_replay", "terminal_unknown_result", "terminal_input_fence", "other",
+])
+
+function safeRootBudgetWaitResumeFailureStage(errors: readonly string[]): string {
+  const marker = errors.find(line => line.startsWith("ROOT_WAIT_RESUME_PROOF_STAGE "))
+  if (!marker) return "none"
+  const stage = /^ROOT_WAIT_RESUME_PROOF_STAGE ([a-z_]+)$/.exec(marker)?.[1]
+  return stage && SAFE_ROOT_BUDGET_WAIT_RESUME_STAGES.has(stage) ? stage : "unavailable"
+}
+
+function safeRootBudgetWaitResumeGateStage(errors: readonly string[]): string {
+  const marker = errors.filter(line => line.startsWith("ROOT_WAIT_RESUME_GATE_STAGE ")).at(-1)
+  if (!marker) return "none"
+  const stage = /^ROOT_WAIT_RESUME_GATE_STAGE ([a-z_]+)$/.exec(marker)?.[1]
+  return stage && SAFE_ROOT_BUDGET_WAIT_RESUME_GATE_STAGES.has(stage) ? stage : "unavailable"
+}
+
+function safeRootBudgetWaitResumeGateStages(errors: readonly string[]): string {
+  const stages = errors.flatMap(line => {
+    const marker = /^ROOT_WAIT_RESUME_GATE_STAGE ([a-z_]+)$/.exec(line)
+    return marker ? [SAFE_ROOT_BUDGET_WAIT_RESUME_GATE_STAGES.has(marker[1]!) ? marker[1]! : "unavailable"] : []
+  })
+  return stages.slice(-8).join(">") || "none"
+}
 
 function safeFixtureProgress(output: readonly string[]): string {
   const stages: string[] = []
@@ -60,10 +278,26 @@ function safeFixtureProgress(output: readonly string[]): string {
   return stages.slice(-8).join(">") || "none"
 }
 
+function safeRootWaitPostProofStages(output: readonly string[]): string {
+  const stages = output.flatMap(line => {
+    const marker = /^ROOT_WAIT_POST_PROOF_STAGE ([a-z_]+)$/.exec(line)
+    return marker ? [SAFE_ROOT_WAIT_POST_PROOF_STAGES.has(marker[1]!) ? marker[1]! : "unavailable"] : []
+  })
+  return stages.slice(-12).join(">") || "none"
+}
+
+function safeRootWaitPostProofFailure(output: readonly string[]): string {
+  const marker = output.filter(line => line.startsWith("ROOT_WAIT_POST_PROOF_FAILURE ")).at(-1)
+  if (!marker) return "none"
+  const category = /^ROOT_WAIT_POST_PROOF_FAILURE ([a-z_]+)$/.exec(marker)?.[1]
+  return category && SAFE_ROOT_WAIT_POST_PROOF_FAILURES.has(category) ? category : "unavailable"
+}
+
 function safeFixturePhase(progress: string): string {
   if (progress.includes("root_turn_completed")) return "completed"
   if (progress.includes("root_wait_context_verified")) return "post_restart_evaluation"
   if (progress.includes("root_wait_persisted")) return "parked_wait"
+  if (progress.includes("root_pre_wait_model_barrier")) return "pre_wait_budget_check"
   if (progress.includes("child_model_request_")) return "child_execution"
   if (progress.includes("root_plan_model_request_2")) return "post_plan_wait"
   if (progress.includes("root_plan_model_request_1")) return "root_plan"
@@ -73,7 +307,8 @@ function safeFixturePhase(progress: string): string {
 }
 
 function safeFixtureErrorCategory(errors: readonly string[]): string {
-  const first = errors[0]
+  const first = errors.find(line => !line.startsWith("ROOT_WAIT_RESUME_PROOF_STAGE ")
+    && !line.startsWith("ROOT_WAIT_RESUME_GATE_STAGE "))
   if (!first) return "none"
   if (first.startsWith("bootstrap_close: ") || first.startsWith("redis_close: ")) return "cleanup"
   return FIXTURE_ERROR_CATEGORIES.get(first) ?? "other"
@@ -81,7 +316,20 @@ function safeFixtureErrorCategory(errors: readonly string[]): string {
 
 function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const stages = safeFixtureProgress(child.output)
-  return `phase=${safeFixturePhase(stages)}; stages=${stages}; category=${safeFixtureErrorCategory(child.errors)}; stderrLines=${child.errors.length}`
+  const base = `phase=${safeFixturePhase(stages)}; stages=${stages}; category=${safeFixtureErrorCategory(child.errors)}`
+    + `; resumeGateStage=${safeRootBudgetWaitResumeGateStage(child.errors)}`
+    + `; resumeProofStage=${safeRootBudgetWaitResumeFailureStage(child.errors)}; stderrLines=${child.errors.length}`
+  const resumeGateStages = safeRootBudgetWaitResumeGateStages(child.errors)
+  const postProofStages = safeRootWaitPostProofStages(child.output), postProofFailure = safeRootWaitPostProofFailure(child.output)
+  return `${base}${resumeGateStages === "none" ? "" : `; resumeGateStages=${resumeGateStages}`}`
+    + (postProofStages === "none" && postProofFailure === "none" ? "" : `; postProofStages=${postProofStages}; postProofFailure=${postProofFailure}`)
+}
+
+function safeWorkerOneWaitFailureCategory(error: unknown): "timeout" | "worker_exit" | "other" {
+  if (!(error instanceof Error)) return "other"
+  if (error.message.startsWith("Timed out at ROOT_WAIT_PERSISTED;")) return "timeout"
+  if (error.message.startsWith("Fixture exited before ROOT_WAIT_PERSISTED;")) return "worker_exit"
+  return "other"
 }
 
 const SAFE_TERMINAL_STATUSES = new Set([
@@ -97,7 +345,8 @@ const SAFE_TERMINAL_FAILURE_FAMILIES = new Map<string, string>([
   ["task_graph_repair_target_unresolved", "repair_target_unresolved"],
   ["model_incomplete", "model"], ["output_budget_exhausted", "model"], ["provider_result_unknown", "model"],
   ["persistence_conflict", "persistence"], ["no_progress", "no_progress"],
-  ["turn_execution_failed", "execution"], ["lease_lost", "lease"], ["root_budget_wait_turn_fenced", "lease"],
+  ["turn_execution_failed", "execution"], ["business_precondition_failed", "completion_gate"],
+  ["invalid_output", "output"], ["lease_lost", "lease"], ["root_budget_wait_turn_fenced", "lease"],
 ])
 const SAFE_TERMINAL_EVENT_NAMES = new Map<string, string>([
   ["step.started", "stepStarted"], ["step.completed", "stepCompleted"],
@@ -113,6 +362,33 @@ const SAFE_VERIFICATION_REASONS = new Set([
 
 type TerminalStepSummary = { taskId: string; status: string; errorCode: string | null; count: number }
 type TerminalEventSummary = { taskId: string; type: string; count: number }
+type SafeTurnFailureRow = Readonly<{ failureFamily: string; count: number }>
+type SafeTurnDlqRow = Readonly<{ reasonCategory: string; errorCategory: string; count: number }>
+type WorkerTwoWaitSnapshot = Readonly<{
+  turnStatus: unknown; turnError: unknown; turnLeaseCleared: unknown; rootStatus: unknown; rootFailure: unknown;
+  rootLeaseCleared: unknown; rootLeaseMatchesTurn: unknown; childStatus: unknown; childFailure: unknown;
+  childVerificationReport: unknown; waitStatus: unknown; waitStatusCount: unknown; waitErrorCode: unknown;
+  waitResolved: unknown; waitSuspended: unknown; waitConsumed: unknown; waitTargetCount: unknown; waitMatchedCount: unknown;
+  waitStepStatus: unknown; waitStepError: unknown; candidateRows: unknown; candidateStatus: unknown; candidateError: unknown;
+  bindingRows: unknown; bindingMatchesCandidate: unknown; resumedEvents: unknown; exactResumedEvents: unknown;
+  failedEvents: unknown; exactFailedEvents: unknown; dispatchRows: unknown; dispatchPublishedRows: unknown;
+  dispatchAttempts: unknown; dispatchOwnerRows: unknown; rootSteps: readonly TerminalStepSummary[];
+  childSteps: readonly TerminalStepSummary[]; rootEvents: readonly TerminalEventSummary[];
+  childEvents: readonly TerminalEventSummary[]; failedEventFamilies: readonly SafeTurnFailureRow[];
+  rootTaskId: string; childTaskId: string;
+}>
+type RootWaitBudgetProjection = Pick<Awaited<ReturnType<typeof readRootStepReservations>>,
+  "stepLimit" | "usedSteps" | "childFirstSteps" | "rootContinuations" | "rootRemaining" | "rootWaitableTargetRoots">
+type RootStepOrdinalDiagnosticRow = Readonly<{ ordinal: unknown; status: unknown; errorCode: unknown; count: unknown }>
+type FinalRejectedDiagnosticRow = Readonly<{ ordinal: unknown; code: unknown; blocker: unknown; count: unknown }>
+type WorkerOneWaitDiagnostic = Readonly<{
+  turnStatus: unknown; turnError: unknown; turnLeaseCleared: unknown; rootStatus: unknown; rootFailure: unknown;
+  childStatus: unknown; childFailure: unknown; waitStatus: unknown; waitStatusCount: unknown;
+  waitRows: unknown; waitingRows: unknown; suspendedRows: unknown; waitStepRows: unknown; missingWaitStepRows: unknown;
+  rootTaskId: string; childTaskId: string; rootSteps: readonly TerminalStepSummary[]; rootEvents: readonly TerminalEventSummary[];
+  rootStepOrdinals: readonly RootStepOrdinalDiagnosticRow[];
+  finalRejectedRows: readonly FinalRejectedDiagnosticRow[]; budget: RootWaitBudgetProjection | null;
+}>
 
 function safeTerminalStatus(value: unknown): string {
   return typeof value === "string" && SAFE_TERMINAL_STATUSES.has(value) ? value : "other"
@@ -127,6 +403,59 @@ function safeTerminalCount(value: unknown): string {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 1_000 ? String(value) : "many"
 }
 
+function safeOptionalTerminalCount(value: unknown): string { return value == null ? "none" : safeTerminalCount(value) }
+
+const SAFE_ROOT_WAIT_STATES = new Set(["waiting", "ready", "timed_out", "interrupted", "closed", "scope_conflict"])
+
+function safeRootWaitStatus(value: unknown, distinctCount: unknown): string {
+  if (distinctCount === 0) return "none"
+  if (distinctCount !== 1) return "mixed"
+  return typeof value === "string" && SAFE_ROOT_WAIT_STATES.has(value) ? value : "other"
+}
+
+function safeBoolean(value: unknown): string { return value === true ? "yes" : value === false ? "no" : "unknown" }
+
+const SAFE_TURN_JOB_STATES = new Set(["completed", "failed", "delayed", "active", "prioritized", "waiting", "waiting-children", "paused", "unknown"])
+const SAFE_TURN_JOB_FAILURES = new Map([
+  ["turn_execution_error", "execution"], ["lease_not_available", "lease_not_available"], ["lease_lost", "lease"],
+  ["cognitive_agenda_resume_fence_invalid", "resume_fence"], ["schema_invalid_payload", "payload_invalid"],
+])
+const SAFE_TURN_DLQ_REASONS = new Set(["schema", "max_retries", "execution", "lease", "resume_fence", "other"])
+const SAFE_TURN_DLQ_ERRORS = new Set(["execution", "lease_not_available", "lease", "resume_fence", "payload_invalid", "other"])
+
+function safeTurnJobFailure(value: unknown): string {
+  if (value == null || value === "") return "none"
+  return typeof value === "string" ? SAFE_TURN_JOB_FAILURES.get(value) ?? "other" : "other"
+}
+
+function exactTurnJobPayloadMatches(value: unknown, expected: Readonly<{ turnId: string; sessionId: string; ownerId: string }>): boolean {
+  const parsed = parseTurnJobPayload(value)
+  return parsed !== null && parsed.turnId === expected.turnId && parsed.sessionId === expected.sessionId && parsed.ownerId === expected.ownerId
+}
+
+function projectSafeTurnJobSnapshot(input: Readonly<{
+  outboxAttempts: unknown; generation: unknown; state: unknown; attemptsMade: unknown; maxAttempts: unknown;
+  processed: unknown; finished: unknown; jobIdMatches: unknown; payloadMatches: unknown; failure: unknown;
+  turnStatus: unknown; leaseVersion: unknown
+}>): string {
+  const state = typeof input.state === "string" && SAFE_TURN_JOB_STATES.has(input.state) ? input.state : "unknown"
+  return `bull=outbox:${safeOptionalTerminalCount(input.outboxAttempts)}/generation:${safeOptionalTerminalCount(input.generation)}`
+    + `/${state}/attempts:${safeOptionalTerminalCount(input.attemptsMade)}of${safeOptionalTerminalCount(input.maxAttempts)}`
+    + `/processed:${safeBoolean(input.processed)}/finished:${safeBoolean(input.finished)}`
+    + `/jobId:${safeBoolean(input.jobIdMatches)}/payload:${safeBoolean(input.payloadMatches)}/failure:${safeTurnJobFailure(input.failure)}`
+    + `/turn:${safeTerminalStatus(input.turnStatus)}/leaseVersion:${safeTerminalCount(input.leaseVersion)}`
+}
+
+function projectSafeTurnDlqSummary(rows: readonly SafeTurnDlqRow[]): string {
+  if (rows.length === 0) return "dlq=none"
+  if (rows.length > 8) return "dlq=many"
+  return `dlq=${[...rows].map(row => {
+    const reason = SAFE_TURN_DLQ_REASONS.has(row.reasonCategory) ? row.reasonCategory : "other"
+    const error = SAFE_TURN_DLQ_ERRORS.has(row.errorCategory) ? row.errorCategory : "other"
+    return `${reason}/${error}:${safeTerminalCount(row.count)}`
+  }).sort().join(",")}`
+}
+
 function safeTaskStepSummary(taskId: string, rows: readonly TerminalStepSummary[]): string {
   const entries = rows.filter(row => row.taskId === taskId)
     .map(row => `${safeTerminalStatus(row.status)}:${safeTerminalCount(row.count)}/${safeTerminalFailureFamily(row.errorCode)}`)
@@ -139,6 +468,71 @@ function safeTaskEventSummary(taskId: string, rows: readonly TerminalEventSummar
       const name = SAFE_TERMINAL_EVENT_NAMES.get(row.type)
       return name ? [`${name}:${safeTerminalCount(row.count)}`] : []
     })].sort().join(",") || "none"
+}
+
+const SAFE_FINAL_REJECTION_CODES = new Set([
+  "business_precondition_failed", "scheduled_post_gate_plan_required", "steering_reconciliation_pending",
+])
+const SAFE_FINAL_REJECTION_BLOCKERS = new Set([
+  "child_tasks_pending", "task_graph_verification_unverified", "native_verification_pending",
+  "evidence_missing", "evidence_conflict", "scheduled_post_gate_plan_required", "steering_reconciliation_pending",
+])
+
+function safeFinalRejectionCode(value: unknown): string {
+  return typeof value === "string" && SAFE_FINAL_REJECTION_CODES.has(value) ? value : "other"
+}
+
+function safeFinalRejectionBlocker(value: unknown): string {
+  return typeof value === "string" && SAFE_FINAL_REJECTION_BLOCKERS.has(value) ? value : "other"
+}
+
+function safeExactRootStepSummary(rows: number, status: unknown, errorCode: unknown): string {
+  if (rows === 0) return "none"
+  if (rows !== 1) return "many"
+  return `${safeTerminalStatus(status)}/${safeTerminalFailureFamily(errorCode)}`
+}
+
+function safeRootStepOrdinal(value: unknown): string {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 1_000 ? String(value) : "other"
+}
+
+function safeRootStepOrdinalSummary(rows: readonly RootStepOrdinalDiagnosticRow[]): string {
+  if (rows.length === 0) return "none"
+  if (rows.length > 8) return "many"
+  return [...rows].sort((a, b) => {
+    const left = typeof a.ordinal === "number" && Number.isSafeInteger(a.ordinal) ? a.ordinal : Number.MAX_SAFE_INTEGER
+    const right = typeof b.ordinal === "number" && Number.isSafeInteger(b.ordinal) ? b.ordinal : Number.MAX_SAFE_INTEGER
+    return left - right
+  }).map(row => `${safeRootStepOrdinal(row.ordinal)}:${safeTerminalStatus(row.status)}`
+    + `/${safeTerminalFailureFamily(row.errorCode)}:${safeTerminalCount(row.count)}`).join(",")
+}
+
+function safeRootStepOrdinalStatus(rows: readonly RootStepOrdinalDiagnosticRow[], ordinal: number): string {
+  const matched = rows.filter(row => row.ordinal === ordinal)
+  if (matched.length === 0) return "none"
+  if (matched.length !== 1) return "many"
+  return `${safeTerminalStatus(matched[0]!.status)}/${safeTerminalFailureFamily(matched[0]!.errorCode)}`
+}
+
+function safeFinalRejectedSummary(rows: readonly FinalRejectedDiagnosticRow[]): string {
+  if (rows.length === 0) return "0/none/none"
+  const total = rows.reduce((sum, row) => {
+    return typeof row.count === "number" && Number.isSafeInteger(row.count) && row.count >= 0
+      ? sum + row.count : Number.NaN
+  }, 0)
+  const codes = new Set(rows.map(row => safeFinalRejectionCode(row.code)))
+  const blockers = new Set(rows.map(row => safeFinalRejectionBlocker(row.blocker)))
+  const overflow = rows.length >= 8
+  const code = overflow || codes.size !== 1 ? "mixed" : [...codes][0]!
+  const blocker = overflow || blockers.size !== 1 ? "mixed" : [...blockers][0]!
+  return `${safeTerminalCount(total)}/${code}/${blocker}`
+}
+
+function safeFinalRejectedOrdinalSummary(rows: readonly FinalRejectedDiagnosticRow[]): string {
+  if (rows.length === 0) return "none"
+  if (rows.length > 8) return "many"
+  return rows.map(row => `${safeRootStepOrdinal(row.ordinal)}:${safeTerminalCount(row.count)}`
+    + `/${safeFinalRejectionCode(row.code)}/${safeFinalRejectionBlocker(row.blocker)}`).join(",")
 }
 
 function safeVerificationSummary(value: unknown): string {
@@ -176,24 +570,143 @@ function projectSafeTerminalSnapshot(input: {
     + `;childEvents=${safeTaskEventSummary(input.childTaskId, input.events)}`
 }
 
+function safeOptionalStatus(status: unknown, errorCode: unknown): string {
+  return status == null ? "none" : `${safeTerminalStatus(status)}/${safeTerminalFailureFamily(errorCode)}`
+}
+
+function safeTurnFailureSummary(rows: readonly SafeTurnFailureRow[]): string {
+  if (rows.length === 0) return "none"
+  if (rows.length > 8) return "many"
+  return [...rows].map(row => {
+    const family = typeof row.failureFamily === "string" && ["budget", "verification_unverified", "verification_failed",
+      "structured_result_invalid", "final_unverified", "evidence_missing", "evidence_conflict", "repair_target_unresolved",
+      "model", "persistence", "no_progress", "execution", "completion_gate", "output", "lease", "other"].includes(row.failureFamily)
+      ? row.failureFamily : "other"
+    return `${family}:${safeTerminalCount(row.count)}`
+  }).sort().join(",")
+}
+
+function projectSafeWorkerTwoWaitSnapshot(input: WorkerTwoWaitSnapshot): string {
+  return `terminal_snapshot=turn:${safeTerminalStatus(input.turnStatus)}/${safeTerminalFailureFamily(input.turnError)}`
+    + `/leaseCleared:${safeBoolean(input.turnLeaseCleared)};root:${safeTerminalStatus(input.rootStatus)}`
+    + `/${safeTerminalFailureFamily(input.rootFailure)}/leaseCleared:${safeBoolean(input.rootLeaseCleared)}`
+    + `/leaseMatchesTurn:${safeBoolean(input.rootLeaseMatchesTurn)}`
+    + `;child:${safeTerminalStatus(input.childStatus)}/${safeTerminalFailureFamily(input.childFailure)}`
+    + `;childVerification=${safeVerificationSummary(input.childVerificationReport)}`
+    + `;wait=${safeRootWaitStatus(input.waitStatus, input.waitStatusCount)}/${safeTerminalFailureFamily(input.waitErrorCode)}`
+    + `/resolved:${safeBoolean(input.waitResolved)}/suspended:${safeBoolean(input.waitSuspended)}`
+    + `/consumed:${safeBoolean(input.waitConsumed)}/targets:${safeTerminalCount(input.waitTargetCount)}`
+    + `/matched:${safeTerminalCount(input.waitMatchedCount)}`
+    + `;waitStep=${safeOptionalStatus(input.waitStepStatus, input.waitStepError)}`
+    + `;candidate=${safeTerminalCount(input.candidateRows)}/${safeOptionalStatus(input.candidateStatus, input.candidateError)}`
+    + `;binding=${safeTerminalCount(input.bindingRows)}/${safeTerminalCount(input.bindingMatchesCandidate)}`
+    + `;resume=${safeTerminalCount(input.resumedEvents)}/${safeTerminalCount(input.exactResumedEvents)}`
+    + `;turnFailed=${safeTerminalCount(input.failedEvents)}/${safeTerminalCount(input.exactFailedEvents)}`
+    + `/${safeTurnFailureSummary(input.failedEventFamilies)}`
+    + `;dispatch=${safeTerminalCount(input.dispatchRows)}/${safeTerminalCount(input.dispatchPublishedRows)}`
+    + `/${safeOptionalTerminalCount(input.dispatchAttempts)}/${safeTerminalCount(input.dispatchOwnerRows)}`
+    + `;rootSteps=${safeTaskStepSummary(input.rootTaskId, input.rootSteps)}`
+    + `;childSteps=${safeTaskStepSummary(input.childTaskId, input.childSteps)}`
+    + `;rootEvents=${safeTaskEventSummary(input.rootTaskId, input.rootEvents)}`
+    + `;childEvents=${safeTaskEventSummary(input.childTaskId, input.childEvents)}`
+}
+
+function projectSafeWorkerOneWaitSnapshot(input: WorkerOneWaitDiagnostic): string {
+  const budget = input.budget
+    ? `${safeTerminalCount(input.budget.stepLimit)}/${safeTerminalCount(input.budget.usedSteps)}`
+      + `/${safeTerminalCount(input.budget.childFirstSteps)}/${safeTerminalCount(input.budget.rootContinuations)}`
+      + `/${safeTerminalCount(input.budget.rootRemaining)}/${safeTerminalCount(input.budget.rootWaitableTargetRoots)}`
+    : "unavailable"
+  return `worker_one_snapshot=turn:${safeTerminalStatus(input.turnStatus)}/${safeTerminalFailureFamily(input.turnError)}`
+    + `/leaseCleared:${safeBoolean(input.turnLeaseCleared)}`
+    + `;root:${safeTerminalStatus(input.rootStatus)}/${safeTerminalFailureFamily(input.rootFailure)}`
+    + `;child:${safeTerminalStatus(input.childStatus)}/${safeTerminalFailureFamily(input.childFailure)}`
+    + `;wait:${safeRootWaitStatus(input.waitStatus, input.waitStatusCount)}`
+    + `/${safeTerminalCount(input.waitRows)}/${safeTerminalCount(input.waitingRows)}/${safeTerminalCount(input.suspendedRows)}`
+    + `/${safeTerminalCount(input.waitStepRows)}/${safeTerminalCount(input.missingWaitStepRows)}`
+    + `;rootStep1=${safeRootStepOrdinalStatus(input.rootStepOrdinals, 1)}`
+    + `;rootStepOrdinals=${safeRootStepOrdinalSummary(input.rootStepOrdinals)}`
+    + `;finalRejected=${safeFinalRejectedSummary(input.finalRejectedRows)}`
+    + `;finalRejectedOrdinals=${safeFinalRejectedOrdinalSummary(input.finalRejectedRows)}`
+    + `;rootSteps=${safeTaskStepSummary(input.rootTaskId, input.rootSteps)}`
+    + `;rootEvents=${safeTaskEventSummary(input.rootTaskId, input.rootEvents)};budget=${budget}`
+}
+
 async function safeWorkerTwoTerminalSnapshot(ids: FixtureIds): Promise<string> {
-  if (!pool || !ids.turnId || !ids.rootTaskId || !ids.childTaskId) return "terminal_snapshot=unavailable"
+  if (!pool || !ids.turnId || !ids.rootTaskId || !ids.childTaskId || !ids.waitId) return "terminal_snapshot=unavailable"
   let client: PoolClient | undefined
   try {
     client = await pool.connect()
     await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-    const state = await client.query<{ turnStatus: string; turnError: string | null; rootStatus: string | null;
-      rootFailure: string | null; childStatus: string | null; childFailure: string | null; childVerificationReport: unknown }>(`SELECT turn."status" AS "turnStatus", turn."error" AS "turnError",
+    const candidateId = rootBudgetWaitCandidateStepId(ids.waitId)
+    const resumedKey = `root-budget-wait:${ids.waitId}:resumed`
+    const dispatchKey = `turn-dispatch:${ids.turnId}`
+    const dispatchOwner = `root-budget-wait:${ids.waitId}`
+    const state = await client.query<WorkerTwoWaitSnapshot>(`SELECT turn."status" AS "turnStatus", turn."error" AS "turnError",
+        turn."leaseOwnerId" IS NULL AS "turnLeaseCleared",
         root."status" AS "rootStatus", root."failureReason" AS "rootFailure",
+        root."leaseOwner" IS NULL AND root."leaseExpiresAt" IS NULL AS "rootLeaseCleared",
+        root."leaseOwner" IS NOT NULL AND root."leaseOwner" = turn."leaseOwnerId" AS "rootLeaseMatchesTurn",
         child."status" AS "childStatus", child."failureReason" AS "childFailure",
-        child."result"->'taskGraphVerificationReport' AS "childVerificationReport"
+        child."result"->'taskGraphVerificationReport' AS "childVerificationReport",
+        wait."status" AS "waitStatus", CASE WHEN wait."id" IS NULL THEN 0 ELSE 1 END::int AS "waitStatusCount",
+        wait."errorCode" AS "waitErrorCode", wait."resolvedAt" IS NOT NULL AS "waitResolved",
+        wait."suspendedAt" IS NOT NULL AS "waitSuspended", wait."consumedAt" IS NOT NULL AS "waitConsumed",
+        CASE WHEN jsonb_typeof(wait."targetTaskIds") = 'array' THEN jsonb_array_length(wait."targetTaskIds") ELSE NULL END::int AS "waitTargetCount",
+        CASE WHEN jsonb_typeof(wait."matchedTaskIds") = 'array' THEN jsonb_array_length(wait."matchedTaskIds") ELSE NULL END::int AS "waitMatchedCount",
+        waitStep."status" AS "waitStepStatus", waitStep."errorCode" AS "waitStepError",
+        (SELECT COUNT(*)::int FROM "agent_steps" AS candidate WHERE candidate."sessionId" = turn."sessionId"
+          AND candidate."turnId" = turn."id" AND candidate."taskId" = root."id" AND candidate."id" = $6) AS "candidateRows",
+        (SELECT candidate."status" FROM "agent_steps" AS candidate WHERE candidate."sessionId" = turn."sessionId"
+          AND candidate."turnId" = turn."id" AND candidate."taskId" = root."id" AND candidate."id" = $6 LIMIT 1) AS "candidateStatus",
+        (SELECT candidate."errorCode" FROM "agent_steps" AS candidate WHERE candidate."sessionId" = turn."sessionId"
+          AND candidate."turnId" = turn."id" AND candidate."taskId" = root."id" AND candidate."id" = $6 LIMIT 1) AS "candidateError",
+        (SELECT COUNT(*)::int FROM "agent_root_budget_wait_bindings" AS binding WHERE binding."userId" = turn."userId"
+          AND binding."sessionId" = turn."sessionId" AND binding."turnId" = turn."id" AND binding."rootTaskId" = root."id"
+          AND binding."waitId" = wait."id") AS "bindingRows",
+        (SELECT COUNT(*)::int FROM "agent_root_budget_wait_bindings" AS binding WHERE binding."userId" = turn."userId"
+          AND binding."sessionId" = turn."sessionId" AND binding."turnId" = turn."id" AND binding."rootTaskId" = root."id"
+          AND binding."waitId" = wait."id" AND binding."stepId" = $6) AS "bindingMatchesCandidate",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
+          AND event."turnId" = turn."id" AND event."type" = 'turn.resumed') AS "resumedEvents",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
+          AND event."turnId" = turn."id" AND event."type" = 'turn.resumed' AND event."itemId" IS NULL
+          AND event."taskId" IS NULL AND event."actor" = 'system' AND event."correlationId" = turn."id"
+          AND event."causationId" = wait."id" AND event."idempotencyKey" = $7
+          AND event."payload"->>'waitId' = wait."id" AND event."payload"->>'turnId' = turn."id"
+          AND event."payload"->>'status' = wait."status"
+          AND CASE WHEN wait."errorCode" IS NULL THEN event."payload"->'errorCode' = 'null'::jsonb
+            ELSE event."payload"->>'errorCode' = wait."errorCode" END
+          AND event."payload"->'matchedTaskIds' = wait."matchedTaskIds") AS "exactResumedEvents",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
+          AND event."turnId" = turn."id" AND event."type" = 'turn.failed') AS "failedEvents",
+        (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId"
+          AND event."turnId" = turn."id" AND event."type" = 'turn.failed' AND event."itemId" IS NOT NULL
+          AND event."taskId" = root."id" AND event."actor" = 'orchestrator' AND event."correlationId" = turn."id"
+          AND left(event."idempotencyKey", char_length('turn:' || turn."id" || ':event:turn-failed:'))
+            = 'turn:' || turn."id" || ':event:turn-failed:'
+          AND event."payload"->>'turnId' = turn."id" AND event."payload"->>'taskId' = root."id"
+          AND event."payload"->>'errorCode' IS NOT NULL
+          AND event."idempotencyKey" = 'turn:' || turn."id" || ':event:turn-failed:' || (event."payload"->>'errorCode')) AS "exactFailedEvents",
+        (SELECT COUNT(*)::int FROM "agent_outbox" AS outbox WHERE outbox."aggregateId" = turn."sessionId"
+          AND outbox."topic" = 'agent.turn.dispatch' AND outbox."idempotencyKey" = $8) AS "dispatchRows",
+        (SELECT COUNT(*)::int FROM "agent_outbox" AS outbox WHERE outbox."aggregateId" = turn."sessionId"
+          AND outbox."topic" = 'agent.turn.dispatch' AND outbox."idempotencyKey" = $8 AND outbox."publishedAt" IS NOT NULL) AS "dispatchPublishedRows",
+        (SELECT MAX(outbox."attemptCount")::int FROM "agent_outbox" AS outbox WHERE outbox."aggregateId" = turn."sessionId"
+          AND outbox."topic" = 'agent.turn.dispatch' AND outbox."idempotencyKey" = $8) AS "dispatchAttempts",
+        (SELECT COUNT(*)::int FROM "agent_outbox" AS outbox WHERE outbox."aggregateId" = turn."sessionId"
+          AND outbox."topic" = 'agent.turn.dispatch' AND outbox."idempotencyKey" = $8 AND outbox."payload"->>'ownerId' = $9) AS "dispatchOwnerRows"
       FROM "agent_turns" AS turn
       JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
         AND root."turnId" = turn."id" AND root."parentTaskId" IS NULL
       LEFT JOIN "sub_agent_tasks" AS child ON child."id" = $4 AND child."sessionId" = turn."sessionId"
         AND child."turnId" = turn."id" AND child."rootTaskId" = root."id" AND child."parentTaskId" = root."id"
+      LEFT JOIN "agent_root_budget_waits" AS wait ON wait."id" = $10 AND wait."userId" = turn."userId"
+        AND wait."sessionId" = turn."sessionId" AND wait."turnId" = turn."id" AND wait."rootTaskId" = root."id"
+      LEFT JOIN "agent_steps" AS waitStep ON waitStep."id" = wait."stepId" AND waitStep."sessionId" = wait."sessionId"
+        AND waitStep."turnId" = wait."turnId" AND waitStep."taskId" = wait."rootTaskId"
       WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $5`,
-    [ids.turnId, ids.sessionId, ids.userId, ids.childTaskId, ids.rootTaskId])
+    [ids.turnId, ids.sessionId, ids.userId, ids.childTaskId, ids.rootTaskId, candidateId, resumedKey, dispatchKey, dispatchOwner, ids.waitId])
     if (state.rows.length !== 1 || !state.rows[0]?.childStatus) {
       await client.query("ROLLBACK")
       return "terminal_snapshot=unavailable"
@@ -207,16 +720,176 @@ async function safeWorkerTwoTerminalSnapshot(ids: FixtureIds): Promise<string> {
         AND "type" IN ('step.started', 'step.completed', 'model.started', 'model.completed', 'model.failed', 'model.usage')
       GROUP BY "taskId", "type" ORDER BY "taskId", "type"`,
     [ids.sessionId, ids.turnId, ids.rootTaskId, ids.childTaskId])
-    const snapshot = projectSafeTerminalSnapshot({ ...state.rows[0], rootTaskId: ids.rootTaskId,
-      childTaskId: ids.childTaskId, steps: steps.rows, events: events.rows })
+    const failedEventFamilies = await client.query<SafeTurnFailureRow>(`SELECT CASE event."payload"->>'errorCode'
+        WHEN 'budget_exhausted' THEN 'budget' WHEN 'step_limit' THEN 'budget'
+        WHEN 'business_precondition_failed' THEN 'completion_gate' WHEN 'lease_lost' THEN 'lease'
+        WHEN 'root_budget_wait_turn_fenced' THEN 'lease' WHEN 'no_progress' THEN 'no_progress'
+        WHEN 'turn_execution_failed' THEN 'execution' WHEN 'persistence_conflict' THEN 'persistence'
+        WHEN 'model_incomplete' THEN 'model' WHEN 'provider_result_unknown' THEN 'model'
+        ELSE 'other' END AS "failureFamily", COUNT(*)::int AS "count"
+      FROM "agent_events" AS event JOIN "agent_sessions" AS session
+        ON session."id" = event."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+        AND turn."userId" = $3 AND turn."rootTaskId" = $4
+      WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."type" = 'turn.failed'
+        AND event."actor" = 'orchestrator' GROUP BY "failureFamily" ORDER BY "failureFamily" LIMIT 8`,
+    [ids.sessionId, ids.turnId, ids.userId, ids.rootTaskId])
+    const waitSnapshot = projectSafeWorkerTwoWaitSnapshot({ ...state.rows[0]!, rootSteps: steps.rows.filter(row => row.taskId === ids.rootTaskId),
+      childSteps: steps.rows.filter(row => row.taskId === ids.childTaskId), rootEvents: events.rows.filter(row => row.taskId === ids.rootTaskId),
+      childEvents: events.rows.filter(row => row.taskId === ids.childTaskId), failedEventFamilies: failedEventFamilies.rows,
+      rootTaskId: ids.rootTaskId, childTaskId: ids.childTaskId })
     await client.query("COMMIT")
-    return snapshot
+    return waitSnapshot
   } catch {
     try { await client?.query("ROLLBACK") } catch { /* Diagnostic read failure stays unavailable. */ }
     return "terminal_snapshot=unavailable"
   } finally {
     client?.release()
   }
+}
+
+async function safeTurnQueueGenerationSnapshot(ids: FixtureIds): Promise<string> {
+  if (!pool || !turnQueue || !ids.turnId || !ids.sessionId || !ids.userId || !ids.rootTaskId || !ids.waitId) return "bull=unavailable"
+  try {
+    const expectedOwner = `root-budget-wait:${ids.waitId}`
+    const dispatch = await pool.query<{ attempts: number; ownerId: string | null; published: boolean; turnStatus: string; leaseVersion: number }>(
+      `SELECT dispatch."attemptCount" AS "attempts", dispatch."payload"->>'ownerId' AS "ownerId",
+          dispatch."publishedAt" IS NOT NULL AS "published", turn."status" AS "turnStatus", turn."leaseVersion"
+       FROM "agent_outbox" AS dispatch
+       JOIN "agent_turns" AS turn ON turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
+         AND turn."rootTaskId" = $5
+       JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+       WHERE dispatch."topic" = 'agent.turn.dispatch' AND dispatch."aggregateId" = $2
+         AND dispatch."idempotencyKey" = $4 AND dispatch."payload"->>'turnId' = $1
+         AND dispatch."payload"->>'sessionId' = $2 AND dispatch."payload"->>'ownerId' = $6
+       LIMIT 2`,
+      [ids.turnId, ids.sessionId, ids.userId, `turn-dispatch:${ids.turnId}`, ids.rootTaskId, expectedOwner])
+    if (dispatch.rows.length !== 1) return `bull=dispatch_${dispatch.rows.length === 0 ? "missing" : "ambiguous"}`
+    const row = dispatch.rows[0]!
+    if (row.published !== true || !Number.isSafeInteger(row.attempts) || row.attempts < 1 || row.ownerId !== expectedOwner) {
+      return "bull=dispatch_mismatch"
+    }
+    const generation = Math.max(0, row.attempts - 1)
+    const expectedJobId = turnJobId(ids.turnId, generation)
+    const job = await turnQueue.getJob(expectedJobId)
+    if (!job) return projectSafeTurnJobSnapshot({ outboxAttempts: row.attempts, generation, state: "unknown",
+      attemptsMade: null, maxAttempts: null, processed: null, finished: null, jobIdMatches: false,
+      payloadMatches: false, failure: null, turnStatus: row.turnStatus, leaseVersion: row.leaseVersion })
+    const payload = jsonRecord(job.data)
+    const state = await job.getState().catch(() => "unknown")
+    return projectSafeTurnJobSnapshot({ outboxAttempts: row.attempts, generation, state,
+      attemptsMade: job.attemptsMade, maxAttempts: job.opts.attempts,
+      processed: job.processedOn != null, finished: job.finishedOn != null,
+      jobIdMatches: job.id === expectedJobId,
+      payloadMatches: exactTurnJobPayloadMatches(payload, { turnId: ids.turnId, sessionId: ids.sessionId, ownerId: expectedOwner }),
+      failure: job.failedReason, turnStatus: row.turnStatus, leaseVersion: row.leaseVersion })
+  } catch { return "bull=unavailable" }
+}
+
+async function safeTurnDeadLetterSnapshot(ids: FixtureIds): Promise<string> {
+  if (!pool || !ids.turnId || !ids.sessionId || !ids.waitId) return "dlq=unavailable"
+  try {
+    const result = await pool.query<SafeTurnDlqRow>(
+      `SELECT CASE payload->>'reason_code'
+          WHEN 'schema_invalid_payload' THEN 'schema' WHEN 'max_retries_exhausted' THEN 'max_retries'
+          WHEN 'execution_failed' THEN 'execution' WHEN 'lease_lost' THEN 'lease'
+          WHEN 'cognitive_agenda_resume_fence_invalid' THEN 'resume_fence' ELSE 'other' END AS "reasonCategory",
+        CASE payload->>'error_code'
+          WHEN 'turn_execution_error' THEN 'execution' WHEN 'lease_not_available' THEN 'lease_not_available'
+          WHEN 'lease_lost' THEN 'lease' WHEN 'cognitive_agenda_resume_fence_invalid' THEN 'resume_fence'
+          WHEN 'invalid_payload' THEN 'payload_invalid' ELSE 'other' END AS "errorCategory",
+        COUNT(*)::int AS "count"
+       FROM "agent_outbox"
+       WHERE "topic" = 'agent.turn.dlq' AND "aggregateId" = $1
+         AND "payload"->>'turnId' = $1 AND "payload"->>'sessionId' = $2
+         AND "payload"->>'ownerId' = $3
+       GROUP BY "reasonCategory", "errorCategory"
+       ORDER BY "reasonCategory", "errorCategory" LIMIT 9`,
+      [ids.turnId, ids.sessionId, `root-budget-wait:${ids.waitId}`])
+    return projectSafeTurnDlqSummary(result.rows)
+  } catch { return "dlq=unavailable" }
+}
+
+async function safeWorkerOneWaitSnapshot(ids: FixtureIds): Promise<string> {
+  if (!pool || !ids.turnId || !ids.rootTaskId || !ids.childTaskId) return "worker_one_snapshot=unavailable"
+  let client: PoolClient | undefined
+  try {
+    client = await pool.connect()
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")
+    const state = await client.query<{
+      turnStatus: string; turnError: string | null; turnLeaseCleared: boolean; rootStatus: string; rootFailure: string | null;
+      childStatus: string; childFailure: string | null; waitStatus: string | null; waitStatusCount: number; waitRows: number;
+      waitingRows: number; suspendedRows: number; waitStepRows: number; missingWaitStepRows: number
+    }>(`SELECT turn."status" AS "turnStatus", turn."error" AS "turnError", turn."leaseOwnerId" IS NULL AS "turnLeaseCleared",
+        root."status" AS "rootStatus", root."failureReason" AS "rootFailure",
+        child."status" AS "childStatus", child."failureReason" AS "childFailure",
+        MIN(wait."status") AS "waitStatus", COUNT(DISTINCT wait."status")::int AS "waitStatusCount",
+        COUNT(wait."id")::int AS "waitRows",
+        COUNT(wait."id") FILTER (WHERE wait."status" = 'waiting')::int AS "waitingRows",
+        COUNT(wait."id") FILTER (WHERE wait."suspendedAt" IS NOT NULL)::int AS "suspendedRows",
+        COUNT(wait."id") FILTER (WHERE waitStep."status" = 'waiting_for_dependency')::int AS "waitStepRows",
+        COUNT(wait."id") FILTER (WHERE wait."id" IS NOT NULL AND waitStep."id" IS NULL)::int AS "missingWaitStepRows"
+      FROM "agent_turns" AS turn
+      JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = $3
+      JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
+        AND root."turnId" = turn."id" AND root."parentTaskId" IS NULL
+      JOIN "sub_agent_tasks" AS child ON child."id" = $4 AND child."sessionId" = turn."sessionId"
+        AND child."turnId" = turn."id" AND child."rootTaskId" = root."id" AND child."parentTaskId" = root."id"
+      LEFT JOIN "agent_root_budget_waits" AS wait ON wait."userId" = turn."userId" AND wait."sessionId" = turn."sessionId"
+        AND wait."turnId" = turn."id" AND wait."rootTaskId" = root."id"
+      LEFT JOIN "agent_steps" AS waitStep ON waitStep."id" = wait."stepId" AND waitStep."sessionId" = wait."sessionId"
+        AND waitStep."turnId" = wait."turnId" AND waitStep."taskId" = root."id"
+      WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $5
+      GROUP BY turn."status", turn."error", turn."leaseOwnerId" IS NULL, root."status", root."failureReason",
+        child."status", child."failureReason"`,
+    [ids.turnId, ids.sessionId, ids.userId, ids.childTaskId, ids.rootTaskId])
+    if (state.rows.length !== 1) {
+      await client.query("ROLLBACK")
+      return "worker_one_snapshot=unavailable"
+    }
+    const rootSteps = await client.query<TerminalStepSummary>(`SELECT "taskId", "status", "errorCode", COUNT(*)::int AS "count"
+      FROM "agent_steps" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
+      GROUP BY "taskId", "status", "errorCode" ORDER BY "status", "errorCode" LIMIT 16`,
+    [ids.sessionId, ids.turnId, ids.rootTaskId])
+    const rootEvents = await client.query<TerminalEventSummary>(`SELECT "taskId", "type", COUNT(*)::int AS "count"
+      FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
+        AND "type" IN ('step.started', 'step.completed', 'model.started', 'model.completed', 'model.failed', 'model.usage')
+      GROUP BY "taskId", "type" ORDER BY "type"`, [ids.sessionId, ids.turnId, ids.rootTaskId])
+    const rootStepOrdinals = await client.query<RootStepOrdinalDiagnosticRow>(`SELECT step."ordinal", step."status", step."errorCode", COUNT(*)::int AS "count"
+      FROM "agent_steps" AS step
+      JOIN "agent_sessions" AS session ON session."id" = step."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = step."turnId" AND turn."sessionId" = step."sessionId" AND turn."userId" = $3
+        AND turn."rootTaskId" = $4
+      WHERE step."sessionId" = $1 AND step."turnId" = $2 AND step."taskId" = $4
+      GROUP BY step."ordinal", step."status", step."errorCode" ORDER BY step."ordinal", step."status", step."errorCode" LIMIT 8`,
+    [ids.sessionId, ids.turnId, ids.userId, ids.rootTaskId])
+    const finalRejected = await client.query<FinalRejectedDiagnosticRow>(`SELECT step."ordinal", event."payload"->>'code' AS "code",
+        event."payload"->>'blocker' AS "blocker", COUNT(*)::int AS "count"
+      FROM "agent_events" AS event
+      JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+        AND turn."userId" = $3 AND turn."rootTaskId" = $4
+      LEFT JOIN "agent_steps" AS step ON step."id" = event."correlationId" AND step."sessionId" = event."sessionId"
+        AND step."turnId" = event."turnId" AND step."taskId" = event."taskId"
+      WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $4
+        AND event."type" = 'final.rejected' AND event."actor" = 'orchestrator'
+      GROUP BY step."ordinal", event."payload"->>'code', event."payload"->>'blocker'
+      ORDER BY step."ordinal" NULLS FIRST, event."payload"->>'code', event."payload"->>'blocker' LIMIT 8`,
+    [ids.sessionId, ids.turnId, ids.userId, ids.rootTaskId])
+    let budget: RootWaitBudgetProjection | null = null
+    try {
+      budget = await readRootStepReservations(client, { kind: "turn", userId: ids.userId, sessionId: ids.sessionId,
+        turnId: ids.turnId, taskId: ids.rootTaskId, rootTaskId: ids.rootTaskId })
+    } catch { /* Keep the bounded Wait/task snapshot even when the ledger itself is unreadable. */ }
+    const snapshot = projectSafeWorkerOneWaitSnapshot({ ...state.rows[0]!, rootTaskId: ids.rootTaskId,
+      childTaskId: ids.childTaskId, rootSteps: rootSteps.rows, rootEvents: rootEvents.rows,
+      rootStepOrdinals: rootStepOrdinals.rows, finalRejectedRows: finalRejected.rows, budget })
+    await client.query("COMMIT")
+    return snapshot
+  } catch {
+    try { await client?.query("ROLLBACK") } catch { /* Diagnostic read failure stays unavailable. */ }
+    return "worker_one_snapshot=unavailable"
+  } finally { client?.release() }
 }
 
 async function pauseExclusiveTestQueue(queue: TestPausableQueue, ownership: PauseOwnership): Promise<void> {
@@ -287,21 +960,73 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(combined.cause).toBe(primary)
   })
 
-  it("projects only fixed process progress and error categories", () => {
+  it("projects only fixed process progress and error categories", async () => {
+    const rootBudgetPlanFailureCategory = await loadRootPlanFailureCategory()
     const diagnostic = fixtureFailureDiagnostic({
       output: ["WORKER_READY one", "ROOT_PLAN_MODEL_REQUEST 1", "COMMAND_ACCEPTED {\"turnId\":\"private-id\"}"],
-      errors: ["canonical_root_budget_wait_resolver_unavailable", "private stderr"],
+      errors: ["ROOT_WAIT_RESUME_GATE_STAGE fence_validation_entered", "ROOT_WAIT_RESUME_GATE_STAGE proof_started",
+        "ROOT_WAIT_RESUME_GATE_STAGE proof_rejected", "ROOT_WAIT_RESUME_PROOF_STAGE wait_anchor",
+        "canonical_root_budget_wait_resolver_unavailable", "private stderr"],
     })
-    expect(diagnostic).toBe("phase=root_plan; stages=worker_ready_one>root_plan_model_request_1; category=wait_resolver; stderrLines=2")
+    expect(diagnostic).toBe("phase=root_plan; stages=worker_ready_one>root_plan_model_request_1; category=wait_resolver; resumeGateStage=proof_rejected; resumeProofStage=wait_anchor; stderrLines=6; resumeGateStages=fence_validation_entered>proof_started>proof_rejected")
     expect(diagnostic).not.toContain("private-id")
     expect(diagnostic).not.toContain("private stderr")
+    const postProof = fixtureFailureDiagnostic({
+      output: ["ROOT_WAIT_POST_PROOF_STAGE state_load_entered", "ROOT_WAIT_POST_PROOF_STAGE state_load_returned",
+        "ROOT_WAIT_POST_PROOF_STAGE root_step_or_wait_entered", "ROOT_WAIT_POST_PROOF_STAGE unknownstage",
+        "ROOT_WAIT_POST_PROOF_STAGE private-id", "ROOT_WAIT_POST_PROOF_FAILURE continuation_missing"],
+      errors: [],
+    })
+    expect(postProof).toContain("postProofStages=state_load_entered>state_load_returned>root_step_or_wait_entered>unavailable")
+    expect(postProof).toContain("postProofFailure=continuation_missing")
+    expect(postProof).not.toContain("private-id")
+    const leaseFailure = fixtureFailureDiagnostic({
+      output: ["ROOT_WAIT_POST_PROOF_STAGE state_load_entered", "ROOT_WAIT_POST_PROOF_STAGE state_load_failed",
+        "ROOT_WAIT_POST_PROOF_FAILURE lease_lost"],
+      errors: [],
+    })
+    expect(leaseFailure).toContain("postProofStages=state_load_entered>state_load_failed")
+    expect(leaseFailure).toContain("postProofFailure=lease_lost")
+    const unknownPostProofFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_POST_PROOF_FAILURE private-error-id"], errors: [] })
+    expect(unknownPostProofFailure).toContain("postProofFailure=unavailable")
+    expect(unknownPostProofFailure).not.toContain("private-error-id")
+    expect(rootBudgetPlanFailureCategory(new Error("root_child_step_reservation_history_invalid"))).toBe("reservation_history")
+    expect(rootBudgetPlanFailureCategory(Object.assign(new Error("private message"), { code: "task_graph_continuation_budget_required" })))
+      .toBe("continuation_budget")
+    expect(rootBudgetPlanFailureCategory(Object.assign(new Error("private message"), { code: "23505" }))).toBe("database_failure")
+    expect(rootBudgetPlanFailureCategory(new Error("private raw error"))).toBe("other")
+    expect(safeRootPlanFailureCategory(["ROOT_PLAN_SCHEDULE_FAILURE reservation_history", "private output id"])).toBe("reservation_history")
+    expect(safeRootPlanFailureCategory(["ROOT_PLAN_SCHEDULE_FAILURE private-id"])).toBe("unavailable")
+    const gateSequence = fixtureFailureDiagnostic({ output: [], errors: [
+      "ROOT_WAIT_RESUME_GATE_STAGE proof_started", "ROOT_WAIT_RESUME_GATE_STAGE candidate_phase_detected",
+      "ROOT_WAIT_RESUME_GATE_STAGE proof_started", "ROOT_WAIT_RESUME_GATE_STAGE proof_accepted",
+      ...Array.from({ length: 10 }, (_, index) => `ROOT_WAIT_RESUME_GATE_STAGE ${index % 2 ? "proof_started" : "candidate_phase_detected"}`),
+      "ROOT_WAIT_RESUME_GATE_STAGE private-identity",
+    ] })
+    expect(gateSequence).toContain("resumeGateStages=candidate_phase_detected>proof_started>candidate_phase_detected>proof_started>candidate_phase_detected>proof_started>candidate_phase_detected>proof_started")
+    expect(gateSequence).not.toContain("private-identity")
   })
 
   it("maps unknown process errors and output to bounded placeholders", () => {
     expect(fixtureFailureDiagnostic({ output: ["raw output with an ID"], errors: ["raw error text"] }))
-      .toBe("phase=bootstrap; stages=none; category=other; stderrLines=1")
+      .toBe("phase=bootstrap; stages=none; category=other; resumeGateStage=none; resumeProofStage=none; stderrLines=1")
     expect(fixtureFailureDiagnostic({ output: ["WORKER_READY one"], errors: [] }))
-      .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; stderrLines=0")
+      .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; resumeGateStage=none; resumeProofStage=none; stderrLines=0")
+    expect(fixtureFailureDiagnostic({ output: [], errors: ["ROOT_WAIT_RESUME_GATE_STAGE proof_accepted"] }))
+      .toBe("phase=bootstrap; stages=none; category=none; resumeGateStage=proof_accepted; resumeProofStage=none; stderrLines=1; resumeGateStages=proof_accepted")
+    expect(safeWorkerOneWaitFailureCategory(new Error("Timed out at ROOT_WAIT_PERSISTED; private cause"))).toBe("timeout")
+    expect(safeWorkerOneWaitFailureCategory(new Error("Fixture exited before ROOT_WAIT_PERSISTED; private cause"))).toBe("worker_exit")
+    expect(safeWorkerOneWaitFailureCategory(new Error("private error"))).toBe("other")
+    expect(safeWorkerOneWaitFailureCategory("private error")).toBe("other")
+    expect(safeExactRootStepSummary(0, "private", "private")).toBe("none")
+    expect(safeExactRootStepSummary(1, "completed", null)).toBe("completed/none")
+    expect(safeExactRootStepSummary(1, "failed", "business_precondition_failed")).toBe("failed/completion_gate")
+    expect(safeExactRootStepSummary(1, "failed", "private-error")).toBe("failed/other")
+    expect(safeFinalRejectedSummary([])).toBe("0/none/none")
+    expect(safeFinalRejectedSummary([{ ordinal: 1, code: "business_precondition_failed", blocker: "child_tasks_pending", count: 1 }]))
+      .toBe("1/business_precondition_failed/child_tasks_pending")
+    expect(safeFinalRejectedSummary([{ ordinal: "private", code: "private-code", blocker: "private-blocker", count: 1 }]))
+      .toBe("1/other/other")
     const snapshot = projectSafeTerminalSnapshot({ turnStatus: "failed", turnError: "private error text",
       rootStatus: "waiting", rootFailure: null, childStatus: "running",
       childFailure: "task_graph_verification_failed", childVerificationReport: {
@@ -314,6 +1039,74 @@ describe("Root budget disposable queue pause ownership", () => {
     })
     expect(snapshot).toBe("terminal_snapshot=turn:failed/other;root:waiting/none;child:running/verification_failed;childVerification=failed/criterion_not_met:0p1f0u;rootSteps=none;childSteps=failed:1/other;rootEvents=none;childEvents=modelStarted:1")
     expect(snapshot).not.toContain("private")
+    const waitSnapshot = projectSafeWorkerOneWaitSnapshot({ turnStatus: "failed", turnError: "private turn error",
+      turnLeaseCleared: false, rootStatus: "running", rootFailure: null, childStatus: "queued", childFailure: null,
+      waitStatus: "waiting", waitStatusCount: 1, waitRows: 1, waitingRows: 1, suspendedRows: 0,
+      waitStepRows: 1, missingWaitStepRows: 0, rootTaskId: "private-root-id", childTaskId: "private-child-id",
+      rootSteps: [{ taskId: "private-root-id", status: "failed", errorCode: "private-step-error", count: 1 }],
+      rootEvents: [{ taskId: "private-root-id", type: "model.started", count: 1 }],
+      rootStepOrdinals: [
+        { ordinal: 0, status: "completed", errorCode: null, count: 1 },
+        { ordinal: 1, status: "failed", errorCode: "business_precondition_failed", count: 1 },
+      ],
+      finalRejectedRows: [{ ordinal: 1, code: "business_precondition_failed", blocker: "child_tasks_pending", count: 1 }],
+      budget: { stepLimit: 6, usedSteps: 2, childFirstSteps: 2, rootContinuations: 2,
+        rootRemaining: 2, rootWaitableTargetRoots: 1 } })
+    expect(waitSnapshot).toBe("worker_one_snapshot=turn:failed/other/leaseCleared:no;root:running/none;child:queued/none"
+      + ";wait:waiting/1/1/0/1/0;rootStep1=failed/completion_gate"
+      + ";rootStepOrdinals=0:completed/none:1,1:failed/completion_gate:1"
+      + ";finalRejected=1/business_precondition_failed/child_tasks_pending;finalRejectedOrdinals=1:1/business_precondition_failed/child_tasks_pending"
+      + ";rootSteps=failed:1/other;rootEvents=modelStarted:1;budget=6/2/2/2/2/1")
+    const workerTwoSnapshot = projectSafeWorkerTwoWaitSnapshot({
+      turnStatus: "failed", turnError: "private turn text", turnLeaseCleared: true,
+      rootStatus: "waiting", rootFailure: null, rootLeaseCleared: true, rootLeaseMatchesTurn: false,
+      childStatus: "completed", childFailure: null, childVerificationReport: {
+        status: "passed", reasonCode: "criteria_met", criteria: [{ status: "passed" }],
+      }, waitStatus: "ready", waitStatusCount: 1, waitErrorCode: "private wait code", waitResolved: true,
+      waitSuspended: true, waitConsumed: false, waitTargetCount: 1, waitMatchedCount: 1,
+      waitStepStatus: "completed", waitStepError: null, candidateRows: 1, candidateStatus: "running", candidateError: null,
+      bindingRows: 0, bindingMatchesCandidate: 0, resumedEvents: 1, exactResumedEvents: 1,
+      failedEvents: 1, exactFailedEvents: 1, dispatchRows: 1, dispatchPublishedRows: 1,
+      dispatchAttempts: 1, dispatchOwnerRows: 1,
+      rootSteps: [{ taskId: "root", status: "completed", errorCode: null, count: 2 },
+        { taskId: "root", status: "waiting_for_dependency", errorCode: null, count: 1 }],
+      childSteps: [{ taskId: "child", status: "completed", errorCode: null, count: 2 }],
+      rootEvents: [{ taskId: "root", type: "model.started", count: 2 }],
+      childEvents: [{ taskId: "child", type: "model.completed", count: 2 }],
+      failedEventFamilies: [{ failureFamily: "completion_gate", count: 1 }, { failureFamily: "private family", count: 1 }],
+      rootTaskId: "root", childTaskId: "child",
+    })
+    expect(workerTwoSnapshot).toBe("terminal_snapshot=turn:failed/other/leaseCleared:yes;root:waiting/none/leaseCleared:yes/leaseMatchesTurn:no"
+      + ";child:completed/none;childVerification=passed/criteria_met:1p0f0u;wait=ready/other/resolved:yes/suspended:yes/consumed:no/targets:1/matched:1"
+      + ";waitStep=completed/none;candidate=1/running/none;binding=0/0;resume=1/1;turnFailed=1/1/completion_gate:1,other:1;dispatch=1/1/1/1"
+      + ";rootSteps=completed:2/none,waiting_for_dependency:1/none;childSteps=completed:2/none;rootEvents=modelStarted:2;childEvents=modelCompleted:2")
+    expect(workerTwoSnapshot).not.toContain("private")
+    expect(projectSafeTurnJobSnapshot({ outboxAttempts: 3, generation: 2, state: "completed", attemptsMade: 4,
+      maxAttempts: 5, processed: true, finished: true, jobIdMatches: true, payloadMatches: true,
+      failure: "turn_execution_error", turnStatus: "failed", leaseVersion: 2 }))
+      .toBe("bull=outbox:3/generation:2/completed/attempts:4of5/processed:yes/finished:yes/jobId:yes/payload:yes/failure:execution/turn:failed/leaseVersion:2")
+    const dlqSnapshot = projectSafeTurnDlqSummary([{ reasonCategory: "max_retries", errorCategory: "execution", count: 1 },
+      { reasonCategory: "private reason", errorCategory: "private error", count: 1 }])
+    expect(dlqSnapshot).toBe("dlq=max_retries/execution:1,other/other:1")
+    expect(dlqSnapshot).not.toContain("private")
+    const expectedPayload = { turnId: "private-turn", sessionId: "private-session", ownerId: "private-owner" }
+    expect(exactTurnJobPayloadMatches(expectedPayload, expectedPayload)).toBe(true)
+    expect(exactTurnJobPayloadMatches({ ...expectedPayload, unexpected: "private" }, expectedPayload)).toBe(false)
+    expect(exactTurnJobPayloadMatches({ ...expectedPayload, turnId: "foreign-turn" }, expectedPayload)).toBe(false)
+    expect(exactTurnJobPayloadMatches([expectedPayload], expectedPayload)).toBe(false)
+    expect(projectSafeTurnJobSnapshot({ outboxAttempts: "raw", generation: -1, state: "private", attemptsMade: Number.NaN,
+      maxAttempts: "secret", processed: "raw", finished: false, jobIdMatches: true, payloadMatches: false,
+      failure: "private reason", turnStatus: "private", leaseVersion: -1 })).not.toContain("private")
+    expect(waitSnapshot).not.toContain("private")
+    expect(projectSafeWorkerOneWaitSnapshot({ turnStatus: "private", turnError: "private", turnLeaseCleared: "private",
+      rootStatus: "private", rootFailure: "private", childStatus: "private", childFailure: "private", waitStatus: "private",
+      waitStatusCount: 3, waitRows: -1, waitingRows: 1.1, suspendedRows: Number.NaN, waitStepRows: "raw",
+      missingWaitStepRows: 0, rootTaskId: "private", childTaskId: "private", rootSteps: [], rootEvents: [],
+      rootStepOrdinals: [{ ordinal: "private", status: "private", errorCode: "private", count: -1 }],
+      finalRejectedRows: [{ ordinal: "private", code: "private", blocker: "private", count: -1 }], budget: null }))
+      .toBe("worker_one_snapshot=turn:other/other/leaseCleared:unknown;root:other/other;child:other/other"
+        + ";wait:mixed/many/many/many/many/0;rootStep1=none;rootStepOrdinals=other:other/other:many"
+        + ";finalRejected=many/other/other;finalRejectedOrdinals=other:many/other/other;rootSteps=none;rootEvents=none;budget=unavailable")
   })
 })
 
@@ -372,12 +1165,25 @@ let closeSharedRedisConnections: (() => Promise<void>) | undefined
 let originalDatabaseUrl: string | undefined
 let originalRedisUrl: string | undefined
 
-function startFixtureProcess(mode: "accept-message" | "worker-one" | "worker-two", ids: FixtureIds): WorkerChild {
+function withRootChildStepBudgetEnabled(test: () => Promise<void>): () => Promise<void> {
+  return async () => {
+    const previous = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+    process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
+    try { await test() }
+    finally {
+      if (previous === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+      else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previous
+    }
+  }
+}
+
+function startFixtureProcess(mode: "accept-message" | "worker-one" | "worker-two" | "worker-three", ids: FixtureIds,
+  extraEnv: Readonly<Record<string, string>> = {}): WorkerChild {
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode, JSON.stringify(ids)], {
     cwd: workerCwd,
     env: { ...process.env, CI: "true", DATABASE_URL: databaseUrl!, REDIS_URL: redisUrl!,
       AGENT_RUNTIME_PG_TEST_URL: databaseUrl!, AGENT_TURN_REDIS_TEST_URL: redisUrl!,
-      [ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]: "true" },
+      [ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]: "true", [ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS_ENV]: "1", ...extraEnv },
     stdio: ["pipe", "pipe", "pipe"],
   }) as WorkerChild
   child.output = []
@@ -413,6 +1219,16 @@ async function waitForLine(child: WorkerChild, prefix: string, timeoutMs: number
   throw new Error(`Timed out at ${prefix}; ${fixtureFailureDiagnostic(child)}`)
 }
 
+async function waitForErrorLine(child: WorkerChild, expected: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (child.errors.includes(expected)) return
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Fixture exited before diagnostic stage; ${fixtureFailureDiagnostic(child)}`)
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  throw new Error(`Timed out waiting for fixed diagnostic stage; ${fixtureFailureDiagnostic(child)}`)
+}
+
 async function waitForQueueJob(queue: Queue<Record<string, unknown>>, jobId: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -420,6 +1236,17 @@ async function waitForQueueJob(queue: Queue<Record<string, unknown>>, jobId: str
     await new Promise(resolve => setTimeout(resolve, 20))
   }
   throw new Error("Timed out waiting for the durable child dispatch job")
+}
+
+async function waitForTurnLockWait(applicationName: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const result = await pool!.query<{ waiting: boolean }>(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+      WHERE application_name = $1 AND state = 'active' AND wait_event_type = 'Lock') AS "waiting"`, [applicationName])
+    if (result.rows[0]?.waiting) return
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  throw new Error("Timed out waiting for the scoped Root ensure query to block on the held Turn lock")
 }
 
 function waitForExit(child: WorkerChild, stage: string, timeoutMs: number): Promise<void> {
@@ -446,10 +1273,10 @@ async function stopOwnedProcess(child: WorkerChild): Promise<void> {
 async function waitForPersistedWait(ids: FixtureIds, timeoutMs: number): Promise<WaitSnapshot> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    const state = await pool!.query<{ waitId: string; waitStepId: string; waitStatus: string; suspendedAt: Date | null;
+    const state = await pool!.query<{ waitId: string; waitStepId: string; waitStatus: string; suspendedAt: Date | null; executionMode: string | null;
       targetTaskIds: unknown; turnStatus: string; leaseOwnerId: string | null; rootTaskId: string;
       stepStatus: string; childTaskId: string | null; childStatus: string | null }>(`SELECT wait."id" AS "waitId", wait."stepId" AS "waitStepId",
-        wait."status" AS "waitStatus", wait."suspendedAt", wait."targetTaskIds", turn."status" AS "turnStatus",
+        wait."status" AS "waitStatus", wait."suspendedAt", wait."targetTaskIds", turn."status" AS "turnStatus", turn."executionMode",
         turn."leaseOwnerId", turn."rootTaskId", step."status" AS "stepStatus", child."id" AS "childTaskId",
         child."status" AS "childStatus"
       FROM "agent_root_budget_waits" AS wait
@@ -462,16 +1289,137 @@ async function waitForPersistedWait(ids: FixtureIds, timeoutMs: number): Promise
     [ids.turnId, ids.userId, ids.sessionId])
     const row = state.rows[0]
     if (state.rows.length === 1 && row?.waitStatus === "waiting" && row.suspendedAt instanceof Date
-      && row.turnStatus === "waiting_for_dependency" && row.leaseOwnerId === null
+      && row.turnStatus === "waiting_for_dependency" && row.leaseOwnerId === null && row.executionMode === null
       && row.stepStatus === "waiting_for_dependency" && row.childTaskId && row.childStatus === "queued") {
       const targetIds = Array.isArray(row.targetTaskIds) ? row.targetTaskIds : []
       if (targetIds.length === 1 && targetIds[0] === row.childTaskId) {
-        return { waitId: row.waitId, waitStepId: row.waitStepId, rootTaskId: row.rootTaskId, childTaskId: row.childTaskId }
+        return { waitId: row.waitId, waitStepId: row.waitStepId, rootTaskId: row.rootTaskId, childTaskId: row.childTaskId, executionMode: null }
       }
     }
     await new Promise(resolve => setTimeout(resolve, 25))
   }
   throw new Error("Timed out waiting for the durable Root Wait, parked Step, and queued child")
+}
+
+async function assertAcceptedScoutPlanReceipt(pool: Pool, ids: FixtureIds, rootTaskId: string, workerOutput: readonly string[] = []): Promise<string> {
+  const itemId = taskGraphItemId(rootTaskId)
+  const proposalKey = taskGraphProposalKey(rootTaskId, 0)
+  if (!proposalKey) throw new Error("Root budget fixture plan idempotency key unavailable")
+  const events = await pool.query<{ id: string; sequence: string; type: string; actor: string; itemId: string;
+    taskId: string; causationId: string | null; idempotencyKey: string | null; payload: unknown; eventOutboxCount: string }>(
+    `SELECT event."id", event."sequence"::text AS "sequence", event."type", event."actor", event."itemId",
+        event."taskId", event."causationId", event."idempotencyKey", event."payload",
+        (SELECT COUNT(*)::text FROM "agent_outbox" AS outbox WHERE outbox."topic" = 'agent.session.event'
+          AND outbox."aggregateId" = event."sessionId" AND outbox."idempotencyKey" = 'agent-event:' || event."id") AS "eventOutboxCount"
+      FROM "agent_events" AS event
+      JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+        AND turn."userId" = $3 AND turn."rootTaskId" = $4
+      JOIN "agent_items" AS item ON item."id" = event."itemId" AND item."sessionId" = event."sessionId"
+        AND item."turnId" = event."turnId" AND item."taskId" = $4 AND item."type" = $7 AND item."revision" = 1
+        AND item."stepId" = event."causationId" AND item."content" = event."payload"->'item'->'content'
+      JOIN "agent_steps" AS step ON step."id" = event."causationId" AND step."sessionId" = event."sessionId"
+        AND step."turnId" = event."turnId" AND step."taskId" = $4 AND step."attempt" = 1
+      WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."itemId" = $5 AND event."taskId" = $4
+        AND event."idempotencyKey" = $6 AND event."type" = 'item.started' AND event."actor" = 'orchestrator'
+        AND event."payload"->>'kind' = 'proposal' AND event."payload"->'receipt'->>'status' = 'accepted'
+        AND event."payload"->'receipt'->>'revision' = '1'`,
+    [ids.sessionId, ids.turnId, ids.userId, rootTaskId, itemId, proposalKey, TASK_GRAPH_ITEM_TYPE])
+  if (events.rows.length !== 1) {
+    const commandFailure = safeRootPlanFailureCategory(workerOutput)
+    const category = commandFailure === "none" ? "" : `;command_failure_category=${commandFailure}`
+    throw new Error(`root_budget_plan_receipt_unavailable${category}; ${await readPlanReceiptDiagnostic(pool, ids, rootTaskId, itemId, proposalKey)}`)
+  }
+  const event = events.rows[0]!
+  expect(event.eventOutboxCount).toBe("1")
+  expect(event.type).toBe("item.started")
+  expect(event.actor).toBe("orchestrator")
+  expect(event.itemId).toBe(itemId)
+  expect(event.taskId).toBe(rootTaskId)
+  expect(event.idempotencyKey).toBe(proposalKey)
+  expect(event.causationId).toBeTruthy()
+
+  const toolReceipts = await pool.query<{ callId: string; callContent: unknown; resultContent: unknown }>(
+    `SELECT call."id" AS "callId", call."content" AS "callContent", result."content" AS "resultContent"
+      FROM "agent_items" AS call
+      JOIN "agent_items" AS result ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId"
+        AND result."taskId" = call."taskId" AND result."stepId" = call."stepId" AND result."type" = 'tool_result'
+        AND result."status" = 'completed' AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+      WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3 AND call."stepId" = $4
+        AND call."type" = 'tool_call' AND call."status" = 'completed'
+        AND call."content"->>'toolName' = 'agent.plan' AND call."content"->>'toolVersion' = '1'
+        AND call."content"->>'status' = 'completed' AND call."content"->'errorCode' = 'null'::jsonb
+        AND result."content"->'errorCode' = 'null'::jsonb
+        AND result."content"->'output'->>'status' = 'accepted' AND result."content"->'output'->>'revision' = '1'`,
+    [ids.sessionId, ids.turnId, rootTaskId, event.causationId])
+  expect(toolReceipts.rows).toHaveLength(1)
+  const callContent = jsonRecord(toolReceipts.rows[0]?.callContent)
+  const resultContent = jsonRecord(toolReceipts.rows[0]?.resultContent)
+  const toolOutput = jsonRecord(resultContent?.output)
+  expect(callContent?.toolCallId).toBeTruthy()
+  expect(toolOutput).toMatchObject({ status: "accepted", revision: 1 })
+  const toolNodes = Array.isArray(toolOutput?.nodes) ? toolOutput.nodes : []
+  expect(toolNodes).toHaveLength(1)
+  const toolNode = jsonRecord(toolNodes[0])
+  expect(toolNode).toMatchObject({ key: "restart-child", status: "queued" })
+  expect(typeof toolNode?.taskId).toBe("string")
+  expect(toolOutput?.readyTaskIds).toEqual([toolNode?.taskId])
+
+  const payload = jsonRecord(event.payload)
+  const item = jsonRecord(payload?.item)
+  const receipt = jsonRecord(payload?.receipt)
+  expect(payload).toMatchObject({ kind: "proposal", revision: 1 })
+  expect(payload?.fingerprint).toMatch(/^[0-9a-f]{64}$/)
+  expect(item).toMatchObject({ id: itemId, sessionId: ids.sessionId, turnId: ids.turnId, taskId: rootTaskId,
+    type: TASK_GRAPH_ITEM_TYPE, revision: 1, stepId: event.causationId })
+  expect(receipt).toMatchObject({ status: "accepted", revision: 1 })
+
+  const graph = parseTaskGraphSnapshot(item?.content)
+  expect(graph.nodes).toHaveLength(1)
+  const node = graph.nodes[0]!
+  const interactiveScoutTemplate = templatesForInteractiveScoutDelegation(TASK_GRAPH_TEMPLATES, TASK_GRAPH_TEMPLATES)?.scout
+  if (!interactiveScoutTemplate?.expectedOutputSchema) throw new Error("Root budget fixture interactive Scout template was unavailable")
+  expect(node.taskId).toBe(toolNode?.taskId)
+  expect(node).toMatchObject({ key: "restart-child", templateId: "scout", goal: "Produce a deterministic child result",
+    verificationDisposition: "typed" })
+  if (typeof node.taskId !== "string") throw new Error("root_budget_plan_child_identity_invalid")
+  expect(node.verification?.schemaVersion).toBe(TASK_GRAPH_VERIFICATION_SCHEMA_VERSION)
+  expect(validateTaskGraphVerificationContract(node.verification, "scout").ok).toBe(true)
+  expect(taskGraphChildStepReservationPolicy(node.templateId, interactiveScoutTemplate, node)).toBe(CHILD_STEP_RESERVATION_POLICY)
+  expect(node.registeredScoutEnvelope).toMatchObject({ role: interactiveScoutTemplate.role,
+    taskType: interactiveScoutTemplate.taskType, expectedOutputSchema: interactiveScoutTemplate.expectedOutputSchema,
+    allowedActions: [...interactiveScoutTemplate.allowedActions] })
+  expect(receipt?.nodes).toMatchObject([{ key: node.key, taskId: node.taskId, status: "queued" }])
+  expect(receipt?.readyTaskIds).toEqual([node.taskId])
+
+  const persisted = await pool.query<{ status: string; attemptCount: number; role: string; taskType: string; allowedActions: unknown;
+    parentTaskId: string; rootTaskId: string; attempt: number; policyVersion: number; policy: string; reservedSteps: number;
+    state: string; receiptEventId: string; receiptSequence: string; graphItemId: string; graphRevision: number;
+    nodeKey: string; planStepId: string; planFingerprint: string; dispatchOutboxCount: string }>(
+    `SELECT task."status", task."attemptCount", task."role", task."taskType", task."allowedActions",
+        task."parentTaskId", task."rootTaskId", reservation."attempt", reservation."policyVersion", reservation."policy",
+        reservation."reservedSteps", reservation."state", reservation."receiptEventId", reservation."receiptSequence"::text AS "receiptSequence",
+        reservation."graphItemId", reservation."graphRevision", reservation."nodeKey", reservation."planStepId", reservation."planFingerprint",
+        (SELECT COUNT(*)::text FROM "agent_outbox" AS outbox WHERE outbox."topic" = 'agent.subagent.dispatch'
+          AND outbox."aggregateId" = task."sessionId" AND outbox."idempotencyKey" = 'subagent-dispatch:' || task."id"
+          AND outbox."payload"->>'taskId' = task."id" AND outbox."payload"->>'rootTaskId' = task."rootTaskId") AS "dispatchOutboxCount"
+      FROM "sub_agent_tasks" AS task
+      JOIN "agent_sessions" AS session ON session."id" = task."sessionId" AND session."userId" = $2
+      JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+        AND turn."userId" = $2 AND turn."rootTaskId" = $5
+      JOIN "agent_child_step_reservations" AS reservation ON reservation."taskId" = task."id"
+        AND reservation."userId" = session."userId" AND reservation."sessionId" = task."sessionId"
+        AND reservation."turnId" = task."turnId" AND reservation."rootTaskId" = task."rootTaskId"
+      WHERE task."id" = $1 AND task."sessionId" = $3 AND task."turnId" = $4
+        AND task."parentTaskId" = $5 AND task."rootTaskId" = $5 AND reservation."userId" = $2 AND reservation."attempt" = 1`,
+    [node.taskId, ids.userId, ids.sessionId, ids.turnId, rootTaskId])
+  expect(persisted.rows).toHaveLength(1)
+  expect(persisted.rows[0]).toMatchObject({ status: "queued", attemptCount: 0, role: "scout", taskType: "job_discovery",
+    allowedActions: [...interactiveScoutTemplate.allowedActions], parentTaskId: rootTaskId, rootTaskId, attempt: 1, policyVersion: 1,
+    policy: CHILD_STEP_RESERVATION_POLICY, reservedSteps: 2, state: "reserved", receiptEventId: event.id,
+    receiptSequence: event.sequence, graphItemId: itemId, graphRevision: 1, nodeKey: node.key, planStepId: event.causationId,
+    planFingerprint: payload?.fingerprint, dispatchOutboxCount: "1" })
+  return node.taskId
 }
 
 async function removeFixtureQueueJobs(queue: Queue<Record<string, unknown>>, ids: FixtureIds): Promise<void> {
@@ -544,16 +1492,91 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
     }
   })
 
-  it("restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once", async () => {
+  it("round-trips model profile snapshots through PostgreSQL JSONB with key-order-independent equality", async () => {
+    const snapshot = toRepositoryJson({ provider: "fixture", model: "fixture-model", costClass: "low",
+      nested: { z: "last", alpha: "first" }, values: ["first", "second"] })
+    const result = await pool!.query<{ snapshot: unknown }>(`SELECT $1::jsonb AS "snapshot"`, [JSON.stringify(snapshot)])
+    expect(result.rows).toHaveLength(1)
+    expect(result.rows[0]?.snapshot).toEqual(snapshot)
+    expect(JSON.stringify(result.rows[0]?.snapshot)).not.toBe(JSON.stringify(snapshot))
+    expect(sameRootBudgetWaitJsonSnapshot(result.rows[0]?.snapshot, snapshot)).toBe(true)
+  }, 10_000)
+
+  it.each([
+    { label: "before expiry", expiryMs: 10_000, crossesExpiry: false },
+    { label: "after expiry", expiryMs: 8_000, crossesExpiry: true },
+  ])("rechecks the locked Turn lease after a two-connection lock wait $label", async boundary => {
+    const suffix = randomUUID(), userId = `root-lease-lock-user-${suffix}`, sessionId = `root-lease-lock-session-${suffix}`
+    const turnId = `root-lease-lock-turn-${suffix}`, rootTaskId = `root-lease-lock-root-${suffix}`
+    const ownerId = `root-lease-lock-owner-${suffix}`, applicationName = `root-lease-lock-${suffix}`
+    const goal = "Check a lease after a blocked row lock", claimNow = new Date(), expiry = new Date(Date.now() + boundary.expiryMs)
+    const priorRootExpiry = new Date(claimNow.getTime() - 1_000)
+    const lockClient = await pool!.connect()
+    const contender = new Pool({ connectionString: databaseUrl!, max: 1, application_name: applicationName })
+    let lockOpen = false, pending: Promise<unknown> | undefined
+    try {
+      await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+        [userId, `${userId}@example.invalid`])
+      await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+        VALUES ($1, $2, $3, 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId, goal])
+      await pool!.query(`INSERT INTO "agent_turns" ("id", "sessionId", "userId", "status", "source", "input", "rootTaskId",
+          "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "executionMode", "leaseOwnerId", "leaseVersion", "leaseStartedAt", "leaseExpiresAt", "updatedAt")
+        VALUES ($1, $2, $3, 'in_progress', 'user', jsonb_build_object('goal', $8::text), $4,
+          '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 'canonical_task_graph', $5, 1, $6, $7, CURRENT_TIMESTAMP)`,
+      [turnId, sessionId, userId, rootTaskId, ownerId, claimNow, expiry, goal])
+      await pool!.query(`INSERT INTO "sub_agent_tasks" ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth",
+          "role", "taskType", "status", "goal", "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema",
+          "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "startedAt", "updatedAt")
+        VALUES ($1, $2, $3, $1, NULL, $4, 0, 'orchestrator', 'root', 'running', $5, '[]'::jsonb, '[]'::jsonb,
+          '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, 1, 1, 'previous-owner', $6, $7, CURRENT_TIMESTAMP)`,
+      [rootTaskId, sessionId, turnId, `/${rootTaskId}`, goal, priorRootExpiry, claimNow])
+
+      await lockClient.query("BEGIN")
+      lockOpen = true
+      const held = await lockClient.query(`SELECT "id" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 FOR UPDATE`, [turnId, sessionId])
+      expect(held.rowCount).toBe(1)
+      pending = createPgRootTaskStore(contender).ensure({
+        lease: { turnId, sessionId, userId, ownerId, leaseVersion: 1, leaseStartedAt: claimNow, leaseExpiresAt: expiry }, goal, now: claimNow,
+      })
+      await waitForTurnLockWait(applicationName, 5_000)
+      if (boundary.crossesExpiry) await new Promise(resolve => setTimeout(resolve, Math.max(0, expiry.getTime() + 100 - Date.now())))
+      else await new Promise(resolve => setTimeout(resolve, 100))
+      await lockClient.query("COMMIT")
+      lockOpen = false
+      if (boundary.crossesExpiry) await expect(pending).rejects.toThrow("root_turn_not_owned")
+      else await expect(pending).resolves.toBeDefined()
+      const saved = await pool!.query<{ status: string; leaseOwner: string | null; leaseExpiresAt: Date | null }>(`SELECT root."status", root."leaseOwner", root."leaseExpiresAt"
+        FROM "sub_agent_tasks" AS root WHERE root."id" = $1 AND root."sessionId" = $2 AND root."turnId" = $3`,
+      [rootTaskId, sessionId, turnId])
+      expect(saved.rows).toHaveLength(1)
+      if (boundary.crossesExpiry) expect(saved.rows[0]).toMatchObject({ status: "running", leaseOwner: "previous-owner", leaseExpiresAt: priorRootExpiry })
+      else expect(saved.rows[0]).toMatchObject({ status: "running", leaseOwner: ownerId, leaseExpiresAt: expiry })
+    } finally {
+      if (lockOpen) await lockClient.query("ROLLBACK").catch(() => undefined)
+      await pending?.catch(() => undefined)
+      lockClient.release()
+      await contender.end()
+      await pool!.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [sessionId]).catch(() => undefined)
+      await pool!.query(`DELETE FROM "User" WHERE "id" = $1`, [userId]).catch(() => undefined)
+    }
+  }, 15_000)
+
+  it("restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once", withRootChildStepBudgetEnabled(async () => {
     const suffix = randomUUID()
-    fixtureIds = { suffix, userId: `root-budget-restart-user-${suffix}`, sessionId: `root-budget-restart-session-${suffix}` }
+    fixtureIds = { suffix, userId: `root-budget-restart-user-${suffix}`, sessionId: `root-budget-restart-session-${suffix}`,
+      jobId: randomUUID() }
     const ids = fixtureIds
     let testFailure: unknown
     let hasTestFailure = false
+    let workerOneWaitRequested = false
+    let workerOneFailureSource: WorkerChild | undefined
     let workerTwoFailureSource: WorkerChild | undefined
     try {
       await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
         [ids.userId, `${ids.userId}@example.invalid`])
+      await pool!.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "url", "source", "updatedAt")
+        VALUES ($1, $2, 'RootBudgetFixture', 'Software Engineer', 'Dublin', 'saved', $3, 'manual', CURRENT_TIMESTAMP)`,
+      [ids.jobId, ids.userId, `https://example.invalid/jobs/${ids.suffix}`])
       await pool!.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
         VALUES ($1, $2, 'Recover a Root Wait after Worker restart', 'running', 'test', CURRENT_TIMESTAMP)`, [ids.sessionId, ids.userId])
 
@@ -572,7 +1595,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       const boundedTurn = await pool!.query(`UPDATE "agent_turns" SET "budgetSnapshot" = $4::jsonb
         WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'queued'
           AND "leaseOwnerId" IS NULL AND "rootTaskId" IS NULL RETURNING "id"`,
-      [ids.turnId, ids.sessionId, ids.userId, JSON.stringify({ limits: { maxSteps: 4 } })])
+      [ids.turnId, ids.sessionId, ids.userId, JSON.stringify({ limits: { maxSteps: 6 } })])
       expect(boundedTurn.rowCount).toBe(1)
 
       const turns = await pool!.query<{ id: string; rootTaskId: string | null }>(`SELECT "id", "rootTaskId" FROM "agent_turns"
@@ -583,9 +1606,33 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       await pauseExclusiveTestQueue(subagentQueue!, queuePauseOwnership)
       expect(await subagentQueue!.isPaused()).toBe(true)
       const workerOne = startFixtureProcess("worker-one", ids)
+      workerOneFailureSource = workerOne
       await waitForLine(workerOne, "WORKER_READY one", 20_000)
+      await waitForLine(workerOne, "ROOT_PRE_WAIT_MODEL_BARRIER", workerOneWaitTimeoutMs)
+      const root = await pool!.query<{ rootTaskId: string | null }>(`SELECT "rootTaskId" FROM "agent_turns"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`, [ids.turnId, ids.sessionId, ids.userId])
+      expect(root.rows).toHaveLength(1)
+      expect(root.rows[0]?.rootTaskId).toBeTruthy()
+      const rootTaskId = root.rows[0]!.rootTaskId!
+      ids.rootTaskId = rootTaskId
+      ids.childTaskId = await assertAcceptedScoutPlanReceipt(pool!, ids, rootTaskId, workerOne.output)
+      const preWaitClient = await pool!.connect()
+      let preWaitBudget: Awaited<ReturnType<typeof readRootStepReservations>> | undefined
+      try {
+        await preWaitClient.query("BEGIN ISOLATION LEVEL READ COMMITTED")
+        preWaitBudget = await readRootStepReservations(preWaitClient, { kind: "turn", userId: ids.userId, sessionId: ids.sessionId,
+          turnId: ids.turnId!, taskId: root.rows[0]!.rootTaskId!, rootTaskId: root.rows[0]!.rootTaskId! })
+        await preWaitClient.query("COMMIT")
+      } catch (error) {
+        await preWaitClient.query("ROLLBACK")
+        throw error
+      } finally { preWaitClient.release() }
+      expect(preWaitBudget).toMatchObject({ stepLimit: 6, usedSteps: 2, childFirstSteps: 2, rootContinuations: 2 })
+      workerOne.stdin?.write("continue-root\n")
+      workerOneWaitRequested = true
       await waitForLine(workerOne, "ROOT_WAIT_PERSISTED", workerOneWaitTimeoutMs)
       const wait = await waitForPersistedWait(ids, 10_000)
+      expect(wait.executionMode).toBeNull()
       ids.waitId = wait.waitId
       ids.rootTaskId = wait.rootTaskId
       ids.childTaskId = wait.childTaskId
@@ -596,6 +1643,18 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
         FROM "sub_agent_tasks" WHERE "sessionId" = $1 AND "turnId" = $2 AND "rootTaskId" = $3 AND "parentTaskId" = $3`,
       [ids.sessionId, ids.turnId, wait.rootTaskId])
       expect(plannedChildren.rows).toEqual([{ id: wait.childTaskId, role: "scout", taskType: "job_discovery", status: "queued", attemptCount: 0 }])
+      const reservationClient = await pool!.connect()
+      let budget: Awaited<ReturnType<typeof readRootStepReservations>> | undefined
+      try {
+        await reservationClient.query("BEGIN ISOLATION LEVEL READ COMMITTED")
+        budget = await readRootStepReservations(reservationClient, { kind: "turn", userId: ids.userId, sessionId: ids.sessionId,
+          turnId: ids.turnId!, taskId: wait.rootTaskId, rootTaskId: wait.rootTaskId })
+        await reservationClient.query("COMMIT")
+      } catch (error) {
+        await reservationClient.query("ROLLBACK")
+        throw error
+      } finally { reservationClient.release() }
+      expect(budget).toMatchObject({ stepLimit: 6, usedSteps: 3, childFirstSteps: 2, rootContinuations: 1 })
       await waitForQueueJob(subagentQueue!, subagentJobId!(wait.childTaskId), 15_000)
       const planDispatch = await subagentQueue!.getJob(subagentJobId!(wait.childTaskId))
       expect(planDispatch).toBeDefined()
@@ -605,6 +1664,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       expect(await pool!.query(`SELECT 1 FROM "agent_root_budget_wait_bindings" WHERE "waitId" = $1`, [wait.waitId])).toMatchObject({ rowCount: 0 })
       expect(workerOne.output.filter(line => line.startsWith("ROOT_PLAN_MODEL_REQUEST "))).toEqual([
         "ROOT_PLAN_MODEL_REQUEST 1",
+        "ROOT_PLAN_MODEL_REQUEST 2",
       ])
 
       if (!workerOne.pid) throw new Error("Worker one did not expose its owned child PID")
@@ -621,17 +1681,101 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
 
       await resumeOwnedTestQueue(subagentQueue!, queuePauseOwnership)
       expect(await subagentQueue!.isPaused()).toBe(false)
-      const workerTwo = startFixtureProcess("worker-two", ids)
+      const workerTwo = startFixtureProcess("worker-two", ids, { ROOT_WAIT_CANDIDATE_RESTART_BARRIER: "1" })
       workerTwoFailureSource = workerTwo
       await waitForLine(workerTwo, "WORKER_READY two", 25_000)
-      await waitForLine(workerTwo, "CHILD_MODEL_REQUEST 1", workerTwoCompletionTimeoutMs)
-      await waitForLine(workerTwo, "ROOT_WAIT_CONTEXT_VERIFIED", workerTwoContextTimeoutMs)
-      await waitForLine(workerTwo, "ROOT_TURN_COMPLETED", workerTwoTerminalTimeoutMs)
+      expect(workerTwo.output).toContain("ROOT_WAIT_RESUME_DIAGNOSTICS_ACTIVE two")
+      await waitForLine(workerTwo, "CHILD_MODEL_REQUEST 2", workerTwoCompletionTimeoutMs)
+      await waitForLine(workerTwo, "CHILD_SEARCH_RESULT_BOUND", workerTwoCompletionTimeoutMs)
+      await waitForLine(workerTwo, "ROOT_WAIT_CANDIDATE_CREATED", workerTwoTerminalTimeoutMs)
+
+      const oldLease = await pool!.query<{ status: string; leaseOwnerId: string; leaseVersion: number; leaseStartedAt: Date; leaseExpiresAt: Date;
+        rootStatus: string; rootOwner: string; rootExpiresAt: Date; candidateStatus: string; waitStatus: string; consumedAt: Date | null }>(`SELECT
+          turn."status", turn."leaseOwnerId", turn."leaseVersion", turn."leaseStartedAt", turn."leaseExpiresAt",
+          root."status" AS "rootStatus", root."leaseOwner" AS "rootOwner", root."leaseExpiresAt" AS "rootExpiresAt",
+          candidate."status" AS "candidateStatus", wait."status" AS "waitStatus", wait."consumedAt"
+        FROM "agent_turns" AS turn
+        JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id"
+        JOIN "agent_root_budget_waits" AS wait ON wait."id" = $4 AND wait."turnId" = turn."id" AND wait."rootTaskId" = root."id"
+        JOIN "agent_steps" AS candidate ON candidate."id" = $5 AND candidate."taskId" = root."id" AND candidate."turnId" = turn."id"
+        WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`,
+      [ids.turnId, ids.sessionId, ids.userId, wait.waitId, candidateId])
+      expect(oldLease.rows).toHaveLength(1)
+      const waitDispatchOwner = `root-budget-wait:${wait.waitId}`
+      expect(oldLease.rows[0]).toMatchObject({ status: "in_progress", leaseOwnerId: waitDispatchOwner,
+        rootStatus: "running", rootOwner: waitDispatchOwner, candidateStatus: "queued", waitStatus: "ready", consumedAt: null })
+      expect(oldLease.rows[0]?.rootExpiresAt).toEqual(oldLease.rows[0]?.leaseExpiresAt)
+
+      if (!workerTwo.pid) throw new Error("Worker two did not expose its owned child PID")
+      const workerTwoPid = workerTwo.pid
+      const workerTwoExit = waitForExit(workerTwo, "Worker two candidate SIGKILL boundary", childTimeoutMs)
+      expect(workerTwo.kill("SIGKILL")).toBe(true)
+      await workerTwoExit
+      expect({ pid: workerTwo.pid, signalCode: workerTwo.signalCode }).toEqual({ pid: workerTwoPid, signalCode: "SIGKILL" })
+
+      const workerThree = startFixtureProcess("worker-three", ids, {
+        ROOT_WAIT_CANDIDATE_RECOVERY_BARRIER: "1", ROOT_WAIT_CANDIDATE_ROOT_ENSURE_BARRIER: "1",
+      })
+      workerTwoFailureSource = workerThree
+      await waitForLine(workerThree, "WORKER_READY three", 25_000)
+      if (!workerThree.pid) throw new Error("Worker three did not expose its recovery PID")
+      const recoveryOwner = `root-budget-worker-three-${workerThree.pid}`
+      expect(recoveryOwner).not.toBe(waitDispatchOwner)
+      expect(workerThree.output).toContain("ROOT_WAIT_RESUME_DIAGNOSTICS_ACTIVE three")
+      await waitForLine(workerThree, "ROOT_WAIT_CANDIDATE_STATE_READY", 100_000)
+      await waitForErrorLine(workerThree, "ROOT_WAIT_RESUME_GATE_STAGE proof_accepted", 5_000)
+      const acceptedStages = workerThree.errors.filter(line => line.startsWith("ROOT_WAIT_RESUME_GATE_STAGE "))
+      expect(acceptedStages).toContain("ROOT_WAIT_RESUME_GATE_STAGE candidate_phase_detected")
+      expect(acceptedStages).toContain("ROOT_WAIT_RESUME_GATE_STAGE proof_started")
+      expect(acceptedStages).toContain("ROOT_WAIT_RESUME_GATE_STAGE proof_accepted")
+
+      const rebound = await pool!.query<{ status: string; leaseOwnerId: string; leaseVersion: number; leaseStartedAt: Date; leaseExpiresAt: Date;
+        rootStatus: string; rootOwner: string; rootExpiresAt: Date; waitStatus: string; consumedAt: Date | null; candidateStatus: string;
+        candidateAttempt: number; bindingCount: number; candidateEffectCount: number }>(`SELECT
+          turn."status", turn."leaseOwnerId", turn."leaseVersion", turn."leaseStartedAt", turn."leaseExpiresAt",
+          root."status" AS "rootStatus", root."leaseOwner" AS "rootOwner", root."leaseExpiresAt" AS "rootExpiresAt",
+          wait."status" AS "waitStatus", wait."consumedAt", candidate."status" AS "candidateStatus", candidate."attempt" AS "candidateAttempt",
+          (SELECT COUNT(*)::int FROM "agent_root_budget_wait_bindings" AS binding WHERE binding."waitId" = $4 OR binding."stepId" = $5) AS "bindingCount",
+          (SELECT COUNT(*)::int FROM "agent_items" AS item WHERE item."sessionId" = turn."sessionId" AND item."turnId" = turn."id" AND item."stepId" = $5)
+            + (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = turn."sessionId" AND event."turnId" = turn."id"
+              AND (event."correlationId" = $5 OR event."payload"->>'stepId' = $5)) AS "candidateEffectCount"
+        FROM "agent_turns" AS turn
+        JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id"
+        JOIN "agent_root_budget_waits" AS wait ON wait."id" = $4 AND wait."turnId" = turn."id" AND wait."rootTaskId" = root."id"
+        JOIN "agent_steps" AS candidate ON candidate."id" = $5 AND candidate."taskId" = root."id" AND candidate."turnId" = turn."id"
+        WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`,
+      [ids.turnId, ids.sessionId, ids.userId, wait.waitId, candidateId])
+      expect(rebound.rows).toHaveLength(1)
+      expect(rebound.rows[0]).toMatchObject({ status: "in_progress", leaseOwnerId: recoveryOwner,
+        rootStatus: "running", rootOwner: recoveryOwner, waitStatus: "ready", consumedAt: null,
+        candidateStatus: "queued", candidateAttempt: 1, bindingCount: 0, candidateEffectCount: 0 })
+      expect(rebound.rows[0]?.leaseVersion).toBeGreaterThan(oldLease.rows[0]!.leaseVersion)
+      expect(oldLease.rows[0]!.rootExpiresAt.getTime()).toBeLessThanOrEqual(rebound.rows[0]!.leaseStartedAt.getTime())
+      expect(rebound.rows[0]?.rootExpiresAt).toEqual(rebound.rows[0]?.leaseExpiresAt)
+      const reboundLease = rebound.rows[0]!
+      const renewed = await renewTurnLease(pool!, { turnId: ids.turnId!, sessionId: ids.sessionId, ownerId: reboundLease.leaseOwnerId,
+        userId: ids.userId, leaseVersion: reboundLease.leaseVersion, leaseStartedAt: reboundLease.leaseStartedAt,
+        leaseExpiresAt: reboundLease.leaseExpiresAt }, new Date(), 300_000)
+      expect(renewed).not.toBeNull()
+      expect(renewed!.leaseExpiresAt.getTime()).toBeGreaterThan(reboundLease.leaseExpiresAt.getTime())
+      workerThree.stdin?.write("continue-state\n")
+      await waitForLine(workerThree, "ROOT_WAIT_CANDIDATE_ROOT_ENSURED", workerTwoContextTimeoutMs)
+      const afterEnsure = await pool!.query<{ leaseExpiresAt: Date; rootExpiresAt: Date }>(`SELECT turn."leaseExpiresAt", root."leaseExpiresAt" AS "rootExpiresAt"
+        FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId"
+          AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id"
+        WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`, [ids.turnId, ids.sessionId, ids.userId])
+      expect(afterEnsure.rows).toHaveLength(1)
+      expect(afterEnsure.rows[0]?.rootExpiresAt).toEqual(afterEnsure.rows[0]?.leaseExpiresAt)
+      expect(afterEnsure.rows[0]!.leaseExpiresAt.getTime()).toBeGreaterThan(reboundLease.leaseExpiresAt.getTime())
+      workerThree.stdin?.write("continue-root-ensure\n")
+      await waitForLine(workerThree, "ROOT_WAIT_CONTEXT_VERIFIED", workerTwoContextTimeoutMs)
+      await waitForLine(workerThree, "ROOT_TURN_COMPLETED", workerTwoTerminalTimeoutMs)
 
       expect(workerTwo.output.filter(line => line.startsWith("CHILD_MODEL_REQUEST "))).toEqual([
         "CHILD_MODEL_REQUEST 1", "CHILD_MODEL_REQUEST 2",
       ])
-      expect(workerTwo.output.filter(line => line.startsWith("ROOT_EVALUATION_MODEL_REQUEST "))).toEqual(["ROOT_EVALUATION_MODEL_REQUEST 1"])
+      expect(workerTwo.output.filter(line => line.startsWith("ROOT_EVALUATION_MODEL_REQUEST "))).toEqual([])
+      expect(workerThree.output.filter(line => line.startsWith("ROOT_EVALUATION_MODEL_REQUEST "))).toEqual(["ROOT_EVALUATION_MODEL_REQUEST 1"])
       const final = await pool!.query<{ turnStatus: string; rootStatus: string; childStatus: string; childAttemptCount: number;
         waitStatus: string; consumedAt: Date | null; waitStepStatus: string; candidateStatus: string | null }>(`SELECT turn."status" AS "turnStatus",
           root."status" AS "rootStatus", child."status" AS "childStatus", child."attemptCount" AS "childAttemptCount",
@@ -648,6 +1792,57 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       expect(final.rows[0]).toMatchObject({ turnStatus: "completed", rootStatus: "completed", childStatus: "completed",
         childAttemptCount: 1, waitStatus: "ready", waitStepStatus: "completed", candidateStatus: "completed" })
       expect(final.rows[0]?.consumedAt).toBeInstanceOf(Date)
+
+      const childExecution = await pool!.query<{ childSteps: number; stepStarts: number; modelStarts: number; modelCompletions: number;
+        searchCalls: number; completedSearchResults: number; searchResultJobCount: number; searchResultJobId: string | null;
+        verificationStatus: string | null; verificationCriterionStatus: string | null; reservationRows: number;
+        reservationState: string; reservationStatus: string | null }>(`SELECT
+          (SELECT COUNT(*)::int FROM "agent_steps" AS step WHERE step."sessionId" = $1 AND step."turnId" = $2 AND step."taskId" = $3) AS "childSteps",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = $1 AND event."turnId" = $2
+            AND event."taskId" = $3 AND event."type" = 'step.started') AS "stepStarts",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = $1 AND event."turnId" = $2
+            AND event."taskId" = $3 AND event."type" = 'model.started') AS "modelStarts",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = $1 AND event."turnId" = $2
+            AND event."taskId" = $3 AND event."type" = 'model.completed') AS "modelCompletions",
+          (SELECT COUNT(*)::int FROM "agent_items" AS call WHERE call."sessionId" = $1 AND call."turnId" = $2
+            AND call."taskId" = $3 AND call."type" = 'tool_call' AND call."status" = 'completed'
+            AND call."content"->>'toolName' = 'jobs.search') AS "searchCalls",
+          (SELECT COUNT(*)::int FROM "agent_items" AS call JOIN "agent_items" AS result
+            ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId" AND result."taskId" = call."taskId"
+              AND result."type" = 'tool_result' AND result."status" = 'completed'
+              AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+            WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3 AND call."type" = 'tool_call'
+              AND call."content"->>'toolName' = 'jobs.search' AND result."content"->>'errorCode' IS NULL) AS "completedSearchResults",
+          (SELECT MAX(jsonb_array_length(result."content"->'output'->'jobs'))::int FROM "agent_items" AS call
+            JOIN "agent_items" AS result ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId"
+              AND result."taskId" = call."taskId" AND result."type" = 'tool_result'
+              AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+            WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3 AND call."type" = 'tool_call'
+              AND call."content"->>'toolName' = 'jobs.search' AND jsonb_typeof(result."content"->'output'->'jobs') = 'array') AS "searchResultJobCount",
+          (SELECT MAX(result."content"->'output'->'jobs'->0->>'id') FROM "agent_items" AS call
+            JOIN "agent_items" AS result ON result."sessionId" = call."sessionId" AND result."turnId" = call."turnId"
+              AND result."taskId" = call."taskId" AND result."type" = 'tool_result'
+              AND result."content"->>'toolCallId' = call."content"->>'toolCallId'
+            WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3 AND call."type" = 'tool_call'
+              AND call."content"->>'toolName' = 'jobs.search' AND jsonb_typeof(result."content"->'output'->'jobs') = 'array') AS "searchResultJobId",
+          (SELECT task."result"->'taskGraphVerificationReport'->>'status' FROM "sub_agent_tasks" AS task
+            WHERE task."id" = $3 AND task."sessionId" = $1 AND task."turnId" = $2) AS "verificationStatus",
+          (SELECT task."result"->'taskGraphVerificationReport'->'criteria'->0->>'status' FROM "sub_agent_tasks" AS task
+            WHERE task."id" = $3 AND task."sessionId" = $1 AND task."turnId" = $2) AS "verificationCriterionStatus",
+          (SELECT COUNT(*)::int FROM "agent_child_step_reservations" AS reservation
+            WHERE reservation."userId" = $4 AND reservation."sessionId" = $1 AND reservation."turnId" = $2
+              AND reservation."rootTaskId" = $5 AND reservation."taskId" = $3 AND reservation."attempt" = 1
+              AND reservation."policyVersion" = 1 AND reservation."policy" = 'task_graph_scout_jobs_search_v1'
+              AND reservation."reservedSteps" = 2 AND reservation."state" = 'terminal') AS "reservationRows",
+          (SELECT "state" FROM "agent_child_step_reservations" WHERE "userId" = $4 AND "sessionId" = $1 AND "turnId" = $2
+            AND "rootTaskId" = $5 AND "taskId" = $3 AND "attempt" = 1) AS "reservationState",
+          (SELECT "terminalStatus" FROM "agent_child_step_reservations" WHERE "userId" = $4 AND "sessionId" = $1 AND "turnId" = $2
+            AND "rootTaskId" = $5 AND "taskId" = $3 AND "attempt" = 1) AS "reservationStatus"`,
+      [ids.sessionId, ids.turnId, wait.childTaskId, ids.userId, wait.rootTaskId])
+      expect(childExecution.rows).toEqual([{ childSteps: 2, stepStarts: 2, modelStarts: 2, modelCompletions: 2,
+        searchCalls: 1, completedSearchResults: 1, searchResultJobCount: 1, searchResultJobId: ids.jobId,
+        verificationStatus: "passed", verificationCriterionStatus: "passed", reservationRows: 1,
+        reservationState: "terminal", reservationStatus: "completed" }])
 
       const binding = await pool!.query<{ waitId: string; stepId: string; inputThroughSequence: string; outcomeDigest: string; contextDigest: string }>(`SELECT "waitId", "stepId",
         "inputThroughSequence", "outcomeDigest", "contextDigest" FROM "agent_root_budget_wait_bindings"
@@ -671,20 +1866,27 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       const dispatch = await pool!.query<{ count: number; ownerId: string | null }>(`SELECT COUNT(*)::int AS "count", MAX("payload"->>'ownerId') AS "ownerId"
         FROM "agent_outbox" WHERE "aggregateId" = $1 AND "topic" = 'agent.turn.dispatch' AND "idempotencyKey" = $2`,
       [ids.sessionId, `turn-dispatch:${ids.turnId}`])
-      expect(dispatch.rows).toEqual([{ count: 1, ownerId: `root-budget-wait:${wait.waitId}` }])
+      expect(dispatch.rows).toEqual([{ count: 1, ownerId: waitDispatchOwner }])
       const childDispatch = await pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_outbox"
         WHERE "aggregateId" = $1 AND "topic" = 'agent.subagent.dispatch' AND "idempotencyKey" = $2`,
       [ids.sessionId, `subagent-dispatch:${wait.childTaskId}`])
       expect(childDispatch.rows[0]?.count).toBe(1)
 
-      workerTwo.stdin?.write("shutdown\n")
-      await waitForExit(workerTwo, "Worker two graceful shutdown", 20_000)
-      expect(workerTwo.exitCode).toBe(0)
+      workerThree.stdin?.write("shutdown\n")
+      await waitForExit(workerThree, "Worker three graceful shutdown", 20_000)
+      expect(workerThree.exitCode).toBe(0)
     } catch (error) {
-      if (workerTwoFailureSource && workerTwoFailureSource.exitCode !== null
+      if (workerOneWaitRequested && workerOneFailureSource
+        && safeFixturePhase(safeFixtureProgress(workerOneFailureSource.output)) === "pre_wait_budget_check"
+        && !workerOneFailureSource.output.includes("ROOT_WAIT_PERSISTED")) {
+        testFailure = new Error(`${fixtureFailureDiagnostic(workerOneFailureSource)}; waitFailure=${safeWorkerOneWaitFailureCategory(error)}; ${await safeWorkerOneWaitSnapshot(ids)}`)
+      } else if (workerTwoFailureSource && workerTwoFailureSource.exitCode !== null
         && safeFixtureErrorCategory(workerTwoFailureSource.errors) === "turn_terminal"
         && !workerTwoFailureSource.output.includes("ROOT_WAIT_CONTEXT_VERIFIED")) {
-        testFailure = new Error(`${fixtureFailureDiagnostic(workerTwoFailureSource)}; ${await safeWorkerTwoTerminalSnapshot(ids)}`)
+        const [turnSnapshot, bullSnapshot, deadLetterSnapshot] = await Promise.all([
+          safeWorkerTwoTerminalSnapshot(ids), safeTurnQueueGenerationSnapshot(ids), safeTurnDeadLetterSnapshot(ids),
+        ])
+        testFailure = new Error(`${fixtureFailureDiagnostic(workerTwoFailureSource)}; ${turnSnapshot}; ${bullSnapshot}; ${deadLetterSnapshot}`)
       } else testFailure = error
       hasTestFailure = true
     }
@@ -694,5 +1896,5 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       else { testFailure = cleanupError; hasTestFailure = true }
     }
     if (hasTestFailure) throw testFailure
-  }, processRestartIntegrationTimeoutMs)
+  }), processRestartIntegrationTimeoutMs)
 })

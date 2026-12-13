@@ -121,6 +121,20 @@ const lease = {
   turnId: "turn-1", sessionId: "session-1", ownerId: "worker-1", userId: "user-1", leaseVersion: 2,
   leaseStartedAt: new Date("2026-09-07T00:00:00.000Z"), leaseExpiresAt: new Date("2026-09-07T00:01:00.000Z"),
 }
+function currentTurnLeaseLiveRead(sql: string, values: readonly unknown[], current: typeof lease & { rootTaskId?: string | null }, expectedNow?: Date) {
+  expect(sql).toContain('"id" = $1 AND "sessionId" = $2 AND "userId" = $3')
+  expect(sql).toContain('"status" = \'in_progress\'')
+  expect(sql).toContain('"leaseOwnerId" = $4')
+  expect(sql).toContain('"leaseVersion" = $5')
+  expect(sql).toContain('"leaseStartedAt" = $7')
+  expect(sql).toContain('GREATEST($6::timestamptz, clock_timestamp())')
+  expect(values).toHaveLength(7)
+  expect(values.slice(0, 5)).toEqual([current.turnId, current.sessionId, current.userId, current.ownerId, current.leaseVersion])
+  expect(values[5]).toBeInstanceOf(Date)
+  if (expectedNow) expect(values[5]).toEqual(expectedNow)
+  expect(values[6]).toEqual(current.leaseStartedAt)
+  return { rows: [{ id: current.turnId, rootTaskId: current.rootTaskId, leaseStartedAt: current.leaseStartedAt, leaseExpiresAt: current.leaseExpiresAt, leaseLive: true }], rowCount: 1 }
+}
 function createCanonicalTurnRuntime(pool: Parameters<typeof createCanonicalTurnRuntimeImpl>[0], options: CanonicalTurnRuntimeOptions) {
   return createCanonicalTurnRuntimeImpl(pool, {
     applicationFillPreparationLoader: async () => undefined,
@@ -415,6 +429,7 @@ function waitBoundary() {
   let taskStatus = "queued"
   let taskLeaseOwner: string | null = "old-worker"
   let taskLeaseExpiresAt: Date | null = new Date("2026-09-06T23:59:00.000Z")
+  let turnLeaseExpiresAt = lease.leaseExpiresAt
   const calls: string[] = []
   const taskRow = () => ({
     id: rootTaskId ?? "root-turn-1", userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: rootTaskId ?? "root-turn-1", parentTaskId: null,
@@ -426,21 +441,30 @@ function waitBoundary() {
     query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
       calls.push(sql)
       if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" || sql.includes("set_config")) return { rows: [], rowCount: 0 }
+      if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) {
+        return currentTurnLeaseLiveRead(sql, values ?? [], { ...lease, rootTaskId, leaseExpiresAt: turnLeaseExpiresAt })
+      }
+      if (sql.includes('SELECT "rootTaskId", "leaseStartedAt" FROM "agent_turns"')) {
+        const now = values?.[5] instanceof Date ? values[5] : new Date(String(values?.[5] ?? 0))
+        return turnLeaseExpiresAt > now && values?.[6] instanceof Date && values[6].getTime() === lease.leaseStartedAt.getTime()
+          ? { rows: [{ rootTaskId, leaseStartedAt: lease.leaseStartedAt }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      }
       if (sql.includes('FROM "agent_turns"') && sql.includes('"rootTaskId"')) return { rows: [{ rootTaskId }], rowCount: 1 }
-      if (sql.includes('INSERT INTO "sub_agent_tasks"')) { rootTaskId = String(values?.[0]); taskStatus = "running"; taskLeaseOwner = String(values?.[9]); return { rows: [], rowCount: 1 } }
+      if (sql.includes('INSERT INTO "sub_agent_tasks"')) { rootTaskId = String(values?.[0]); taskStatus = "running"; taskLeaseOwner = String(values?.[9]); taskLeaseExpiresAt = values?.[10] as Date; return { rows: [], rowCount: 1 } }
       if (sql.includes('UPDATE "agent_turns"')) { rootTaskId = String(values?.[0]); return { rows: [], rowCount: 1 } }
       if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [taskRow()], rowCount: 1 }
       if (sql.includes('SELECT "id" FROM "agent_turns"')) {
         const acceptsWait = sql.includes('"status" IN (\'in_progress\', \'waiting_for_user\')')
         return { rows: turnStatus === "in_progress" || (turnStatus === "waiting_for_user" && acceptsWait) ? [{ id: "turn-1" }] : [], rowCount: turnStatus === "in_progress" || (turnStatus === "waiting_for_user" && acceptsWait) ? 1 : 0 }
       }
+      if (sql.includes('UPDATE "sub_agent_tasks" SET "status" = \'running\'')) { taskStatus = "running"; taskLeaseOwner = String(values?.[0]); taskLeaseExpiresAt = values?.[1] as Date; return { rows: [], rowCount: 1 } }
       if (sql.includes('UPDATE "sub_agent_tasks"')) { taskStatus = String(values?.[0]); taskLeaseOwner = null; taskLeaseExpiresAt = null; return { rows: [], rowCount: 1 } }
       return { rows: [], rowCount: 1 }
     }),
     release: vi.fn(),
   }
   const pool = { connect: vi.fn(async () => client), query: vi.fn(async () => ({ rows: [], rowCount: 0 })) }
-  return { pool: pool as unknown as pg.Pool, calls, setWaiting: () => { turnStatus = "waiting_for_user" }, getState: () => ({ turnStatus, taskStatus, taskLeaseOwner, taskLeaseExpiresAt }) }
+  return { pool: pool as unknown as pg.Pool, calls, renewTurnLeaseExternally: (expiresAt: Date) => { turnLeaseExpiresAt = expiresAt }, setWaiting: () => { turnStatus = "waiting_for_user" }, getState: () => ({ turnStatus, taskStatus, taskLeaseOwner, taskLeaseExpiresAt }) }
 }
 
 function realPgBoundary() {
@@ -468,9 +492,10 @@ function realPgBoundary() {
 function defaultLoaderBoundary() {
   const calls: string[] = []
   const client = {
-    query: vi.fn(async (sql: string) => {
+    query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
       calls.push(sql)
       if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" || sql.includes("set_config")) return { rows: [], rowCount: 0 }
+      if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) return currentTurnLeaseLiveRead(sql, values ?? [], lease, new Date("2026-09-07T00:00:00.000Z"))
       if (sql.includes('SELECT active_turn."createdAt"')) return { rows: [{ createdAt: new Date("2026-09-07T00:00:00.000Z") }], rowCount: 1 }
       if (sql.includes('"input"') && sql.includes('FROM "agent_turns"')) return {
         rows: [{ id: "turn-1", sessionId: "session-1", userId: "user-1", status: "in_progress", leaseOwnerId: lease.ownerId, leaseVersion: lease.leaseVersion, leaseExpiresAt: lease.leaseExpiresAt, input: { goal: "Find jobs" }, rootTaskId: "root-1", contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: { limits: { maxSteps: 4 } } }], rowCount: 1,
@@ -3202,6 +3227,10 @@ describe("createCanonicalTurnRuntime", () => {
         }
         if (sql.includes('input."delivery" = \'steer\'') && sql.includes('input."acceptedSequence" > $4')) return outcome()
         if (sql.includes('AND "acceptedSequence" > $4') && sql.includes('"delivery" = \'steer\'')) return outcome()
+
+        if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) {
+          return activeLease ? currentTurnLeaseLiveRead(sql, values, { ...activeLease, rootTaskId }, restartNow) : outcome()
+        }
         if (sql.includes('AS started')) {
           stageQueries.push("pre-agenda-start")
           const currentStart = durableEvents.find(event => event.idempotencyKey === prefix + "step-started:" + latest.id)
@@ -5276,16 +5305,23 @@ describe("createCanonicalTurnRuntime", () => {
 
   it("settles the root after the real wait transition and releases its task lease", async () => {
     const boundary = waitBoundary()
+    const renewedExpiry = new Date("2026-09-07T00:05:00.000Z"), startedExpiries: Date[] = []
     const tool = waitingTools()
+    const executionStore: TurnEngineStore = { ...store(), startStep: async input => {
+      startedExpiries.push(input.owner.leaseExpiresAt)
+      return { id: input.stepId, ordinal: input.ordinal }
+    }, waitForUser: async () => boundary.setWaiting() }
     const runtime = await createCanonicalTurnRuntime(boundary.pool, {
-      workerId: "worker-1", stateLoader: async () => state(), rootTaskStore: createPgRootTaskStore(boundary.pool),
+      workerId: "worker-1", stateLoader: async () => { boundary.renewTurnLeaseExternally(renewedExpiry); return state() }, rootTaskStore: createPgRootTaskStore(boundary.pool),
       modelRuntimeFactory: async () => ({ adapter: model(() => [{ type: "tool_call_completed", callId: "wait-call", name: "jobs.search", arguments: { location: "Dublin" } }, { type: "completed", finishReason: "tool_calls" }]), registry: {} as never, candidates: [] }),
       toolRuntimeFactory: () => tool as never,
-      turnEngineStoreFactory: () => ({ ...store(), waitForUser: async () => boundary.setWaiting() }),
+      turnEngineStoreFactory: () => executionStore,
       contextBuilderFactory: () => contextBuilder(), authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null, settleUnknown: async () => undefined, settle: async () => undefined }),
+      now: () => new Date("2026-09-07T00:00:30.000Z"),
     })
 
     await expect(runtime.execute({ lease, signal: new AbortController().signal })).resolves.toMatchObject({ status: "waiting_for_user", summary: "policy_requires_user_input" })
+    expect(startedExpiries).toEqual([renewedExpiry])
     expect(boundary.getState()).toMatchObject({ turnStatus: "waiting_for_user", taskStatus: "waiting_for_user", taskLeaseOwner: null, taskLeaseExpiresAt: null })
     expect(boundary.calls.some(sql => sql.includes('"status" IN (\'in_progress\', \'waiting_for_user\')'))).toBe(true)
   })

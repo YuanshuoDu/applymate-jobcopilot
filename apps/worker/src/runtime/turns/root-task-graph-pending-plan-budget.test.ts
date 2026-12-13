@@ -3,6 +3,8 @@ import type pg from "pg"
 import { taskGraphProposalKey, type TaskGraphSnapshot } from "../subagents/task-graph-snapshot.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
+import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-template-definitions.js"
+import { CHILD_STEP_RESERVATION_POLICY } from "./turn-engine-child-step-reservation-ledger.js"
 import {
   assertPendingRootTaskGraphPlanReceipt, authorizePendingRootTaskGraphPlanChild, beginPendingRootTaskGraphPlanBudget,
   closePendingRootTaskGraphPlanBudget, pendingRootTaskGraphPlanBudget, recordPendingRootTaskGraphPlanChild,
@@ -16,12 +18,12 @@ const fingerprint = "a".repeat(64)
 const scoutVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
   criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } as const
 const registeredScoutEnvelope = { role: "scout", taskType: "job_discovery",
-  expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" }, allowedActions: ["jobs.search"] } as const
+  expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" }, allowedActions: [...TASK_GRAPH_TEMPLATES.scout.allowedActions] } as const
 const nodes: readonly PendingRootTaskGraphPlanNode[] = [
   { key: "prepare-a", role: "scout", taskType: "job_discovery", status: "queued", snapshotNode: {
     key: "prepare-a", templateId: "scout", goal: "Prepare A", successCriteria: ["Ready"], dependsOn: [], depth: 1,
     verificationDisposition: "typed", verification: scoutVerification, registeredScoutEnvelope,
-  } },
+  }, stepPolicy: CHILD_STEP_RESERVATION_POLICY },
   { key: "prepare-b", role: "analyst", taskType: "prepare", status: "waiting", snapshotNode: {
     key: "prepare-b", templateId: "prepare", goal: "Prepare B", successCriteria: ["Ready"], dependsOn: ["prepare-a"], depth: 2,
     verificationDisposition: "specialized",
@@ -54,7 +56,7 @@ function makeClient() {
     setXid(value: string) { xid = value },
     addChild(id: string, node: PendingRootTaskGraphPlanNode, status = "queued") {
       children.set(id, { id, parentTaskId: owner.rootTaskId, role: node.role, taskType: node.taskType,
-        goal: node.snapshotNode.goal, status })
+        allowedActions: node.stepPolicy ? [...TASK_GRAPH_TEMPLATES.scout.allowedActions] : [], goal: node.snapshotNode.goal, status })
     },
     setChildStatus(id: string, status: string) { const child = children.get(id); if (child) child.status = status },
   }
@@ -68,7 +70,8 @@ function snapshot(overrides: (node: PendingRootTaskGraphPlanNode, index: number)
 
 function childInput(node: PendingRootTaskGraphPlanNode,
   scope: Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }> = owner) {
-  return { ...scope, key: node.key, role: node.role, taskType: node.taskType, status: node.status, goal: node.snapshotNode.goal }
+  return { ...scope, key: node.key, role: node.role, taskType: node.taskType, status: node.status, goal: node.snapshotNode.goal,
+    allowedActions: node.stepPolicy ? [...TASK_GRAPH_TEMPLATES.scout.allowedActions] : [] }
 }
 
 async function begin(client: ReturnType<typeof makeClient>) {
@@ -88,11 +91,11 @@ describe("pending initial TaskGraph plan authority", () => {
       await recordPendingRootTaskGraphPlanChild(client, authority, nodes[0]!.key, "task-1")
 
       await authorizePendingRootTaskGraphPlanChild(client, authority, childInput(nodes[1]!))
-      await expect(pendingRootTaskGraphPlanBudget(client, authority, owner)).resolves.toEqual({ childFirstSteps: 1, waitableTargetRoots: 2 })
+      await expect(pendingRootTaskGraphPlanBudget(client, authority, owner)).resolves.toEqual({ childFirstSteps: 2, waitableTargetRoots: 2 })
       db.addChild("task-2", nodes[1]!)
       await recordPendingRootTaskGraphPlanChild(client, authority, nodes[1]!.key, "task-2")
       db.setChildStatus("task-2", "waiting")
-      await expect(pendingRootTaskGraphPlanBudget(client, authority, owner)).resolves.toEqual({ childFirstSteps: 2, waitableTargetRoots: 2 })
+      await expect(pendingRootTaskGraphPlanBudget(client, authority, owner)).resolves.toEqual({ childFirstSteps: 3, waitableTargetRoots: 2 })
 
       await assertPendingRootTaskGraphPlanReceipt(client, authority, {
         owner, parentTaskId: owner.rootTaskId, stepId: execution.stepId, idempotencyKey: taskGraphProposalKey(owner.rootTaskId, 0),

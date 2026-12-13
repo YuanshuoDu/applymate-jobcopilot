@@ -8,6 +8,7 @@ import { assertRootBudgetWakeCandidateModelCompletion } from "./root-budget-wait
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
 export type RootBudgetWaitStepStartedReceipt = Readonly<{ eventId: string; causationId: string; sequence: string }>
+export type RootBudgetWaitResumeReceipt = Readonly<{ eventId: string; sequence: string }>
 export type RootBudgetWakeCandidateProgress = "not_started" | "completed"
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/
 const text = (value: unknown): value is string => typeof value === "string" && ID.test(value)
@@ -57,8 +58,9 @@ export async function readRootBudgetWaitStepStartedCause(client: Queryable, owne
   const result = await client.query<Row>(`SELECT event."id", event."sessionId", event."turnId", event."taskId", event."itemId", event."sequence",
       event."type", event."actor", event."correlationId", event."causationId", event."idempotencyKey", event."payload", session."userId"
     FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
-    WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $3 AND event."idempotencyKey" = $4
-    FOR SHARE OF event, session`, [owner.sessionId, owner.turnId, owner.rootTaskId, key])
+    WHERE event."sessionId" = $1 AND event."turnId" = $2 AND session."userId" = $3 AND event."type" = 'step.started'
+      AND (event."correlationId" = $4 OR event."payload"->>'stepId' = $4 OR event."idempotencyKey" = $5)
+    FOR SHARE OF event, session`, [owner.sessionId, owner.turnId, owner.userId, input.stepId, key])
   if (result.rows.length === 0 && input.allowMissing) return null
   if (result.rows.length !== 1) fail("step_started_receipt_invalid")
   const event = result.rows[0]!
@@ -75,7 +77,7 @@ export async function readRootBudgetWaitStepStartedCause(client: Queryable, owne
 }
 
 /** Validates the exact handoff generation before using its event ID as the candidate Step cause. */
-export async function readRootBudgetWaitResumeEventId(client: Queryable, owner: TurnExecutionOwnerFence, waitId: string): Promise<string> {
+export async function readRootBudgetWaitResumeEventReceipt(client: Queryable, owner: TurnExecutionOwnerFence, waitId: string): Promise<RootBudgetWaitResumeReceipt> {
   if (owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || !text(waitId)) fail("resume_event_invalid")
   const waitRows = await client.query<Row>(`SELECT "id", "userId", "sessionId", "turnId", "rootTaskId", "protocolVersion", "status", "errorCode",
       "targetTaskIds", "matchedTaskIds", "suspendedAt", "resolvedAt"
@@ -90,7 +92,9 @@ export async function readRootBudgetWaitResumeEventId(client: Queryable, owner: 
     || wait.suspendedAt == null || wait.resolvedAt == null || wait.errorCode !== errorCode) fail("resume_event_wait_invalid")
   const key = `root-budget-wait:${waitId}:resumed`
   const eventRows = await client.query<Row>(`SELECT "id", "sessionId", "turnId", "taskId", "itemId", "sequence", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload"
-    FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "idempotencyKey" = $3 FOR SHARE`, [owner.sessionId, owner.turnId, key])
+    FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2
+      AND (("type" = 'turn.resumed' AND "correlationId" = $3 AND "causationId" = $4) OR "idempotencyKey" = $5) FOR SHARE`,
+  [owner.sessionId, owner.turnId, owner.turnId, waitId, key])
   const event = eventRows.rows[0], payload = object(event?.payload), sequence = seq(event?.sequence)
   const expected = { waitId, turnId: owner.turnId, status, errorCode, matchedTaskIds: matched }
   if (eventRows.rows.length !== 1 || !event || !text(event.id) || event.sessionId !== owner.sessionId || event.turnId !== owner.turnId
@@ -110,9 +114,13 @@ export async function readRootBudgetWaitResumeEventId(client: Queryable, owner: 
     WHERE "idempotencyKey" = $1 FOR SHARE`, [dispatchKey])
   if (dispatch.rows.length !== 1 || dispatch.rows[0]!.topic !== "agent.turn.dispatch" || dispatch.rows[0]!.aggregateId !== owner.sessionId
     || dispatch.rows[0]!.idempotencyKey !== dispatchKey
-    || !isDeepStrictEqual(object(dispatch.rows[0]!.payload), { turnId: owner.turnId, sessionId: owner.sessionId, ownerId: `root-budget-wait:${waitId}` })
+    || !isDeepStrictEqual(object(dispatch.rows[0]!.payload), { turnId: owner.turnId, sessionId: owner.sessionId, ownerId: owner.ownerId })
     || !Number.isSafeInteger(Number(dispatch.rows[0]!.attemptCount)) || Number(dispatch.rows[0]!.attemptCount) < 1) fail("resume_dispatch_invalid")
-  return event.id
+  return { eventId: String(event.id), sequence }
+}
+
+export async function readRootBudgetWaitResumeEventId(client: Queryable, owner: TurnExecutionOwnerFence, waitId: string): Promise<string> {
+  return (await readRootBudgetWaitResumeEventReceipt(client, owner, waitId)).eventId
 }
 
 /** Classifies a bound deterministic candidate without ever authorizing a second provider call after model.started. */
@@ -185,10 +193,10 @@ async function assertCandidateStepStartedEvent(client: Queryable, owner: TurnExe
     || event.causationId !== started.causationId || event.idempotencyKey !== key || !seq(event.sequence) || String(event.sequence) !== started.sequence
     || !payload || !exact(payload, ["stepId", "ordinal", "taskId"]) || payload.stepId !== stepId || payload.ordinal !== ordinal
     || payload.taskId !== owner.rootTaskId) fail("candidate_step_started_invalid")
-  await assertEventOutbox(client, owner, event)
+  await assertRootBudgetWaitEventOutbox(client, owner, event)
 }
 
-async function assertEventOutbox(client: Queryable, owner: TurnExecutionOwnerFence, event: Row): Promise<void> {
+export async function assertRootBudgetWaitEventOutbox(client: Queryable, owner: TurnExecutionOwnerFence, event: Row): Promise<void> {
   const key = `agent-event:${String(event.id)}`, sequence = seq(event.sequence), payload = object(event.payload)
   if (!sequence || !payload) fail("candidate_event_outbox_invalid")
   const rows = await client.query<Row>(`SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload" FROM "agent_outbox" WHERE "idempotencyKey" = $1 FOR SHARE`, [key])

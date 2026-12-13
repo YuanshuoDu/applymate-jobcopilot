@@ -13,18 +13,17 @@ import { repairStaleWaitProjection, type WaitProjectionRejectionStage } from "./
 import { CHILD_WAIT_CONSUMED_SQL, CHILD_WAIT_RESUMABLE_SQL, hasBlockingExternalCall } from "./pg-store-expiry-recovery-predicates.js"
 import { hasProvenCompletedConsumedWait } from "./pg-store-expiry-recovery-completed-wait.js"
 import { taskGraphLifecycleKey } from "./task-graph-snapshot.js"
-
+import { childStepReservationRequired, holdExpiredChildStepAttempt } from "../turns/turn-engine-child-step-reservation-ledger.js"
+import { rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
 type RecoveryCursor = Readonly<{ sessionId: string; rootIsNull: boolean; rootKey: string; taskId: string }>
 type Candidate = Record<string, unknown> & Readonly<{ id: string; sessionId: string; userId: string; rootTaskId?: string | null; turnId?: string | null;
   cursorRootIsNull: boolean; cursorRootKey: string }>
 const RECOVERY_CANDIDATE_SAVEPOINT = "subagent_expiry_recovery_candidate"
-
 type ExpiredWaitDispatch = { id: string; payload: unknown; attemptCount: unknown; publishedAt: unknown }
 type RecoveryStage = "candidate_not_seen" | "candidate_seen" | "session_lock_mismatch" | "turn_lock_mismatch" | "expiry_preview_rejected" | "root_turn_not_recoverable" | "task_lock_parity_mismatch" | "recovery_clock_missing" | "lease_expiry_fence_mismatch" | "unsettled_external_call_rejected" | "durable_wait_graph_blocked" | "task_graph_transition_blocked" | "task_graph_finish_blocked" | "task_update_rejected"
 type WaitProjectionDisposition = "skipped" | "repaired" | "already_current" | "rejected"
 type RecoveryTrace = { taskId: string; pageCount: number; pages: Array<{ page: number; candidates: number; targetSeen: boolean; cursorUsed: boolean }>; pagesTruncated: boolean; rejectionStage: RecoveryStage; waitProjectionDisposition: WaitProjectionDisposition; waitProjectionStage?: WaitProjectionRejectionStage; childWaitResumable: boolean | null; waitRegistrationFound: boolean | null; waitRegistrationRejected: boolean | null; blockingExternalCall: boolean | null; dispatch: Record<string, boolean> | null }
 function rejectRecovery(trace: RecoveryTrace | undefined, stage: RecoveryStage): null { if (trace) trace.rejectionStage = stage; return null }
-
 export async function recoverExpired(pool: PgSubagentPool, input: { now: Date; limit: number; sessionId?: string; turnId?: string }): Promise<SubagentTaskRecord[]> {
   if (!Number.isInteger(input.limit) || input.limit < 1) throw new RangeError("Recovery limit must be positive")
   if (input.turnId && !input.sessionId) throw new TypeError("Turn recovery filter requires a Session")
@@ -200,9 +199,10 @@ async function recoverOne(client: pg.PoolClient, candidate: Candidate, filter: {
     }
     graph = prepared
   }
-  const terminal = Boolean(rejectedWaitCallId) || interrupted || failedRootTurn || atAttemptCeiling && !waitContinuation
-  const status = terminal ? interrupted ? "interrupted" : "failed" : "queued"
-  let failureReason = status === "failed" ? rejectedWaitCallId ? "Persisted wait_subagents call was not admitted for the current child role." : failedRootTurn ? "Linked Turn failed before root lease recovery." : "Worker lease expired after maximum attempts." : old.failureReason ?? null
+  const eligibleExpiredScout = rootChildSharedStepBudgetEnabled() && row.parentTaskId === row.rootTaskId && childStepReservationRequired(row.role, row.taskType, row.allowedActions)
+  const terminal = Boolean(rejectedWaitCallId) || interrupted || failedRootTurn || atAttemptCeiling && !waitContinuation || eligibleExpiredScout && !waitContinuation, status = terminal ? interrupted ? "interrupted" : "failed" : "queued"
+  let failureReason = status === "failed" ? eligibleExpiredScout && !interrupted ? "Child Step attempt expired before a durable terminal result."
+    : rejectedWaitCallId ? "Persisted wait_subagents call was not admitted for the current child role." : failedRootTurn ? "Linked Turn failed before root lease recovery." : "Worker lease expired after maximum attempts." : old.failureReason ?? null
   graph ??= await prepareGraphTransition(client, {
     taskId: candidate.id, sessionId: candidate.sessionId,
     type: status === "interrupted" ? "task.interrupted" : status === "failed" ? "task.failed" : "task.retrying",
@@ -229,6 +229,8 @@ async function recoverOne(client: pg.PoolClient, candidate: Candidate, filter: {
     if (waitContinuation) throw new Error("expired_child_wait_task_rearm_conflict")
     return rejectRecovery(trace, "task_update_rejected")
   }
+  if (eligibleExpiredScout && !waitContinuation) await holdExpiredChildStepAttempt(client, { userId: candidate.userId,
+    sessionId: candidate.sessionId, turnId: String(row.turnId), rootTaskId: String(row.rootTaskId) }, candidate.id, attemptCount)
   if (waitContinuation && waitDispatch && nextWaitPayload) {
     const rearmed = await client.query(`UPDATE "agent_outbox" SET "payload" = $1::jsonb, "publishedAt" = NULL, "lastError" = NULL
       WHERE "id" = $2 AND "aggregateId" = $3 AND "topic" = 'agent.subagent.dispatch'

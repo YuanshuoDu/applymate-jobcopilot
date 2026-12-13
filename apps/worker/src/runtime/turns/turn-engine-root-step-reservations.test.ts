@@ -9,7 +9,7 @@ vi.mock("../subagents/root-budget-wait-db.js", () => ({
 }))
 import { TASK_GRAPH_NATIVE_METADATA_VERSION } from "../subagents/task-graph-native-state.js"
 import { TASK_GRAPH_SNAPSHOT_VERSION } from "../subagents/task-graph-snapshot.js"
-import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, readRootStepReservations } from "./turn-engine-root-step-reservations.js"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, childRetryClaimHasCapacity, readRootStepReservations } from "./turn-engine-root-step-reservations.js"
 
 const rootOwner = { kind: "turn" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1" }
 const snapshot = { schemaVersion: "agent-harness.v2.task-graph", nodes: [] }
@@ -38,6 +38,8 @@ function client(options: {
     if (sql.includes('AS "invalidRows"') && sql.includes('FROM "agent_steps"')) return { rows: [{ invalidRows: options.invalidSteps ?? "0" }] }
     if (sql.includes('AS "invalidRows"') && sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ invalidRows: options.invalidTasks ?? "0" }] }
     if (sql.includes('AS "usedSteps"')) return { rows: [{ usedSteps: options.usedSteps ?? "2" }] }
+    if (sql.includes('FROM "agent_child_step_reservations" AS reservation')) return { rows: [] }
+    if (sql.includes('NOT EXISTS (SELECT 1 FROM "agent_child_step_reservations"')) return { rows: [] }
     if (sql.includes('AS "reservations"')) return { rows: [{ reservations: options.childReservations ?? "0",
       currentTaskRows: options.currentTaskRows ?? "0", currentReservation: options.currentReservation ?? "0",
       invalidStatusRows: "0", invalidAttemptRows: "0", invalidParentRows: "0", invalidPausedRows: "0",
@@ -90,6 +92,15 @@ function nativeEvent(sequence: string, revision = 1, previousNodes: readonly Rec
 }
 
 describe("shared Root and child Step reservation projection", () => {
+  it("keeps the default-off path from reading the new child-attempt ledger", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "false")
+    try {
+      const db = client()
+      await expect(readRootStepReservations(db as never, rootOwner)).resolves.toMatchObject({ childFirstSteps: 0 })
+      expect(db.query.mock.calls.some(([sql]) => String(sql).includes('"agent_child_step_reservations"'))).toBe(false)
+    } finally { vi.unstubAllEnvs() }
+  })
+
   it("keeps exact family usage separate from root-local ordinal and defaults only an absent limit", async () => {
     const db = client({ budgetSnapshot: {}, usedSteps: "3" })
     const result = await readRootStepReservations(db as never, rootOwner)
@@ -97,6 +108,27 @@ describe("shared Root and child Step reservation projection", () => {
       rootContinuations: 0, rootContinuationPhase: "none", rootRemaining: 29 })
     expect(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV).toBe("AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED")
     expect(db.query.mock.calls.some(([sql]) => String(sql).includes('COUNT(*)::text AS "usedSteps"'))).toBe(true)
+  })
+
+  it("admits a retry claim only when the full new attempt and Root continuation fit", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    try {
+      const owner = { userId: rootOwner.userId, sessionId: rootOwner.sessionId, turnId: rootOwner.turnId, rootTaskId: rootOwner.rootTaskId }
+      const seed = client()
+      const projected = (usedSteps: string) => client({ usedSteps, budgetSnapshot: { limits: { maxSteps: 5 } },
+        activeTaskRows: "2", totalTaskRows: "2", waitableTargetRoots: "2", item: seed.currentItem, event: seed.event, stepsAfterPlan: "1" })
+      const fits = projected("1")
+      await expect(readRootStepReservations(fits as never, rootOwner)).resolves.toMatchObject({
+        stepLimit: 5, usedSteps: 1, childFirstSteps: 0, rootContinuations: 2,
+      })
+      await expect(childRetryClaimHasCapacity(fits as never, owner)).resolves.toBe(true)
+      const full = projected("2")
+      await expect(readRootStepReservations(full as never, rootOwner)).resolves.toMatchObject({
+        stepLimit: 5, usedSteps: 2, childFirstSteps: 0, rootContinuations: 2,
+      })
+      await expect(childRetryClaimHasCapacity(full as never, owner)).resolves.toBe(false)
+      expect(full.query.mock.calls.some(([sql]) => String(sql).includes('"agent_child_step_reservations"'))).toBe(true)
+    } finally { vi.unstubAllEnvs() }
   })
 
   it("reserves the next child first Step and resets only from a valid Plan receipt anchor", async () => {

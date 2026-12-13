@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { AGENT_STREAM_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 
-import { createPgRootTaskStore } from "./root-task-store.js"
+import { createPgRootTaskStore, readEnsuredRootTaskLease } from "./root-task-store.js"
 import { assertSessionTerminalAdmission } from "../session-gate.js"
 import { TASK_GRAPH_ITEM_TYPE, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId } from "./task-graph-snapshot.js"
 import { TASK_GRAPH_NATIVE_METADATA_VERSION, TASK_GRAPH_NATIVE_TEMPLATE_ID } from "./task-graph-native-state.js"
@@ -44,28 +44,50 @@ function row(overrides: Record<string, unknown> = {}) {
   }
 }
 
-function fakePool(existing: Record<string, unknown> | null = null, updateCount = 1, sessionStatus = "running", sessionUserId = "user-1", turnRootTaskId: string | null = "root-turn-1") {
+function fakePool(existing: Record<string, unknown> | null = null, updateCount = 1, sessionStatus = "running", sessionUserId = "user-1",
+  turnRootTaskId: string | null = "root-turn-1", turnLeaseExpiresAt = new Date("2099-01-01T00:00:00.000Z"), turnLeaseStillLive = true,
+  expireTurnOnRootUpdate = false, turnLeaseStartedAt = lease.leaseStartedAt, commitFails = false) {
   const calls: string[] = []
   let rootStatus = String(existing?.status ?? row().status)
+  let rootLeaseOwner = String(existing?.leaseOwner ?? row().leaseOwner)
+  let rootLeaseExpiresAt = existing?.leaseExpiresAt instanceof Date ? existing.leaseExpiresAt : row().leaseExpiresAt as Date
+  let currentTurnRootTaskId = existing?.id ? String(existing.id) : null
+  let currentTurnLeaseLive = turnLeaseStillLive
   const client = {
     query: vi.fn(async (sql: string, values?: unknown[]) => {
       calls.push(sql)
+      if (sql === "COMMIT" && commitFails) throw new Error("fixture_commit_failed")
       if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" || sql.includes("set_config")) return { rows: [], rowCount: 0 }
       if (sql.includes('FROM "agent_sessions"')) return sessionStatus === "missing" || ["aborted", "archived"].includes(sessionStatus) || sessionUserId !== "user-1" ? { rows: [], rowCount: 0 } : { rows: [{ id: "session-1", userId: sessionUserId, status: sessionStatus }], rowCount: 1 }
       if (sql.includes('FROM "agent_turns" AS turn')) return turnRootTaskId === values?.[3]
         ? { rows: [{ id: "turn-1", sessionId: "session-1", userId: "user-1", rootTaskId: turnRootTaskId, status: "in_progress", leaseOwnerId: "worker-1", leaseVersion: 3 }], rowCount: 1 }
         : { rows: [], rowCount: 0 }
-      if (sql.includes('SELECT "rootTaskId" FROM "agent_turns"')) return { rows: [{ rootTaskId: existing?.id ? "root-turn-1" : null }], rowCount: 1 }
+      if (sql.includes('AS "leaseLive"') && sql.includes('FROM "agent_turns"')) return {
+        rows: [{ rootTaskId: currentTurnRootTaskId, leaseStartedAt: turnLeaseStartedAt, leaseExpiresAt: turnLeaseExpiresAt, leaseLive: currentTurnLeaseLive }], rowCount: 1,
+      }
+      if (sql.includes('SELECT "rootTaskId", "leaseStartedAt" FROM "agent_turns"')) {
+        const now = values?.[5] instanceof Date ? values[5] : new Date(String(values?.[5] ?? 0))
+        return turnLeaseExpiresAt > now && values?.[6] instanceof Date && values[6].getTime() === turnLeaseStartedAt.getTime()
+          ? { rows: [{ rootTaskId: currentTurnRootTaskId, leaseStartedAt: turnLeaseStartedAt }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      }
       if (sql.includes('SELECT "id", "rootTaskId" FROM "agent_turns"')) return turnRootTaskId === values?.[5]
         ? { rows: [{ id: "turn-1", rootTaskId: turnRootTaskId }], rowCount: 1 }
         : { rows: [], rowCount: 0 }
-      if (sql.includes("INSERT INTO \"sub_agent_tasks\"")) return { rows: [], rowCount: 1 }
+      if (sql.includes("INSERT INTO \"sub_agent_tasks\"")) { rootStatus = "running"; rootLeaseOwner = String(values?.[9]); rootLeaseExpiresAt = values?.[10] as Date; return { rows: [], rowCount: 1 } }
+      if (sql.includes('UPDATE "agent_turns" SET "rootTaskId"')) {
+        currentTurnRootTaskId = String(values?.[0] ?? "")
+        return { rows: [], rowCount: 1 }
+      }
       if (sql.includes('UPDATE "agent_turns"')) return { rows: [], rowCount: 1 }
-      if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ ...(existing ?? row()), status: rootStatus }], rowCount: 1 }
+      if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ ...(existing ?? row()), status: rootStatus, leaseOwner: rootLeaseOwner, leaseExpiresAt: rootLeaseExpiresAt }], rowCount: 1 }
       if (sql.includes('SELECT "id" FROM "agent_turns"') && sql.includes('"rootTaskId" = $5')) return turnRootTaskId === values?.[4] ? { rows: [{ id: "turn-1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
       if (sql.includes('SELECT "id" FROM "agent_turns"')) return { rows: [{ id: "turn-1" }], rowCount: 1 }
       if (sql.includes('UPDATE "sub_agent_tasks"')) {
-        if (values?.[4] === "root-turn-1") rootStatus = String(values[0])
+        if (expireTurnOnRootUpdate && sql.includes("clock_timestamp()")) {
+          currentTurnLeaseLive = false
+          return { rows: [], rowCount: 0 }
+        }
+        if (values?.[4] === "root-turn-1") { rootStatus = "running"; rootLeaseOwner = String(values[0]); rootLeaseExpiresAt = values?.[1] as Date }
         return { rows: [], rowCount: updateCount }
       }
       return { rows: [], rowCount: 1 }
@@ -288,13 +310,31 @@ describe("createPgRootTaskStore", () => {
     expect(fake.calls).not.toContain("COMMIT")
   })
 
+  it("rejects an invalid ensured Root before commit and rolls back its rebind", async () => {
+    const fake = fakePool(row({ role: "worker" }))
+    await expect(createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs" })).rejects.toThrow("root_task_lease_snapshot_invalid")
+    expect(fake.calls).toContain("ROLLBACK")
+    expect(fake.calls).not.toContain("COMMIT")
+  })
+
+  it("does not return a lease binding when COMMIT is not confirmed", async () => {
+    const committedRoot = await createPgRootTaskStore(fakePool().pool).ensure({ lease, goal: "Find jobs" })
+    expect(readEnsuredRootTaskLease(committedRoot, lease)).toMatchObject({ leaseVersion: lease.leaseVersion })
+    const unboundRoot = { ...committedRoot }
+    const fake = fakePool(null, 1, "running", "user-1", "root-turn-1", new Date("2099-01-01T00:00:00.000Z"), true, false, lease.leaseStartedAt, true)
+    await expect(createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs" })).rejects.toThrow("fixture_commit_failed")
+    expect(fake.calls).toContain("COMMIT")
+    expect(fake.calls).toContain("ROLLBACK")
+    expect(readEnsuredRootTaskLease(unboundRoot, lease)).toBeNull()
+  })
+
   it("creates a scoped root with explicit allowed actions and keeps secrets out", async () => {
     const fake = fakePool()
     const root = await createPgRootTaskStore(fake.pool).ensure({
       lease, goal: "Find jobs", allowedActions: ["jobs.search"], modelProfileSnapshot: { provider: "fixture", model: "fixture" },
       toolPolicySnapshot: { role: "orchestrator" }, budgetSnapshot: { limits: { maxSteps: 2 } },
     })
-    expect(root).toMatchObject({ id: "root-turn-1", status: "waiting" })
+    expect(root).toMatchObject({ id: "root-turn-1", status: "running" })
     const insert = fake.client.query.mock.calls.find(([sql]) => sql.includes("INSERT INTO \"sub_agent_tasks\""))
     expect(insert?.[1]).not.toContain(expect.objectContaining({ apiKey: expect.anything() }))
     expect(insert?.[1]).toContain(JSON.stringify(["jobs.search"]))
@@ -317,6 +357,64 @@ describe("createPgRootTaskStore", () => {
     expect(update?.[1]).toContain("worker-1")
     expect(update?.[1]).toContain(JSON.stringify(["jobs.search", "jobs.get"]))
     expect(update?.[0]).not.toContain("outputTokenReservationVersion")
+  })
+
+  it.each([null, row()])("uses the locked database Turn expiry after heartbeat even when the claim snapshot is older", async existing => {
+    const now = new Date("2026-09-07T00:00:30.000Z"), currentExpiry = new Date("2026-09-07T00:05:00.000Z")
+    const fake = fakePool(existing, 1, "running", "user-1", "root-turn-1", currentExpiry)
+    const root = await createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs", now })
+    const refreshed = readEnsuredRootTaskLease(root, lease)
+    expect(refreshed?.leaseStartedAt).toEqual(lease.leaseStartedAt)
+    expect(refreshed?.leaseExpiresAt).toEqual(currentExpiry)
+    expect(readEnsuredRootTaskLease(root, lease)).toBeNull()
+    expect(readEnsuredRootTaskLease({ ...root }, lease)).toBeNull()
+    const lock = fake.client.query.mock.calls.find(([sql]) => sql.includes('SELECT "rootTaskId", "leaseStartedAt" FROM "agent_turns"'))
+    expect(lock?.[0]).toContain('"leaseOwnerId" = $4 AND "leaseVersion" = $5')
+    expect(lock?.[0]).toContain('"leaseExpiresAt" > $6')
+    const liveCheck = fake.client.query.mock.calls.find(([sql]) => sql.includes('AS "leaseLive"'))
+    const lockIndex = fake.client.query.mock.calls.findIndex(([sql]) => sql.includes('SELECT "rootTaskId", "leaseStartedAt" FROM "agent_turns"'))
+    const liveIndex = fake.client.query.mock.calls.findIndex(([sql]) => sql.includes('AS "leaseLive"'))
+    expect(liveIndex).toBeGreaterThan(lockIndex)
+    expect(liveCheck?.[0]).toContain("clock_timestamp()")
+    const write = fake.client.query.mock.calls.find(([sql]) => existing
+      ? sql.includes('UPDATE "sub_agent_tasks" SET "status" = \'running\'')
+      : sql.includes('INSERT INTO "sub_agent_tasks"'))
+    expect(write?.[1]?.[existing ? 1 : 10]).toEqual(currentExpiry)
+  })
+
+  it("rejects an expired locked Turn without creating or rebinding a Root", async () => {
+    const now = new Date("2026-09-07T00:00:31.000Z"), expired = new Date("2026-09-07T00:00:30.000Z")
+    const fake = fakePool(row(), 1, "running", "user-1", "root-turn-1", expired)
+    await expect(createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs", now })).rejects.toThrow("root_turn_not_owned")
+    expect(fake.client.query.mock.calls.some(([sql]) => sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
+    expect(fake.client.query.mock.calls.some(([sql]) => sql.startsWith('INSERT INTO "sub_agent_tasks"'))).toBe(false)
+  })
+
+  it("rejects when a lease expires after the Turn row lock was acquired", async () => {
+    const now = new Date("2026-09-07T00:00:30.000Z"), currentExpiry = new Date("2026-09-07T00:05:00.000Z")
+    const fake = fakePool(row(), 1, "running", "user-1", "root-turn-1", currentExpiry, false)
+    await expect(createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs", now })).rejects.toThrow("root_turn_not_owned")
+    const lock = fake.client.query.mock.calls.findIndex(([sql]) => sql.includes('SELECT "rootTaskId", "leaseStartedAt" FROM "agent_turns"'))
+    const live = fake.client.query.mock.calls.findIndex(([sql]) => sql.includes('AS "leaseLive"'))
+    expect(live).toBeGreaterThan(lock)
+    expect(fake.client.query.mock.calls[live]?.[0]).toContain("clock_timestamp()")
+    expect(fake.client.query.mock.calls.some(([sql]) => sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
+  })
+
+  it("rejects a Root rebind when its row-lock wait crosses the current Turn expiry", async () => {
+    const now = new Date("2026-09-07T00:00:30.000Z"), currentExpiry = new Date("2026-09-07T00:00:31.000Z")
+    const fake = fakePool(row(), 1, "running", "user-1", "root-turn-1", currentExpiry, true, true)
+    await expect(createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs", now })).rejects.toThrow("root_turn_not_owned")
+    const calls = fake.client.query.mock.calls
+    const rootLock = calls.findIndex(([sql]) => sql.includes('FROM "sub_agent_tasks" task') && sql.includes("FOR UPDATE"))
+    const update = calls.findIndex(([sql]) => sql.includes('UPDATE "sub_agent_tasks" SET "status" = \'running\''))
+    const liveChecks = calls.flatMap(([sql], index) => String(sql).includes('AS "leaseLive"') ? [index] : [])
+    expect(rootLock).toBeGreaterThanOrEqual(0)
+    expect(update).toBeGreaterThan(rootLock)
+    expect(calls[update]?.[0]).toContain("$2::timestamptz > clock_timestamp()")
+    expect(calls[update]?.[1]?.[1]).toEqual(currentExpiry)
+    expect(liveChecks.at(-1)).toBeGreaterThan(update)
+    expect(updateRootObjectiveHistoryProjectionMock).not.toHaveBeenCalled()
   })
 
   it("rejects a secret bearing snapshot", async () => {

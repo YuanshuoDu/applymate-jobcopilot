@@ -1,7 +1,9 @@
 import type pg from "pg"
 import { OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
-import { redactSensitiveText } from "@jobcopilot/shared"
-
+import { reportCanonicalRootBudgetWaitResumeGateStage, reportCanonicalRootBudgetWaitResumeFailure,
+  validatesCanonicalRootBudgetWaitAgendaResume } from "./canonical-root-budget-wait-agenda-resume.js"
+import { rootBudgetWaitAgendaResumeFrame } from "./canonical-root-budget-wait-candidate-proof.js"
+import { hasExactConsumedAgendaSteer } from "./canonical-turn-agenda-steer.js"
 import {
   COGNITIVE_AGENDA_EVENT_TYPE, COGNITIVE_AGENDA_RECEIPT_V2_SCHEMA_VERSION, cognitiveAgendaReceiptIdempotencyKey,
   parseCognitiveAgendaReceipt, type CognitiveAgendaReceipt,
@@ -46,7 +48,6 @@ function matchesFence(receipt: CognitiveAgendaReceipt, step: Row | undefined): b
   return !!step && step.id === receipt.stepId && String(step.inputThroughSequence ?? "") === fence.inputThroughSequence
     && Array.isArray(step.consumedInputIds) && JSON.stringify(step.consumedInputIds) === JSON.stringify(fence.consumedInputIds)
 }
-
 function identifier(value: unknown): value is string {
   return typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 256
     && !/[\u0000-\u001f\u007f]/.test(value)
@@ -171,60 +172,22 @@ async function hasPreModelSuccessor(client: QueryClient, scope: Scope, previous:
     && payload.stepId === latest.id && payload.ordinal === latest.ordinal && payload.taskId === scope.rootTaskId
 }
 
-const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
-
-async function hasExactConsumedSteer(client: QueryClient, scope: Scope, previous: Step, latest: Step): Promise<boolean> {
-  const result = await client.query<Row>(`
-    SELECT input."id", input."userId", input."sessionId", input."targetTurnId", input."delivery", input."status",
-           input."consumedByStepId", input."acceptedSequence", input."clientMessageId", accepted."payload" AS "acceptedPayload",
-           (input."consumedAt" IS NOT NULL AND input."cancelledAt" IS NULL) AS "liveConsumption",
-           (accepted."type" = 'input.accepted' AND accepted."actor" = 'user' AND accepted."taskId" IS NULL
-             AND accepted."correlationId" = $2 AND accepted."causationId" IS NULL
-             AND accepted."idempotencyKey" = 'agent-command:' || input."clientMessageId"
-             AND message."type" = 'user_message' AND message."status" = 'completed'
-             AND message."stepId" IS NULL AND message."taskId" IS NULL
-             AND message."content"->>'clientMessageId' = input."clientMessageId" AND message."content"->>'source' = 'user'
-             AND message."content"->>'disposition' = accepted."payload"->>'disposition'
-             AND jsonb_typeof(message."content"->'parts') = 'array'
-             AND message."content" - ARRAY['clientMessageId', 'disposition', 'parts', 'source'] = '{}'::jsonb
-             AND message."content"->'parts' = input."content") AS "acceptedUserMessage"
-    FROM "agent_inputs" AS input LEFT JOIN "agent_events" AS accepted
-      ON accepted."sessionId" = input."sessionId" AND accepted."turnId" = input."targetTurnId"
-      AND accepted."sequence" = input."acceptedSequence"
-    LEFT JOIN "agent_items" AS message ON message."id" = accepted."itemId"
-      AND message."sessionId" = input."sessionId" AND message."turnId" = input."targetTurnId"
-    WHERE input."sessionId" = $1 AND input."targetTurnId" = $2 AND input."userId" = $3
-      AND (input."consumedByStepId" = $4 OR input."id" = ANY($5::text[]))
-    ORDER BY input."acceptedSequence", input."id" LIMIT $6`, [
-    scope.sessionId, scope.turnId, scope.userId, latest.id, latest.inputIds, latest.inputIds.length + 1,
-  ])
-  if (result.rows.length !== latest.inputIds.length) return false
-  let cursor = previous.cursor
-  for (const [index, input] of result.rows.entries()) {
-    const accepted = sequence(input.acceptedSequence), payload = object(input.acceptedPayload)
-    if (input.id !== latest.inputIds[index] || !identifier(input.id) || !identifier(input.clientMessageId)
-      || input.sessionId !== scope.sessionId || input.targetTurnId !== scope.turnId || input.userId !== scope.userId
-      || input.delivery !== "steer" || input.status !== "consumed" || input.consumedByStepId !== latest.id
-      || input.liveConsumption !== true || input.acceptedUserMessage !== true || accepted === null || accepted <= cursor
-      || Object.keys(payload).sort().join(",") !== "clientMessageId,delivery,disposition,inputId,source"
-      || payload.delivery !== "steer" || payload.source !== "user" || !identifier(payload.disposition)
-      || payload.clientMessageId !== redactSensitiveText(input.clientMessageId)
-      || (payload.inputId !== input.id && (!UUID.test(input.id) || payload.inputId !== redactSensitiveText(input.id)))) return false
-    cursor = accepted
-  }
-  return cursor === latest.cursor
-}
-
 export async function validateCanonicalAgendaResumeFence(input: Readonly<{
   client: QueryClient
   receipt: CognitiveAgendaReceipt | undefined
   steps: readonly Row[]
   events: readonly Row[]
   ordinaryObjective: Scope | undefined
+  rootBudgetWaitScope?: Scope
+  rootBudgetWaitResume?: Readonly<{ lease: TurnLease; now: Date }>
   retiredStartedSuccessor?: boolean
 }>): Promise<"current" | "historical"> {
   const { receipt, steps, events, ordinaryObjective: scope } = input
-  if (!receipt?.resumeFence || matchesFence(receipt, steps.at(-1))) return "current"
+  if (!receipt?.resumeFence || matchesFence(receipt, steps.at(-1))) {
+    reportCanonicalRootBudgetWaitResumeGateStage("current_fence")
+    return "current"
+  }
+  reportCanonicalRootBudgetWaitResumeGateStage("fence_validation_entered")
   const previous = steps.at(-2), latest = steps.at(-1)
   if (input.retiredStartedSuccessor && scope && previous?.status === "interrupted"
     && previous.errorCode === "agenda_superseded_by_steer" && latest?.status === "streaming" && matchesFence(receipt, previous)) return "historical"
@@ -242,8 +205,32 @@ export async function validateCanonicalAgendaResumeFence(input: Readonly<{
       && steps.filter(step => step.ordinal === priorStep.ordinal || step.ordinal === successor.ordinal).length === 2) {
       const closed = closedStepSequence(events, scope, priorStep)
       if (closed !== null && await hasPreModelSuccessor(input.client, scope, priorStep, successor, closed)
-        && await hasExactConsumedSteer(input.client, scope, priorStep, successor)) return "historical"
+        && await hasExactConsumedAgendaSteer({ client: input.client, scope, previous: priorStep, latest: successor })) {
+        reportCanonicalRootBudgetWaitResumeGateStage("steer_resume_accepted")
+        return "historical"
+      }
     }
+  }
+  if (input.rootBudgetWaitScope && input.rootBudgetWaitResume) {
+    const rootSteps = steps.filter((step): step is Row & { id: string; taskId: string | null } =>
+      step.taskId === input.rootBudgetWaitScope?.rootTaskId && typeof step.id === "string")
+    const rootFrame = rootBudgetWaitAgendaResumeFrame(rootSteps), rootPrevious = parseStep(rootFrame.previous ?? {}, input.rootBudgetWaitScope.rootTaskId)
+    if (rootFrame.candidatePhase) reportCanonicalRootBudgetWaitResumeGateStage("candidate_phase_detected")
+    if (rootSteps.length < 2) reportCanonicalRootBudgetWaitResumeGateStage("root_step_pair_missing")
+    else if (!rootPrevious) reportCanonicalRootBudgetWaitResumeGateStage("prior_root_step_invalid")
+    const rootClose = rootPrevious && closedStepSequence(events, input.rootBudgetWaitScope, rootPrevious)
+    if (rootPrevious && rootClose === null) reportCanonicalRootBudgetWaitResumeGateStage("prior_close_missing")
+    if (rootClose !== null && rootClose !== undefined) reportCanonicalRootBudgetWaitResumeGateStage("proof_started")
+    if (rootClose !== null && rootClose !== undefined && await validatesCanonicalRootBudgetWaitAgendaResume({
+      client: input.client, lease: input.rootBudgetWaitResume.lease, now: input.rootBudgetWaitResume.now,
+      scope: input.rootBudgetWaitScope, receipt, steps, previousCompletedSequence: rootClose.toString(), candidatePhase: rootFrame.candidatePhase,
+      onFailure: reportCanonicalRootBudgetWaitResumeFailure,
+    })) {
+      reportCanonicalRootBudgetWaitResumeGateStage("proof_accepted")
+      return "historical"
+    }
+  } else {
+    reportCanonicalRootBudgetWaitResumeGateStage(scope || input.rootBudgetWaitScope ? "resume_capability_missing" : "ordinary_scope_missing")
   }
   throw new Error("cognitive_agenda_resume_fence_invalid")
 }

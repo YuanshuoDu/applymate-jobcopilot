@@ -18,7 +18,7 @@ vi.mock("./root-budget-wait-event-fence.js", () => ({ readRootBudgetWaitResumeEv
   readRootBudgetWaitStepStartedCause: vi.fn(async () => null) }))
 
 import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
-import { startRootBudgetWakeCandidate } from "./root-budget-wait-wake-store.js"
+import { sameRootBudgetWaitJsonSnapshot, startRootBudgetWakeCandidate } from "./root-budget-wait-wake-store.js"
 
 const owner = {
   kind: "turn" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1",
@@ -111,5 +111,32 @@ describe("root budget wake candidate store", () => {
       inputThroughSequence: 6n, modelProfileSnapshot: profile })).rejects.toThrow("root_budget_wait_turn_fenced")
     expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_steps"'))).toBe(false)
     expect(mocks.consume).not.toHaveBeenCalled()
+  })
+})
+
+describe("Root budget Wait snapshot equality", () => {
+  it("ignores PostgreSQL JSONB object-key order recursively", () => {
+    const snapshot = {
+      costClass: "low",
+      model: "fixture-model",
+      nested: { alpha: "first", z: "last" },
+      provider: "fixture",
+      tools: ["jobs.search", "result"],
+    }
+    const jsonbOrder = {
+      model: "fixture-model",
+      nested: { z: "last", alpha: "first" },
+      provider: "fixture",
+      costClass: "low",
+      tools: ["jobs.search", "result"],
+    }
+
+    expect(sameRootBudgetWaitJsonSnapshot(snapshot, jsonbOrder)).toBe(true)
+  })
+
+  it("keeps value, type, and array order exact", () => {
+    expect(sameRootBudgetWaitJsonSnapshot({ value: 1 }, { value: 2 })).toBe(false)
+    expect(sameRootBudgetWaitJsonSnapshot({ value: 1 }, { value: "1" })).toBe(false)
+    expect(sameRootBudgetWaitJsonSnapshot({ values: [1, 2] }, { values: [2, 1] })).toBe(false)
   })
 })

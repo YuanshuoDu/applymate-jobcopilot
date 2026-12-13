@@ -1,10 +1,13 @@
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import type { TurnExecutionEventWriter } from "./turn-execution-events.js"
 import type { TurnExecutionOptions } from "./turn-execution-types.js"
 import { SCHEDULED_PIPELINE_COMPLETION, SCHEDULED_PIPELINE_EXISTING_AUDIT_RESUME, type TurnEngineCompletionGate } from "./turn-execution-types.js"
 import { assertCompletionAllowed, TASK_GRAPH_VERIFICATION_BLOCKER } from "./turn-execution-terminal-decision.js"
 import { SCHEDULED_POST_GATE_PLAN_REQUIRED_FEEDBACK } from "../subagents/scheduled-post-gate-contract.js"
 import { SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY } from "./completion-recovery-context.js"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
+
+afterEach(() => vi.unstubAllEnvs())
 
 const identity: TurnExecutionOptions["identity"] = { kind: "turn", taskId: "root-1", rootTaskId: "root-1",
   userId: "user-1", sessionId: "session-1", turnId: "turn-1", ownerId: "lease-1",
@@ -19,6 +22,46 @@ function eventWriter() {
 }
 
 describe("terminal decision routing", () => {
+  it("routes only exact Root child-pending denial through the durable budget handoff", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const completionGate: TurnEngineCompletionGate = async () => ({ ok: false, blocker: "child_tasks_pending", feedback: "Children are still running" })
+    const { append, writer } = eventWriter()
+
+    await expect(assertCompletionAllowed({ identity, scope, completionGate }, writer, step,
+      new AbortController().signal, now, "candidate")).resolves.toEqual({ feedback: "Children are still running" })
+    expect(append).toHaveBeenCalledOnce()
+    expect(append).toHaveBeenCalledWith("final.rejected", "step-1", null, expect.objectContaining({
+      code: "business_precondition_failed", blocker: "child_tasks_pending", taskId: "root-1",
+      rootBudgetWaitHandoff: { protocol: "agent.root-child-pending-budget-wait-handoff.v1", stepId: "step-1" },
+    }), "final-rejected:step-1")
+  })
+
+  it("keeps feature-off, non-Root, and other-blocker denials on the existing failure path", async () => {
+    const completionGate: TurnEngineCompletionGate = async () => ({ ok: false, blocker: "child_tasks_pending", feedback: "Children are still running" })
+    const disabled = eventWriter()
+    await expect(assertCompletionAllowed({ identity, scope, completionGate }, disabled.writer, step,
+      new AbortController().signal, now, "candidate")).rejects.toMatchObject({ code: "business_precondition_failed", message: "child_tasks_pending" })
+    expect(disabled.append).toHaveBeenCalledWith("final.rejected", "step-1", null,
+      expect.not.objectContaining({ rootBudgetWaitHandoff: expect.anything() }), "final-rejected:step-1")
+
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const childIdentity: TurnExecutionOptions["identity"] = { kind: "task", taskId: "child-1", rootTaskId: "root-1",
+      userId: "user-1", sessionId: "session-1", turnId: "turn-1", ownerId: "lease-1",
+      leaseExpiresAt: new Date("2026-01-01T00:00:00.000Z"), attemptCount: 1 }
+    const child = eventWriter()
+    await expect(assertCompletionAllowed({ identity: childIdentity, scope, completionGate }, child.writer, step,
+      new AbortController().signal, now, "candidate")).rejects.toMatchObject({ code: "business_precondition_failed", message: "child_tasks_pending" })
+    expect(child.append).toHaveBeenCalledWith("final.rejected", "step-1", null,
+      expect.not.objectContaining({ rootBudgetWaitHandoff: expect.anything() }), "final-rejected:step-1")
+
+    const otherBlocker: TurnEngineCompletionGate = async () => ({ ok: false, blocker: "account_policy_denied", feedback: "Account policy does not allow this action" })
+    const other = eventWriter()
+    await expect(assertCompletionAllowed({ identity, scope, completionGate: otherBlocker }, other.writer, step,
+      new AbortController().signal, now, "candidate")).rejects.toMatchObject({ code: "business_precondition_failed", message: "account_policy_denied" })
+    expect(other.append).toHaveBeenCalledWith("final.rejected", "step-1", null,
+      expect.not.objectContaining({ rootBudgetWaitHandoff: expect.anything() }), "final-rejected:step-1")
+  })
+
   it("keeps a post-Gate plan request in the active Root feedback path", async () => {
     const completionGate: TurnEngineCompletionGate = async () => ({ ok: true })
     completionGate[SCHEDULED_PIPELINE_COMPLETION] = async input => ({ status: "replan", candidateText: input.candidateText,

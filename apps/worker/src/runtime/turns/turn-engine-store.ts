@@ -52,8 +52,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
       catch (error: unknown) { return nativeSemanticSchemaConflict(error) }
     },
     async startStep(input): Promise<TurnEngineStep> {
-      const actualAttempt = input.owner.kind === "task" ? input.owner.attemptCount : 1
-      if (input.attempt !== actualAttempt) throw conflict(`step ${input.stepId} attempt`)
+      const actualAttempt = input.owner.kind === "task" ? input.owner.attemptCount : 1; if (input.attempt !== actualAttempt) throw conflict(`step ${input.stepId} attempt`)
       const client = await pool.connect(); let committed = false, commitAttempted = false, knownRollback = false, discard: Error | undefined
       let retiredAdmission: Awaited<ReturnType<typeof admitRetiredAgendaSuccessor>> | undefined
       try {
@@ -66,8 +65,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           : await client.query<Row>(`SELECT turn."id" FROM "agent_turns" AS turn ${fence.joins} WHERE turn."id" = $3 AND turn."sessionId" = $2 AND ${fence.where} FOR UPDATE`, fence.values as unknown[])
         if (!owned.rows[0]) throw conflict(`step ${input.stepId}`)
         await assertSessionWorkAdmission(client, input.owner)
-        const reuse = input.preAgendaStep
-        const admission = reuse && await admitPreAgendaStep(client, reuse, input.owner, input.modelProfileSnapshot)
+        const reuse = input.preAgendaStep; const admission = reuse && await admitPreAgendaStep(client, reuse, input.owner, input.modelProfileSnapshot)
         if (reuse && (!admission || input.stepId !== reuse.stepId || input.ordinal !== reuse.ordinal || input.attempt !== reuse.attempt
           || input.inputThroughSequence !== reuse.inputThroughSequence || !sameJson(input.consumedInputIds, reuse.consumedInputIds))) throw conflict("pre-agenda Step proof")
         if (input.retiredAgendaStep) {
@@ -82,8 +80,10 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           if (input.retiredAgendaStep && !input.retiredAgendaStep.successor) throw conflict(`step ${input.stepId} unexpected existing retired successor`)
           if (row.taskId !== input.owner.taskId || Number(row.attempt) !== input.attempt || (reuse && Number(row.ordinal) !== reuse.ordinal) || (input.retiredAgendaStep && Number(row.ordinal) !== input.retiredAgendaStep.successor?.ordinal) || String(row.inputThroughSequence) !== input.inputThroughSequence.toString()
             || !sameJson(row.consumedInputIds, input.consumedInputIds) || !sameJson(row.modelProfileSnapshot, input.modelProfileSnapshot)) throw conflict(`step ${input.stepId} identity`)
-          const sharedRemaining = rootChildSharedStepBudgetEnabled() && (input.owner.kind === "turn" || input.owner.taskId === input.owner.rootTaskId)
-            ? (await readRootStepReservations(client, input.owner)).rootRemaining : undefined
+          const sharedProjection = rootChildSharedStepBudgetEnabled() ? await readRootStepReservations(client, input.owner) : undefined
+          const sharedRemaining = sharedProjection
+            && (input.owner.kind === "turn" || input.owner.taskId === input.owner.rootTaskId)
+            ? sharedProjection.rootRemaining : undefined
           commitAttempted = true; const resultCommit = await client.query("COMMIT")
           if (retiredAdmission && resultCommit.command === "ROLLBACK") { knownRollback = true; retiredAdmission.afterRollback(); throw new Error("retired_agenda_commit_rolled_back") }
           if (retiredAdmission && resultCommit.command !== "COMMIT" || reuse && resultCommit.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
