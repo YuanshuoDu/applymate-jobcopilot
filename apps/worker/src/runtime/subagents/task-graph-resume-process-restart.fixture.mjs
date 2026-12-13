@@ -1210,25 +1210,174 @@ function exactToolPair(request, callId) {
       output: record(JSON.parse(results[0].part.content)) }
   } catch { return { status: "invalid" } }
 }
-function scoutRestartGraphMatches(request, graph, nodes, scout, analyst) {
-  if (!ownsScoutRestartRoot(request) || !graph || graph.revision !== (analyst ? 2 : 1)
-    || nodes.length !== (analyst ? 2 : 1) || scout?.key !== "scout" || scout.templateId !== "scout"
-    || scout.goal !== discoveryScoutGoal || !isDeepStrictEqual(scout.successCriteria, ["Read one owner-scoped job"])
-    || !isDeepStrictEqual(scout.dependsOn, []) || scout.taskId !== ids.scoutTaskId
-    || !["queued", "running", "retrying", "completed"].includes(scout.status)) return false
-  try {
-    if (plannedTaskIds(request, discoveryPlanCallId, 1)[0] !== scout.taskId) return false
-    if (!analyst) return true
-    const planCall = exactToolPair(request, discoveryAnalystPlanCallId)
-    const plan = record(planCall.output), input = record(planCall.input)
-    const planned = Array.isArray(plan?.nodes) ? record(plan.nodes[0]) : null
-    return planCall.status === "paired" && planCall.name === "agent.plan" && input?.expectedRevision === 1
-      && plan?.status === "accepted" && plan.revision === 2 && plan.nodes.length === 1
-      && planned?.key === "analyst" && planned.taskId === analyst.taskId
-      && analyst.key === "analyst" && analyst.templateId === "analyst" && analyst.goal === discoveryAnalystGoal
-      && analyst.taskId === plannedTaskIds(request, discoveryAnalystPlanCallId, 1)[0]
-      && isDeepStrictEqual(analyst.dependsOn, ["scout"])
-  } catch { return false }
+const scoutRestartLifecycleSteps = [
+  { type: "task.started", attempt: 1, status: "running" },
+  { type: "task.retrying", attempt: 1, status: "queued" },
+  { type: "task.started", attempt: 2, status: "running" },
+  { type: "task.completed", attempt: 2, status: "completed" },
+]
+function scoutRestartLifecycleEvents() {
+  return scoutRestartLifecycleSteps.map((step, index) => ({ ...step, expectedRevision: index + 1,
+    revision: index + 2, idempotencyKey: taskGraphLifecycleKey(ids.rootTaskId, "scout", step.attempt, step.type) }))
+}
+function scoutRestartLifecycleMatches(witness, graph, nodes, scout, analyst, request) {
+  if (!witness || witness.ownerId !== ids.userId || witness.sessionId !== ids.sessionId || witness.turnId !== ids.turnId
+    || witness.rootTaskId !== ids.rootTaskId || witness.turnRootTaskId !== ids.rootTaskId || witness.taskId !== ids.scoutTaskId
+    || witness.graphSessionId !== ids.sessionId || witness.graphTurnId !== ids.turnId || witness.graphTaskId !== ids.rootTaskId
+    || witness.taskSessionId !== ids.sessionId || witness.taskTurnId !== ids.turnId
+    || witness.taskRootTaskId !== ids.rootTaskId || witness.taskParentTaskId !== ids.rootTaskId || witness.taskRole !== "scout"
+    || !graph || graph.kind !== "task_graph_current" || graph.revision !== witness.graphRevision
+    || !Array.isArray(graph.nodes) || !isDeepStrictEqual(graph.nodes, nodes)
+    || !Array.isArray(witness.snapshotNodes) || witness.snapshotNodes.length !== nodes.length) return false
+  const expectedScout = node("scout", "scout", discoveryScoutGoal, ["Read one owner-scoped job"], [])
+  const expectedAnalyst = node("analyst", "analyst", discoveryAnalystGoal, ["Return an evidence-bound score"], ["scout"])
+  const nodeFields = ["key", "templateId", "goal", "successCriteria", "dependsOn", "taskId"]
+  const matchesNode = (current, stored, expected) => {
+    const row = record(current), snapshot = record(stored)
+    return !!row && !!snapshot && nodeFields.every(key => isDeepStrictEqual(row[key], key === "taskId" ? expected.taskId : expected[key])
+      && isDeepStrictEqual(snapshot[key], key === "taskId" ? expected.taskId : expected[key]))
+  }
+  if (nodes.length !== (analyst ? 2 : 1) || !matchesNode(nodes[0], witness.snapshotNodes[0], { ...expectedScout, taskId: ids.scoutTaskId })
+    || scout?.key !== "scout" || scout.templateId !== "scout" || scout.goal !== discoveryScoutGoal
+    || !isDeepStrictEqual(scout.successCriteria, ["Read one owner-scoped job"]) || !isDeepStrictEqual(scout.dependsOn, [])
+    || scout.taskId !== ids.scoutTaskId) return false
+  if (analyst && (!matchesNode(nodes[1], witness.snapshotNodes[1], { ...expectedAnalyst, taskId: analyst.taskId })
+    || analyst.key !== "analyst" || analyst.templateId !== "analyst" || analyst.goal !== discoveryAnalystGoal
+    || !isDeepStrictEqual(analyst.dependsOn, ["scout"]))) return false
+  const initialPlan = exactToolPair(request, discoveryPlanCallId)
+  const initialReceipt = record(initialPlan.output), initialInput = record(initialPlan.input)
+  const initialPlanned = Array.isArray(initialReceipt?.nodes) ? record(initialReceipt.nodes[0]) : null
+  if (initialPlan.status !== "paired" || initialPlan.name !== "agent.plan" || initialInput?.expectedRevision !== 0
+    || !isDeepStrictEqual(initialInput.nodes, [expectedScout]) || initialReceipt?.status !== "accepted"
+    || initialReceipt.revision !== 1 || !Array.isArray(initialReceipt.nodes) || initialReceipt.nodes.length !== 1
+    || initialPlanned?.key !== "scout" || initialPlanned.taskId !== ids.scoutTaskId || initialPlanned.status !== "queued") return false
+  const events = witness.events
+  if (!Array.isArray(events) || events.length > scoutRestartLifecycleSteps.length) return false
+  const expectedEvents = scoutRestartLifecycleEvents()
+  for (let index = 0; index < events.length; index += 1) {
+    const event = record(events[index]), expected = expectedEvents[index]
+    if (!event || event.envelopeType !== "item.delta" || event.payloadKind !== "lifecycle" || event.actor !== "system"
+      || event.correlationId !== ids.turnId || event.causationId !== null || event.taskId !== ids.scoutTaskId
+      || event.itemId !== taskGraphItemId(ids.rootTaskId) || event.idempotencyKey !== expected.idempotencyKey
+      || event.type !== expected.type || event.expectedRevision !== expected.expectedRevision || event.revision !== expected.revision
+      || !/^\d+$/.test(String(event.sequence)) || index > 0 && BigInt(event.sequence) <= BigInt(events[index - 1].sequence)) return false
+  }
+  const states = [
+    { status: "queued", attemptCount: 0 }, { status: "running", attemptCount: 1 },
+    { status: "queued", attemptCount: 1 }, { status: "running", attemptCount: 2 },
+    { status: "completed", attemptCount: 2 },
+  ]
+  const state = states[events.length]
+  if (!state || witness.taskStatus !== state.status || Number(witness.attemptCount) !== state.attemptCount
+    || scout.status !== state.status) return false
+  if (!analyst) return witness.analystTaskId === null && witness.analystEvents === null
+    && exactToolPair(request, discoveryAnalystPlanCallId).status === "absent"
+    && witness.graphRevision === 1 + events.length
+  const planCall = exactToolPair(request, discoveryAnalystPlanCallId)
+  const plan = record(planCall.output), input = record(planCall.input)
+  const planned = Array.isArray(plan?.nodes) ? record(plan.nodes[0]) : null
+  const analystSteps = [{ type: "task.started", attempt: 1, expectedRevision: 6, revision: 7 },
+    { type: "task.completed", attempt: 1, expectedRevision: 7, revision: 8 }]
+  const analystEvents = witness.analystEvents
+  if (events.length !== 4 || state.status !== "completed" || !Array.isArray(analystEvents)
+    || analystEvents.length > analystSteps.length || witness.analystTaskId !== analyst.taskId) return false
+  for (let index = 0; index < analystEvents.length; index += 1) {
+    const event = record(analystEvents[index]), expected = analystSteps[index]
+    if (!event || event.envelopeType !== "item.delta" || event.payloadKind !== "lifecycle" || event.actor !== "system"
+      || event.correlationId !== ids.turnId || event.causationId !== null || event.taskId !== analyst.taskId
+      || event.itemId !== taskGraphItemId(ids.rootTaskId)
+      || event.idempotencyKey !== taskGraphLifecycleKey(ids.rootTaskId, "analyst", expected.attempt, expected.type)
+      || event.type !== expected.type || event.expectedRevision !== expected.expectedRevision || event.revision !== expected.revision
+      || !/^\d+$/.test(String(event.sequence))
+      || index > 0 && BigInt(event.sequence) <= BigInt(analystEvents[index - 1].sequence)
+      || BigInt(event.sequence) <= BigInt(events[events.length - 1].sequence)) return false
+  }
+  const analystStates = [{ status: "queued", attemptCount: 0 }, { status: "running", attemptCount: 1 },
+    { status: "completed", attemptCount: 1 }]
+  const analystState = analystStates[analystEvents.length]
+  return !!analystState && witness.analystStatus === analystState.status
+    && Number(witness.analystAttemptCount) === analystState.attemptCount && analyst.status === analystState.status
+    && witness.graphRevision === 6 + analystEvents.length && planCall.status === "paired"
+    && planCall.name === "agent.plan" && input?.expectedRevision === 5
+    && isDeepStrictEqual(input.nodes, [expectedAnalyst]) && plan?.status === "accepted" && plan.revision === 6
+    && Array.isArray(plan.nodes) && plan.nodes.length === 1 && planned?.key === "analyst"
+    && planned.taskId === analyst.taskId && planned.status === "queued"
+}
+async function readScoutRestartLifecycleWitness(analystTaskId) {
+  const { rows } = await pool.query(`
+    SELECT session."userId" AS "ownerId", graph."sessionId" AS "graphSessionId",
+      graph."turnId" AS "graphTurnId", graph."taskId" AS "graphTaskId", graph."revision" AS "graphRevision",
+      graph."content" AS "graphContent", CASE WHEN jsonb_typeof(graph."content"->'nodes') = 'array'
+        THEN jsonb_array_length(graph."content"->'nodes') ELSE 0 END AS "graphNodeCount",
+      turn."rootTaskId" AS "turnRootTaskId", graphNode.ordinality::int AS "taskOrdinal",
+      graphNode.value->>'key' AS "nodeKey", task."id" AS "taskId", task."sessionId" AS "taskSessionId",
+      task."turnId" AS "taskTurnId", task."rootTaskId" AS "taskRootTaskId",
+      task."parentTaskId" AS "taskParentTaskId", task."role" AS "taskRole",
+      task."status" AS "taskStatus", task."attemptCount", event."taskId" AS "eventTaskId",
+      event."itemId" AS "eventItemId", event."type" AS "envelopeType", event."actor",
+      event."correlationId", event."causationId", event."sequence", event."idempotencyKey",
+      event."payload"->>'kind' AS "payloadKind", event."payload"->'event'->>'type' AS "type",
+      event."payload"->'event'->>'expectedRevision' AS "expectedRevision", event."payload"->>'revision' AS "revision"
+    FROM "agent_items" AS graph
+    JOIN "agent_turns" AS turn ON turn."id" = graph."turnId" AND turn."sessionId" = graph."sessionId"
+    JOIN "agent_sessions" AS session ON session."id" = graph."sessionId"
+    CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(graph."content"->'nodes') = 'array'
+      THEN graph."content"->'nodes' ELSE '[]'::jsonb END) WITH ORDINALITY AS graphNode(value, ordinality)
+    JOIN "sub_agent_tasks" AS task ON task."id" = graphNode.value->>'taskId'
+      AND task."sessionId" = graph."sessionId" AND task."turnId" = graph."turnId"
+      AND task."rootTaskId" = turn."rootTaskId" AND task."parentTaskId" = turn."rootTaskId"
+      AND ((graphNode.ordinality = 1 AND graphNode.value->>'key' = 'scout'
+          AND task."id" = $6 AND task."role" = 'scout')
+        OR (graphNode.ordinality = 2 AND graphNode.value->>'key' = 'analyst'
+          AND $7::text IS NOT NULL AND task."id" = $7 AND task."role" = 'analyst'))
+    LEFT JOIN "agent_events" AS event ON event."sessionId" = graph."sessionId"
+      AND event."turnId" = graph."turnId" AND event."itemId" = graph."id" AND event."taskId" = task."id"
+      AND event."type" IN ('item.delta', 'task_graph.lifecycle') AND event."payload"->>'kind' = 'lifecycle'
+    WHERE graph."id" = $1 AND graph."sessionId" = $2 AND graph."turnId" = $3
+      AND graph."taskId" = $4 AND graph."type" = 'task_graph' AND turn."rootTaskId" = $4
+      AND turn."userId" = $5 AND session."userId" = $5
+    ORDER BY graphNode.ordinality, event."sequence" LIMIT 8`,
+  [taskGraphItemId(ids.rootTaskId), ids.sessionId, ids.turnId, ids.rootTaskId,
+    ids.userId, ids.scoutTaskId, analystTaskId ?? null])
+  if (rows.length === 0 || rows.length > 6) return null
+  const first = rows[0], snapshot = record(first.graphContent)
+  if (rows.some(row => row.ownerId !== ids.userId || row.graphSessionId !== ids.sessionId
+    || row.graphTurnId !== ids.turnId || row.graphTaskId !== ids.rootTaskId
+    || row.graphRevision !== first.graphRevision || row.graphNodeCount !== first.graphNodeCount
+    || row.turnRootTaskId !== ids.rootTaskId)) return null
+  const taskFor = ordinal => rows.find(row => row.taskOrdinal === ordinal)
+  const scoutTask = taskFor(1), analystTask = taskFor(2)
+  if (!scoutTask || scoutTask.nodeKey !== "scout" || scoutTask.taskId !== ids.scoutTaskId
+    || analystTaskId === undefined && analystTask || analystTaskId !== undefined
+      && (!analystTask || analystTask.nodeKey !== "analyst" || analystTask.taskId !== analystTaskId)) return null
+  if (rows.some(row => ![1, 2].includes(row.taskOrdinal)
+    || row.taskOrdinal === 1 && (row.taskSessionId !== ids.sessionId || row.taskTurnId !== ids.turnId
+      || row.taskRootTaskId !== ids.rootTaskId || row.taskParentTaskId !== ids.rootTaskId || row.taskRole !== "scout"
+      || row.taskStatus !== scoutTask.taskStatus || row.attemptCount !== scoutTask.attemptCount)
+    || row.taskOrdinal === 2 && (row.taskSessionId !== ids.sessionId || row.taskTurnId !== ids.turnId
+      || row.taskRootTaskId !== ids.rootTaskId || row.taskParentTaskId !== ids.rootTaskId || row.taskRole !== "analyst"
+      || row.taskStatus !== analystTask.taskStatus || row.attemptCount !== analystTask.attemptCount))) return null
+  const eventsFor = ordinal => rows.filter(row => row.taskOrdinal === ordinal && row.eventTaskId !== null).map(row => ({
+    taskId: row.eventTaskId, itemId: row.eventItemId, envelopeType: row.envelopeType,
+    actor: row.actor, correlationId: row.correlationId, causationId: row.causationId,
+    sequence: String(row.sequence), idempotencyKey: row.idempotencyKey,
+    payloadKind: row.payloadKind, type: row.type, expectedRevision: Number(row.expectedRevision),
+    revision: Number(row.revision),
+  }))
+  const analystEvents = analystTask ? eventsFor(2) : null
+  return { ownerId: first.ownerId, sessionId: ids.sessionId, turnId: ids.turnId, rootTaskId: ids.rootTaskId,
+    turnRootTaskId: first.turnRootTaskId, graphSessionId: first.graphSessionId,
+    graphTurnId: first.graphTurnId, graphTaskId: first.graphTaskId, graphRevision: Number(first.graphRevision),
+    snapshotNodes: Array.isArray(snapshot?.nodes) ? snapshot.nodes.map(record) : null,
+    taskId: scoutTask.taskId, taskSessionId: scoutTask.taskSessionId, taskTurnId: scoutTask.taskTurnId,
+    taskRootTaskId: scoutTask.taskRootTaskId, taskParentTaskId: scoutTask.taskParentTaskId,
+    taskRole: scoutTask.taskRole, taskStatus: scoutTask.taskStatus, attemptCount: Number(scoutTask.attemptCount),
+    events: eventsFor(1), analystTaskId: analystTask?.taskId ?? null,
+    analystStatus: analystTask?.taskStatus ?? null,
+    analystAttemptCount: analystTask ? Number(analystTask.attemptCount) : null, analystEvents }
+}
+function scoutRestartGraphMatches(request, graph, nodes, scout, analyst, witness) {
+  return ownsScoutRestartRoot(request) && scoutRestartLifecycleMatches(witness, graph, nodes, scout, analyst, request)
 }
 function scoutRestartRecoveryWaitObservation(request, taskId, oldWaitId) {
   const pair = exactToolPair(request, discoveryRecoveryWaitCallId)
@@ -1258,7 +1407,7 @@ function scoutRestartRecoveryWaitObservation(request, taskId, oldWaitId) {
   return outcome.status === "ready" ? "archive_ready" : "archive_other"
 }
 function usesScoutRestartTimeoutRecovery(observation) { return observation === "archive_timed_out" }
-function scoutRestartTimeoutRecoveryDisposition(request, graph, nodes, scout, analyst) {
+function scoutRestartTimeoutRecoveryDisposition(request, graph, nodes, scout, analyst, witness) {
   if (!usesScoutRestartTimeoutRecovery(scoutRestartWaitObservation(request, discoveryWaitCallId, ids.scoutTaskId, "scout"))) {
     throw new Error("p3_discovery_wait_recovery_scope_invalid")
   }
@@ -1267,7 +1416,7 @@ function scoutRestartTimeoutRecoveryDisposition(request, graph, nodes, scout, an
   if (originalWait.status !== "paired" || originalWait.name !== "agent.wait"
     || !isDeepStrictEqual(originalInput, waitArgs("p3-process-restart-discovery-wait", [ids.scoutTaskId]))
     || originalOutput?.status !== "waiting" || typeof originalOutput.waitId !== "string"
-    || !scoutRestartGraphMatches(request, graph, nodes, scout, analyst)) {
+    || !scoutRestartGraphMatches(request, graph, nodes, scout, analyst, witness)) {
     throw new Error("p3_discovery_wait_recovery_scope_invalid")
   }
   const recoveryWait = scoutRestartRecoveryWaitObservation(request, ids.scoutTaskId, originalOutput.waitId)
@@ -1285,12 +1434,53 @@ function scoutRestartTimeoutRecoveryDisposition(request, graph, nodes, scout, an
 }
 function assertScoutRestartTimeoutRecoverySelfTest() {
   const taskId = ids.scoutTaskId
-  const makeRequest = ({ ownerId = ids.userId, revision = 1, originalStatus = "timed_out" } = {}) => {
-    const scout = {
-      key: "scout", templateId: "scout", goal: discoveryScoutGoal,
-      successCriteria: ["Read one owner-scoped job"], dependsOn: [], taskId, status: "running",
+  const lifecycleEvents = scoutRestartLifecycleEvents()
+  const states = [
+    { status: "queued", attemptCount: 0 }, { status: "running", attemptCount: 1 },
+    { status: "queued", attemptCount: 1 }, { status: "running", attemptCount: 2 },
+    { status: "completed", attemptCount: 2 },
+  ]
+  const makeRequest = ({ ownerId = ids.userId, lifecycleCount = 0, originalStatus = "timed_out",
+    analyst = false, analystLifecycleCount = 0 } = {}) => {
+    const state = states[lifecycleCount]
+    const scout = { ...node("scout", "scout", discoveryScoutGoal, ["Read one owner-scoped job"], []),
+      taskId, status: state.status }
+    if (state.status === "completed") scout.verificationReport = {
+      verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "passed", reasonCode: "criteria_met", evidenceDigest: "a".repeat(64),
+      criteria: [{ criterionId: "candidate-count", status: "passed", reasonCode: "criteria_met" }],
     }
-    const graph = { kind: "task_graph_current", revision, nodes: [scout] }
+    const analystStates = [{ status: "queued", attemptCount: 0 }, { status: "running", attemptCount: 1 },
+      { status: "completed", attemptCount: 1 }]
+    const analystState = analystStates[analystLifecycleCount]
+    const analystNode = analyst ? { ...node("analyst", "analyst", discoveryAnalystGoal,
+      ["Return an evidence-bound score"], ["scout"]), taskId: "p3-scout-timeout-self-test-analyst",
+      status: analystState.status } : null
+    const graph = { kind: "task_graph_current", revision: 1 + lifecycleCount + (analyst ? 1 + analystLifecycleCount : 0),
+      nodes: analystNode ? [scout, analystNode] : [scout] }
+    const events = lifecycleEvents.slice(0, lifecycleCount).map((event, index) => ({
+      taskId, itemId: taskGraphItemId(ids.rootTaskId), envelopeType: "item.delta", actor: "system",
+      correlationId: ids.turnId, causationId: null, sequence: String(100 + index), idempotencyKey: event.idempotencyKey,
+      payloadKind: "lifecycle", type: event.type, expectedRevision: event.expectedRevision, revision: event.revision,
+    }))
+    const analystEvents = [
+      { type: "task.started", attempt: 1, expectedRevision: 6, revision: 7 },
+      { type: "task.completed", attempt: 1, expectedRevision: 7, revision: 8 },
+    ].slice(0, analystLifecycleCount).map((event, index) => ({
+      taskId: analystNode.taskId, itemId: taskGraphItemId(ids.rootTaskId), envelopeType: "item.delta",
+      actor: "system", correlationId: ids.turnId, causationId: null, sequence: String(200 + index),
+      idempotencyKey: taskGraphLifecycleKey(ids.rootTaskId, "analyst", event.attempt, event.type),
+      payloadKind: "lifecycle", type: event.type, expectedRevision: event.expectedRevision, revision: event.revision,
+    }))
+    const snapshotNodes = [node("scout", "scout", discoveryScoutGoal, ["Read one owner-scoped job"], []),
+      ...(analystNode ? [node("analyst", "analyst", discoveryAnalystGoal, ["Return an evidence-bound score"], ["scout"])] : [])]
+      .map((value, index) => ({ ...value, taskId: index === 0 ? taskId : analystNode.taskId }))
+    const witness = { ownerId: ids.userId, sessionId: ids.sessionId, turnId: ids.turnId, rootTaskId: ids.rootTaskId,
+      turnRootTaskId: ids.rootTaskId, graphSessionId: ids.sessionId, graphTurnId: ids.turnId, graphTaskId: ids.rootTaskId,
+      graphRevision: graph.revision, snapshotNodes, taskId, taskSessionId: ids.sessionId, taskTurnId: ids.turnId,
+      taskRootTaskId: ids.rootTaskId, taskParentTaskId: ids.rootTaskId, taskRole: "scout",
+      taskStatus: state.status, attemptCount: state.attemptCount, events,
+      analystTaskId: analystNode?.taskId ?? null, analystStatus: analystNode?.status ?? null,
+      analystAttemptCount: analyst ? analystState.attemptCount : null, analystEvents: analyst ? analystEvents : null }
     const waitInput = waitArgs("p3-process-restart-discovery-wait", [taskId])
     const waitId = "p3-scout-timeout-self-test-old-wait"
     const archive = {
@@ -1298,21 +1488,41 @@ function assertScoutRestartTimeoutRecoverySelfTest() {
       matchedTaskIds: originalStatus === "ready" ? [taskId] : [],
       tasks: [{ taskId, role: "scout", status: originalStatus === "ready" ? "completed" : "running" }],
     }
+    const messages = [
+      { role: "assistant", content: [{ type: "tool_use", id: discoveryPlanCallId, name: "agent.plan",
+        input: { expectedRevision: 0, nodes: [node("scout", "scout", discoveryScoutGoal, ["Read one owner-scoped job"], [])] } }] },
+      { role: "assistant", content: [{ type: "tool_result", toolUseId: discoveryPlanCallId,
+        content: JSON.stringify({ status: "accepted", revision: 1, nodes: [{ key: "scout", taskId, status: "queued" }] }) }] },
+      { role: "assistant", content: [{ type: "text", text: "{\"kind\":\"task_graph_current\"}\n" + JSON.stringify(graph) }] },
+      { role: "assistant", content: [{ type: "tool_use", id: discoveryWaitCallId, name: "agent.wait", input: waitInput }] },
+      { role: "assistant", content: [{ type: "tool_result", toolUseId: discoveryWaitCallId,
+        content: JSON.stringify({ status: "waiting", waitId, taskIds: [taskId], matchedTaskIds: [] }) }] },
+      { role: "assistant", content: [{ type: "tool_result", toolUseId: "wait:" + waitId, content: JSON.stringify(archive) }] },
+    ]
+    if (analyst) {
+      const recoveryWaitId = "p3-scout-timeout-self-test-recovery-wait"
+      const report = scout.verificationReport
+      messages.push(
+        { role: "assistant", content: [{ type: "tool_use", id: discoveryRecoveryWaitCallId, name: "agent.wait",
+          input: waitArgs(discoveryRecoveryWaitKey, [taskId]) }] },
+        { role: "assistant", content: [{ type: "tool_result", toolUseId: discoveryRecoveryWaitCallId,
+          content: JSON.stringify({ status: "waiting", waitId: recoveryWaitId, taskIds: [taskId], matchedTaskIds: [] }) }] },
+        { role: "assistant", content: [{ type: "tool_result", toolUseId: "wait:" + recoveryWaitId,
+          content: JSON.stringify({ waitId: recoveryWaitId, status: "ready", targetTaskIds: [taskId],
+            matchedTaskIds: [taskId], tasks: [{ taskId, role: "scout", status: "completed", verificationReport: report }] }) }] },
+        { role: "assistant", content: [{ type: "tool_use", id: discoveryAnalystPlanCallId, name: "agent.plan",
+          input: { expectedRevision: 5, nodes: [node("analyst", "analyst", discoveryAnalystGoal,
+            ["Return an evidence-bound score"], ["scout"])] } }] },
+        { role: "assistant", content: [{ type: "tool_result", toolUseId: discoveryAnalystPlanCallId,
+          content: JSON.stringify({ status: "accepted", revision: 6,
+            nodes: [{ key: "analyst", taskId: analystNode.taskId, status: "queued" }] }) }] },
+      )
+    }
     return {
-      graph, scout,
+      graph, scout, analyst: analystNode, witness,
       request: {
         metadata: { userId: ownerId, sessionId: ids.sessionId, turnId: ids.turnId, taskId: ids.rootTaskId },
-        tools: [{ name: "agent.wait" }],
-        messages: [
-          { role: "assistant", content: [{ type: "tool_use", id: discoveryPlanCallId, name: "agent.plan", input: { expectedRevision: 0 } }] },
-          { role: "assistant", content: [{ type: "tool_result", toolUseId: discoveryPlanCallId,
-            content: JSON.stringify({ status: "accepted", nodes: [{ taskId }] }) }] },
-          { role: "assistant", content: [{ type: "text", text: "{\"kind\":\"task_graph_current\"}\n" + JSON.stringify(graph) }] },
-          { role: "assistant", content: [{ type: "tool_use", id: discoveryWaitCallId, name: "agent.wait", input: waitInput }] },
-          { role: "assistant", content: [{ type: "tool_result", toolUseId: discoveryWaitCallId,
-            content: JSON.stringify({ status: "waiting", waitId, taskIds: [taskId], matchedTaskIds: [] }) }] },
-          { role: "assistant", content: [{ type: "tool_result", toolUseId: "wait:" + waitId, content: JSON.stringify(archive) }] },
-        ],
+        tools: [{ name: "agent.wait" }, { name: "agent.plan" }], messages,
       },
     }
   }
@@ -1322,12 +1532,19 @@ function assertScoutRestartTimeoutRecoverySelfTest() {
     }
     throw new Error("p3_discovery_wait_recovery_self_test_failed")
   }
-  const timedOut = makeRequest()
-  const graph = graphFromRequest(timedOut.request)
-  const nodes = graph?.nodes.map(record) ?? []
-  if (!usesScoutRestartTimeoutRecovery(scoutRestartWaitObservation(timedOut.request, discoveryWaitCallId, taskId, "scout"))
-    || scoutRestartTimeoutRecoveryDisposition(timedOut.request, graph, nodes, timedOut.scout, null) !== "request_wait") {
-    throw new Error("p3_discovery_wait_recovery_self_test_failed")
+  for (let lifecycleCount = 0; lifecycleCount <= lifecycleEvents.length; lifecycleCount += 1) {
+    const progressed = makeRequest({ lifecycleCount }), graph = graphFromRequest(progressed.request)
+    if (!usesScoutRestartTimeoutRecovery(scoutRestartWaitObservation(progressed.request, discoveryWaitCallId, taskId, "scout"))
+      || scoutRestartTimeoutRecoveryDisposition(progressed.request, graph, graph?.nodes.map(record) ?? [],
+        progressed.scout, null, progressed.witness) !== "request_wait") {
+      throw new Error("p3_discovery_wait_recovery_self_test_failed")
+    }
+  }
+  for (let analystLifecycleCount = 0; analystLifecycleCount <= 2; analystLifecycleCount += 1) {
+    const timedOut = makeRequest({ lifecycleCount: 4, analyst: true, analystLifecycleCount })
+    const graph = graphFromRequest(timedOut.request), nodes = graph?.nodes.map(record) ?? []
+    if (scoutRestartTimeoutRecoveryDisposition(timedOut.request, graph, nodes, timedOut.scout, timedOut.analyst,
+      timedOut.witness) !== "archive_ready") throw new Error("p3_discovery_wait_recovery_self_test_failed")
   }
   const originalReady = makeRequest({ originalStatus: "ready" })
   if (usesScoutRestartTimeoutRecovery(scoutRestartWaitObservation(originalReady.request, discoveryWaitCallId, taskId, "scout"))) {
@@ -1335,10 +1552,53 @@ function assertScoutRestartTimeoutRecoverySelfTest() {
   }
   const foreignOwner = makeRequest({ ownerId: "p3-foreign-scout-timeout-owner" })
   expectError(() => scoutRestartTimeoutRecoveryDisposition(foreignOwner.request,
-    graphFromRequest(foreignOwner.request), [foreignOwner.scout], foreignOwner.scout, null), "p3_discovery_wait_recovery_scope_invalid")
-  const staleRevision = makeRequest({ revision: 2 })
+    graphFromRequest(foreignOwner.request), [foreignOwner.scout], foreignOwner.scout, null, foreignOwner.witness),
+    "p3_discovery_wait_recovery_scope_invalid")
+  const staleRevision = makeRequest({ lifecycleCount: 0 })
+  const staleGraph = { ...staleRevision.graph, revision: 2 }
+  staleRevision.request.messages[2].content[0].text = "{\"kind\":\"task_graph_current\"}\n" + JSON.stringify(staleGraph)
   expectError(() => scoutRestartTimeoutRecoveryDisposition(staleRevision.request,
-    graphFromRequest(staleRevision.request), [staleRevision.scout], staleRevision.scout, null), "p3_discovery_wait_recovery_scope_invalid")
+    graphFromRequest(staleRevision.request), [staleRevision.scout], staleRevision.scout, null, staleRevision.witness),
+    "p3_discovery_wait_recovery_scope_invalid")
+  const missingLifecycle = makeRequest({ lifecycleCount: 4 })
+  missingLifecycle.witness.events.pop()
+  expectError(() => scoutRestartTimeoutRecoveryDisposition(missingLifecycle.request, missingLifecycle.graph,
+    missingLifecycle.graph.nodes, missingLifecycle.scout, null, missingLifecycle.witness), "p3_discovery_wait_recovery_scope_invalid")
+  const staleLifecycle = makeRequest({ lifecycleCount: 4 })
+  staleLifecycle.witness.events[1].expectedRevision = 1
+  expectError(() => scoutRestartTimeoutRecoveryDisposition(staleLifecycle.request, staleLifecycle.graph,
+    staleLifecycle.graph.nodes, staleLifecycle.scout, null, staleLifecycle.witness), "p3_discovery_wait_recovery_scope_invalid")
+  const foreignLifecycle = makeRequest({ lifecycleCount: 4 })
+  foreignLifecycle.witness.events[2].taskId = "p3-foreign-scout-timeout-task"
+  expectError(() => scoutRestartTimeoutRecoveryDisposition(foreignLifecycle.request, foreignLifecycle.graph,
+    foreignLifecycle.graph.nodes, foreignLifecycle.scout, null, foreignLifecycle.witness), "p3_discovery_wait_recovery_scope_invalid")
+  const futureLifecycle = makeRequest({ lifecycleCount: 4 })
+  futureLifecycle.witness.events.push({ ...futureLifecycle.witness.events[3], type: "task.started",
+    idempotencyKey: taskGraphLifecycleKey(ids.rootTaskId, "scout", 3, "task.started"), expectedRevision: 5,
+    revision: 6, sequence: "104" })
+  expectError(() => scoutRestartTimeoutRecoveryDisposition(futureLifecycle.request, futureLifecycle.graph,
+    futureLifecycle.graph.nodes, futureLifecycle.scout, null, futureLifecycle.witness), "p3_discovery_wait_recovery_scope_invalid")
+  const badAnalystRevision = makeRequest({ lifecycleCount: 4, analyst: true })
+  badAnalystRevision.request.messages.find(message => message.content.some(part => part.id === discoveryAnalystPlanCallId))
+    .content[0].input.expectedRevision = 1
+  expectError(() => scoutRestartTimeoutRecoveryDisposition(badAnalystRevision.request, badAnalystRevision.graph,
+    badAnalystRevision.graph.nodes, badAnalystRevision.scout, badAnalystRevision.analyst, badAnalystRevision.witness),
+    "p3_discovery_wait_recovery_scope_invalid")
+  const outOfOrderAnalyst = makeRequest({ lifecycleCount: 4, analyst: true, analystLifecycleCount: 1 })
+  outOfOrderAnalyst.witness.analystEvents[0].sequence = outOfOrderAnalyst.witness.events[3].sequence
+  expectError(() => scoutRestartTimeoutRecoveryDisposition(outOfOrderAnalyst.request, outOfOrderAnalyst.graph,
+    outOfOrderAnalyst.graph.nodes, outOfOrderAnalyst.scout, outOfOrderAnalyst.analyst, outOfOrderAnalyst.witness),
+    "p3_discovery_wait_recovery_scope_invalid")
+  const wrongAnalystDependency = makeRequest({ lifecycleCount: 4, analyst: true })
+  const wrongGraph = { ...wrongAnalystDependency.graph, nodes: wrongAnalystDependency.graph.nodes.map(value =>
+    value.key === "analyst" ? { ...value, dependsOn: [] } : value) }
+  wrongAnalystDependency.analyst.dependsOn = []
+  wrongAnalystDependency.witness.snapshotNodes[1].dependsOn = []
+  wrongAnalystDependency.request.messages[2].content[0].text = "{\"kind\":\"task_graph_current\"}\n" + JSON.stringify(wrongGraph)
+  const wrongCurrentGraph = graphFromRequest(wrongAnalystDependency.request)
+  expectError(() => scoutRestartTimeoutRecoveryDisposition(wrongAnalystDependency.request, wrongCurrentGraph,
+    wrongCurrentGraph.nodes, wrongAnalystDependency.scout, wrongAnalystDependency.analyst, wrongAnalystDependency.witness),
+    "p3_discovery_wait_recovery_scope_invalid")
   const secondTimeout = makeRequest()
   const recoveryWaitId = "p3-scout-timeout-self-test-recovery-wait"
   secondTimeout.request.messages.push(
@@ -1354,7 +1614,8 @@ function assertScoutRestartTimeoutRecoverySelfTest() {
     throw new Error("p3_discovery_wait_recovery_self_test_failed")
   }
   expectError(() => scoutRestartTimeoutRecoveryDisposition(secondTimeout.request,
-    graphFromRequest(secondTimeout.request), [secondTimeout.scout], secondTimeout.scout, null), "p3_discovery_wait_recovery_not_ready")
+    graphFromRequest(secondTimeout.request), [secondTimeout.scout], secondTimeout.scout, null, secondTimeout.witness),
+    "p3_discovery_wait_recovery_not_ready")
 }
 
 function restoredWaitEvidenceFromRequest(request) {
@@ -2076,7 +2337,8 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
           const initialWaitObservation = observeScout
             ? scoutRestartWaitObservation(request, discoveryWaitCallId, scout.taskId, "scout") : null
           if (observeScout && usesScoutRestartTimeoutRecovery(initialWaitObservation)) {
-            const recoveryWait = scoutRestartTimeoutRecoveryDisposition(request, graph, nodes, scout, analyst)
+            const lifecycleWitness = await readScoutRestartLifecycleWitness(analyst?.taskId)
+            const recoveryWait = scoutRestartTimeoutRecoveryDisposition(request, graph, nodes, scout, analyst, lifecycleWitness)
             if (recoveryWait === "request_wait") {
               scoutRestartCheckpoint("root_scout_recovery_wait_requested")
               yield toolCall(discoveryRecoveryWaitCallId, "agent.wait", waitArgs(discoveryRecoveryWaitKey, [scout.taskId]))
