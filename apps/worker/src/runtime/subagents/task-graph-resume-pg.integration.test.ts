@@ -2802,6 +2802,93 @@ function restoredScoutGraphShapeDiagnostics(workerOutput: readonly string[]): Re
   } catch { return null }
 }
 
+function restoredGraphReadSnapshotDiagnostics(workerOutput: readonly string[]): RecordValue | null {
+  const prefix = "P3_DISCOVERY_GRAPH_READ_SNAPSHOT "
+  const matches = workerOutput.filter(line => line.startsWith(prefix))
+  if (matches.length !== 1) return null
+  try {
+    const raw = record(JSON.parse(matches[0]!.slice(prefix.length)) as unknown)
+    const planning = record(raw?.planningRead), request = record(raw?.requestObservation), persisted = record(raw?.persisted)
+    const graph = record(persisted?.graph), plan = record(persisted?.plan)
+    const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 99 ? value : null
+    const revision = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value)
+      && value >= 0 && value <= 2_147_483_647 ? value : null
+    const boolean = (value: unknown) => typeof value === "boolean" ? value : null
+    const planningOutcome = diagnosticEnum(planning?.outcome, new Set(["not_started", "returned", "failed"]))
+    const planningErrorClass = diagnosticEnum(planning?.errorClass, new Set(["none", "database", "task_graph", "other"]))
+    const planningScopeMatches = boolean(planning?.scopeMatches)
+    const persistedStatus = diagnosticEnum(persisted?.readStatus, new Set(["available", "unavailable"]))
+    const persistedErrorClass = diagnosticEnum(persisted?.errorClass, new Set(["none", "database", "task_graph", "other"]))
+    const planKind = plan === null ? null : diagnosticEnum(plan.planKind, new Set(["initial_scout"]))
+    const rawReceiptStatus = plan === null ? null : diagnosticEnum(plan.receiptStatus,
+      new Set(["accepted", "duplicate", "rejected", "failed", "missing", "ambiguous", "unavailable", "other"]))
+    if (!raw || !planning || !request || !persisted || !planningOutcome || !planningErrorClass
+      || !persistedStatus || !persistedErrorClass || plan !== null && (!planKind || !rawReceiptStatus)
+      || persistedStatus === "available" && (!graph || !plan)
+      || persistedStatus === "unavailable" && (graph !== null || plan !== null)) return null
+    const observationCount = count(request.observationCount), validObservationCount = count(request.validObservationCount)
+    if (observationCount === null || validObservationCount === null || validObservationCount > observationCount) return null
+    const selectedGraphValid = boolean(request.selectedGraphValid)
+    const selectedRevision = selectedGraphValid === true ? revision(request.selectedRevision) : null
+    const selectedNodeCount = selectedGraphValid === true ? count(request.selectedNodeCount) : null
+    const selectedMatchesGraph = selectedGraphValid === true ? boolean(request.matchesGraphFromRequest)
+      : observationCount === 0 && selectedGraphValid === null ? boolean(request.matchesGraphFromRequest) : null
+    const planningComparisonTrusted = selectedGraphValid === true && planningOutcome === "returned"
+      && planningScopeMatches === true && selectedRevision !== null && selectedNodeCount !== null
+    const graphScopeMatches = boolean(graph?.scopeMatches)
+    const graphRowCount = graphScopeMatches === true ? count(graph?.rowCount) : null
+    const exactGraph = graphScopeMatches === true && graphRowCount === 1
+    const normalizedGraph = graph ? {
+      rowCount: exactGraph ? graphRowCount : null,
+      scopeMatches: graphScopeMatches,
+      schemaMatches: exactGraph ? boolean(graph.schemaMatches) : null,
+      nodesArray: exactGraph ? boolean(graph.nodesArray) : null,
+      revision: exactGraph ? revision(graph.revision) : null,
+      nodeCount: exactGraph ? count(graph.nodeCount) : null,
+    } : null
+    const planScopeMatches = boolean(plan?.scopeMatches)
+    const callCount = plan !== null && planScopeMatches === true ? count(plan.callCount) : null
+    const resultCount = plan !== null && planScopeMatches === true ? count(plan.resultCount) : null
+    const pairCount = plan !== null && planScopeMatches === true ? count(plan.pairCount) : null
+    const exactPlan = callCount === 1 && resultCount === 1 && pairCount === 1
+    const noPlanEvidence = callCount === 0 && resultCount === 0 && pairCount === 0
+    const normalizedPlan = plan ? {
+      planKind,
+      scopeMatches: planScopeMatches,
+      callCount, resultCount, pairCount,
+      expectedRevision: exactPlan ? revision(plan.expectedRevision) : null,
+      receiptStatus: planScopeMatches !== true ? "unavailable"
+        : exactPlan ? rawReceiptStatus : noPlanEvidence ? "missing" : "ambiguous",
+      receiptRevision: exactPlan ? revision(plan.receiptRevision) : null,
+      scoutNodeCount: exactPlan ? count(plan.scoutNodeCount) : null,
+    } : null
+    if (planningOutcome === "returned" && planningErrorClass !== "none"
+      || planningOutcome === "failed" && planningErrorClass === "none"
+      || planningOutcome !== "returned" && (planning.revision !== null || planning.nodeCount !== null)
+      || planningOutcome === "returned" && planningScopeMatches === true
+        && (revision(planning.revision) === null || count(planning.nodeCount) === null)
+      || planningOutcome === "returned" && planningScopeMatches === null
+      || planningOutcome === "not_started" && planning.scopeMatches !== null
+      || persistedStatus === "available" && (!normalizedGraph || !normalizedPlan)) return null
+    return {
+      planningRead: {
+        calls: count(planning.calls), outcome: planningOutcome,
+        revision: planningOutcome === "returned" && planningScopeMatches === true ? revision(planning.revision) : null,
+        nodeCount: planningOutcome === "returned" && planningScopeMatches === true ? count(planning.nodeCount) : null,
+        scopeMatches: planningScopeMatches,
+        errorClass: planningErrorClass,
+      },
+      requestObservation: {
+        messageCount: count(request.messageCount), observationCount, validObservationCount,
+        selectedMessageDistance: count(request.selectedMessageDistance), selectedPartDistance: count(request.selectedPartDistance),
+        selectedGraphValid, selectedRevision, selectedNodeCount, matchesGraphFromRequest: selectedMatchesGraph,
+        selectedRevisionMatchesPlanning: planningComparisonTrusted ? boolean(request.selectedRevisionMatchesPlanning) : null,
+        selectedNodeCountMatchesPlanning: planningComparisonTrusted ? boolean(request.selectedNodeCountMatchesPlanning) : null,
+      },
+      persisted: { readStatus: persistedStatus, errorClass: persistedErrorClass, graph: normalizedGraph, plan: normalizedPlan },
+    }
+  } catch { return null }
+}
 function compactScoutHistoryRootFailureDiagnostics(
   progress: string,
   workerOutput: readonly string[],
@@ -2837,6 +2924,7 @@ function compactScoutHistoryRootFailureDiagnostics(
     ),
     parentModelGuard: processRestartGuardMarker(workerOutput),
     restoredScoutGraph: restoredScoutGraphShapeDiagnostics(workerOutput),
+    graphReadSnapshot: restoredGraphReadSnapshotDiagnostics(workerOutput),
     rootStepFailure: failedStep ? {
       ordinal: diagnosticBoundedCount(failedStep.ordinal),
       status: diagnosticEnum(failedStep.status, STEP_DIAGNOSTIC_STATUSES),
@@ -2852,7 +2940,7 @@ function compactScoutHistoryRootFailureDiagnostics(
       errorCode: diagnosticErrorCode(rootTool.errorCode),
       outputStatus: diagnosticEnum(rootTool.outputStatus, TOOL_RESULT_DIAGNOSTIC_STATUSES),
     } : null,
-  }), 900)
+  }), 2_000)
 }
 
 function combineFailureDiagnostics(fields: readonly FailureDiagnosticField[], progress: string, firstWaitPlanGraph?: string | null): string {
@@ -9422,11 +9510,27 @@ describe("compact TaskGraph wait failure diagnostics", () => {
 
   it("puts the Scout restart root failure witness before bounded progress without leaking payloads", () => {
     const privateText = "private-root-prompt-or-tool-result"
+    const graphReadSnapshot = {
+      planningRead: { calls: 1, outcome: "returned", revision: 0, nodeCount: 0, scopeMatches: true, errorClass: "none" },
+      requestObservation: {
+        messageCount: 6, observationCount: 2, validObservationCount: 2,
+        selectedMessageDistance: 0, selectedPartDistance: 0, selectedGraphValid: true,
+        selectedRevision: 1, selectedNodeCount: 1, matchesGraphFromRequest: true,
+        selectedRevisionMatchesPlanning: false, selectedNodeCountMatchesPlanning: false,
+        selectedText: privateText,
+      },
+      persisted: {
+        readStatus: "available", errorClass: "none", ownerId: privateText,
+        graph: { rowCount: 1, scopeMatches: true, schemaMatches: true, nodesArray: true, revision: 0, nodeCount: 0, raw: privateText },
+        plan: { planKind: "initial_scout", scopeMatches: true, callCount: 1, resultCount: 1, pairCount: 1, expectedRevision: 0,
+          receiptStatus: "accepted", receiptRevision: 1, scoutNodeCount: 1 },
+      },
+    }
+    const graphReadMarker = "P3_DISCOVERY_GRAPH_READ_SNAPSHOT " + JSON.stringify(graphReadSnapshot)
     const witness = JSON.parse(compactScoutHistoryRootFailureDiagnostics(JSON.stringify({
       rootSteps: [{ ordinal: 14, status: "failed", errorCode: "turn_execution_failed", message: privateText }],
       rootToolItems: [
         { callId: DISCOVERY_RESTART_WAIT_CALL_ID, type: "tool_result", status: "completed", toolName: "agent.wait", outputStatus: "ready" },
-        { callId: DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, type: "tool_result", status: "failed", toolName: "agent.plan", toolStatus: "failed", errorCode: "schema_error", output: privateText },
       ],
     }), [
       "P3_DISCOVERY_SECOND_WORKER_READY " + privateText,
@@ -9434,6 +9538,7 @@ describe("compact TaskGraph wait failure diagnostics", () => {
       "P3_DISCOVERY_PARENT_MODEL_FAILURE task_graph_failure",
       "P3_PARENT_MODEL_FAILURE_GUARD scout_not_completed",
       "P3_DISCOVERY_RESTORED_GRAPH_SHAPE {\"graphPresent\":true,\"graphKindMatches\":true,\"graphRevision\":3,\"nodeCount\":1,\"scoutNodeCount\":1,\"scoutStatus\":\"running\",\"scoutTaskIdPresent\":true,\"waitEvidence\":[{\"source\":\"original_wait_receipt\",\"status\":\"waiting\",\"targetCount\":1,\"matchedCount\":0,\"taskCount\":0,\"completedTaskCount\":0},{\"source\":\"durable_wait_outcome\",\"status\":\"ready\",\"targetCount\":1,\"matchedCount\":1,\"taskCount\":1,\"completedTaskCount\":1}]}",
+      graphReadMarker,
     ])) as RecordValue
 
     expect(witness).toMatchObject({
@@ -9448,15 +9553,121 @@ describe("compact TaskGraph wait failure diagnostics", () => {
           { source: "durable_wait_outcome", status: "ready", targetCount: 1, matchedCount: 1, taskCount: 1, completedTaskCount: 1 },
         ],
       },
+      graphReadSnapshot: {
+        planningRead: { calls: 1, outcome: "returned", revision: 0, nodeCount: 0, scopeMatches: true, errorClass: "none" },
+        requestObservation: {
+          messageCount: 6, observationCount: 2, validObservationCount: 2,
+          selectedMessageDistance: 0, selectedPartDistance: 0, selectedGraphValid: true,
+          selectedRevision: 1, selectedNodeCount: 1, matchesGraphFromRequest: true,
+          selectedRevisionMatchesPlanning: false, selectedNodeCountMatchesPlanning: false,
+        },
+        persisted: {
+          readStatus: "available", errorClass: "none",
+          graph: { rowCount: 1, scopeMatches: true, schemaMatches: true, nodesArray: true, revision: 0, nodeCount: 0 },
+          plan: { planKind: "initial_scout", scopeMatches: true, callCount: 1, resultCount: 1, pairCount: 1, expectedRevision: 0,
+            receiptStatus: "accepted", receiptRevision: 1, scoutNodeCount: 1 },
+        },
+      },
       rootStepFailure: { ordinal: 14, status: "failed", errorCode: "turn_execution_failed" },
       rootToolFailureOrPhase: {
-        kind: "failed_tool", callId: DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID,
-        type: "tool_result", status: "failed", toolName: "agent.plan", toolStatus: "failed", errorCode: "schema_error",
+        kind: "last_observed_tool", callId: DISCOVERY_RESTART_WAIT_CALL_ID,
+        type: "tool_result", status: "completed", toolName: "agent.wait", outputStatus: "ready",
       },
     })
     expect(JSON.stringify(witness)).not.toContain(privateText)
     expect(JSON.stringify(witness)).not.toContain("P3_DISCOVERY")
-    expect(JSON.stringify(witness).length).toBeLessThanOrEqual(900)
+    expect(JSON.stringify(witness).length).toBeLessThanOrEqual(2_000)
+
+    expect(restoredGraphReadSnapshotDiagnostics([graphReadMarker])).toMatchObject({
+      planningRead: { outcome: "returned", revision: 0, nodeCount: 0 },
+      requestObservation: { observationCount: 2, selectedRevision: 1, selectedNodeCount: 1,
+        selectedRevisionMatchesPlanning: false, selectedNodeCountMatchesPlanning: false },
+      persisted: { graph: { scopeMatches: true, revision: 0, nodeCount: 0 },
+        plan: { callCount: 1, resultCount: 1, pairCount: 1, receiptStatus: "accepted" } },
+    })
+    expect(JSON.stringify(restoredGraphReadSnapshotDiagnostics([graphReadMarker]))).not.toContain(privateText)
+    expect(restoredGraphReadSnapshotDiagnostics([
+      graphReadMarker, "P3_DISCOVERY_GRAPH_READ_SNAPSHOT duplicate",
+    ])).toBeNull()
+    const malformedSnapshot = structuredClone(graphReadSnapshot)
+    malformedSnapshot.requestObservation.observationCount = 100
+    expect(restoredGraphReadSnapshotDiagnostics([
+      "P3_DISCOVERY_GRAPH_READ_SNAPSHOT " + JSON.stringify(malformedSnapshot),
+    ])).toBeNull()
+    const foreignSnapshot = structuredClone(graphReadSnapshot)
+    foreignSnapshot.persisted.graph.scopeMatches = false
+    foreignSnapshot.persisted.plan.scopeMatches = false
+    expect(restoredGraphReadSnapshotDiagnostics([
+      "P3_DISCOVERY_GRAPH_READ_SNAPSHOT " + JSON.stringify(foreignSnapshot),
+    ])?.persisted).toMatchObject({
+      graph: { scopeMatches: false, rowCount: null, schemaMatches: null, revision: null, nodeCount: null },
+      plan: { scopeMatches: false, callCount: null, resultCount: null, pairCount: null,
+        receiptStatus: "unavailable", expectedRevision: null, receiptRevision: null, scoutNodeCount: null },
+    })
+    const ambiguousGraphSnapshot = structuredClone(graphReadSnapshot)
+    ambiguousGraphSnapshot.persisted.graph.rowCount = 2
+    const ambiguousGraph = restoredGraphReadSnapshotDiagnostics([
+      "P3_DISCOVERY_GRAPH_READ_SNAPSHOT " + JSON.stringify(ambiguousGraphSnapshot),
+    ])
+    expect(ambiguousGraph?.persisted).toMatchObject({
+      graph: { scopeMatches: true, rowCount: null, schemaMatches: null, revision: null, nodeCount: null },
+    })
+    const ambiguousSnapshot = structuredClone(graphReadSnapshot)
+    ambiguousSnapshot.persisted.plan.callCount = 2
+    const ambiguous = restoredGraphReadSnapshotDiagnostics([
+      "P3_DISCOVERY_GRAPH_READ_SNAPSHOT " + JSON.stringify(ambiguousSnapshot),
+    ])
+    expect(ambiguous?.persisted).toMatchObject({
+      plan: { scopeMatches: true, callCount: 2, resultCount: 1, pairCount: 1,
+        receiptStatus: "ambiguous", expectedRevision: null, receiptRevision: null, scoutNodeCount: null },
+    })
+    const unpairedSnapshot = structuredClone(graphReadSnapshot)
+    unpairedSnapshot.persisted.plan.pairCount = 0
+    const unpaired = restoredGraphReadSnapshotDiagnostics([
+      "P3_DISCOVERY_GRAPH_READ_SNAPSHOT " + JSON.stringify(unpairedSnapshot),
+    ])
+    expect(unpaired?.persisted).toMatchObject({
+      plan: { scopeMatches: true, callCount: 1, resultCount: 1, pairCount: 0,
+        receiptStatus: "ambiguous", expectedRevision: null, receiptRevision: null, scoutNodeCount: null },
+    })
+    const unavailableSnapshot = {
+      planningRead: { calls: 0, outcome: "not_started", revision: null, nodeCount: null, scopeMatches: null, errorClass: "none" },
+      requestObservation: { messageCount: 0, observationCount: 0, validObservationCount: 0,
+        selectedMessageDistance: null, selectedPartDistance: null, selectedGraphValid: null,
+        selectedRevision: null, selectedNodeCount: null, matchesGraphFromRequest: true,
+        selectedRevisionMatchesPlanning: null, selectedNodeCountMatchesPlanning: null },
+      persisted: { readStatus: "unavailable", errorClass: "database", graph: null, plan: null },
+    }
+    expect(restoredGraphReadSnapshotDiagnostics([
+      "P3_DISCOVERY_GRAPH_READ_SNAPSHOT " + JSON.stringify(unavailableSnapshot),
+    ])).toMatchObject({ persisted: { readStatus: "unavailable", errorClass: "database", graph: null, plan: null } })
+
+    const unscopedSnapshot = structuredClone(graphReadSnapshot)
+    unscopedSnapshot.planningRead.scopeMatches = false
+    unscopedSnapshot.planningRead.revision = 0
+    unscopedSnapshot.planningRead.nodeCount = 0
+    unscopedSnapshot.requestObservation.selectedRevisionMatchesPlanning = true
+    unscopedSnapshot.requestObservation.selectedNodeCountMatchesPlanning = true
+    expect(restoredGraphReadSnapshotDiagnostics([
+      "P3_DISCOVERY_GRAPH_READ_SNAPSHOT " + JSON.stringify(unscopedSnapshot),
+    ])).toMatchObject({
+      planningRead: { outcome: "returned", scopeMatches: false, revision: null, nodeCount: null },
+      requestObservation: { selectedRevisionMatchesPlanning: null, selectedNodeCountMatchesPlanning: null },
+    })
+
+    const invalidRequestGraph = structuredClone(graphReadSnapshot)
+    invalidRequestGraph.requestObservation.selectedGraphValid = false
+    invalidRequestGraph.requestObservation.selectedRevision = 17
+    invalidRequestGraph.requestObservation.selectedNodeCount = 18
+    invalidRequestGraph.requestObservation.matchesGraphFromRequest = true
+    invalidRequestGraph.requestObservation.selectedRevisionMatchesPlanning = true
+    invalidRequestGraph.requestObservation.selectedNodeCountMatchesPlanning = true
+    expect(restoredGraphReadSnapshotDiagnostics([
+      "P3_DISCOVERY_GRAPH_READ_SNAPSHOT " + JSON.stringify(invalidRequestGraph),
+    ])).toMatchObject({
+      requestObservation: { selectedGraphValid: false, selectedRevision: null, selectedNodeCount: null,
+        matchesGraphFromRequest: null, selectedRevisionMatchesPlanning: null, selectedNodeCountMatchesPlanning: null },
+    })
 
     const invalidShape = restoredScoutGraphShapeDiagnostics([
       "P3_DISCOVERY_RESTORED_GRAPH_SHAPE {\"graphPresent\":true,\"graphKindMatches\":true,\"graphRevision\":3,\"nodeCount\":999,\"scoutNodeCount\":1,\"scoutStatus\":\"private-status\",\"scoutTaskIdPresent\":true}",

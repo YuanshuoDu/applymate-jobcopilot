@@ -1151,6 +1151,151 @@ function graphFromRequest(request) {
   }
   return null
 }
+function taskGraphRequestObservationDiagnostic(request, planningRead) {
+  const messages = Array.isArray(request?.messages) ? request.messages : []
+  const observations = []
+  for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
+    const content = Array.isArray(messages[messageIndex]?.content) ? messages[messageIndex].content : []
+    for (let partIndex = 0; partIndex < content.length; partIndex += 1) {
+      const part = content[partIndex]
+      if (part?.type !== "text" || !part.text.includes('"kind":"task_graph_current"')) continue
+      let graph = null
+      try { graph = record(JSON.parse(part.text.slice(part.text.indexOf("\n") + 1))) } catch { /* Diagnostic only. */ }
+      const nodes = Array.isArray(graph?.nodes) ? graph.nodes : null
+      observations.push({
+        messageDistance: messages.length - messageIndex - 1,
+        partDistance: content.length - partIndex - 1,
+        graphValid: graph?.kind === "task_graph_current" && boundedTaskGraphRevision(graph.revision) !== null && nodes !== null,
+        revision: boundedTaskGraphRevision(graph?.revision), nodeCount: nodes ? boundedFixtureCount(nodes.length) : null,
+      })
+    }
+  }
+  const selected = observations.at(-1) ?? null
+  const selectedGraph = graphFromRequest(request)
+  const selectedNodes = Array.isArray(selectedGraph?.nodes) ? selectedGraph.nodes : null
+  const selectedGraphValid = selected ? selected.graphValid : null
+  const requestGraphValid = Boolean(selectedGraph && Array.isArray(selectedGraph.nodes)
+    && selectedGraph.kind === "task_graph_current" && boundedTaskGraphRevision(selectedGraph.revision) !== null)
+  const selectedMatchesReader = selected === null
+    ? selectedGraph === null
+    : selectedGraphValid === true && requestGraphValid
+      ? selected.revision === boundedTaskGraphRevision(selectedGraph.revision)
+        && selected.nodeCount === boundedFixtureCount(selectedGraph.nodes.length)
+      : null
+  const read = record(planningRead)
+  const currentRevision = read?.outcome === "returned" && read.scopeMatches === true
+    ? boundedTaskGraphRevision(read.revision) : null
+  const currentNodeCount = read?.outcome === "returned" && read.scopeMatches === true
+    ? boundedFixtureCount(read.nodeCount) : null
+  const planningMatchesTrustedRequest = selectedGraphValid === true && requestGraphValid
+  return {
+    messageCount: boundedFixtureCount(messages.length), observationCount: boundedFixtureCount(observations.length),
+    validObservationCount: boundedFixtureCount(observations.filter(item => item.graphValid).length),
+    selectedMessageDistance: selected?.messageDistance ?? null, selectedPartDistance: selected?.partDistance ?? null,
+    selectedGraphValid, selectedRevision: selectedGraphValid === true ? selected.revision : null,
+    selectedNodeCount: selectedGraphValid === true ? selected.nodeCount : null,
+    matchesGraphFromRequest: selectedGraphValid === true || selected === null ? selectedMatchesReader : null,
+    selectedRevisionMatchesPlanning: planningMatchesTrustedRequest && currentRevision !== null
+      ? boundedTaskGraphRevision(selectedGraph.revision) === currentRevision : null,
+    selectedNodeCountMatchesPlanning: planningMatchesTrustedRequest && currentNodeCount !== null
+      ? boundedFixtureCount(selectedGraph.nodes.length) === currentNodeCount : null,
+  }
+}
+function boundedFixtureCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? Math.min(value, 99) : null
+}
+function boundedDiagnosticRevision(value) {
+  return value === null || value === undefined ? null : boundedTaskGraphRevision(Number(value))
+}
+function boundedDiagnosticCount(value) {
+  return value === null || value === undefined ? null : boundedFixtureCount(Number(value))
+}
+function projectPersistedGraphRead(graph) {
+  const scopeMatches = typeof graph?.scopeMatches === "boolean" ? graph.scopeMatches : null
+  const rowCount = boundedDiagnosticCount(graph?.rowCount)
+  const exact = scopeMatches === true && rowCount === 1
+  return {
+    rowCount: exact ? rowCount : null,
+    scopeMatches,
+    schemaMatches: exact && typeof graph.schemaMatches === "boolean" ? graph.schemaMatches : null,
+    nodesArray: exact && typeof graph.nodesArray === "boolean" ? graph.nodesArray : null,
+    revision: exact ? boundedDiagnosticRevision(graph.revision) : null,
+    nodeCount: exact ? boundedDiagnosticCount(graph.nodeCount) : null,
+  }
+}
+function projectPersistedPlanRead(plan) {
+  const scopeMatches = plan?.scopeCount === 1
+  const callCount = scopeMatches ? boundedDiagnosticCount(plan.callCount) : null
+  const resultCount = scopeMatches ? boundedDiagnosticCount(plan.resultCount) : null
+  const pairCount = scopeMatches ? boundedDiagnosticCount(plan.pairCount) : null
+  const exact = callCount === 1 && resultCount === 1 && pairCount === 1
+  const missing = callCount === 0 && resultCount === 0 && pairCount === 0
+  const receiptStatus = !scopeMatches ? "unavailable" : exact
+    ? new Set(["accepted", "duplicate", "rejected", "failed"]).has(plan.receiptStatus) ? plan.receiptStatus : "other"
+    : missing ? "missing" : "ambiguous"
+  return {
+    planKind: "initial_scout",
+    scopeMatches,
+    callCount, resultCount, pairCount,
+    expectedRevision: exact ? boundedDiagnosticRevision(plan.expectedRevision) : null,
+    receiptStatus,
+    receiptRevision: exact ? boundedDiagnosticRevision(plan.receiptRevision) : null,
+    scoutNodeCount: exact ? boundedDiagnosticCount(plan.scoutNodeCount) : null,
+  }
+}
+function assertPersistedGraphDiagnosticProjection() {
+  const graph = projectPersistedGraphRead({
+    rowCount: 1, scopeMatches: true, schemaMatches: true, nodesArray: true, revision: 1, nodeCount: 1,
+  })
+  if (graph.scopeMatches !== true || graph.schemaMatches !== true || graph.revision !== 1 || graph.nodeCount !== 1) {
+    throw new Error("p3_persisted_graph_diagnostic_self_test_failed")
+  }
+  const foreign = projectPersistedGraphRead({
+    rowCount: 1, scopeMatches: false, schemaMatches: true, nodesArray: true, revision: 9, nodeCount: 8,
+  })
+  if (foreign.scopeMatches !== false || foreign.rowCount !== null || foreign.revision !== null
+    || foreign.nodeCount !== null || foreign.schemaMatches !== null || foreign.nodesArray !== null) {
+    throw new Error("p3_persisted_graph_diagnostic_self_test_failed")
+  }
+  const ambiguousGraph = projectPersistedGraphRead({
+    rowCount: 2, scopeMatches: true, schemaMatches: true, nodesArray: true, revision: 9, nodeCount: 8,
+  })
+  if (ambiguousGraph.rowCount !== null || ambiguousGraph.revision !== null || ambiguousGraph.nodeCount !== null) {
+    throw new Error("p3_persisted_graph_diagnostic_self_test_failed")
+  }
+  const plan = projectPersistedPlanRead({
+    scopeCount: 1, callCount: 1, resultCount: 1, pairCount: 1, expectedRevision: "0",
+    receiptStatus: "accepted", receiptRevision: "1", scoutNodeCount: 1,
+  })
+  if (plan.planKind !== "initial_scout" || plan.expectedRevision !== 0 || plan.receiptRevision !== 1
+    || plan.scoutNodeCount !== 1 || plan.receiptStatus !== "accepted") {
+    throw new Error("p3_persisted_plan_diagnostic_self_test_failed")
+  }
+  const ambiguous = projectPersistedPlanRead({
+    scopeCount: 1, callCount: 2, resultCount: 1, pairCount: 1, expectedRevision: "0",
+    receiptStatus: "accepted", receiptRevision: "1", scoutNodeCount: 1,
+  })
+  if (ambiguous.receiptStatus !== "ambiguous" || ambiguous.expectedRevision !== null
+    || ambiguous.receiptRevision !== null || ambiguous.scoutNodeCount !== null) {
+    throw new Error("p3_persisted_plan_diagnostic_self_test_failed")
+  }
+  const unpaired = projectPersistedPlanRead({
+    scopeCount: 1, callCount: 1, resultCount: 1, pairCount: 0, expectedRevision: "0",
+    receiptStatus: "accepted", receiptRevision: "1", scoutNodeCount: 1,
+  })
+  if (unpaired.receiptStatus !== "ambiguous" || unpaired.expectedRevision !== null
+    || unpaired.receiptRevision !== null || unpaired.scoutNodeCount !== null) {
+    throw new Error("p3_persisted_plan_diagnostic_self_test_failed")
+  }
+  const unscoped = projectPersistedPlanRead({
+    scopeCount: 0, callCount: 9, resultCount: 9, pairCount: 9, expectedRevision: "0",
+    receiptStatus: "accepted", receiptRevision: "1", scoutNodeCount: 8,
+  })
+  if (unscoped.scopeMatches !== false || unscoped.callCount !== null || unscoped.resultCount !== null
+    || unscoped.pairCount !== null || unscoped.receiptRevision !== null || unscoped.scoutNodeCount !== null) {
+    throw new Error("p3_persisted_plan_diagnostic_self_test_failed")
+  }
+}
 function nodeTaskMap(nodes) {
   if (!Array.isArray(nodes)) return null
   const byKey = new Map()
@@ -1352,6 +1497,63 @@ function assertLatestGraphObservationSelection() {
     { content: [{ type: "text", text: '[context]\n{"kind":"task_graph_current","revision":2,"nodes":[{"key":"source","taskId":"latest"}]}' }] },
   ] }
   if (graphFromRequest(request)?.revision !== 2) throw new Error("p3_latest_graph_observation_selection_failed")
+}
+function assertTaskGraphRequestObservationDiagnostic() {
+  const graphText = graph => `[context]\n${JSON.stringify(graph)}`
+  const request = { messages: [
+    { content: [{ type: "text", text: graphText({ kind: "task_graph_current", revision: 3,
+      nodes: [{ key: "scout", taskId: "private-old-task", goal: "private old prompt" }] }) }] },
+    { content: [{ type: "text", text: graphText({ kind: "task_graph_current", revision: 4,
+      nodes: [{ key: "scout", taskId: "private-current-task", goal: "private current prompt" },
+        { key: "analyst", taskId: "private-analyst-task" }] }) }] },
+  ] }
+  const exact = taskGraphRequestObservationDiagnostic(request, {
+    outcome: "returned", scopeMatches: true, revision: 4, nodeCount: 2,
+  })
+  if (exact.observationCount !== 2 || exact.validObservationCount !== 2
+    || exact.selectedMessageDistance !== 0 || exact.selectedPartDistance !== 0
+    || exact.selectedGraphValid !== true || exact.selectedRevision !== 4 || exact.selectedNodeCount !== 2
+    || exact.matchesGraphFromRequest !== true || exact.selectedRevisionMatchesPlanning !== true
+    || exact.selectedNodeCountMatchesPlanning !== true) {
+    throw new Error("p3_task_graph_request_observation_diagnostic_self_test_failed")
+  }
+  const drift = taskGraphRequestObservationDiagnostic(request, {
+    outcome: "returned", scopeMatches: true, revision: 5, nodeCount: 1,
+  })
+  if (drift.selectedRevisionMatchesPlanning !== false || drift.selectedNodeCountMatchesPlanning !== false) {
+    throw new Error("p3_task_graph_request_observation_diagnostic_self_test_failed")
+  }
+  const malformed = taskGraphRequestObservationDiagnostic({ messages: [
+    { content: [{ type: "text", text: '[context]\n{"kind":"task_graph_current","revision":999999999999,"nodes":null}' }] },
+  ] }, { outcome: "returned", scopeMatches: true, revision: 1, nodeCount: 0 })
+  if (malformed.observationCount !== 1 || malformed.validObservationCount !== 0
+    || malformed.selectedGraphValid !== false || malformed.selectedRevision !== null || malformed.selectedNodeCount !== null
+    || malformed.matchesGraphFromRequest !== null || malformed.selectedRevisionMatchesPlanning !== null
+    || malformed.selectedNodeCountMatchesPlanning !== null) {
+    throw new Error("p3_task_graph_request_observation_diagnostic_self_test_failed")
+  }
+  const unscoped = boundedPlanningRead({ outcome: "returned", scopeMatches: false, revision: 0, nodeCount: 0 })
+  const unscopedComparison = taskGraphRequestObservationDiagnostic(request, {
+    outcome: "returned", scopeMatches: false, revision: 0, nodeCount: 0,
+  })
+  if (unscoped.revision !== null || unscoped.nodeCount !== null
+    || unscopedComparison.selectedRevisionMatchesPlanning !== null
+    || unscopedComparison.selectedNodeCountMatchesPlanning !== null) {
+    throw new Error("p3_task_graph_request_observation_diagnostic_self_test_failed")
+  }
+  const empty = taskGraphRequestObservationDiagnostic({ messages: [] }, {
+    outcome: "not_started", scopeMatches: null, revision: null, nodeCount: null,
+  })
+  if (empty.observationCount !== 0 || empty.validObservationCount !== 0 || empty.selectedRevision !== null
+    || empty.selectedNodeCount !== null || empty.selectedRevisionMatchesPlanning !== null
+    || empty.selectedNodeCountMatchesPlanning !== null) {
+    throw new Error("p3_task_graph_request_observation_diagnostic_self_test_failed")
+  }
+  const output = JSON.stringify({ exact, drift, malformed, empty })
+  if (["private-old-task", "private-current-task", "private-analyst-task", "private old prompt", "private current prompt"]
+    .some(value => output.includes(value))) {
+    throw new Error("p3_task_graph_request_observation_diagnostic_self_test_leaked_private_data")
+  }
 }
 function assertLatestToolResultSelection() {
   const request = { messages: [
@@ -1561,6 +1763,108 @@ async function readScoutRestartLifecycleWitness(analystTaskId) {
     events: eventsFor(1), analystTaskId: analystTask?.taskId ?? null,
     analystStatus: analystTask?.taskStatus ?? null,
     analystAttemptCount: analystTask ? Number(analystTask.attemptCount) : null, analystEvents }
+}
+function safeGraphReadFailureClass(error) {
+  const category = safeFailureCategory(error)
+  if (category.startsWith("database_")) return "database"
+  if (category.includes("task_graph") || category.includes("coordination")) return "task_graph"
+  return "other"
+}
+function boundedPlanningRead(planningRead) {
+  const read = record(planningRead)
+  const outcome = new Set(["not_started", "returned", "failed"]).has(read?.outcome) ? read.outcome : "failed"
+  const scopeMatches = typeof read?.scopeMatches === "boolean" ? read.scopeMatches : null
+  const trustedScope = outcome === "returned" && scopeMatches === true
+  const errorClass = new Set(["none", "database", "task_graph", "other"]).has(read?.errorClass)
+    ? read.errorClass : outcome === "failed" ? "other" : "none"
+  return {
+    calls: boundedFixtureCount(read?.calls), outcome,
+    revision: trustedScope ? boundedTaskGraphRevision(read?.revision) : null,
+    nodeCount: trustedScope ? boundedFixtureCount(read?.nodeCount) : null,
+    scopeMatches,
+    errorClass: outcome === "failed" ? errorClass : "none",
+  }
+}
+async function readDiscoveryGraphFailureSnapshot(request, planningRead) {
+  const snapshot = {
+    planningRead: boundedPlanningRead(planningRead),
+    requestObservation: taskGraphRequestObservationDiagnostic(request, planningRead),
+    persisted: { readStatus: "unavailable", errorClass: "other", graph: null, plan: null },
+  }
+  let client, transaction = false
+  try {
+    client = await pool.connect()
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    transaction = true
+    await client.query("SELECT set_config('app.user_id', $1, true)", [ids.userId])
+    const graphResult = await client.query(`SELECT COUNT(*)::int AS "rowCount",
+        bool_and(graph."sessionId" = $2 AND graph."turnId" = $3 AND graph."taskId" = $4
+          AND graph."type" = 'task_graph' AND turn."rootTaskId" = $4
+          AND turn."userId" = $5 AND session."userId" = $5) AS "scopeMatches",
+        bool_and(graph."content"->>'schemaVersion' = 'agent-harness.v2.task-graph') AS "schemaMatches",
+        bool_and(jsonb_typeof(graph."content"->'nodes') = 'array') AS "nodesArray",
+        max(graph."revision") AS "revision",
+        max(CASE WHEN jsonb_typeof(graph."content"->'nodes') = 'array'
+          THEN jsonb_array_length(graph."content"->'nodes') ELSE NULL END) AS "nodeCount"
+      FROM "agent_items" AS graph
+      LEFT JOIN "agent_turns" AS turn ON turn."id" = graph."turnId" AND turn."sessionId" = graph."sessionId"
+      LEFT JOIN "agent_sessions" AS session ON session."id" = graph."sessionId"
+      WHERE graph."id" = $1`,
+    [taskGraphItemId(ids.rootTaskId), ids.sessionId, ids.turnId, ids.rootTaskId, ids.userId])
+    const planResult = await client.query(`WITH scoped_turn AS (
+        SELECT turn."id", turn."sessionId", turn."rootTaskId"
+        FROM "agent_turns" AS turn JOIN "agent_sessions" AS session ON session."id" = turn."sessionId"
+        WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."rootTaskId" = $3
+          AND turn."userId" = $4 AND session."userId" = $4
+      ), root_items AS (
+        SELECT item.*, turn."rootTaskId" AS "rootTaskId" FROM "agent_items" AS item JOIN scoped_turn AS turn
+          ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
+        WHERE item."type" IN ('tool_call', 'tool_result')
+          AND (item."taskId" IS NULL OR item."taskId" = turn."rootTaskId")
+      ), plan_calls AS (
+        SELECT item.* FROM root_items AS item JOIN "agent_steps" AS step
+          ON step."id" = item."stepId" AND step."sessionId" = item."sessionId"
+          AND step."turnId" = item."turnId" AND (step."taskId" IS NULL OR step."taskId" = item."rootTaskId")
+        WHERE item."type" = 'tool_call' AND item."content"->>'toolName' = 'agent.plan'
+          AND item."content"->>'toolCallId' = $5
+      ), plan_results AS (
+        SELECT item.* FROM root_items AS item
+        WHERE item."type" = 'tool_result' AND item."content"->>'toolCallId' = $5
+      ), exact_pairs AS (
+        SELECT call."content" AS "callContent", result."content" AS "resultContent"
+        FROM plan_calls AS call JOIN plan_results AS result
+          ON result."content"->>'toolCallId' = call."content"->>'toolCallId'
+          AND result."stepId" = call."stepId"
+      )
+      SELECT (SELECT COUNT(*)::int FROM scoped_turn) AS "scopeCount",
+        (SELECT COUNT(*)::int FROM plan_calls) AS "callCount",
+        (SELECT COUNT(*)::int FROM plan_results) AS "resultCount",
+        (SELECT COUNT(*)::int FROM exact_pairs) AS "pairCount",
+        (SELECT CASE WHEN COUNT(*) = 1 THEN MAX("callContent"->'input'->>'expectedRevision') ELSE NULL END FROM exact_pairs) AS "expectedRevision",
+        (SELECT CASE WHEN COUNT(*) = 1 THEN MAX("resultContent"->'output'->>'status') ELSE NULL END FROM exact_pairs) AS "receiptStatus",
+        (SELECT CASE WHEN COUNT(*) = 1 THEN MAX("resultContent"->'output'->>'revision') ELSE NULL END FROM exact_pairs) AS "receiptRevision",
+        (SELECT CASE WHEN COUNT(*) = 1 THEN (
+          SELECT COUNT(*)::int FROM exact_pairs AS pair CROSS JOIN LATERAL jsonb_array_elements(
+            CASE WHEN jsonb_typeof(pair."resultContent"->'output'->'nodes') = 'array'
+              THEN pair."resultContent"->'output'->'nodes' ELSE '[]'::jsonb END
+          ) AS node WHERE node.value->>'key' = 'scout'
+        ) ELSE NULL END FROM exact_pairs) AS "scoutNodeCount"`,
+    [ids.turnId, ids.sessionId, ids.rootTaskId, ids.userId, discoveryPlanCallId])
+    const graph = record(graphResult.rows[0]), plan = record(planResult.rows[0])
+    await client.query("COMMIT")
+    transaction = false
+    snapshot.persisted = {
+      readStatus: "available", errorClass: "none",
+      graph: graph ? projectPersistedGraphRead(graph) : null,
+      plan: plan ? projectPersistedPlanRead(plan) : null,
+    }
+  } catch (error) {
+    if (transaction) await client?.query("ROLLBACK").catch(() => undefined)
+    snapshot.persisted.errorClass = safeGraphReadFailureClass(error)
+  } finally {
+    try { client?.release() } catch { /* Diagnostic cleanup cannot affect the original failure. */ }
+  }
+  return snapshot
 }
 function scoutRestartGraphMatches(request, graph, nodes, scout, analyst, witness) {
   return ownsScoutRestartRoot(request) && scoutRestartLifecycleMatches(witness, graph, nodes, scout, analyst, request)
@@ -2482,8 +2786,35 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
   const historyManager = ids.scoutHistoryWitness === true
     ? new AgentTreeManager(scoutRestartTaskStore(), { heartbeatMs: 2_000 })
     : undefined
+  const planningReadObservation = {
+    calls: 0, outcome: "not_started", revision: null, nodeCount: null, scopeMatches: null, errorClass: "none",
+  }
+  const taskGraphCommandPort = createPgTaskGraphCommandPort(pool)
+  const runtimeTaskGraphCommandPort = ids.scoutHistoryWitness === true ? {
+    ...taskGraphCommandPort,
+    async readCurrentForPlanning(scope) {
+      planningReadObservation.calls = boundedFixtureCount(planningReadObservation.calls + 1)
+      planningReadObservation.scopeMatches = scope?.userId === ids.userId && scope?.sessionId === ids.sessionId
+        && scope?.turnId === ids.turnId && scope?.rootTaskId === ids.rootTaskId
+      try {
+        const result = await taskGraphCommandPort.readCurrentForPlanning(scope)
+        const current = record(result?.current), nodes = Array.isArray(current?.nodes) ? current.nodes : null
+        planningReadObservation.outcome = "returned"
+        planningReadObservation.revision = boundedTaskGraphRevision(current?.revision)
+        planningReadObservation.nodeCount = nodes ? boundedFixtureCount(nodes.length) : null
+        planningReadObservation.errorClass = "none"
+        return result
+      } catch (error) {
+        planningReadObservation.outcome = "failed"
+        planningReadObservation.revision = null
+        planningReadObservation.nodeCount = null
+        planningReadObservation.errorClass = safeGraphReadFailureClass(error)
+        throw error
+      }
+    },
+  } : taskGraphCommandPort
   return createCanonicalTurnRuntime(pool, {
-    workerId: workerOwnerId, productionFlags: flags(), taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
+    workerId: workerOwnerId, productionFlags: flags(), taskGraphCommandPort: runtimeTaskGraphCommandPort,
     taskGraphTemplates: TASK_GRAPH_TEMPLATES, authorizeUsage: async () => noReservationUsageAuthorization(),
     ...(historyManager ? { manager: historyManager } : {}),
     ...(stateLoader ? { stateLoader } : {}),
@@ -2532,7 +2863,9 @@ async function startDiscoveryRuntime(workerOwnerId, resume) {
             }
             scoutRestartCheckpoint("root_scout_recovery_wait_" + recoveryWait)
           } else if (!scout || scout.status !== "completed" || typeof scout.taskId !== "string") {
-
+            if (observe) say("P3_DISCOVERY_GRAPH_READ_SNAPSHOT " + JSON.stringify(
+              await readDiscoveryGraphFailureSnapshot(request, planningReadObservation),
+            ))
             say("P3_DISCOVERY_RESTORED_GRAPH_SHAPE " + JSON.stringify({
               graphPresent: Boolean(graph), graphKindMatches: graph?.kind === "task_graph_current",
               graphRevision: Number.isSafeInteger(graph?.revision) && graph.revision >= 0 ? graph.revision : null,
@@ -4001,6 +4334,8 @@ async function runDiscoverySecondWorker() {
 }
 try {
   assertLatestGraphObservationSelection()
+  assertTaskGraphRequestObservationDiagnostic()
+  assertPersistedGraphDiagnosticProjection()
   assertLatestToolResultSelection()
   assertPersistedGraphComparator()
   assertInitialPlanToolPair()
