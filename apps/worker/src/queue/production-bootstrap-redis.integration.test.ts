@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { Queue, type Job } from "bullmq"
 import { Redis } from "ioredis"
 import { SESSION_CONTROL_RECOVERY_MAX_BATCH } from "../runtime/session-control/pause-recovery.js"
+import { RUNNABLE_SESSION } from "../runtime/session-gate.js"
 
 const RUN_REDIS_INTEGRATION = process.env.RUN_AGENT_TURN_REDIS_INTEGRATION === "1"
 
@@ -67,6 +68,7 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
     outbox: null as FixtureOutbox | null,
     claimAttempts: [] as Array<{ turnId: string; sessionId: string; ownerId: string }>,
     modeLookupShapes: [] as Array<"id-source-mode" | "source-mode">,
+    afterPrivateCompletionRead: null as (() => void) | null,
   }
 
   const client = {
@@ -97,6 +99,35 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
       }
       if (sql.includes("WITH candidates AS") || sql.includes("WITH stale AS")) return none
       const normalizedSql = sql.replace(/\s+/g, " ").trim()
+      if (normalizedSql.startsWith('SELECT turn."id" AS "turnId",turn."sessionId",session."userId" FROM "agent_outbox" AS receipt')) {
+        const expected = `SELECT turn."id" AS "turnId",turn."sessionId",session."userId"
+          FROM "agent_outbox" AS receipt JOIN "agent_turns" AS turn ON turn."id"=receipt."payload"->>'fillTurnId'
+            AND turn."sessionId"=receipt."aggregateId" JOIN "agent_sessions" AS session
+            ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+          JOIN "agent_outbox" AS recovery ON recovery."idempotencyKey"='reviewed-fill-terminal-only-recovery:' || turn."id"
+            AND recovery."topic"='agent.reviewed-fill.terminal-only-recovery.v1'
+          WHERE receipt."topic"='agent.reviewed-fill.terminal-only-resume.v1'
+            AND receipt."idempotencyKey"='reviewed-fill-terminal-only:' || turn."id"
+            AND receipt."publishedAt" IS NULL AND receipt."attemptCount"=0 AND receipt."lastError" IS NULL
+            AND recovery."publishedAt" IS NULL AND recovery."attemptCount"=0 AND recovery."lastError" IS NULL
+            AND recovery."payload"->>'state'='claimed' AND turn."status"='in_progress' AND turn."leaseExpiresAt"<=$1
+            AND ${RUNNABLE_SESSION}
+          ORDER BY turn."updatedAt" ASC,turn."id" ASC LIMIT $2`.replace(/\s+/g, " ").trim()
+        if (normalizedSql !== expected || values.length !== 2
+          || !(values[0] instanceof Date) || !Number.isInteger(values[1]) || Number(values[1]) < 1
+          || (state.outbox && state.outbox.topic !== "agent.turn.dispatch")) {
+          throw new Error("Reviewed Fill recovery fixture expected the exact ordinary empty scan")
+        }
+        return none
+      }
+      if (normalizedSql === 'SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1') {
+        if (values.length !== 2 || !values.every(value => typeof value === "string")) {
+          throw new Error("Turn claim fixture expected two private completion keys")
+        }
+        const found = state.outbox && values.includes(state.outbox.idempotencyKey)
+        state.afterPrivateCompletionRead?.()
+        return found ? { rows: [{ privateCompletion: true }], rowCount: 1 } : none
+      }
       const modeLookupShape = normalizedSql.startsWith('SELECT turn."id", turn."source", turn."executionMode" FROM "agent_turns" AS turn')
         ? "id-source-mode"
         : normalizedSql.startsWith('SELECT turn."source", turn."executionMode" FROM "agent_turns" AS turn')
@@ -168,6 +199,10 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
         const [turnId, sessionId, ownerId, startedAt, leaseMs] = values
         state.claimAttempts.push({ turnId: String(turnId), sessionId: String(sessionId), ownerId: String(ownerId) })
         if (state.turn.status !== "queued" || state.turn.id !== turnId || state.turn.sessionId !== sessionId) return none
+        if (!normalizedSql.includes('NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey" IN ($6, $7))')) {
+          throw new Error("Turn claim fixture expected the private completion fence")
+        }
+        if (state.outbox && values.slice(5, 7).includes(state.outbox.idempotencyKey)) return none
         state.turn.status = "in_progress"
         state.turn.leaseOwnerId = String(ownerId)
         state.turn.leaseVersion += 1
@@ -214,6 +249,39 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
 }
 
 describe("production bootstrap SQL fixture", () => {
+  it("scans real reviewed-Fill recovery SQL as empty and rejects changed or unknown SQL", async () => {
+    const fixture = createSqlFixture({ turnId: "fixture-turn", sessionId: "fixture-session", userId: "fixture-user" })
+    const { reclaimExpiredReviewedFillTurns } = await import("../runtime/turns/recovery-scanner-reviewed-fill.js")
+    expect(await reclaimExpiredReviewedFillTurns(fixture.pool as never, new Date(), 10)).toEqual([])
+    const client = await fixture.pool.connect()
+    await expect(client.query('SELECT turn."id" AS "turnId",turn."sessionId",session."userId" FROM "agent_outbox" AS receipt')).rejects.toThrow()
+    await expect(client.query('SELECT 1 FROM "agent_outbox" WHERE "unexpected" = $1', ["x"])).rejects.toThrow("Unexpected SQL")
+  })
+
+  it("honors the real claim fence for both reserved keys even with a mismatched aggregate", async () => {
+    const { claimTurnLease } = await import("../runtime/turns/lease.js")
+    const ids = { turnId: "fixture-turn", sessionId: "fixture-session", userId: "fixture-user" }
+    const payload = { turnId: ids.turnId, sessionId: ids.sessionId, ownerId: "fixture-worker" }
+    for (const key of ["reviewed-fill-terminal-only:", "reviewed-fill-terminal-only-recovery:"]) {
+      const fixture = createSqlFixture(ids)
+      fixture.state.outbox = { id: "private-row", topic: "private", aggregateId: "wrong-session", idempotencyKey: key + ids.turnId,
+        payload, publishedAt: new Date(), attemptCount: 1 }
+      await expect(claimTurnLease(fixture.pool as never, payload, new Date(), 10_000)).rejects.toThrow()
+      expect(fixture.state.turn.status).toBe("queued")
+    }
+    const ordinary = createSqlFixture(ids)
+    ordinary.state.outbox = { id: "other-row", topic: "private", aggregateId: ids.sessionId,
+      idempotencyKey: "reviewed-fill-terminal-only:other-turn", payload, publishedAt: null, attemptCount: 0 }
+    expect((await claimTurnLease(ordinary.pool as never, payload, new Date(), 10_000)).turnId).toBe(ids.turnId)
+    const raced = createSqlFixture(ids)
+    raced.state.afterPrivateCompletionRead = () => {
+      raced.state.outbox = { id: "private-row", topic: "private", aggregateId: "wrong-session",
+        idempotencyKey: `reviewed-fill-terminal-only:${ids.turnId}`, payload, publishedAt: null, attemptCount: 0 }
+    }
+    await expect(claimTurnLease(raced.pool as never, payload, new Date(), 10_000)).rejects.toThrow()
+    expect(raced.state.turn.status).toBe("queued")
+  })
+
   it("answers both production execution-mode lookup projections", async () => {
     const ids = { turnId: "fixture-turn", sessionId: "fixture-session", userId: "fixture-user" }
     const fixture = createSqlFixture(ids)

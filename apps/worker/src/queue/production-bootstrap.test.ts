@@ -403,7 +403,7 @@ function durableCompositionPool(input: {
         if (!item) return response<T>([], 0)
         item.publishedAt = new Date(input.now)
         item.attemptCount = Number(item.attemptCount ?? 0) + 1
-        return response<T>([], 1)
+        return response<T>([{ id: item.id }], 1)
       }
       if (sql.includes('UPDATE "agent_outbox"')) {
         const idempotencyKey = String(params[0]); const aggregateId = String(params[1])
@@ -454,11 +454,19 @@ function durableCompositionPool(input: {
         return response<T>([], 1)
       }
 
+      if (sql.includes('SELECT TRUE AS "privateCompletion" FROM "agent_outbox" WHERE "idempotencyKey" IN ($1, $2) LIMIT 1')) {
+        const turnId = state.turn.id
+        if (params[0] !== `reviewed-fill-terminal-only:${turnId}`
+          || params[1] !== `reviewed-fill-terminal-only-recovery:${turnId}`) {
+          throw new Error("Unexpected private completion scope in durable composition fixture")
+        }
+        return response<T>([])
+      }
       if (sql.includes('SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload" FROM "agent_outbox"')) {
         return response<T>(state.outbox.filter(item => String(item.idempotencyKey) === String(params[0])))
       }
       if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"') && sql.includes('FROM "agent_outbox" AS dispatch')) {
-        return response<T>(state.outbox.filter(item => String(item.topic) === String(params[0]) && item.publishedAt == null).map(item => ({ id: item.id, aggregateId: item.aggregateId, payload: item.payload, attemptCount: item.attemptCount })))
+        return response<T>(state.outbox.filter(item => String(item.topic) === String(params[0]) && item.publishedAt == null).map(item => ({ id: item.id, aggregateId: item.aggregateId, payload: item.payload, attemptCount: item.attemptCount, idempotencyKey: item.idempotencyKey })))
       }
       if (sql.includes('SELECT dispatch."id" FROM "agent_outbox" AS dispatch')) {
         return response<T>(state.outbox.filter(item => String(item.id) === String(params[0]) && String(item.aggregateId) === String(params[1]) && String(item.topic) === String(params[2]) && item.publishedAt == null).map(item => ({ id: item.id })))
@@ -502,14 +510,14 @@ describe("production Worker bootstrap", () => {
         if (sql.includes("WITH candidates AS") || sql.includes("WITH stale")) return { rows: [], rowCount: 0 }
         if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('LEFT JOIN "agent_outbox" AS dispatch')) return { rows: [], rowCount: 0 }
         if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"')) {
-          return published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1", aggregateId: payload.sessionId, payload, attemptCount: 4 }], rowCount: 1 }
+          return published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1", aggregateId: payload.sessionId, payload, attemptCount: 4, idempotencyKey: "turn-dispatch:turn_dispatch" }], rowCount: 1 }
         }
         if (sql.includes('SELECT session."id" FROM "agent_sessions"')) return { rows: [{ id: payload.sessionId }], rowCount: 1 }
         if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) return published ? { rows: [], rowCount: 0 } : { rows: [{ id: "dispatch_1" }], rowCount: 1 }
         if (sql.includes('SELECT turn."id"') && sql.includes("turnSession")) return { rows: [{ id: payload.turnId }], rowCount: 1 }
         if (sql.includes('UPDATE "agent_outbox"') && sql.includes('"publishedAt" = CURRENT_TIMESTAMP')) {
           published = true
-          return { rows: [], rowCount: 1 }
+          return { rows: [{ id: "dispatch_1" }], rowCount: 1 }
         }
         return { rows: [], rowCount: 1 }
       }),

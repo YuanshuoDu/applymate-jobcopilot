@@ -4,6 +4,7 @@ type FixtureSupport = {
   matchesParkedSettledApplyJob(job: unknown, expected: unknown): boolean
   matchesParkedSettledScope(scope: unknown, expected: unknown): boolean
   hasCanonicalParkedSettledSubmitMaterial(submit: unknown): boolean
+  createParkedSettledResumeStageObserver(report: (line: string) => void): (stage: unknown, disposition: unknown) => void
 }
 
 const loadSupport = () => vi.importActual<FixtureSupport>("./application-task-full-loop.parked-settled-fill.fixture-support.mjs")
@@ -20,6 +21,24 @@ const expected = {
 }
 
 describe("parked settled Apply fixture scope", () => {
+  it("reports only bounded fixed resume stages and ignores failing reporters", async () => {
+    const { createParkedSettledResumeStageObserver } = await loadSupport()
+    const report = vi.fn()
+    const observe = createParkedSettledResumeStageObserver(report)
+    observe("nomination", "advanced")
+    observe("nomination", "advanced")
+    observe("approval_wait", "unavailable")
+    observe("private-user", "exception")
+    observe("scope", "private-error")
+    expect(report.mock.calls).toEqual([["PARKED_SETTLED_RESUME_STAGE nomination advanced"],
+      ["PARKED_SETTLED_RESUME_STAGE approval_wait unavailable"]])
+    const throwing = vi.fn(() => { throw new Error("private-error") })
+    const safe = createParkedSettledResumeStageObserver(throwing)
+    expect(() => safe("ack", "exception")).not.toThrow()
+    expect(() => safe("ack", "exception")).not.toThrow()
+    expect(throwing).toHaveBeenCalledTimes(1)
+  })
+
   it("admits only the exact BullMQ job name, id, and durable payload", async () => {
     const { matchesParkedSettledApplyJob } = await loadSupport()
     expect(matchesParkedSettledApplyJob({ id: expected.workerTaskId, name: "apply", data: expected.submitPayload }, expected)).toBe(true)

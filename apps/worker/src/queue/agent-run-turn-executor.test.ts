@@ -11,7 +11,10 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../runtime/turns/turn-queue.js", () => ({ runTurnJob: mocks.runTurnJob }))
 vi.mock("../runtime/turns/turn-engine-store.js", () => ({ createPgTurnEngineStore: mocks.createStore }))
-vi.mock("@jobcopilot/shared", () => ({ pinnedFetch: mocks.pinnedFetch }))
+vi.mock("@jobcopilot/shared", async importOriginal => {
+  const actual = await importOriginal<typeof import("@jobcopilot/shared")>()
+  return { ...actual, pinnedFetch: mocks.pinnedFetch }
+})
 vi.mock("../runtime/subagents/root-task-store.js", () => ({
   createPgRootTaskStore: vi.fn(() => ({
     ensure: vi.fn().mockResolvedValue({ id: "root-1" }),

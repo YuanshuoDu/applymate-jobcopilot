@@ -12,7 +12,7 @@ import {
   type TurnDispatchQueue,
 } from "./recovery-scanner-common.js"
 
-type OutboxRow = { id: string; aggregateId?: string; payload: unknown; attemptCount?: number }
+type OutboxRow = { id: string; aggregateId: string; payload: unknown; attemptCount: number; idempotencyKey: string }
 type DispatchOutcome = "skipped" | "published" | "poisoned"
 
 export async function dispatchPendingTurnOutbox(
@@ -23,7 +23,7 @@ export async function dispatchPendingTurnOutbox(
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError("Turn dispatch limit must be positive")
   const rows = await withTransaction(pool, async (client) => {
     const result = await client.query<OutboxRow>(
-      `SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"
+      `SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount", dispatch."idempotencyKey"
        FROM "agent_outbox" AS dispatch
        JOIN "agent_sessions" AS session
          ON session."id" = dispatch."aggregateId"
@@ -53,7 +53,7 @@ export async function dispatchPendingTurnOutbox(
     const payload = parseTurnJobPayload(row.payload)
     if (!payload) {
       await recordTurnDlq(pool, row.payload, 1, "schema_invalid_payload", new Error("Turn dispatch outbox payload is invalid"))
-      await markDispatchError(pool, row.id, "schema_invalid_payload", true)
+      await markDispatchError(pool, row, "schema_invalid_payload", true)
       continue
     }
     const sessionId = row.aggregateId ?? payload.sessionId
@@ -76,9 +76,10 @@ export async function dispatchPendingTurnOutbox(
         const pending = await client.query<{ id: string }>(
           `SELECT dispatch."id" FROM "agent_outbox" AS dispatch
            WHERE dispatch."id" = $1 AND dispatch."aggregateId" = $2
-             AND dispatch."topic" = $3 AND dispatch."publishedAt" IS NULL
+             AND dispatch."topic" = $3 AND dispatch."idempotencyKey" = $4 AND dispatch."publishedAt" IS NULL
+             AND dispatch."attemptCount" = $5 AND dispatch."payload" = $6::jsonb
            FOR UPDATE`,
-          [row.id, sessionId, TURN_DISPATCH_TOPIC],
+          [row.id, sessionId, TURN_DISPATCH_TOPIC, row.idempotencyKey, row.attemptCount, JSON.stringify(row.payload)],
         )
         if (!pending.rows[0]) return "skipped"
         const lineageMismatch = (row.aggregateId !== undefined && row.aggregateId !== payload.sessionId) || sessionId !== payload.sessionId
@@ -110,12 +111,15 @@ export async function dispatchPendingTurnOutbox(
           queueAddFailure = error
           throw error
         }
-        await client.query(
+        const published = await client.query<{ id: string }>(
           `UPDATE "agent_outbox"
            SET "publishedAt" = CURRENT_TIMESTAMP, "attemptCount" = "attemptCount" + 1, "lastError" = NULL
-           WHERE "id" = $1 AND "publishedAt" IS NULL`,
-          [row.id],
+           WHERE "id" = $1 AND "aggregateId" = $2 AND "topic" = $3 AND "idempotencyKey" = $4
+             AND "publishedAt" IS NULL AND "attemptCount" = $5 AND "payload" = $6::jsonb
+           RETURNING "id"`,
+          [row.id, sessionId, TURN_DISPATCH_TOPIC, row.idempotencyKey, row.attemptCount, JSON.stringify(row.payload)],
         )
+        if (published.rowCount !== 1 || published.rows[0]?.id !== row.id) throw new Error("turn_dispatch_publish_unconfirmed")
         return "published"
       })
       if (outcome === "skipped") continue
@@ -125,7 +129,7 @@ export async function dispatchPendingTurnOutbox(
       }
     } catch (error: unknown) {
       if (queueAddFailed) {
-        await markDispatchError(pool, row.id, "queue_add_failed")
+        await markDispatchError(pool, row, "queue_add_failed", false, payload.turnId)
         throw queueAddFailure ?? error
       }
       // The BullMQ job may already exist. Keep the row unpublished and reuse
@@ -149,15 +153,21 @@ async function quarantineTurnDispatch(client: pg.PoolClient, outboxId: string): 
   )
 }
 
-async function markDispatchError(pool: LeasePool, outboxId: string, code: string, terminal = false): Promise<void> {
+async function markDispatchError(pool: LeasePool, row: OutboxRow, code: string, terminal = false, privateTurnId?: string): Promise<void> {
   const client = await pool.connect()
   try {
     await client.query(
-      `UPDATE "agent_outbox"
+      `UPDATE "agent_outbox" AS dispatch
        SET "attemptCount" = "attemptCount" + 1, "lastError" = $2,
            "publishedAt" = CASE WHEN $3 THEN CURRENT_TIMESTAMP ELSE "publishedAt" END
-       WHERE "id" = $1 AND "publishedAt" IS NULL`,
-      [outboxId, code, terminal],
+       WHERE dispatch."id" = $1 AND dispatch."aggregateId" = $4 AND dispatch."topic" = $5
+         AND dispatch."idempotencyKey" = $6 AND dispatch."attemptCount" = $7 AND dispatch."payload" = $8::jsonb
+         AND dispatch."publishedAt" IS NULL
+         AND ($9::text IS NULL OR NOT EXISTS (SELECT 1 FROM "agent_outbox" AS private_receipt
+           WHERE private_receipt."idempotencyKey" IN ('reviewed-fill-terminal-only:' || $9,
+             'reviewed-fill-terminal-only-recovery:' || $9)))`,
+      [row.id, code, terminal, row.aggregateId, TURN_DISPATCH_TOPIC, row.idempotencyKey, row.attemptCount,
+        JSON.stringify(row.payload), privateTurnId ?? null],
     )
   } finally {
     client.release()

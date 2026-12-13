@@ -1,13 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { claimCanonicalTurnQueueLease, protectedApprovedFillTerminalAdmission } from "./turn-queue-admission.js"
-import { TurnLeaseError, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
+import { TurnLeaseError, TurnPrivateCompletionPendingError, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { turnJobId } from "./recovery-scanner-common.js"
+import type { ApplicationFillTerminalOnlyWake } from "../wakeup/types.js"
 
-const { claimOrdinary, claimApproved } = vi.hoisted(() => ({ claimOrdinary: vi.fn(), claimApproved: vi.fn() }))
+const { claimOrdinary, claimApproved, readTerminalOnlyScope } = vi.hoisted(() => ({
+  claimOrdinary: vi.fn(), claimApproved: vi.fn(), readTerminalOnlyScope: vi.fn(),
+}))
 vi.mock("./lease.js", async importOriginal => ({
   ...await importOriginal<typeof import("./lease.js")>(), claimTurnLease: claimOrdinary,
 }))
 vi.mock("./approved-fill-terminal-claim.js", () => ({ claimApprovedFillTerminalLease: claimApproved, getApprovedFillTerminalClaim: vi.fn() }))
+vi.mock("../wakeup/application-fill-terminal-only-wake.js", () => ({ readApplicationFillTerminalOnlyWakeScope: readTerminalOnlyScope }))
 
 const payload: TurnJobPayload = { turnId: "canonical-fill/turn-1", sessionId: "session-1", ownerId: "worker-1" }
 const startedAt = new Date("2026-11-22T10:00:00Z")
@@ -23,14 +27,24 @@ const claim = (jobId = currentJobId) => claimCanonicalTurnQueueLease({ pool, pay
 beforeEach(() => {
   claimOrdinary.mockReset().mockRejectedValue(new TurnLeaseError("lease_not_available", "fixture lease unavailable"))
   claimApproved.mockReset().mockResolvedValue(null)
+  readTerminalOnlyScope.mockReset()
 })
 
 describe("canonical Turn queue admission", () => {
-  it("preserves ordinary admission for an exact job without the process-local opt-in", async () => {
+  it("keeps ordinary admission unchanged when the receipt marker is absent", async () => {
     claimOrdinary.mockResolvedValueOnce(lease)
     await expect(claimCanonicalTurnQueueLease({ pool, payload, jobId: currentJobId, now: () => startedAt, leaseMs })).resolves.toBe(lease)
-    expect(claimOrdinary).toHaveBeenCalledExactlyOnceWith(pool, payload, startedAt, leaseMs)
     expect(claimApproved).not.toHaveBeenCalled()
+    expect(claimOrdinary).toHaveBeenCalledExactlyOnceWith(pool, payload, startedAt, leaseMs)
+  })
+
+  it("uses the durable receipt claim after the ordinary transaction finds the exact private marker", async () => {
+    claimOrdinary.mockRejectedValueOnce(new TurnPrivateCompletionPendingError())
+    claimApproved.mockResolvedValueOnce(lease)
+    await expect(claimCanonicalTurnQueueLease({ pool, payload, jobId: currentJobId, now: () => startedAt, leaseMs })).resolves.toBe(lease)
+    expect(claimApproved).toHaveBeenCalledExactlyOnceWith({ pool, payload, now: startedAt, leaseMs, dispatchGeneration: 17, requireReceipt: true })
+    expect(claimOrdinary).toHaveBeenCalledOnce()
+    expect(claimOrdinary.mock.invocationCallOrder[0]).toBeLessThan(claimApproved.mock.invocationCallOrder[0]!)
   })
 
   it.each([0, 17])("claims verified generation %i before ordinary admission can take ownership", async generation => {
@@ -69,11 +83,13 @@ describe("canonical Turn queue admission", () => {
     expect(claimApproved).not.toHaveBeenCalled()
   })
 
-  it("keeps exact jobs disabled without the process-local opt-in", async () => {
+  it("does not treat a lookalike process-local symbol as the legacy admission token", async () => {
     const options = { pool, payload, jobId: currentJobId, now: () => startedAt, leaseMs }
-    await expect(claimCanonicalTurnQueueLease(options)).resolves.toBeNull()
-    await expect(claimCanonicalTurnQueueLease({ ...options, approvedFillTerminalAdmission: Symbol(protectedApprovedFillTerminalAdmission.description) as never })).resolves.toBeNull()
-    expect(claimApproved).not.toHaveBeenCalled()
+    claimOrdinary.mockRejectedValueOnce(new TurnPrivateCompletionPendingError())
+    await expect(claimCanonicalTurnQueueLease({ ...options,
+      approvedFillTerminalAdmission: Symbol(protectedApprovedFillTerminalAdmission.description) as never })).resolves.toBeNull()
+    expect(claimApproved).toHaveBeenCalledExactlyOnceWith({ pool, payload, now: startedAt, leaseMs, dispatchGeneration: 17, requireReceipt: true })
+    expect(claimOrdinary).toHaveBeenCalledOnce()
   })
 
   it("returns no lease when the verified and ordinary claims both decline", async () => {
@@ -96,5 +112,46 @@ describe("canonical Turn queue admission", () => {
     await expect(claim()).rejects.toBe(error)
     expect(claimApproved).toHaveBeenCalledOnce()
     expect(claimOrdinary).not.toHaveBeenCalled()
+  })
+})
+
+describe("nominated pre-intent Fill dispatch", () => {
+  const approvalId = `application-fill:app:${payload.turnId}`
+  const scope = { userId: lease.userId, sessionId: payload.sessionId, fillTurnId: payload.turnId, rootTaskId: "root",
+    applicationTaskId: "app", jobId: "job", approvalId, fillerTaskId: "filler", fillerAttemptCount: 1, priorLeaseVersion: 2 }
+  const admission = {} as ApplicationFillTerminalOnlyWake
+  const options = { pool, payload, jobId: currentJobId, leaseMs, now: () => startedAt, approvedFillTerminalAdmission: admission }
+
+  it("uses only the trusted owner scope to select the durable receipt claim", async () => {
+    readTerminalOnlyScope.mockReturnValue(scope)
+    claimApproved.mockResolvedValueOnce(lease)
+    await expect(claimCanonicalTurnQueueLease(options)).resolves.toBe(lease)
+    expect(readTerminalOnlyScope).toHaveBeenCalledWith(pool, admission)
+    expect(claimApproved).toHaveBeenCalledExactlyOnceWith({ pool, payload, now: startedAt, leaseMs, dispatchGeneration: 17, requireReceipt: true })
+    expect(claimOrdinary).not.toHaveBeenCalled()
+  })
+
+  it("does not fall back when a nominated exact Fill has no valid receipt", async () => {
+    readTerminalOnlyScope.mockReturnValue(scope)
+    await expect(claimCanonicalTurnQueueLease(options)).resolves.toBeNull()
+    expect(claimApproved).toHaveBeenCalledExactlyOnceWith({ pool, payload, now: startedAt, leaseMs, dispatchGeneration: 17, requireReceipt: true })
+    expect(claimOrdinary).not.toHaveBeenCalled()
+  })
+
+  it("declines a mismatched nominated Session or missing exact queue generation", async () => {
+    readTerminalOnlyScope.mockReturnValue(scope)
+    await expect(claimCanonicalTurnQueueLease({ ...options, payload: { ...payload, sessionId: "foreign-session" } })).resolves.toBeNull()
+    expect(claimApproved).not.toHaveBeenCalled()
+    await expect(claimCanonicalTurnQueueLease({ ...options, jobId: undefined })).resolves.toBeNull()
+    expect(claimApproved).not.toHaveBeenCalled()
+  })
+
+  it("keeps unrelated Turn work on ordinary admission", async () => {
+    readTerminalOnlyScope.mockReturnValue(scope)
+    claimOrdinary.mockResolvedValueOnce(lease)
+    const otherPayload = { ...payload, turnId: "other-turn" }
+    await expect(claimCanonicalTurnQueueLease({ ...options, payload: otherPayload })).resolves.toBe(lease)
+    expect(claimApproved).not.toHaveBeenCalled()
+    expect(claimOrdinary).toHaveBeenCalledExactlyOnceWith(pool, otherPayload, startedAt, leaseMs)
   })
 })

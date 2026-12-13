@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 
-import { currentTaskGraph, loadTaskGraph, lockTaskGraphScope } from "./task-graph-pg-state.js"
+import { currentTaskGraph, loadTaskGraph, lockTaskGraphScope, lockTaskGraphScopeForSteering } from "./task-graph-pg-state.js"
 import type { GraphIdentityScope, GraphScope, GraphTaskRow } from "./task-graph-pg-state.js"
 import { canonicalTaskGraphJson, parseTaskGraphSnapshot, taskGraphItemId, taskGraphSnapshot, taskGraphState, TASK_GRAPH_SNAPSHOT_VERSION } from "./task-graph-snapshot.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
@@ -154,6 +154,9 @@ function fakeClient(options: ClientOptions = {}) {
         return options.failFence === "turn" ? empty : { rows: [{ id: identity.turnId }], rowCount: 1 }
       }
       if (sql.startsWith('SELECT task.*, session."userId" AS "userId"')) {
+        return options.failFence === "parent" ? empty : { rows: [{ id: identity.parentTaskId }], rowCount: 1 }
+      }
+      if (sql.startsWith('SELECT task."id" FROM "sub_agent_tasks" AS task')) {
         return options.failFence === "parent" ? empty : { rows: [{ id: identity.parentTaskId }], rowCount: 1 }
       }
       if (sql.startsWith('SELECT "id" FROM "agent_steps"')) {
@@ -608,6 +611,31 @@ describe("TaskGraph PostgreSQL state loading", () => {
     expect(events?.sql).toContain('event."sessionId" = $1 AND event."turnId" = $2 AND event."itemId" = $3')
     expect(events?.sql).toContain('session."userId" = $4 AND turn."userId" = $4')
     expect(events?.values).toEqual(["session-1", "turn-1", taskGraphItemId("root-1"), "user-1"])
+  })
+
+  it("locks the exact scope for steering without selecting the private parent row", async () => {
+    const fake = fakeClient()
+    await expect(lockTaskGraphScopeForSteering(fake.client, scope)).resolves.toBeUndefined()
+
+    const session = fake.calls.find(call => call.sql.startsWith('SELECT "id" FROM "agent_sessions"'))
+    const turn = fake.calls.find(call => call.sql.startsWith('SELECT "id" FROM "agent_turns"'))
+    const parent = fake.calls.find(call => call.sql.startsWith('SELECT task."id" FROM "sub_agent_tasks" AS task'))
+    const step = fake.calls.find(call => call.sql.startsWith('SELECT "id" FROM "agent_steps"'))
+    const leases = fake.calls.find(call => call.sql.startsWith("WITH wall_clock AS MATERIALIZED"))
+    expect(parent?.sql).toContain('task."rootTaskId" = $4 AND session."userId" = $5')
+    expect(parent?.sql).toContain('task."leaseOwner" = $6 AND task."attemptCount" = $7')
+    expect(parent?.sql).toContain('task."interruptRequestedAt" IS NULL FOR UPDATE OF task')
+    expect(parent?.sql).not.toContain('task.*')
+    expect(parent?.values).toEqual(["root-1", "session-1", "turn-1", "root-1", "user-1", "parent-owner", 2])
+    expect(fake.calls.indexOf(session!)).toBeLessThan(fake.calls.indexOf(turn!))
+    expect(fake.calls.indexOf(turn!)).toBeLessThan(fake.calls.indexOf(parent!))
+    expect(fake.calls.indexOf(parent!)).toBeLessThan(fake.calls.indexOf(step!))
+    expect(fake.calls.indexOf(step!)).toBeLessThan(fake.calls.indexOf(leases!))
+    expect(leases?.sql).toContain("clock_timestamp()")
+
+    const rejected = fakeClient({ failFence: "parent" })
+    await expect(lockTaskGraphScopeForSteering(rejected.client, scope)).rejects.toThrow("task_graph_parent_fenced")
+    expect(rejected.calls.some(call => call.sql.startsWith("WITH wall_clock"))).toBe(false)
   })
 
   it("redacts sensitive failure and result text and truncates each to 500 UTF-8 bytes", async () => {

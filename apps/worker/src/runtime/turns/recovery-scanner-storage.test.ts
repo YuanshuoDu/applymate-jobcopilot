@@ -90,15 +90,19 @@ function gatePool(rows: Record<string, unknown>[], checkpoint = "gate", nextStag
 
 describe("recovery scanner persistence helpers", () => {
   it("locks an open session and verifies Turn lineage before persisting a reset dispatch", async () => {
-    const fake = fakePool(() => ({ rows: [{ id: "turn-1" }], rowCount: 1 }))
+    const fake = fakePool(sql => sql.startsWith('SELECT "id","topic"') && sql.includes('"idempotencyKey"=$1')
+      ? { rows: [] } : { rows: [{ id: "turn-1" }], rowCount: 1 })
     await persistTurnDispatch(fake.pool, payload, true)
 
     const sql = fake.calls.map(([text]) => text)
     expect(sql[0]).toBe("BEGIN")
-    expect(sql[1]).toContain('session."status" NOT IN (\'aborted\', \'archived\')')
-    expect(sql[2]).toContain('session."userId" = turn."userId"')
-    expect(sql[3]).toContain('WHERE "agent_outbox"."topic" = EXCLUDED."topic"')
-    expect(fake.calls[3]?.[1]).toEqual(expect.arrayContaining(["session-1", "turn-dispatch:turn-1"]))
+    const sessionLock = sql.findIndex(text => text.includes('session."status" NOT IN'))
+    const turnLineage = sql.findIndex(text => text.includes('session."userId" = turn."userId"'))
+    const dispatchWrite = sql.findIndex(text => text.includes('WHERE "agent_outbox"."topic" = EXCLUDED."topic"'))
+    expect(sessionLock).toBeGreaterThan(0)
+    expect(turnLineage).toBeGreaterThan(sessionLock)
+    expect(dispatchWrite).toBeGreaterThan(turnLineage)
+    expect(fake.calls[dispatchWrite]?.[1]).toEqual(expect.arrayContaining(["session-1", "turn-dispatch:turn-1"]))
     expect(sql.at(-1)).toBe("COMMIT")
   })
 
@@ -122,7 +126,8 @@ describe("recovery scanner persistence helpers", () => {
   })
 
   it("keeps a non-runnable reset session as a quiet skip", async () => {
-    const fake = fakePool(sql => sql.includes('FROM "agent_sessions" AS session')
+    const fake = fakePool(sql => sql.startsWith('SELECT "id","topic"') && sql.includes('"idempotencyKey"=$1')
+      ? { rows: [] } : sql.includes('FROM "agent_sessions" AS session')
       ? { rows: [], rowCount: 0 }
       : { rows: [{ id: "turn-1" }], rowCount: 1 })
 
@@ -134,8 +139,12 @@ describe("recovery scanner persistence helpers", () => {
   })
 
   it("maps reclaimed leases to their prior fencing version", async () => {
-    const fake = fakePool(sql => sql.includes("WITH stale")
-      ? { rows: [{ id: "turn-1", sessionId: "session-1", leaseVersion: 8 }], rowCount: 1 }
+    const fake = fakePool(sql => sql.includes("JOIN LATERAL") ? { rows: [] } : sql.includes("WITH stale")
+      ? { rows: [{ id: "turn-1", userId: "user-1", sessionId: "session-1", sessionUserId: "user-1", sessionStatus: "running",
+        rootTaskId: null, source: "user", executionMode: null, leaseOwnerId: "worker-1", leaseVersion: 7,
+        leaseStartedAt: new Date("2026-09-23T11:00:00Z"), leaseExpiresAt: new Date("2026-09-23T11:59:00Z"), revision: 3,
+        updatedAt: new Date("2026-09-23T11:00:00Z"), hasReviewedGenerationCandidate: false, ordinaryTurnId: "turn-1",
+        ordinarySessionId: "session-1", queuedLeaseVersion: 8, queuedRevision: 4 }], rowCount: 1 }
       : {})
     await expect(reclaimExpiredTurns(fake.pool, new Date("2026-09-23T12:00:00Z"), 10)).resolves.toEqual([
       { turnId: "turn-1", sessionId: "session-1", previousLeaseVersion: 7 },
@@ -143,9 +152,95 @@ describe("recovery scanner persistence helpers", () => {
     const stale = fake.calls.find(([sql]) => sql.includes("WITH stale"))?.[0] ?? ""
     expect(stale).toContain("SKIP LOCKED")
     expect(stale).toContain('(turn."source" <> \'automation\' OR turn."executionMode" = \'canonical_task_graph\')')
+    expect(stale).toContain('private_receipt."idempotencyKey" IN (\'reviewed-fill-terminal-only:\' || turn."id"')
+    expect(stale).toContain('reviewed-fill-terminal-only-recovery:\' || turn."id"')
+    expect(stale).not.toContain('private_receipt."topic"')
     expect(fake.calls.some(([sql]) => sql.includes('WHERE turn."id" = stale."id"'))).toBe(true)
+    expect(stale).toContain('"leaseVersion" = turn."leaseVersion" + 1')
+    expect(stale).toContain('"revision" = turn."revision" + 1')
+    expect(stale).toContain('generation."type"=\'reviewed_fill_submit_generation_captured\'')
+    expect(fake.calls.some(([sql]) => sql.includes('SELECT app."id" AS "applicationTaskId"'))).toBe(false)
   })
 
+  it("rolls back only a reviewed candidate when its first-link record is not persisted", async () => {
+    const now = new Date("2030-01-01T00:02:05.000Z"), start = new Date("2030-01-01T00:00:00.000Z")
+    const expiry = new Date("2030-01-01T00:02:00.000Z")
+    const generation = {
+      schemaVersion: "agent-harness.v2.active-reviewed-fill-submit-generation.v1", sourceTurnId: "source-1", rootTaskId: "root-1",
+      turnOwnerId: "worker-1", turnLeaseVersion: 4, turnLeaseStartedAt: start.toISOString(),
+      turnLeaseExpiresAt: expiry.toISOString(), turnRevision: 7, rootAttemptCount: 1,
+      rootLeaseOwnerId: "worker-1", rootLeaseExpiresAt: expiry.toISOString(), fillerTaskId: "filler-1", fillerAttemptCount: 2,
+      userId: "user-1", sessionId: "session-1", turnId: "turn-1", fillTurnId: "turn-1", applicationTaskId: "application-1",
+      jobId: "job-1", workerTaskId: "worker-task-1", approvalId: "approval-1", constraintHash: "a".repeat(64),
+      reservationId: "reservation-1", artifactHash: "b".repeat(64), consumedAt: start.toISOString(), executionId: "execution-1", startEventId: "evt_execution-1",
+    }
+    const app = { applicationTaskId: "application-1", userId: "user-1", sessionId: "session-1", jobId: "job-1", fillTurnId: "turn-1",
+      fillTurnSessionId: "session-1", fillTurnUserId: "user-1", workerTaskId: "worker-task-1", data: generation }
+    const event = { id: "evt_reviewed_submit_generation_execution-1", actor: "worker", body: "Active reviewed Fill submit generation captured", data: generation }
+    const stale = {
+      id: "turn-1", userId: "user-1", sessionId: "session-1", sessionUserId: "user-1", sessionStatus: "running", rootTaskId: "root-1",
+      source: "user", executionMode: "canonical_task_graph", leaseOwnerId: "worker-1", leaseVersion: 4, leaseStartedAt: start,
+      leaseExpiresAt: expiry, revision: 7, updatedAt: start, queuedLeaseVersion: null, queuedRevision: null,
+      hasReviewedGenerationCandidate: true, ordinaryTurnId: null, ordinarySessionId: null,
+    }
+    const fake = fakePool((sql, params) => {
+      if (sql.includes("JOIN LATERAL")) return { rows: [] }
+      if (sql.includes('SELECT turn."id" AS "turnId"')) return { rows: [] }
+      if (sql.includes("WITH stale")) return { rows: [stale] }
+      if (sql.startsWith('UPDATE "agent_turns" AS turn')) return {
+        rows: [{ id: "turn-1", sessionId: "session-1", queuedLeaseVersion: 5, queuedRevision: 8 }], rowCount: 1,
+      }
+      if (sql.startsWith('SELECT "input" FROM "agent_turns"')) return { rows: [{
+        input: { reviewedApplicationMaterialSource: {
+          schemaVersion: "agent-harness.v2.selected-job-reviewed-fill-source.v1", sourceTurnId: "source-1",
+        } },
+      }] }
+      if (sql.includes("pg_advisory_xact_lock")) return { rows: [{ transaction_id: "123", lock_acquired: null }] }
+      if (sql === "SELECT pg_current_xact_id()::text AS transaction_id") return { rows: [{ transaction_id: "123" }] }
+      if (sql.includes('SELECT app."id" AS "applicationTaskId"')) return { rows: [app] }
+      if (sql.includes('SELECT "id","actor","body","data" FROM "application_task_events"')) return { rows: [event] }
+      if (sql.includes('FROM "sub_agent_tasks"') && sql.includes("application_filler")) return { rows: [{
+        id: "filler-1", status: "completed", attemptCount: 2, leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null,
+      }] }
+      if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{
+        id: "root-1", status: "running", role: "orchestrator", taskType: "root", attemptCount: 1, leaseOwner: "worker-1",
+        leaseExpiresAt: expiry, interruptRequestedAt: null, failureReason: null, completedAt: null, closedAt: null,
+        nextAttemptAt: null, result: null,
+      }] }
+      if (sql.includes("turn.interrupted") || sql.includes("session.pause_requested")) return { rows: [] }
+      if (sql.startsWith('SELECT 1 FROM "agent_outbox"')) return { rows: [] }
+      if (sql.includes('FROM "agent_outbox"') && sql.includes('"publishedAt","lastError"')) return { rows: [{
+        id: "dispatch-1", topic: "agent.turn.dispatch", aggregateId: "session-1", idempotencyKey: "turn-dispatch:turn-1",
+        payload: { turnId: "turn-1", sessionId: "session-1", ownerId: "worker-1" }, attemptCount: 3,
+        publishedAt: new Date("2030-01-01T00:00:15.000Z"), lastError: null,
+      }] }
+      if (sql.startsWith('INSERT INTO "agent_outbox"')) return { rows: [], rowCount: 0 }
+      return {}
+    })
+
+    const reclaimed = await reclaimExpiredTurns(fake.pool, now, 1)
+    expect(fake.calls.filter(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toHaveLength(1)
+    expect(reclaimed).toEqual([])
+    expect(fake.calls.filter(([sql]) => sql === "BEGIN")).toHaveLength(2)
+    expect(fake.calls.filter(([sql]) => sql === "COMMIT")).toHaveLength(2)
+    expect(fake.calls.filter(([sql]) => sql === "ROLLBACK")).toHaveLength(0)
+    const selection = fake.calls.findIndex(([sql]) => sql.includes("WITH stale"))
+    const savepoint = fake.calls.findIndex(([sql]) => sql === "SAVEPOINT active_reviewed_fill_reclaim_candidate")
+    const turnCas = fake.calls.findIndex(([sql]) => sql.startsWith('UPDATE "agent_turns" AS turn'))
+    const dispatchLock = fake.calls.findIndex(([sql]) => sql.includes('FROM "agent_outbox"') && sql.includes('"publishedAt","lastError"'))
+    const privateInsert = fake.calls.findIndex(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))
+    const rollbackCandidate = fake.calls.findIndex(([sql]) => sql === "ROLLBACK TO SAVEPOINT active_reviewed_fill_reclaim_candidate")
+    const releaseCandidate = fake.calls.findIndex(([sql]) => sql === "RELEASE SAVEPOINT active_reviewed_fill_reclaim_candidate")
+    expect(selection).toBeGreaterThan(-1)
+    expect(savepoint).toBeGreaterThan(selection)
+    expect(turnCas).toBeGreaterThan(savepoint)
+    expect(dispatchLock).toBeGreaterThan(turnCas)
+    expect(privateInsert).toBeGreaterThan(dispatchLock)
+    expect(rollbackCandidate).toBeGreaterThan(privateInsert)
+    expect(releaseCandidate).toBeGreaterThan(rollbackCandidate)
+    expect(fake.calls.some(([sql]) => sql.includes("JOIN LATERAL"))).toBe(false)
+    expect(fake.calls[turnCas]?.[1]).toEqual(["turn-1", "user-1", "root-1", "worker-1", start, expiry, 4, 7, now])
+  })
   it("leaves unresolved and legacy automation Turns to their AgentRun retry", async () => {
     const fake = fakePool(sql => sql.includes("WITH stale") ? { rows: [], rowCount: 0 } : {})
 
@@ -153,6 +248,33 @@ describe("recovery scanner persistence helpers", () => {
 
     const stale = fake.calls.find(([sql]) => sql.includes("WITH stale"))?.[0] ?? ""
     expect(stale).toContain('turn."executionMode" = \'canonical_task_graph\'')
+  })
+
+  it("keeps ordinary reclaim running when the bounded private scan sees a malformed receipt", async () => {
+    const now = new Date("2026-09-23T12:00:00Z")
+    const fake = fakePool((sql, params) => {
+      if (sql.includes("JOIN LATERAL")) return { rows: [] }
+      if (sql.includes('SELECT turn."id" AS "turnId"')) return { rows: [{ turnId: "private-fill", sessionId: "private-session", userId: "private-user" }] }
+      if (sql.startsWith('SELECT "id","topic"') && params?.[0] === "reviewed-fill-terminal-only:private-fill") return {
+        rows: [{ id: "malformed-private-receipt", topic: "agent.public", aggregateId: "private-session",
+          idempotencyKey: "reviewed-fill-terminal-only:private-fill", payload: {}, publishedAt: null, attemptCount: 0, lastError: null }],
+      }
+      if (sql.includes("WITH stale")) return { rows: [{ id: "ordinary-turn", userId: "ordinary-user", sessionId: "ordinary-session",
+        sessionUserId: "ordinary-user", sessionStatus: "running", rootTaskId: null, source: "user", executionMode: null,
+        leaseOwnerId: "ordinary-worker", leaseVersion: 7, leaseStartedAt: new Date("2026-09-23T11:00:00Z"),
+        leaseExpiresAt: new Date("2026-09-23T11:59:00Z"), revision: 2, updatedAt: new Date("2026-09-23T11:00:00Z"),
+        hasReviewedGenerationCandidate: false, ordinaryTurnId: "ordinary-turn", ordinarySessionId: "ordinary-session",
+        queuedLeaseVersion: 8, queuedRevision: 3 }], rowCount: 1 }
+      return { rows: [] }
+    })
+
+    await expect(reclaimExpiredTurns(fake.pool, now, 1)).resolves.toEqual([
+      { turnId: "ordinary-turn", sessionId: "ordinary-session", previousLeaseVersion: 7 },
+    ])
+    const ordinary = fake.calls.find(([sql]) => sql.includes("WITH stale"))?.[0] ?? ""
+    expect(ordinary).toContain('private_receipt."idempotencyKey" IN')
+    expect(ordinary).not.toContain('private_receipt."topic"')
+    expect(fake.calls.filter(([sql]) => sql === "BEGIN")).toHaveLength(3)
   })
 
   describe("stale scheduled Gate recovery", () => {

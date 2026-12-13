@@ -15,12 +15,13 @@ import { TASK_GRAPH_FINAL_SUMMARY_BINDING, type TaskGraphFinalSummaryBinding } f
 import { formatTaskGraphFinalSummary } from "./subagents/task-graph-final-summary-format.js"
 import { buildTaskGraphFinalSourceManifest } from "./subagents/task-graph-final-source-manifest.js"
 import { approvedFillResumeTerminalStepId, createApprovedFillResumeTerminalStepDescriptor } from "./turns/approved-fill-resume-terminal-step.js"
-import { getApprovedFillTerminalClaim } from "./turns/approved-fill-terminal-claim.js"
+import { getApplicationFillTerminalOnlyClaim, getApprovedFillTerminalClaim } from "./turns/approved-fill-terminal-claim.js"
 import type { TurnLease } from "./turns/lease.js"
 import { turnEngineTenantTransaction } from "./turns/turn-engine-owner-sql.js"
 import { commitTurnTerminal, type TurnEngineTerminalGuard } from "./turns/turn-engine-terminal-commit.js"
 import { toRepositoryJson, type AtomicTurnCompletionInput, type AtomicTurnCompletionResult } from "./turns/turn-engine-types.js"
 import { verifyCandidateFinal } from "./verifier.js"
+import { acknowledgeApplicationFillTerminalOnlyReceipt, revalidateApplicationFillTerminalOnlyClaim } from "./wakeup/application-fill-terminal-only-receipt.js"
 
 type Input = Readonly<{
   pool: Pick<Pool, "connect">
@@ -48,6 +49,7 @@ export async function prepareApprovedApplicationFillTerminal(input: Input): Prom
   const { pool, lease, state, proof, signal, now } = input
   const { rootTaskId } = proof
   const claim = getApprovedFillTerminalClaim(lease)
+  const terminalOnly = claim ? getApplicationFillTerminalOnlyClaim(lease) : undefined
   if (claim && claim !== proof) throw new Error("approved_application_fill_resume_claim_mismatch")
   const { checkCompletion } = input.rootTasks
   if (!checkCompletion || state.rootTaskId !== rootTaskId || state.scope.userId !== lease.userId || state.source !== "user"
@@ -76,7 +78,7 @@ export async function prepareApprovedApplicationFillTerminal(input: Input): Prom
     const selector = parseReviewedApplicationFillSource(turn.rows[0]!.input)
     if (selector.kind === "invalid") return null
     const latest = await readCanonicalApprovedApplicationSubmitResumeProof(client, { lease, rootTaskId, now: now() })
-    return latest && sameCanonicalApprovedApplicationSubmitResumeProof(proof, latest)
+    return latest && (!terminalOnly || latest.state === "form_filled") && sameCanonicalApprovedApplicationSubmitResumeProof(proof, latest)
       ? { proof: latest, reviewed: selector.kind === "selected" } : null
   })
   if (!current) throw new Error("approved_application_fill_resume_not_admitted")
@@ -113,12 +115,15 @@ export async function prepareApprovedApplicationFillTerminal(input: Input): Prom
     if (await sessionTerminalAdmissionKindFor(admission, client, owner) !== (descriptor ? "approved_fill" : "work")) return DENIED
     const latest = await readCanonicalApprovedApplicationSubmitResumeProof(client, { lease, rootTaskId, now: now() })
     if (!latest || !sameCanonicalApprovedApplicationSubmitResumeProof(current.proof, latest)
+      || (terminalOnly && !await revalidateApplicationFillTerminalOnlyClaim(client, lease, terminalOnly, latest))
       || (!descriptor && !await hasCompletedTerminalStep(client, lease, rootTaskId, step))) return DENIED
     const graph = await checkCompletion({ ...graphScope, now: now(), client, terminalAdmission: admission })
     const latestBinding = graph.ok ? graph[TASK_GRAPH_FINAL_SUMMARY_BINDING] : undefined
-    return !signal.aborted && latestBinding && matchesFillGraph(latestBinding, latest)
-      && taskGraphFinalSummaryCopiesMatch(candidate[TASK_GRAPH_FINAL_SUMMARY_BINDING], latestBinding,
-        candidate.finalContent, candidate.response, candidate.finalItemId) ? { ok: true } : DENIED
+    if (signal.aborted || !latestBinding || !matchesFillGraph(latestBinding, latest)
+      || !taskGraphFinalSummaryCopiesMatch(candidate[TASK_GRAPH_FINAL_SUMMARY_BINDING], latestBinding,
+        candidate.finalContent, candidate.response, candidate.finalItemId)) return DENIED
+    return !terminalOnly || await acknowledgeApplicationFillTerminalOnlyReceipt(client, terminalOnly.receipt, lease,
+      terminalOnly.dispatchGeneration, latest.turnRevision) ? { ok: true } : DENIED
   }
   return Object.freeze({
     step,

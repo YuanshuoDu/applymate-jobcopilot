@@ -5,7 +5,7 @@ import { connect as connectTcp } from "node:net"
 import { createHash } from "node:crypto"
 import { chmod, readFile, unlink } from "node:fs/promises"
 import { HOST, REVIEWED_COVER_LETTER, REVIEWED_FILL_BRIDGE_PATH, REVIEWED_SOURCE_GOAL,
-  fixtureModel, required, reviewedChildModel, reviewedMultipartFinalGate, reviewedPlanModel, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
+  fixtureModel, required, reviewedChildModel, reviewedMultipartFinalGate, reviewedMultipartOriginalPlanGate, reviewedPlanModel, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
 import { applicationFillStageTrace, traceApplicationFillExecutor } from "./application-task-full-loop.trace-support.mjs"
 import { createReviewedFixtureQueueWorker, createReviewedSubmitReceiver, provisionReviewedSubmitTransport,
   REVIEWED_MULTIPART_PATH, REVIEWED_MULTIPART_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
@@ -231,19 +231,19 @@ async function startSite() {
         reviewedSubmitCount, reviewedBrowserWritesSealed, deniedBrowserWriteCount, ...reviewedReceiver.stats(),
         blocked, requests, browserTrace, browserProgress })}`)
       if (line === "shutdown") {
-        process.stdin.pause()
-        for (const response of held) response.destroy()
-        for (const socket of proxySockets) socket.destroy()
-        for (const socket of siteSockets) socket.destroy()
-        void Promise.all([
-          new Promise(resolve => proxy.close(() => resolve())),
-          new Promise(resolve => site.close(() => resolve())),
-          new Promise(resolve => reviewedReceiver.server.close(() => resolve())),
-        ]).then(() => Promise.all([SOCKET, reviewedReceiverSocket].map(path => unlink(path).catch(error => {
-          if (error?.code !== "ENOENT") throw error
-        })))).catch(error => {
-          process.stderr.write(`FIXTURE_SHUTDOWN_FAILED ${error instanceof Error ? error.message : String(error)}\n`)
+        process.stdin.destroy()
+        for (const resource of [...held, ...proxySockets, ...siteSockets]) resource.destroy()
+        void Promise.allSettled([proxy, site, reviewedReceiver.server].map(server => new Promise((resolve, reject) =>
+          server.close(error => error ? reject(error) : resolve())
+        ))).then(async closed => {
+          const removed = await Promise.allSettled([SOCKET, reviewedReceiverSocket].map(path => unlink(path).catch(error => {
+            if (error?.code !== "ENOENT") throw error
+          })))
+          if (closed.concat(removed).every(result => result.status === "fulfilled")) return
+          process.exitCode = 1
+          process.stderr.write("FIXTURE_SHUTDOWN_FAILED\n")
         })
+        return
       }
     }
   })
@@ -276,7 +276,8 @@ async function runUnroutedReviewedPostProbe() {
   } finally { await closeAllSlots() }
   say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
 }
-async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false } = {}) {
+async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, reviewedMultipartOriginal = false,
+  terminalOnlyPreIntent = false, terminalOnlyClaimRestart = false, terminalOnlyClaimCrash = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
@@ -302,8 +303,19 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     import("./apply-queue.ts"), import("./application-submit-outbox.ts"), import("../cloak/pool.js"), import("../redis.ts"), import("./reviewed-fill-handoff-outbox.ts"),
   ])
   if (reviewedPreIntent && !await queue.applyQueue.isPaused()) throw new Error("reviewed_pre_intent_queue_not_paused")
-  const approvedFillTerminalAdmission = reviewedPreIntent
-    ? (await import("../runtime/turns/turn-queue-admission.ts")).protectedApprovedFillTerminalAdmission : undefined
+  const terminalOnly = terminalOnlyPreIntent
+    ? (await import("../runtime/wakeup/application-fill-terminal-only-wake.ts")).prepareApplicationFillTerminalOnlyWake(pool, userId) : undefined
+  const approvedFillTerminalAdmission = terminalOnly?.capability ?? (reviewedPreIntent
+    ? (await import("../runtime/turns/turn-queue-admission.ts")).protectedApprovedFillTerminalAdmission : undefined)
+  let crashTurnQueueFactory
+  if (terminalOnlyClaimCrash) {
+    const { createReviewedTerminalOnlyClaimGate, REVIEWED_TERMINAL_ONLY_CRASH_LEASE_MS } =
+      await import("./application-task-full-loop.terminal-only-claim-gate.fixture.mjs")
+    const { getApplicationFillTerminalOnlyClaim } = await import("../runtime/turns/approved-fill-terminal-claim.ts")
+    const { createTurnQueue } = await import("../runtime/turns/turn-queue.ts")
+    const execute = createReviewedTerminalOnlyClaimGate(userId, getApplicationFillTerminalOnlyClaim, say)
+    crashTurnQueueFactory = options => createTurnQueue({ ...options, execute, leaseMs: REVIEWED_TERMINAL_ONLY_CRASH_LEASE_MS })
+  }
   const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: true,
     coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
   const taskGraphCommandPort = flags.taskGraphPlanningEnabled
@@ -315,19 +327,25 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     settleUnknown: async () => undefined,
   })
   let bootstrap
-  const multipartGate = reviewedSubmit ? reviewedMultipartFinalGate(userId, say) : undefined,
-    observer = createMultipartRuntimeObserver(reviewedSubmit, userId, say, createCanonicalTurnRuntime,
-      loadCanonicalTurnState, loadApplicationFillPreparation)
-  await withCloakContext(userId, async page => {
+  const multipartGate = reviewedSubmit ? reviewedMultipartFinalGate(userId, say) : undefined
+  const originalPlanGate = reviewedMultipartOriginal ? reviewedMultipartOriginalPlanGate(userId, say) : undefined
+  const createRuntime = originalPlanGate ? originalPlanGate.wrapRuntimeFactory(createCanonicalTurnRuntime,
+    (await import("../runtime/turns/turn-engine-store.ts")).createPgTurnEngineStore) : createCanonicalTurnRuntime
+  const observer = createMultipartRuntimeObserver(reviewedSubmit, userId, say, createRuntime,
+    loadCanonicalTurnState, loadApplicationFillPreparation)
+  if (!terminalOnlyClaimRestart) await withCloakContext(userId, async page => {
     const response = await page.goto("https://boards.greenhouse.io/example/jobs/1")
     if (response?.status() !== 200) throw new Error("application_task_full_loop_browser_warmup_http_status_unexpected")
     if (await page.title() !== "Fixture Application") throw new Error("application_task_full_loop_browser_warmup_title_unexpected")
   })
   await startProductionWorkerRuntime({ pool, workerId: `application-full-loop-${process.pid}`, productionFlags: flags,
     onBootstrapReady: value => { bootstrap = value }, startAgentRunWorker() {} }, {
-    createOptionalProductionChildExecutor: options => traceApplicationFillExecutor(options.enabled
-      ? createOptionalProductionChildExecutor({ ...options, authorizeUsage, modelRuntimeFactory: ({ task }) => reviewedChildModel(task, pool, userId),
-        ...(stageObserver ? { applicationFillStageObserver: stageObserver } : {}) }) : undefined),
+    createOptionalProductionChildExecutor: options => {
+      const execute = traceApplicationFillExecutor(options.enabled
+        ? createOptionalProductionChildExecutor({ ...options, authorizeUsage, modelRuntimeFactory: ({ task }) => reviewedChildModel(task, pool, userId),
+          ...(stageObserver ? { applicationFillStageObserver: stageObserver } : {}) }) : undefined)
+      return originalPlanGate ? originalPlanGate.wrapFiller(execute) : execute
+    },
     createCanonicalTurnRuntime: (runtimePool, productionOptions) => observer.factory(runtimePool, {
       ...productionOptions, ...taskGraphTemplatesModule.taskGraphRuntimeOptions(taskGraphCommandPort),
       modelRuntimeFactory: ({ state }) => state.goal === REVIEWED_SOURCE_GOAL ? reviewedPlanModel() : fixtureModel({ beforeFinalResponse: multipartGate?.beforeFinalResponse }), authorizeUsage,
@@ -348,6 +366,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
         return {
           ...bootstrapOptions,
           ...(approvedFillTerminalAdmission ? { approvedFillTerminalAdmission } : {}),
+          ...(crashTurnQueueFactory ? { turnQueueFactory: crashTurnQueueFactory } : {}),
           // Source admission and dependency resume both pass through the real Turn dispatch scan.
           turnRecoveryIntervalMs: 250,
           ...(subagents ? { subagents: { ...subagents, intervalMs: 250 } } : {}),
@@ -362,11 +381,15 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
       readFile(required("AGENT_TEST_TLS_CA_PATH")), import("../flows/helpers.js"),
     ])
     const socketPath = required("APPLICATION_TASK_FULL_LOOP_SOCKET_PATH") + ".rs"
-    applyWorker = await createReviewedFixtureQueueWorker(queue, (scope, task) =>
-      multipartGate.holding && multipartGate.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId) && task.applyUrl === REVIEWED_MULTIPART_URL
-        ? provisionReviewedSubmitTransport({ socketPath, ca, resumePath: task.resumeTempPath,
-          expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say }) : undefined,
-    )
+    applyWorker = await createReviewedFixtureQueueWorker(queue, (scope, task) => {
+      const selection = !multipartGate.holding ? "gate_not_holding"
+        : !multipartGate.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId) ? "scope_mismatch"
+          : task.applyUrl !== REVIEWED_MULTIPART_URL ? "destination_mismatch" : "selected"
+      say("REVIEWED_MULTIPART_TRANSPORT_SELECTION " + selection)
+      return selection === "selected" ? provisionReviewedSubmitTransport({ socketPath, ca,
+        resumePath: task.resumeTempPath, expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say })
+        : undefined
+    })
   }
   applyWorker.on("active", job => say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`))
   applyWorker.on("stalled", (jobId, previousState) => say(`APPLY_JOB_STALLED ${jobId} previousState=${previousState}`))
@@ -385,9 +408,16 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
   subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
   if (!turns || !subagents) throw new Error("canonical_turn_or_subagent_consumer_missing")
   const startApplyWorker = () => { void applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")) }
-  if (!multipartGate && !reviewedPreIntent) startApplyWorker()
+  const turnDispatchQueue = bootstrap?.turns.queue
+  if (terminalOnlyClaimRestart && (approvedFillTerminalAdmission || !turnDispatchQueue
+    || !await turnDispatchQueue.isPaused() || !await queue.applyQueue.isPaused() || applyWorker.isRunning())) {
+    throw new Error("reviewed_terminal_only_restart_containment_failed")
+  }
+  if (terminalOnlyClaimRestart) await applyWorker.close()
+  if (!multipartGate && !reviewedPreIntent && !terminalOnlyClaimRestart) startApplyWorker()
   say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")
+  if (terminalOnlyClaimRestart) say("REVIEWED_TERMINAL_ONLY_CLAIM_WORKER_READY")
   process.stdin.setEncoding("utf8")
   let buffer = ""
   // The approval wakeup consumer belongs to the reviewed witness window.
@@ -397,11 +427,21 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
     const commands = lines.map(line => line.trim())
-    if (reviewedPreIntent && commands.includes("quiesce-reviewed-pre-intent")) {
+    if ((reviewedPreIntent || originalPlanGate || terminalOnlyClaimRestart) && commands.includes("quiesce-reviewed-pre-intent")) {
       process.stdin.off("data", onWorkerCommand)
       resolve(true)
       return
     }
+    if (terminalOnly) {
+      const prefix = "arm-reviewed-pre-intent-wake "
+      const command = commands.find(value => value.startsWith(prefix))
+      if (command) {
+        let scope
+        try { if (command.length <= 4096) scope = JSON.parse(command.slice(prefix.length)) } catch {}
+        say(terminalOnly.nominate(scope) ? "REVIEWED_PRE_INTENT_WAKE_ARMED" : "REVIEWED_PRE_INTENT_WAKE_REJECTED")
+      }
+    }
+    originalPlanGate?.armFromCommands(commands)
     armMultipartRuntimeObservation(commands, observer.observation, say)
     if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
     if (commands.includes("shutdown")) { multipartGate?.release(); process.stdin.pause(); resolve(false); return }
@@ -409,7 +449,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     if (multipartGate?.holding && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()
     if (!reviewedWakeups && commands.includes("start-reviewed-wakeups")) {
       reviewedWakeups = import("../runtime/wakeup/consumer.ts").then(({ startAgentWakeupConsumer }) => {
-        const consumer = startAgentWakeupConsumer(pool)
+        const consumer = startAgentWakeupConsumer(pool, terminalOnly ? { applicationFillTerminalOnlyWake: terminalOnly.capability } : undefined)
         say("REVIEWED_WAKEUP_CONSUMER_READY")
         return consumer
       }).catch(() => { say("REVIEWED_WAKEUP_CONSUMER_START_FAILED") })
@@ -430,7 +470,11 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
 else if (mode === "reviewed-submit-worker") await startWorker({ reviewedSubmit: true })
+else if (mode === "reviewed-multipart-original-worker") await startWorker({ reviewedSubmit: true, reviewedMultipartOriginal: true })
 else if (mode === "reviewed-pre-intent-worker") await startWorker({ reviewedPreIntent: true })
+else if (mode === "reviewed-terminal-only-pre-intent-worker") await startWorker({ reviewedPreIntent: true, terminalOnlyPreIntent: true })
+else if (mode === "reviewed-terminal-only-claim-worker") await startWorker({ terminalOnlyClaimRestart: true })
+else if (mode === "reviewed-terminal-only-claim-crash-worker") await startWorker({ terminalOnlyClaimRestart: true, terminalOnlyClaimCrash: true })
 else if (mode === "workbench-submit-recovery-publisher") {
   try {
     const { runWorkbenchSubmitRecoveryPublisher } = await import("./application-task-full-loop.submit-recovery.fixture-support.mjs")

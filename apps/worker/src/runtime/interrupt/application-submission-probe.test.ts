@@ -3,9 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const withExactAttemptFence = vi.hoisted(() => vi.fn());
 const appendFencedSubmitAudit = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const lockActiveGeneration = vi.hoisted(() => vi.fn());
+const recordActiveGeneration = vi.hoisted(() => vi.fn());
 vi.mock("../../queue/application-submit-fence.js", () => ({
   withExactAttemptFence,
   appendFencedSubmitAudit,
+}));
+vi.mock("../../db/active-reviewed-fill-submit-generation.js", () => ({
+  lockActiveReviewedFillSubmitGeneration: lockActiveGeneration,
+  recordActiveReviewedFillSubmitGeneration: recordActiveGeneration,
 }));
 
 import { acquireApplicationSubmissionStartFence, isApplicationSubmissionStopped, startApplicationSubmissionStopProbe } from "./application-submission-probe.js";
@@ -47,6 +53,8 @@ function fakePool(turnStatus = "in_progress", interrupted = false, markerRowCoun
 }
 
 beforeEach(() => {
+  lockActiveGeneration.mockReset().mockResolvedValue(null);
+  recordActiveGeneration.mockReset().mockResolvedValue(true);
   withExactAttemptFence.mockImplementation(async (
     _client: unknown,
     _identity: ApplicationSubmitIdentity,
@@ -60,6 +68,90 @@ afterEach(() => {
 });
 
 describe("application submission Stop probe", () => {
+  it("writes the exact active generation after the start marker and before the same transaction commits", async () => {
+    const { pool, clients } = fakePool();
+    const proof = { kind: "reviewed", sourceTurnId: "source_1", reservationId: "attempt_1",
+      artifactHash: "a".repeat(64), consumedAt: "2000-01-01T00:02:00.000Z" } as const;
+    const candidate = { sourceTurnId: proof.sourceTurnId, rootTaskId: "root_1", turnOwnerId: "worker_owner_2",
+      turnLeaseVersion: 4, turnLeaseStartedAt: "2000-01-01T00:01:00.000Z", turnLeaseExpiresAt: "2000-01-01T00:03:00.000Z",
+      turnRevision: 7, rootAttemptCount: 1, rootLeaseOwnerId: "worker_owner_2",
+      rootLeaseExpiresAt: "2000-01-01T00:03:00.000Z", fillerTaskId: "filler_1", fillerAttemptCount: 2 };
+    lockActiveGeneration.mockResolvedValue(candidate);
+    recordActiveGeneration.mockImplementation(async (client: { query: ReturnType<typeof vi.fn> }) => {
+      const calls = client.query.mock.calls.map(([sql]) => sql);
+      expect(calls.some(sql => sql.includes("UPDATE application_tasks") && sql.includes("submission_request_started"))).toBe(true);
+      expect(calls).not.toContain("COMMIT");
+      return true;
+    });
+    vi.spyOn(reviewedFence, "inspectApplicationSubmitRequestFence")
+      .mockResolvedValue({ kind: "current", proof });
+
+    const fence = await acquireApplicationSubmissionStartFence(pool, scope);
+
+    expect(fence.state).toBe("ready");
+    expect(lockActiveGeneration).toHaveBeenCalledWith(clients[0], scope);
+    expect(recordActiveGeneration).toHaveBeenCalledWith(clients[0], scope, proof, candidate);
+    expect(clients[0]?.query).toHaveBeenLastCalledWith("COMMIT");
+    await fence.release(false);
+  });
+
+  it("rolls back the start marker when an eligible generation cannot be recorded", async () => {
+    const { pool, clients, connect } = fakePool();
+    const proof = { kind: "reviewed", sourceTurnId: "source_1", reservationId: "attempt_1",
+      artifactHash: "a".repeat(64), consumedAt: "2000-01-01T00:02:00.000Z" } as const;
+    const candidate = { sourceTurnId: proof.sourceTurnId, rootTaskId: "root_1", turnOwnerId: "owner_2",
+      turnLeaseVersion: 2, turnLeaseStartedAt: "2000-01-01T00:01:00.000Z", turnLeaseExpiresAt: "2000-01-01T00:03:00.000Z",
+      turnRevision: 1, rootAttemptCount: 1, rootLeaseOwnerId: "owner_2",
+      rootLeaseExpiresAt: "2000-01-01T00:03:00.000Z", fillerTaskId: "filler_1", fillerAttemptCount: 1 };
+    lockActiveGeneration.mockResolvedValue(candidate);
+    recordActiveGeneration.mockResolvedValue(false);
+    vi.spyOn(reviewedFence, "inspectApplicationSubmitRequestFence")
+      .mockResolvedValueOnce({ kind: "current", proof });
+
+    await expect(acquireApplicationSubmissionStartFence(pool, scope)).resolves.toMatchObject({ state: "inactive" });
+
+    expect(connect).toHaveBeenCalledOnce();
+    expect(recordActiveGeneration).toHaveBeenCalledOnce();
+    expect(clients[0]?.query).toHaveBeenCalledWith("ROLLBACK");
+    expect(clients[0]?.query).not.toHaveBeenCalledWith("COMMIT");
+    expect(clients[0]?.release).toHaveBeenCalledOnce();
+  });
+
+  it("does not commit or open the request boundary when generation recording throws", async () => {
+    const { pool, clients, connect } = fakePool();
+    const proof = { kind: "reviewed", sourceTurnId: "source_1", reservationId: "attempt_1",
+      artifactHash: "a".repeat(64), consumedAt: "2000-01-01T00:02:00.000Z" } as const;
+    lockActiveGeneration.mockResolvedValue({
+      sourceTurnId: proof.sourceTurnId, rootTaskId: "root_1", turnOwnerId: "owner_2",
+      turnLeaseVersion: 2, turnLeaseStartedAt: "2000-01-01T00:01:00.000Z", turnLeaseExpiresAt: "2000-01-01T00:03:00.000Z",
+      turnRevision: 1, rootAttemptCount: 1, rootLeaseOwnerId: "owner_2",
+      rootLeaseExpiresAt: "2000-01-01T00:03:00.000Z", fillerTaskId: "filler_1", fillerAttemptCount: 1,
+    });
+    recordActiveGeneration.mockRejectedValue(new Error("witness write unavailable"));
+    vi.spyOn(reviewedFence, "inspectApplicationSubmitRequestFence")
+      .mockResolvedValueOnce({ kind: "current", proof });
+
+    await expect(acquireApplicationSubmissionStartFence(pool, scope)).rejects.toThrow("witness write unavailable");
+
+    expect(connect).toHaveBeenCalledOnce();
+    expect(clients[0]?.query).toHaveBeenCalledWith("ROLLBACK");
+    expect(clients[0]?.query).not.toHaveBeenCalledWith("COMMIT");
+    expect(clients[0]?.release).toHaveBeenCalledOnce();
+  });
+
+  it("keeps legacy reviewed-boundary behavior outside the active-generation witness", async () => {
+    const { pool, clients } = fakePool();
+    vi.spyOn(reviewedFence, "inspectApplicationSubmitRequestFence")
+      .mockResolvedValue({ kind: "current", proof: { kind: "legacy" } });
+
+    const fence = await acquireApplicationSubmissionStartFence(pool, scope);
+
+    expect(fence.state).toBe("ready");
+    expect(recordActiveGeneration).not.toHaveBeenCalled();
+    expect(clients[0]?.query).toHaveBeenLastCalledWith("COMMIT");
+    await fence.release(false);
+  });
+
   it("commits the marker under the exact fence, then holds a fresh fence through the request boundary", async () => {
     const { pool, clients, connect } = fakePool();
     const fence = await acquireApplicationSubmissionStartFence(pool, scope);

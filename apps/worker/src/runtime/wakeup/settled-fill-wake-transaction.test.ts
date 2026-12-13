@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto"
 import { hashApprovalScope } from "@jobcopilot/agent-protocol"
-import { redactAgentEvent } from "@jobcopilot/shared"
+import { APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_SCHEMA, APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_TOPIC,
+  applicationFillTerminalOnlyReceiptIdentity, redactAgentEvent, type ApplicationFillTerminalOnlyReceipt } from "@jobcopilot/shared"
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { reviewedFillDependencyWaitReceipt } from "../../queue/settled-approved-fill-dependency-park.js"
 import { protocolScope } from "../approval/types.js"
 
 const proofState = vi.hoisted(() => ({
@@ -21,6 +23,10 @@ vi.mock("../../db/reviewed-application-submit-material.js", () => ({
 }))
 
 import { runSettledFillWakeHold } from "./settled-fill-wake-transaction.js"
+import { prepareApplicationFillTerminalOnlyWake, runApplicationFillTerminalOnlyWake } from "./application-fill-terminal-only-wake.js"
+import { readApplicationFillTerminalOnlyReceipt } from "./application-fill-terminal-only-receipt.js"
+import { APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_TOPIC, applicationFillTerminalOnlyRecoveryKey } from "./application-fill-terminal-only-recovery.js"
+import { TURN_DISPATCH_TOPIC, turnDispatchKey } from "../turns/recovery-scanner-common.js"
 import type pg from "pg"
 
 const USER = "user_1", SESSION = "session_1", TURN = "turn_1", APP = "application_1", JOB = "job_1"
@@ -29,6 +35,11 @@ const TOOL = `application-submit:${APP}`, RESOURCE = "a".repeat(64), MATERIAL = 
 const TITLE = "Final submission authorization"
 const BODY = "The form was filled without submission. Review the current job, material alignment, required answers, and sensitive declarations before authorizing an external submission."
 const QUEUED_BODY = "User approved this job for background submission."
+const privateScope = { userId: USER, sessionId: SESSION, fillTurnId: TURN, applicationTaskId: APP, jobId: JOB,
+  rootTaskId: "root_1", fillerTaskId: "filler_1", fillerAttemptCount: 1, approvalId: APPROVAL, priorLeaseVersion: 1 }
+const dependencyResult = { status: "waiting_for_dependency", waitId: "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a",
+  stepCount: 2, toolCallCount: 2, finalItemId: null }
+const dependencyConsumedAt = new Date("2026-01-02T00:00:00.000Z")
 
 type RotationEvent = ReturnType<typeof rotationEvent>
 function rotationEvent(scopeHash: string, revision: number, sequence: number) {
@@ -45,6 +56,8 @@ function rotationEvent(scopeHash: string, revision: number, sequence: number) {
 
 async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean; pause?: boolean; otherWait?: boolean;
   ownerMismatch?: boolean; eventMismatch?: boolean; approvalToolCallId?: string; ackRows?: number; liveTurnLease?: boolean;
+  dependency?: "exact" | "missing"; reserved?: boolean; sameJobAttempt?: boolean; workbenchHandoff?: boolean;
+  browserAttempt?: number; wakeAlreadyAcked?: boolean; wrongWakeCause?: boolean; receiptConflict?: boolean;
   rotatedNonceHashes?: readonly string[]; rotationEvidence?: (events: RotationEvent[]) => RotationEvent[]; alreadyResumed?: boolean;
   queueFault?: "wrong-wrapper-receipt" | "extra-wrapper-approval" | "wrong-submit-receipt" | "extra-submit-approval" } = {}) {
   const expiresAt = new Date("2099-01-01T00:00:00.000Z"), decidedAt = new Date("2026-01-01T00:00:00.000Z"), revision = 5
@@ -68,9 +81,10 @@ async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean;
     leaseExpiresAt: options.liveTurnLease ? new Date("2099-01-01T00:00:00.000Z") : null,
     leaseStartedAt: options.liveTurnLease ? new Date("2026-01-01T00:00:00.000Z") : null,
     completedAt: null, notStopped: !options.stop, notPaused: !options.pause }
-  const root = { id: "root_1", status: "waiting_for_user", leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null,
-    completedAt: null, closedAt: null, nextAttemptAt: null, failureReason: null }
-  const filler = { id: "filler_1", attemptCount: 1, status: "completed", leaseOwner: null, leaseExpiresAt: null,
+  const root = { id: "root_1", status: options.dependency ? "waiting" : "waiting_for_user", leaseOwner: null, leaseExpiresAt: null,
+    interruptRequestedAt: null, completedAt: null, closedAt: null, nextAttemptAt: null, failureReason: null,
+    result: options.dependency ? dependencyResult : null }
+  const filler = { id: "filler_1", attemptCount: 1, status: "completed", taskType: "application_fill_for_review", leaseOwner: null, leaseExpiresAt: null,
     interruptRequestedAt: null, completedAt: new Date("2026-01-01T00:00:00.000Z"), closedAt: null, nextAttemptAt: null, failureReason: null }
   const approval = { id: APPROVAL, userId: USER, sessionId: SESSION, turnId: TURN, taskId: APP, jobId: JOB,
     type: "submit_application", status: "approved", title: TITLE, body: BODY,
@@ -98,12 +112,33 @@ async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean;
     resumeId: "resume_1", question: null }
   const job = { id: JOB, userId: USER, url: "https://example.test/apply", status: "saved",
     workflowState: "ready_to_apply", appliedAt: null }
+  const browserEvent = { actor: "worker", data: {
+    schemaVersion: "agent-harness.v2.reviewed-application-fill-browser-start.v1", userId: USER, sessionId: SESSION,
+    fillTurnId: TURN, applicationTaskId: APP, fillerTaskId: "filler_1", attemptCount: options.browserAttempt ?? 1,
+    leaseOwner: "fill-owner", leaseExpiresAt: "2099-01-01T00:00:00.000Z", sourceTurnId: SOURCE, rootTaskId: "source-root",
+    graphRevision: 3, jobId: JOB, writerTaskId: "writer", reviewerTaskId: "reviewer", reviewerToolCallId: "review-call",
+    artifactId: "artifact_1", version: 2, reviewHash: `sha256:${"a".repeat(64)}`, contentHash: `sha256:${"b".repeat(64)}`,
+    sourceDigest: `sha256:${"c".repeat(64)}`,
+  } }
+  const consumed = reviewedFillDependencyWaitReceipt(privateScope, { ...dependencyResult, fillerTaskId: "filler_1",
+    fillerAttemptCount: 1, waitStepId: "wait-step", waitToolCallId: "wait-call" }, dependencyConsumedAt)
   const queueRows = options.phase === "queued" ? queuedSubmission(scopeHash, options.queueFault) : { event: null, outbox: null, app: null, job: null }
   if (queueRows.app) Object.assign(app, queueRows.app)
   if (queueRows.job) Object.assign(job, queueRows.job)
   const calls: Array<{ sql: string; params?: unknown[] }> = []
+  let receipt: unknown
+  let recovery: unknown
+  const recoveryKey = applicationFillTerminalOnlyRecoveryKey(TURN)
   const query = vi.fn(async (sql: string, params?: unknown[]) => {
     calls.push({ sql, params })
+    if (sql.includes('dispatch."id" AS "dispatchId"')) {
+      const stagedReceipt = (receipt as { payload: ApplicationFillTerminalOnlyReceipt } | undefined)?.payload
+      return stagedReceipt ? { rows: [{ status: "queued", leaseOwnerId: null, leaseVersion: stagedReceipt.priorLeaseVersion,
+        revision: stagedReceipt.approvedTurnRevision + 1, dispatchId: stagedReceipt.dispatchId, topic: TURN_DISPATCH_TOPIC,
+        aggregateId: SESSION, idempotencyKey: turnDispatchKey(TURN),
+        payload: { turnId: TURN, sessionId: SESSION, ownerId: `wakeup:${stagedReceipt.wakeEventId}` },
+        publishedAt: null, attemptCount: stagedReceipt.dispatchGeneration, lastError: null }], rowCount: 1 } : { rows: [], rowCount: 0 }
+    }
     if (sql.includes('SELECT "id","userId","status" FROM "agent_sessions"') && sql.includes("FOR UPDATE"))
       return { rows: [{ id: SESSION, userId: options.ownerMismatch ? "foreign_user" : USER, status: "running" }], rowCount: 1 }
     if (sql.includes("FROM \"agent_turns\" AS turn")) return { rows: [turn], rowCount: 1 }
@@ -132,14 +167,42 @@ async function fixture(options: { phase?: "prequeue" | "queued"; stop?: boolean;
         .sort((left, right) => Number(right.sequence) - Number(left.sequence))[0]
       return rotation ? { rows: [...rows, rotation], rowCount: rows.length + 1 } : { rows, rowCount: rows.length }
     }
-    if (sql.includes('FROM "submission_attempt"')) return { rows: [], rowCount: 0 }
+    if (sql.includes('FROM "submission_attempt"')) return { rows: options.reserved ? [{ receiptId: APPROVAL, state: "reserved" }]
+      : options.sameJobAttempt && sql.includes('"userId"=$2 AND "jobId"=$3') ? [{ id: "another-receipt" }] : [] }
     if (sql.includes('FROM "agent_items"') && sql.includes('"type" IN')) return options.otherWait ? { rows: [{ id: "other_wait" }], rowCount: 1 } : { rows: [], rowCount: 0 }
     if (sql.includes('FROM "agent_approvals"') && sql.includes('"status"=\'pending\'')) return { rows: [], rowCount: 0 }
-    if (sql.includes('FROM "agent_wait_conditions"')) return { rows: [], rowCount: 0 }
+    if (sql.includes('FROM "agent_wait_conditions"')) return { rows: sql.includes('"id"=$3 OR') && options.dependency === "exact"
+      ? [{ id: dependencyResult.waitId, userId: USER, sessionId: SESSION, consumedAt: dependencyConsumedAt }] : [] }
     if (sql.includes('FROM "agent_turns"') && sql.includes('"id"<>')) return { rows: [], rowCount: 0 }
+    if (sql.includes("'reviewed_application_fill_browser_started'")) return { rows: [browserEvent] }
+    if (sql.includes('FROM "application_task_events"') && params?.[1] === consumed.type) return {
+      rows: options.dependency === "exact" ? [{ ...consumed, createdAt: dependencyConsumedAt }] : [],
+    }
     if (sql.includes('FROM "application_task_events"')) return { rows: queueRows.event ? [queueRows.event] : [], rowCount: queueRows.event ? 1 : 0 }
+    if (sql.startsWith('SELECT "id" FROM "agent_outbox"') && String(params?.[1]).startsWith("application.submit.enqueue-handoff.v1:"))
+      return { rows: options.workbenchHandoff ? [{ id: params?.[0] }] : [] }
     if (sql.includes('FROM "agent_outbox"') && sql.includes('"id"=$1 OR')) return { rows: queueRows.outbox ? [queueRows.outbox] : [], rowCount: queueRows.outbox ? 1 : 0 }
-    if (sql.includes('FROM "agent_outbox"') && sql.includes('FOR UPDATE')) return { rows: [{ id: "wake_outbox", aggregateId: SESSION, payload, publishedAt: null }], rowCount: 1 }
+    if (sql.includes('FROM "agent_outbox"') && sql.includes('FOR UPDATE')) return {
+      rows: [{ id: "wake_outbox", aggregateId: SESSION, payload: options.wrongWakeCause ? { ...payload, causationId: "foreign" } : payload,
+        publishedAt: options.wakeAlreadyAcked ? decidedAt : null }], rowCount: 1,
+    }
+    if (sql.startsWith('SELECT "id","attemptCount" FROM "agent_outbox"')) return { rows: [{ id: "dispatch_outbox", attemptCount: 7 }] }
+    if (sql.startsWith('INSERT INTO "agent_outbox"') && params?.[1] === APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_TOPIC) {
+      const body = JSON.parse(String(params[4])) as ApplicationFillTerminalOnlyReceipt
+      receipt = { ...applicationFillTerminalOnlyReceiptIdentity(body), payload: options.receiptConflict ? { ...body, rootTaskId: "other-root" } : body,
+        publishedAt: null, attemptCount: 0, lastError: null }
+      return { rowCount: options.receiptConflict ? 0 : 1 }
+    }
+    if (sql.startsWith('INSERT INTO "agent_outbox"') && params?.[1] === APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_TOPIC) {
+      const body = JSON.parse(String(params[4])) as Record<string, unknown>
+      recovery = { id: `agent-${recoveryKey}`, topic: APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_TOPIC, aggregateId: SESSION,
+        idempotencyKey: recoveryKey, payload: body, publishedAt: null, attemptCount: 0, lastError: null }
+      return { rowCount: 1 }
+    }
+    if (sql.includes('"idempotencyKey"=$1 LIMIT 2') && params?.[0] === recoveryKey) return { rows: recovery ? [recovery] : [] }
+    if (sql.includes('"idempotencyKey"=$1 LIMIT 2')) return { rows: receipt ? [receipt] : [] }
+    if (sql.startsWith('UPDATE "agent_turns"') || sql.startsWith('INSERT INTO "agent_outbox"')) return { rowCount: 1 }
+    if (sql.includes('RETURNING "eventSequence"')) return { rows: [{ eventSequence: "99" }] }
     if (sql.startsWith("UPDATE \"agent_outbox\"")) return { rows: [], rowCount: options.ackRows ?? 1 }
     return { rows: [], rowCount: 0 }
   })
@@ -327,5 +390,73 @@ describe("settled Fill wake transaction", () => {
     expect(receipt.calls.some(call => call.sql.startsWith('UPDATE "agent_outbox"'))).toBe(false)
     const transient = await fixture({ ackRows: 0 })
     await expect(runSettledFillWakeHold(transient.client, transient.hint, USER)).rejects.toThrow("ack_missing")
+  })
+})
+
+describe("private pre-intent Fill wake transaction", () => {
+  function prepare(test: Awaited<ReturnType<typeof fixture>>) {
+    const pool = { connect: vi.fn(async () => test.client) }
+    const prepared = prepareApplicationFillTerminalOnlyWake(pool, USER)
+    expect(prepared.nominate(privateScope)).toBe(true)
+    return {
+      run: () => runApplicationFillTerminalOnlyWake(test.client, pool, prepared.capability, test.hint),
+      receipt: () => readApplicationFillTerminalOnlyReceipt(test.client, TURN),
+    }
+  }
+
+  it.each([undefined, "exact"] as const)("reuses one original Turn wake and dispatch with dependency %s", async dependency => {
+    const test = await fixture({ dependency })
+    const privateWake = prepare(test)
+    await expect(privateWake.run()).resolves.toBe("published")
+    const { calls } = test
+    const sourceFence = calls.findIndex(call => call.sql === "SOURCE_MATERIAL_FENCE")
+    const sessionLock = calls.findIndex(call => call.sql.includes('FROM "agent_sessions"') && call.sql.includes("FOR UPDATE"))
+    const wakeLock = calls.findIndex(call => call.sql.startsWith('SELECT "id","aggregateId","payload","publishedAt"'))
+    const turnWrite = calls.findIndex(call => call.sql.startsWith('UPDATE "agent_turns"'))
+    expect(sourceFence).toBeLessThan(sessionLock)
+    expect(sessionLock).toBeLessThan(wakeLock)
+    expect(wakeLock).toBeLessThan(turnWrite)
+    expect(calls[turnWrite]?.params).toEqual([TURN, SESSION, USER, 7])
+    expect(calls.filter(call => call.sql.includes("INSERT INTO \"agent_events\"") && call.sql.includes("'turn.resumed'")))
+      .toEqual([expect.objectContaining({ params: expect.arrayContaining([SESSION, TURN, ITEM, test.payload.eventId]) })])
+    expect(calls.filter(call => call.sql.startsWith('INSERT INTO "agent_outbox"') && call.params?.[1] === "agent.turn.dispatch"))
+      .toEqual([expect.objectContaining({ params: expect.arrayContaining([SESSION, `turn-dispatch:${TURN}`]) })])
+    expect(calls.filter(call => call.sql.startsWith('UPDATE "agent_outbox"')).map(call => call.params))
+      .toEqual([["wake_outbox", "agent.turn.wakeup", SESSION, null, USER]])
+    expect(calls.some(call => /^(UPDATE|INSERT|DELETE) "(application_tasks|application_task_events|submission_attempt|agent_approvals)"/.test(call.sql))).toBe(false)
+    expect(await privateWake.receipt()).toEqual({ ...privateScope, schemaVersion: APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_SCHEMA,
+      approvedTurnRevision: 7, decisionEventId: "resolved_event", wakeEventId: test.payload.eventId, wakeOutboxId: "wake_outbox",
+      dispatchId: "dispatch_outbox", dispatchGeneration: 7, constraintHash: test.scopeHash })
+    const receiptWrite = calls.findIndex(call => call.params?.[1] === APPLICATION_FILL_TERMINAL_ONLY_RECEIPT_TOPIC)
+    const recoveryWrite = calls.findIndex(call => call.params?.[1] === APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_TOPIC)
+    const ack = calls.findIndex(call => call.sql.startsWith('UPDATE "agent_outbox"'))
+    expect(turnWrite).toBeLessThan(receiptWrite)
+    expect(receiptWrite).toBeLessThan(recoveryWrite)
+    expect(recoveryWrite).toBeLessThan(ack)
+    expect(JSON.parse(String(calls[recoveryWrite]?.params?.[4]))).toMatchObject({ state: "armed", dispatchGeneration: 7 })
+  })
+
+  it.each([
+    { phase: "queued" }, { reserved: true }, { sameJobAttempt: true }, { workbenchHandoff: true },
+    { eventMismatch: true }, { stop: true }, { pause: true },
+    { dependency: "missing" }, { browserAttempt: 2 }, { wrongWakeCause: true },
+  ] as const)("declines inexact or changed proof without waking or acknowledging %#", async options => {
+    const test = await fixture(options), privateWake = prepare(test)
+    await expect(privateWake.run()).rejects.toThrow()
+    expect(await privateWake.receipt()).toBeUndefined()
+    expect(test.calls.some(call => /^(UPDATE|INSERT|DELETE) /.test(call.sql))).toBe(false)
+  })
+
+  it("skips an already acknowledged wake and requires the exact receipt and ACK to finish staging", async () => {
+    const prior = await fixture({ wakeAlreadyAcked: true }), duplicate = prepare(prior)
+    await expect(duplicate.run()).resolves.toBe("skipped")
+    expect(await duplicate.receipt()).toBeUndefined()
+    expect(prior.calls.some(call => /^(UPDATE|INSERT|DELETE) /.test(call.sql))).toBe(false)
+
+    const stale = await fixture({ ackRows: 0 }), unfenced = prepare(stale)
+    await expect(unfenced.run()).rejects.toThrow("ack_missing")
+    const conflict = await fixture({ receiptConflict: true })
+    await expect(prepare(conflict).run()).rejects.toThrow("application_fill_terminal_only_wake_unavailable")
+    expect(conflict.calls.some(call => call.sql.startsWith('UPDATE "agent_outbox"'))).toBe(false)
   })
 })

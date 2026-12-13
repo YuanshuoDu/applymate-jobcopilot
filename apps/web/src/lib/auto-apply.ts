@@ -1,5 +1,6 @@
 import { db } from "@/lib/db";
 import type { Prisma } from "@prisma/client";
+import type { ApplicationFillTerminalOnlyReceipt } from "@jobcopilot/shared";
 import { lockAndReadReviewedSubmitMaterial, lockReviewedSubmitHandoffScope, replayReceiptScopeMatches } from "@/lib/agent/approval/reviewed-submit-material";
 import {
   acknowledgeWorkbenchSubmitEnqueueHandoff, lockWorkbenchSubmitEnqueueWitness, readWorkbenchSubmitDecision,
@@ -11,7 +12,7 @@ import { claimUnmarkedLegacyApplicationFill } from "@/lib/agent/approval/reviewe
 import { requireLegacyPolicy } from '@/lib/agent/policy/legacy'
 import { applicationFillTaskGraphEnabled, asRecord, assertActiveAccount, assertJobPreflight, assertUnattendedApplyEnabled,
   AutoApplyError, readApplicationJobPreflight, validateAutoApplyUrl } from "./auto-apply-guards";
-import { exactSubmitTaskWhere, SUBMIT_EXPIRED, SUBMIT_NOT_READY, SUBMIT_SCOPE_CHANGED, SubmitIntentAdmissionError, writeAuthorizedSubmitIntent } from "./auto-apply-submit-transaction";
+import { exactSubmitTaskWhere, newSubmitQueueWriteError, SUBMIT_EXPIRED, SUBMIT_NOT_READY, SUBMIT_SCOPE_CHANGED, SubmitIntentAdmissionError, writeAuthorizedSubmitIntent } from "./auto-apply-submit-transaction";
 import { withTenantContext } from "./db/tenant-context";
 import { runWithTenantContext, validateTenantUserId } from "./db/tenant-store";
 
@@ -105,6 +106,7 @@ export async function queueAutonomousApplication(input: {
   replayOnly?: boolean;
 }): Promise<{ taskId: string }> {
   const { userId, jobId, applicationTaskId, approvalId, receiptNonce, replayOnly } = input;
+  let completedFillAtWrite: ApplicationFillTerminalOnlyReceipt | undefined;
   try {
     await assertActiveAccount(userId);
     let expectedJobUrl = replayOnly ? "" : input.applyUrl ?? "";
@@ -164,12 +166,14 @@ export async function queueAutonomousApplication(input: {
       if (!proof || proof.mode === "unavailable" || proof.scopeHash !== constraintHash) throw new AutoApplyError(SUBMIT_SCOPE_CHANGED);
 
       assertSubmitPolicy(scope, toolCallId);
-      return writeAuthorizedSubmitIntent(tx, { intent, proof, current, expectedJobUrl });
+      return writeAuthorizedSubmitIntent(tx, { intent, proof, current, expectedJobUrl,
+        beforeCompletedFillWrite: completion => { completedFillAtWrite = completion },
+      });
     });
     return { taskId };
   } catch (error) {
     if (error instanceof AutoApplyError) throw error;
-    throw new AutoApplyError("Application submission is temporarily unavailable.");
+    throw newSubmitQueueWriteError(completedFillAtWrite);
   }
 }
 

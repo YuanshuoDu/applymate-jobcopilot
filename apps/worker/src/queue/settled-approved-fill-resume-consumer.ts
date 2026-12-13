@@ -12,6 +12,7 @@ import { commitSettledApprovedFillTerminalInTransaction } from "../runtime/turns
 import { withTurnTerminalTransaction } from "../runtime/turns/turn-engine-terminal-transaction.js"
 import { claimParkedSettledFillResume, lockSettledFillResumeScope, type SettledFillResumeReceipt } from "./settled-approved-fill-resume-claim.js"
 import { parseSettledApprovedFillResumeOutboxRow } from "./settled-approved-fill-resume-outbox.js"
+import { observeSettledFillResume, type SettledFillResumeObserver, type SettledFillResumeStage } from "./settled-approved-fill-resume-observation.js"
 
 type Payload = SettledFillResumeReceipt["payload"]
 type Row = Record<string, unknown>
@@ -77,31 +78,56 @@ async function readCommittedHandoff(client: PoolClient, payload: Payload, handof
   return witness ? row.finalItemId : null
 }
 
+async function observeRead<T>(observer: SettledFillResumeObserver | undefined, stage: SettledFillResumeStage,
+  read: () => Promise<T>, accepted: (value: T) => boolean, reportEntry = true): Promise<T> {
+  if (reportEntry) observeSettledFillResume(observer, stage, "entered")
+  try {
+    const value = await read()
+    if (observer) {
+      try { observeSettledFillResume(observer, stage, accepted(value) ? "advanced" : "unavailable") } catch { /* Diagnostic only. */ }
+    }
+    return value
+  } catch (error) { observeSettledFillResume(observer, stage, "exception"); throw error }
+}
+
 /** Consumes one exact private handoff. The caller selects the receipt, never an ordinary Turn job. */
-export async function consumeSettledApprovedFillResume(pool: Pool, candidate: unknown): Promise<ConsumeResult> {
+export async function consumeSettledApprovedFillResume(pool: Pool, candidate: unknown,
+  observer?: SettledFillResumeObserver): Promise<ConsumeResult> {
   const receipt = parseSettledApprovedFillResumeOutboxRow(candidate)
   if (!receipt) return UNAVAILABLE
   const { payload } = receipt, { userId, rootTaskId, applicationTaskId, approvalId } = payload
   const handoffHash = createHash("sha256").update(canonicalJson(receipt), "utf8").digest("hex")
+  let ackWritten = false, scopeReadStarted = false
+  observeSettledFillResume(observer, "scope", "entered")
   try {
-    return await withTurnTerminalTransaction(pool, userId, {
+    const result = await withTurnTerminalTransaction<ConsumeResult>(pool, userId, {
       guarded: true, reviewedFillSourceFence: true, requireCommitAcknowledgement: true,
     }, async client => {
-      const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, userId)
-      const scope = await lockSettledFillResumeScope(client, payload)
-      if (!scope) return UNAVAILABLE
-      const state = await persistedReceiptState(client, receipt)
+      scopeReadStarted = true
+      const locked = await observeRead(observer, "scope", async () => {
+        const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, userId)
+        const scope = await lockSettledFillResumeScope(client, payload)
+        return scope ? { chronologyLock, scope } : null
+      }, Boolean, false)
+      if (!locked) return UNAVAILABLE
+      const { chronologyLock, scope } = locked
+      const state = await observeRead(observer, "receipt_state", () => persistedReceiptState(client, receipt), Boolean)
       if (state === "acknowledged" && scope.status === "completed") {
         const finalItemId = await readCommittedHandoff(client, payload, handoffHash, scope.leaseVersion, scope.rootResult)
+        observeSettledFillResume(observer, "receipt_state", finalItemId ? "replay" : "unavailable")
         return finalItemId ? { kind: "already_completed", finalItemId } : UNAVAILABLE
       }
-      if (state !== "pending" || scope.status !== "parked") return UNAVAILABLE
+      if (state !== "pending" || scope.status !== "parked") {
+        observeSettledFillResume(observer, "receipt_state", "unavailable")
+        return UNAVAILABLE
+      }
 
-      const claimed = await claimParkedSettledFillResume(client, scope, payload)
+      const claimed = await claimParkedSettledFillResume(client, scope, payload, observer)
       if (!claimed) return UNAVAILABLE
       const { lease, accounting } = claimed
       const approvals = createPgApprovalStore(pool, { userId })
-      const proof = await readApprovedFillSettledTerminalProof(client, { lease, rootTaskId, applicationTaskId, approvalId, approvals }, parkedSettledFillProof)
+      const proof = await observeRead(observer, "terminal_proof", () => readApprovedFillSettledTerminalProof(client,
+        { lease, rootTaskId, applicationTaskId, approvalId, approvals }, parkedSettledFillProof), value => !!value && matchesHandoff(payload, value))
       if (!proof || !matchesHandoff(payload, proof)) throw new InvalidParkedSettlement()
       const nomination = { schemaVersion: "agent-harness.v2.approved-fill-terminal-nomination.v1",
         ...Object.fromEntries(SETTLED_FILL_NOMINATED_PROOF_KEYS.map(key => [key, proof[key]])),
@@ -112,13 +138,20 @@ export async function consumeSettledApprovedFillResume(pool: Pool, candidate: un
       const data = settledApprovedFillTerminalAdmissionData(descriptor)
       const owner = executionOwnerFence({ kind: "turn", taskId: rootTaskId, lease })
       if (!data || owner.kind !== "turn") throw new Error("settled_fill_resume_descriptor_unconfirmed")
-      const completed = await commitSettledApprovedFillTerminalInTransaction({ client, chronologyLock }, {
+      const completed = await observeRead(observer, "terminal_write", () => commitSettledApprovedFillTerminalInTransaction({ client, chronologyLock }, {
         ...data.terminal, owner, response: data.response, now: lease.leaseStartedAt,
-      }, descriptor)
-      await acknowledge(client, receipt)
+      }, descriptor), () => true)
+      await observeRead(observer, "ack", () => acknowledge(client, receipt), () => true)
+      ackWritten = true
       return { kind: "completed", finalItemId: completed.finalItemId }
     })
+    if (result.kind === "completed" || result.kind === "already_completed") {
+      observeSettledFillResume(observer, "commit", result.kind === "completed" ? "advanced" : "replay")
+    }
+    return result
   } catch (error: unknown) {
+    if (!scopeReadStarted) observeSettledFillResume(observer, "scope", "exception")
+    if (ackWritten) observeSettledFillResume(observer, "commit", "exception")
     if (error instanceof InvalidParkedSettlement) return UNAVAILABLE
     throw error
   }

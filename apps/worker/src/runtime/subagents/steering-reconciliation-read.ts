@@ -4,7 +4,7 @@ import { parseCognitiveAgendaReceipt } from "../turns/cognitive-agenda-receipt.j
 import { steeringReconciliationId, steeringReconciliationRevision, steeringReconciliationSequence, validSteeringReconciliationScope, STEERING_RECONCILIATION_MAX_UNRESOLVED_INPUTS,
   STEERING_RECONCILIATION_BRANCH_REPAIR_SCHEMA_VERSION, STEERING_RECONCILIATION_FAILED_BRANCH_REPAIR_SCHEMA_VERSION, STEERING_RECONCILIATION_OPERATIONAL_FAILURE_SCHEMA_VERSION,
   type SteeringReconciliationPendingInput, type SteeringReconciliationScope, type SteeringReconciliationState } from "./steering-reconciliation-contract.js"
-import { lockTaskGraphScope } from "./task-graph-pg-state.js"
+import { lockTaskGraphScopeForSteering } from "./task-graph-pg-state.js"
 import { taskGraphItemId } from "./task-graph-snapshot.js"
 import { readSteeringReconciliationHistory } from "./steering-reconciliation-history.js"
 import { sessionTerminalAdmissionKindFor, type SessionTerminalAdmission } from "../session-gate.js"
@@ -178,7 +178,7 @@ async function readAgenda(client: Client, scope: SteeringReconciliationScope, st
 async function readSteeringReconciliationStateInternal(client: Client, scope: SteeringReconciliationScope, admission?: SessionTerminalAdmission): Promise<SteeringReconciliationState> {
   if (!validSteeringReconciliationScope(scope)) throw new Error("steering_reconciliation_scope_invalid")
   const admissionKind = admission ? await sessionTerminalAdmissionKindFor(admission, client, scope) : null
-  await lockTaskGraphScope(client, scope, admissionKind !== "derived_fill" && admissionKind !== "approved_fill")
+  await lockTaskGraphScopeForSteering(client, scope, admissionKind !== "derived_fill" && admissionKind !== "approved_fill")
   const rootId = await readOriginalInputId(client, scope, scope.rootInputId)
   const candidates = readInputCandidates(client, scope, rootId)
   const graph = await client.query<Row>(`SELECT item."revision" FROM "agent_items" AS item WHERE item."id" = $1 AND item."sessionId" = $2 AND item."turnId" = $3 AND item."taskId" = $4 AND item."type" = 'task_graph'`,

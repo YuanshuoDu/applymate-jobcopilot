@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { isAbsolute, resolve } from "node:path"
-import { parkedSettledApplyPhaseMarker, readParkedSettledCommand, waitForParkedSettledWorker }
-  from "./application-task-full-loop.parked-settled-apply-observation.fixture.mjs"
+import { assertParkedSettledRole, observeParkedSettledResources, observeParkedSettledShutdownStage, parkedSettledApplyPhaseMarker, readParkedSettledCommand, scheduleParkedSettledResourceSamples, waitForParkedSettledWorker } from "./application-task-full-loop.parked-settled-apply-observation.fixture.mjs"
 
 const DATABASE = "applymate_agent_brain_ci"
 const DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:5432/${DATABASE}`
@@ -63,17 +62,6 @@ function roleUrl(raw, base, prefix) {
   return { connectionString: url.href, login: url.username }
 }
 
-async function assertRole(pool, expected, nomination) {
-  const { rows } = await pool.query(`SELECT current_user AS "login", session_user AS "sessionLogin", current_database() AS "database",
-    role.rolsuper AS "superuser", role.rolbypassrls AS "bypassRls", role.rolcanlogin AS "canLogin",
-    row_security_active('agent_sessions'::regclass) AS "sessionRls", row_security_active('agent_outbox'::regclass) AS "outboxRls",
-    has_column_privilege('agent_outbox', 'payload', 'SELECT') AS "payloadSelect"
-    FROM pg_catalog.pg_roles AS role WHERE role.rolname = current_user`)
-  const role = rows[0]
-  if (rows.length !== 1 || role?.login !== expected || role.sessionLogin !== expected || role.database !== DATABASE
-    || role.superuser !== false || role.bypassRls !== false || role.canLogin !== true || role.sessionRls !== true || role.outboxRls !== true
-    || role.payloadSelect !== !nomination) throw new Error("parked_settled_role_boundary_invalid")
-}
 function submitIdentity(intent) {
   const { applicationTaskId, userId, jobId, sessionId, fillTurnId, receiptId, constraintHash, workerTaskId } = intent
   return { applicationTaskId, userId, jobId, sessionId, fillTurnId, approvalId: receiptId, constraintHash, workerTaskId }
@@ -154,14 +142,31 @@ async function assertRunnableQueue(queue, expected, allowTarget) {
   }
 }
 
+const RESUME_STAGES = new Set(["nomination", "receipt_read", "scope", "receipt_state", "approval_wait", "accounting",
+  "dependency", "claim", "terminal_proof", "terminal_write", "ack", "commit"])
+const RESUME_DISPOSITIONS = new Set(["entered", "advanced", "unavailable", "replay", "exception"])
+
+/** Fixed, bounded labels only; reports cannot change the observed transaction. */
+export function createParkedSettledResumeStageObserver(report) {
+  const emitted = new Set()
+  return (stage, disposition) => {
+    if (!RESUME_STAGES.has(stage) || !RESUME_DISPOSITIONS.has(disposition)) return
+    const marker = `PARKED_SETTLED_RESUME_STAGE ${stage} ${disposition}`
+    if (emitted.has(marker)) return
+    emitted.add(marker)
+    try { report(marker) } catch { /* Optional observation cannot affect runtime. */ }
+  }
+}
+
 export async function runParkedSettledFillWorker({ env, input, report, platform = process.platform }) {
   const guard = requireProtectedFixture(env, platform)
   const { Pool } = await import("pg")
   const workerPool = new Pool({ connectionString: guard.worker.connectionString, max: 4, connectionTimeoutMillis: 5_000 })
   const nominationPool = new Pool({ connectionString: guard.nomination.connectionString, max: 1, connectionTimeoutMillis: 5_000 })
-  let queue, applyWorker, applyRun, privateRuntime, applyResultsPool, closeSlots, redis, wakeObserver, runFailed = false, phase = "worker_start_command"
+  let queue, applyWorker, applyRun, privateRuntime, applyResultsPool, closeSlots, redis, wakeObserver, releaseResumeObserver,
+    runFailed = false, phase = "worker_start_command"
   try {
-    await Promise.all([assertRole(workerPool, guard.worker.login, false), assertRole(nominationPool, guard.nomination.login, true)])
+    await Promise.all([assertParkedSettledRole(workerPool, guard.worker.login, false, DATABASE), assertParkedSettledRole(nominationPool, guard.nomination.login, true, DATABASE)])
     const [queueModule, privateModule, transportModule, shared, cloak, redisModule, applyResults, wakeDiagnostic, holdValidators, wakeTypes] = await Promise.all([
       import("./apply-queue.js"), import("./private-settled-fill-runtime.js"), import("./application-task-full-loop.reviewed-submit-transport.mjs"),
       import("@jobcopilot/shared"), import("../cloak/pool.js"), import("../redis.js"), import("../db/apply-results.js"),
@@ -179,6 +184,10 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     wakeObserver = wakeDiagnostic.observeParkedSettledWakeFailures(
       workerPool, guard.userId, report,
       { exactApprovedFillWait: holdValidators.exactApprovedFillWait, scopeMatches: holdValidators.scopeMatches, parseWakeup: wakeTypes.parseWakeup })
+    try {
+      const { registerSettledFillResumeObserver } = await import("./settled-approved-fill-resume-observation.js")
+      releaseResumeObserver = registerSettledFillResumeObserver(workerPool, createParkedSettledResumeStageObserver(report))
+    } catch { /* Failure to observe must not affect the real operation. */ }
     privateRuntime = await privateModule.startPrivateSettledFillRuntime(prepared)
     report("PARKED_SETTLED_FILL_READY")
     const line = await readParkedSettledCommand(input)
@@ -210,24 +219,32 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     if (runFailed || await queue.applyQueue.isPaused() !== true) throw new Error("parked_settled_apply_queue_unpaused_early")
     phase = "worker_armed_marker"
     report("PARKED_SETTLED_APPLY_ARMED")
-    const shutdown = await readParkedSettledCommand(input)
+    const shutdown = await observeParkedSettledShutdownStage(report, "shutdown_command", () => readParkedSettledCommand(input))
     if (shutdown !== "shutdown") throw new Error("parked_settled_worker_shutdown_invalid")
-    await applyWorker.close()
-    await applyRun
+    await observeParkedSettledShutdownStage(report, "apply_worker_close", () => applyWorker.close())
+    await observeParkedSettledShutdownStage(report, "apply_run", () => applyRun)
     applyWorker = undefined
     applyRun = undefined
   } catch {
     try { report(parkedSettledApplyPhaseMarker(phase)) } catch {}
     throw new Error("parked_settled_worker_failed")
   } finally {
-    try { await applyWorker?.close(); await applyRun } catch {}
-    try { await privateRuntime?.close() } catch {} finally { wakeObserver?.close() }
-    try { await queue?.applyWorker.close() } catch {}
-    try { await queue?.applyQueue.close() } catch {}
-    try { await closeSlots?.() } catch {}
-    try { await applyResultsPool?.end() } catch {}
-    try { await workerPool.end() } catch {}
-    try { await nominationPool.end() } catch {}
-    try { await redis?.closeSharedRedisConnections() } catch {}
+    try {
+      if (applyWorker) await observeParkedSettledShutdownStage(report, "cleanup_apply_worker_close", () => applyWorker.close())
+      if (applyRun) await observeParkedSettledShutdownStage(report, "cleanup_apply_run", () => applyRun)
+    } catch {}
+    try { await observeParkedSettledShutdownStage(report, "private_runtime_close", () => privateRuntime?.close()) } catch {} finally {
+      try { releaseResumeObserver?.() } catch {}
+      wakeObserver?.close()
+    }
+    try { await observeParkedSettledShutdownStage(report, "queue_worker_close", () => queue?.applyWorker.close()) } catch {}
+    try { await observeParkedSettledShutdownStage(report, "queue_close", () => queue?.applyQueue.close()) } catch {}
+    try { await observeParkedSettledShutdownStage(report, "browser_slots_close", () => closeSlots?.()) } catch {}
+    try { await observeParkedSettledShutdownStage(report, "apply_results_pool_close", () => applyResultsPool?.end()) } catch {}
+    try { await observeParkedSettledShutdownStage(report, "worker_pool_close", () => workerPool.end()) } catch {}
+    try { await observeParkedSettledShutdownStage(report, "nomination_pool_close", () => nominationPool.end()) } catch {}
+    try { await observeParkedSettledShutdownStage(report, "redis_close", () => redis?.closeSharedRedisConnections()) } catch {}
+    observeParkedSettledResources(report, process.stdin)
+    scheduleParkedSettledResourceSamples(report, process.stdin)
   }
 }

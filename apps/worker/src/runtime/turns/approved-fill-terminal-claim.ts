@@ -1,29 +1,39 @@
 import { isDeepStrictEqual } from "node:util"
 import type pg from "pg"
+import type { ApplicationFillTerminalOnlyReceipt } from "@jobcopilot/shared"
 import { acquireSourceMaterialFence } from "../../db/source-material-fence.js"
 import {
   readCanonicalApprovedApplicationSubmitResumeProof,
   type CanonicalApprovedApplicationSubmitResumeProof,
 } from "../canonical-approved-application-submit-resume-proof.js"
+import { hasExactApprovedFillWake, matchesApplicationFillTerminalOnlyProof, readApplicationFillTerminalOnlyReceipt,
+  type ApplicationFillTerminalOnlyClaim } from "../wakeup/application-fill-terminal-only-receipt.js"
+import { claimApplicationFillTerminalOnlyRecovery, isApplicationFillTerminalOnlyRecoveryForReceipt,
+  readApplicationFillTerminalOnlyRecovery } from "../wakeup/application-fill-terminal-only-recovery.js"
 import { LeaseUnavailable, transaction } from "./lease-transaction.js"
 import { parseTurnJobPayload, TURN_MAX_LEASE_MS, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { payloadJson, TURN_DISPATCH_TOPIC, turnDispatchKey } from "./recovery-scanner-common.js"
 
 type Client = pg.PoolClient
 type Row = Record<string, unknown>
-type Claimed = Readonly<{ lease: TurnLease; proof: CanonicalApprovedApplicationSubmitResumeProof }>
-const claims = new WeakMap<TurnLease, CanonicalApprovedApplicationSubmitResumeProof>()
+type Claimed = Readonly<{ lease: TurnLease; proof: CanonicalApprovedApplicationSubmitResumeProof; terminalOnly?: ApplicationFillTerminalOnlyClaim }>
+const claims = new WeakMap<TurnLease, Claimed>()
 
 /** The exact lease object is the process-local receipt for completion-only execution. */
 export function getApprovedFillTerminalClaim(lease: TurnLease): CanonicalApprovedApplicationSubmitResumeProof | undefined {
-  return claims.get(lease)
+  return claims.get(lease)?.proof
+}
+
+export function getApplicationFillTerminalOnlyClaim(lease: TurnLease): ApplicationFillTerminalOnlyClaim | undefined {
+  return claims.get(lease)?.terminalOnly
 }
 
 /** Claims a queued Fill in a running or derived waiting Session only after proving its approved wake. */
 export async function claimApprovedFillTerminalLease(input: Readonly<{
   pool: LeasePool; payload: TurnJobPayload; now: Date; leaseMs: number; dispatchGeneration?: number
+  requireReceipt?: true
 }>): Promise<TurnLease | null> {
-  const { pool, now, leaseMs, dispatchGeneration } = input
+  const { pool, now, leaseMs, dispatchGeneration, requireReceipt } = input
   const payload = parseTurnJobPayload(input.payload)
   if (!payload || !Object.values(payload).every(validId) || !validDate(now)
     || !Number.isInteger(leaseMs) || leaseMs < 1 || leaseMs > TURN_MAX_LEASE_MS
@@ -42,6 +52,7 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
       const { userId, rootTaskId } = owner.rows[0] ?? {}
       if (owner.rows.length !== 1 || !validId(userId) || !validId(rootTaskId)) throw new LeaseUnavailable()
       await client.query("SELECT set_config($1, $2, true)", ["app.user_id", userId])
+      if (requireReceipt && !await readApplicationFillTerminalOnlyReceipt(client, payload.turnId)) throw new LeaseUnavailable()
       if (!await hasApprovedFillWaitShape(client, payload, userId)) throw new LeaseUnavailable()
 
       await acquireSourceMaterialFence(client, [userId])
@@ -51,6 +62,13 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
       const locked = session.rows[0]
       if (session.rows.length !== 1 || locked?.id !== payload.sessionId || locked.userId !== userId
         || (locked.status !== "running" && locked.status !== "waiting_for_user")) throw new LeaseUnavailable()
+      const receipt = await readApplicationFillTerminalOnlyReceipt(client, payload.turnId)
+      const recovery = receipt ? await readApplicationFillTerminalOnlyRecovery(client, payload.turnId) : undefined
+      if (receipt === null || recovery === null || (requireReceipt && !receipt) || (receipt && (receipt.userId !== userId || receipt.rootTaskId !== rootTaskId
+        || receipt.sessionId !== payload.sessionId || (recovery === undefined
+          ? dispatchGeneration !== receipt.dispatchGeneration || payload.ownerId !== `wakeup:${receipt.wakeEventId}`
+          : !isApplicationFillTerminalOnlyRecoveryForReceipt(recovery, receipt) || recovery.state !== "armed"
+            || dispatchGeneration !== recovery.dispatchGeneration || payload.ownerId !== recovery.dispatchOwnerId)))) throw new LeaseUnavailable()
 
       const updated = await client.query<Row>(`UPDATE "agent_turns" AS turn
         SET "status"='in_progress', "leaseOwnerId"=$4, "leaseStartedAt"=$5,
@@ -79,18 +97,26 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
       if (!lease || !await lockIdleRoot(client, lease, rootTaskId)) throw new LeaseUnavailable()
 
       const proof = await readCanonicalApprovedApplicationSubmitResumeProof(client, { lease, rootTaskId, now })
+      const turnRevision = row.revision
+      const expectedRevision = Number.isSafeInteger(turnRevision) ? Number(turnRevision) : -1
+      const currentProofMatches = !receipt || (proof !== null && await matchesApplicationFillTerminalOnlyProof(client, receipt, proof,
+        recovery ? { turnLeaseVersion: lease.leaseVersion, turnRevision: expectedRevision } : undefined))
       if (!proof || !hasPhaseIntentProof(proof)
         || proof.userId !== userId || proof.sessionId !== lease.sessionId || proof.turnId !== lease.turnId || proof.rootTaskId !== rootTaskId
         || proof.turnOwnerId !== lease.ownerId || proof.turnLeaseVersion !== lease.leaseVersion || proof.turnRevision !== row.revision
-        || !await hasExactApprovedWake(client, lease, proof)
-        || !await acknowledgeCurrentDispatch(client, lease, proof, payload, dispatchGeneration)) throw new LeaseUnavailable()
-      return { lease, proof }
+        || !await hasExactApprovedFillWake(client, lease, proof, receipt)
+        || !currentProofMatches
+        || !await acknowledgeCurrentDispatch(client, lease, proof, payload, dispatchGeneration, receipt)) throw new LeaseUnavailable()
+      if (receipt && !await claimApplicationFillTerminalOnlyRecovery(client, receipt, payload, lease, dispatchGeneration,
+        expectedRevision, recovery === undefined && lease.leaseVersion === receipt.priorLeaseVersion + 1
+          && expectedRevision === receipt.approvedTurnRevision + 2)) throw new LeaseUnavailable()
+      return { lease, proof, ...(receipt ? { terminalOnly: Object.freeze({ receipt, dispatchGeneration }) } : {}) }
     })
   } catch (error: unknown) {
     if (error instanceof LeaseUnavailable) return null
     throw error
   }
-  claims.set(claimed.lease, Object.freeze({ ...claimed.proof }))
+  claims.set(claimed.lease, { ...claimed, proof: Object.freeze({ ...claimed.proof }) })
   return claimed.lease
 }
 
@@ -141,44 +167,13 @@ async function lockIdleRoot(client: Client, lease: TurnLease, rootTaskId: string
   return result.rows.length === 1 && result.rows[0]?.id === rootTaskId
 }
 
-async function hasExactApprovedWake(client: Client, lease: TurnLease, proof: CanonicalApprovedApplicationSubmitResumeProof): Promise<boolean> {
-  const { applicationTaskId, approvalId, waitItemId } = proof
-  const events = await client.query<Row>(`SELECT "id", "sessionId", "turnId", "itemId", "taskId", "sequence"::text AS "sequence",
-      "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload"
-    FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "itemId"=$3
-      AND "type" IN ('approval.resolved','turn.wakeup','turn.resumed') LIMIT 4 FOR SHARE`,
-  [lease.sessionId, lease.turnId, waitItemId])
-  if (events.rows.length !== 3 || !events.rows.every(event => validId(event.id) && event.sessionId === lease.sessionId
-    && event.turnId === lease.turnId && event.itemId === waitItemId)) return false
-  const resolved = events.rows.find(row => row.type === "approval.resolved")
-  const wake = events.rows.find(row => row.type === "turn.wakeup")
-  const resumed = events.rows.find(row => row.type === "turn.resumed")
-  if (!resolved || !wake || !resumed || !validId(resolved.idempotencyKey)
-    || !resolved.idempotencyKey.startsWith("agent-wait-command:") || resolved.idempotencyKey === "agent-wait-command:") return false
-
-  const wait = { waitKind: "approval", waitId: approvalId, itemId: waitItemId, turnId: lease.turnId,
-    toolCallId: `application-submit:${applicationTaskId}`, status: "approved" }
-  const nextTurnRevision = proof.approvalRevision + 2
-  const approved = { ...wait, nextTurnRevision, answerAvailable: false }
-  return proof.turnRevision >= nextTurnRevision + 2
-    && resolved.actor === "user" && resolved.taskId === applicationTaskId
-    && resolved.correlationId === approvalId && resolved.causationId === waitItemId
-    && isDeepStrictEqual(resolved.payload, approved)
-    && wake.actor === "user" && wake.taskId === null && wake.correlationId === lease.turnId
-    && wake.causationId === resolved.id && wake.idempotencyKey === `${resolved.idempotencyKey}:wakeup`
-    && (isDeepStrictEqual(wake.payload, approved) || isDeepStrictEqual(wake.payload, { ...approved, answerAvailable: "[REDACTED]" }))
-    && resumed.actor === "system" && resumed.taskId === null && resumed.correlationId === lease.turnId
-    && resumed.causationId === wake.id && resumed.idempotencyKey === `agent-wakeup:${wake.id}:resumed`
-    && isDeepStrictEqual(resumed.payload, { ...wait, resumedFromEventId: wake.id })
-    && before(resolved.sequence, wake.sequence) && before(wake.sequence, resumed.sequence)
-}
-
 async function acknowledgeCurrentDispatch(
   client: Client, lease: TurnLease, proof: CanonicalApprovedApplicationSubmitResumeProof, payload: TurnJobPayload, generation: number,
+  receipt?: ApplicationFillTerminalOnlyReceipt,
 ): Promise<boolean> {
   const key = turnDispatchKey(lease.turnId)
   const result = await client.query<Row>(`SELECT dispatch."id", dispatch."topic", dispatch."aggregateId", dispatch."idempotencyKey",
-      dispatch."payload", dispatch."publishedAt", dispatch."attemptCount"
+      dispatch."payload", dispatch."publishedAt", dispatch."attemptCount", dispatch."lastError"
     FROM "agent_outbox" AS dispatch JOIN "agent_turns" AS turn ON turn."id"=$1 AND turn."sessionId"=dispatch."aggregateId"
     WHERE dispatch."topic"=$2 AND dispatch."aggregateId"=$3 AND dispatch."idempotencyKey"=$4
       AND turn."userId"=$5 AND turn."status"='in_progress' AND turn."leaseOwnerId"=$6 AND turn."leaseVersion"=$7
@@ -193,6 +188,7 @@ async function acknowledgeCurrentDispatch(
   const row = result.rows[0]
   if (result.rows.length !== 1 || !row || !validId(row.id) || row.topic !== TURN_DISPATCH_TOPIC || row.aggregateId !== lease.sessionId
     || row.idempotencyKey !== key || !isDeepStrictEqual(row.payload, payload)) return false
+  if (receipt && (row.id !== receipt.dispatchId || (row.publishedAt !== null && row.lastError !== null))) return false
   if (row.publishedAt !== null) return date(row.publishedAt) !== null && row.attemptCount === generation + 1
   if (row.attemptCount !== generation) return false
 
@@ -203,11 +199,6 @@ async function acknowledgeCurrentDispatch(
       AND "payload"=$5::jsonb AND "attemptCount"=$6 AND "publishedAt" IS NULL
     RETURNING "id"`, [row.id, TURN_DISPATCH_TOPIC, lease.sessionId, key, payloadJson(payload), generation])
   return marked.rowCount === 1 && marked.rows.length === 1 && marked.rows[0]?.id === row.id
-}
-
-function before(left: unknown, right: unknown): boolean {
-  return typeof left === "string" && typeof right === "string" && /^[0-9]+$/.test(left) && /^[0-9]+$/.test(right)
-    && BigInt(left) < BigInt(right)
 }
 
 function validDate(value: unknown): value is Date { return value instanceof Date && Number.isFinite(value.getTime()) }

@@ -1,13 +1,19 @@
 import { describe, expect, it } from "vitest"
+import { TASK_GRAPH_TEMPLATES } from "./subagents/task-graph-template-definitions.js"
 
 import {
-  failedInteractiveDiscoveryShortlist, interactiveDiscoveryRootToolAllowed, parseInteractiveDiscoveryShortlist,
+  failedInteractiveDiscoveryShortlist, INTERACTIVE_DISCOVERY_TEMPLATES, interactiveDiscoveryRootToolAllowed, parseInteractiveDiscoveryShortlist,
   rootTaskAllowedActions, rootToolNames, rootToolSurface, terminalInteractiveDiscoveryShortlist, validInteractiveDiscoveryShortlist, validTerminalInteractiveDiscoveryShortlist,
 } from "./interactive-discovery-contract.js"
 
 const completed = { schemaVersion: 1, status: "completed", items: [{ jobId: "job-1", score: 8, evidenceIds: ["read:job:job-1"] }], failures: [] }
 
 describe("interactive discovery contract", () => {
+  it("uses the canonical leaf Scout and Analyst templates", () => {
+    expect(INTERACTIVE_DISCOVERY_TEMPLATES.scout).toBe(TASK_GRAPH_TEMPLATES.scout)
+    expect(INTERACTIVE_DISCOVERY_TEMPLATES.analyst).toBe(TASK_GRAPH_TEMPLATES.analyst)
+  })
+
   it("accepts only a bounded, ordered, evidence-bearing result", () => {
     expect(parseInteractiveDiscoveryShortlist(completed)).toEqual(completed)
     expect(validInteractiveDiscoveryShortlist(completed)).toBe(true)

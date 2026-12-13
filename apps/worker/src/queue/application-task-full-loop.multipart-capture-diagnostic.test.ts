@@ -1,12 +1,21 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 type Attachment = Readonly<{ name: string; bytes: Buffer; firstName: string }>
 type Inspection = Readonly<{ kind: "parsed"; attachment: Attachment } |
   { kind: "rejected"; reason: string }>
 type Binding = Readonly<{ kind: "bound"; attachment: Attachment } | { kind: "rejected"; reason: string }>
+type PreflightInput = Readonly<{
+  method: string; intentUrl: string; page: Readonly<{ url(): string }>; expectedUrl: string; token: unknown
+  isExactToken(value: unknown): boolean; resumePath?: string; expectedFirstName?: string; maxBytes: number
+  statFile(path: string): Promise<Readonly<{ isFile(): boolean; size: number }>>
+  readFile(path: string): Promise<Buffer>; report(value: string): void
+}>
+type Preflight = Readonly<{ kind: "ready"; approvedAttachment: Buffer } |
+  { kind: "rejected"; stage: string } | { kind: "thrown"; stage: string; error: unknown }>
 type Subject = Readonly<{
   inspectReviewedMultipartBody(body: unknown, contentType: string, coverLetter: string): Promise<Inspection>
   bindReviewedMultipartAttachment(attachment: Attachment, expected: Readonly<{ fileName: string; approvedBytes: Buffer; firstName: string }>): Binding
+  inspectReviewedSubmitPreflight(input: PreflightInput): Promise<Preflight>
 }>
 
 async function loadSubject(): Promise<Subject> {
@@ -22,6 +31,26 @@ const filePart = (name = "resume", fileName = "resume.pdf", type = "application/
   `Content-Disposition: form-data; name="${name}"; filename="${fileName}"\r\nContent-Type: ${type}\r\n\r\n${bytes.toString("binary")}`
 const fieldPart = (name: string, value: string) => `Content-Disposition: form-data; name="${name}"\r\n\r\n${value}`
 const validBody = multipart([filePart(), fieldPart("first_name", "Mira"), fieldPart("cover_letter", "Reviewed fixture letter")])
+const privateResumePath = "C:\\private\\resume.pdf"
+const privateFailureText = "private file metadata detail"
+
+function preflightInput(overrides: Partial<PreflightInput> = {}) {
+  return {
+    method: "POST",
+    intentUrl: "https://boards.greenhouse.io/example-reviewed-native/jobs/1",
+    page: { url: () => "https://boards.greenhouse.io/example-reviewed-native/jobs/1" },
+    expectedUrl: "https://boards.greenhouse.io/example-reviewed-native/jobs/1",
+    token: "token-private",
+    isExactToken: (value: unknown) => value === "token-private",
+    resumePath: privateResumePath,
+    expectedFirstName: "Private Person",
+    maxBytes: 1024,
+    statFile: vi.fn(async () => ({ isFile: () => true, size: resume.length })),
+    readFile: vi.fn(async () => resume),
+    report: vi.fn(),
+    ...overrides,
+  }
+}
 
 describe("parked multipart capture diagnostic", () => {
   it("returns only the exact bound attachment needed by the unchanged submit guard", async () => {
@@ -89,5 +118,69 @@ describe("parked multipart capture diagnostic", () => {
       { fileName: "resume.pdf", approvedBytes: approved, firstName: "Different" })
     expect(bound).toEqual({ kind: "rejected", reason: "first_name_mismatch" })
     expect(JSON.stringify(bound)).not.toContain("Mira")
+  })
+})
+
+describe("active multipart guarded preflight diagnostic", () => {
+  it.each([
+    { stage: "method", overrides: { method: "GET" } },
+    { stage: "origin", overrides: { intentUrl: "https://private-origin.invalid/path" } },
+    { stage: "page", overrides: { page: { url: () => "https://private-page.invalid/path" } } },
+    { stage: "token", overrides: { isExactToken: () => false } },
+    { stage: "file_metadata", overrides: { resumePath: undefined } },
+  ])("reports only a closed stage for rejected preflight ($stage)", async ({ stage, overrides }) => {
+    const subject = await loadSubject()
+    const report = vi.fn()
+    const statFile = vi.fn(async () => ({ isFile: () => true, size: resume.length }))
+    const input = preflightInput({ ...overrides, report, statFile })
+    const result = await subject.inspectReviewedSubmitPreflight(input)
+    expect(result).toEqual({ kind: "rejected", stage })
+    expect(report).toHaveBeenCalledOnce()
+    expect(report).toHaveBeenCalledWith(`REVIEWED_MULTIPART_PREFLIGHT_FAILURE ${stage}`)
+    expect(statFile).not.toHaveBeenCalled()
+    expect(JSON.stringify(report.mock.calls)).not.toContain("private")
+  })
+
+  it("preserves stat and read failures while reporting only their fixed stage", async () => {
+    const subject = await loadSubject()
+    const statFailure = new Error(privateFailureText)
+    const statReport = vi.fn()
+    const statInput = preflightInput({ statFile: vi.fn(async () => { throw statFailure }), report: statReport })
+    const statResult = await subject.inspectReviewedSubmitPreflight(statInput)
+    expect(statResult).toEqual({ kind: "thrown", stage: "file_metadata", error: statFailure })
+    expect(statReport).toHaveBeenCalledWith("REVIEWED_MULTIPART_PREFLIGHT_FAILURE file_metadata")
+
+    const readFailure = new Error(privateFailureText)
+    const readReport = vi.fn()
+    const readInput = preflightInput({ readFile: vi.fn(async () => { throw readFailure }), report: readReport })
+    const readResult = await subject.inspectReviewedSubmitPreflight(readInput)
+    expect(readResult).toEqual({ kind: "thrown", stage: "file_read", error: readFailure })
+    expect(readReport).toHaveBeenCalledWith("REVIEWED_MULTIPART_PREFLIGHT_FAILURE file_read")
+    expect(JSON.stringify([...statReport.mock.calls, ...readReport.mock.calls])).not.toContain("private")
+    expect(JSON.stringify([...statReport.mock.calls, ...readReport.mock.calls])).not.toContain(privateFailureText)
+  })
+
+  it("reports invalid file metadata and size without exposing the source path", async () => {
+    const subject = await loadSubject()
+    const metadataReport = vi.fn()
+    const input = preflightInput({ statFile: vi.fn(async () => ({ isFile: () => false, size: 0 })), report: metadataReport })
+    expect(await subject.inspectReviewedSubmitPreflight(input)).toEqual({ kind: "rejected", stage: "file_metadata" })
+    expect(metadataReport).toHaveBeenCalledWith("REVIEWED_MULTIPART_PREFLIGHT_FAILURE file_metadata")
+
+    const readReport = vi.fn()
+    const mismatch = preflightInput({ readFile: vi.fn(async () => Buffer.from("different size")), report: readReport })
+    expect(await subject.inspectReviewedSubmitPreflight(mismatch)).toEqual({ kind: "rejected", stage: "file_read" })
+    const markers = JSON.stringify([...metadataReport.mock.calls, ...readReport.mock.calls])
+    expect(markers).not.toContain(privateResumePath)
+    expect(markers).not.toContain("different size")
+  })
+
+  it("returns the approved bytes on success and ignores diagnostic callback errors", async () => {
+    const subject = await loadSubject()
+    const markers: string[] = []
+    const input = preflightInput({ report: value => { markers.push(value); throw new Error(privateFailureText) } })
+    const result = await subject.inspectReviewedSubmitPreflight(input)
+    expect(result).toEqual({ kind: "ready", approvedAttachment: resume })
+    expect(markers).toEqual([])
   })
 })

@@ -4,6 +4,59 @@ import type { LeasePool } from "./lease.js"
 import { dispatchPendingTurnOutbox } from "./recovery-scanner-delivery.js"
 import { TURN_DISPATCH_LINEAGE_ERROR, turnJobId } from "./recovery-scanner-common.js"
 
+function privateDeliveryFixture(privateKey: string, staleMutation?: "attemptCount" | "payload") {
+  const calls: Array<[string, unknown[]?]> = []
+  const payload = { turnId: "turn-private", sessionId: "session-private", ownerId: "recovery-worker" }
+  let outbox = { id: "dispatch-private", aggregateId: payload.sessionId, payload, attemptCount: 8,
+    idempotencyKey: `turn-dispatch:${payload.turnId}`, publishedAt: null as Date | null, lastError: null as string | null }
+  let mutated = false
+  const client = {
+    query: vi.fn(async (sql: string, params?: unknown[]) => {
+      calls.push([sql, params])
+      if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql)) return { rows: [], rowCount: 0 }
+      if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) {
+        const selected = { ...outbox, payload: { ...outbox.payload } }
+        if (staleMutation && !mutated) {
+          mutated = true
+          outbox = staleMutation === "attemptCount" ? { ...outbox, attemptCount: 9 }
+            : { ...outbox, payload: { ...outbox.payload, ownerId: "replacement-worker" } }
+        }
+        return { rows: [selected], rowCount: 1 }
+      }
+      if (sql.includes('SELECT session."id"')) return { rows: [{ id: payload.sessionId }], rowCount: 1 }
+      if (sql.startsWith('SELECT dispatch."id" FROM "agent_outbox" AS dispatch')) {
+        const matches = params?.[0] === outbox.id && params[1] === outbox.aggregateId && params[2] === "agent.turn.dispatch"
+          && params[3] === outbox.idempotencyKey && params[4] === outbox.attemptCount
+          && params[5] === JSON.stringify(outbox.payload) && outbox.publishedAt === null
+        return matches ? { rows: [{ id: outbox.id }], rowCount: 1 } : { rows: [], rowCount: 0 }
+      }
+      if (sql.includes('FROM "agent_turns" AS turn')) return { rows: [{ id: payload.turnId, source: "user", executionMode: null }], rowCount: 1 }
+      if (sql.startsWith('UPDATE "agent_outbox"') && sql.includes('RETURNING "id"')) {
+        const matches = params?.[0] === outbox.id && params[1] === outbox.aggregateId && params[2] === "agent.turn.dispatch"
+          && params[3] === outbox.idempotencyKey && params[4] === outbox.attemptCount
+          && params[5] === JSON.stringify(outbox.payload) && outbox.publishedAt === null
+        if (!matches) return { rows: [], rowCount: 0 }
+        outbox = { ...outbox, publishedAt: new Date("2026-12-03T12:00:00Z"), attemptCount: outbox.attemptCount + 1, lastError: null }
+        return { rows: [{ id: outbox.id }], rowCount: 1 }
+      }
+      if (sql.startsWith('UPDATE "agent_outbox" AS dispatch')) {
+        const matches = params?.[0] === outbox.id && params[3] === outbox.aggregateId && params[4] === "agent.turn.dispatch"
+          && params[5] === outbox.idempotencyKey && params[6] === outbox.attemptCount
+          && params[7] === JSON.stringify(outbox.payload) && outbox.publishedAt === null
+        const isPrivate = params?.[8] === payload.turnId && privateKey === `reviewed-fill-terminal-only-recovery:${payload.turnId}`
+          || params?.[8] === payload.turnId && privateKey === `reviewed-fill-terminal-only:${payload.turnId}`
+        if (!matches || isPrivate) return { rows: [], rowCount: 0 }
+        outbox = { ...outbox, attemptCount: outbox.attemptCount + 1, lastError: String(params?.[1]) }
+        return { rows: [], rowCount: 1 }
+      }
+      return { rows: [], rowCount: 1 }
+    }),
+    release: vi.fn(),
+  }
+  const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as LeasePool
+  return { calls, client, pool, get outbox() { return outbox } }
+}
+
 describe("recovery scanner queue delivery", () => {
   it("enqueues a validated row under its generation ID before marking it published", async () => {
     const calls: Array<[string, unknown[]?]> = []
@@ -12,11 +65,12 @@ describe("recovery scanner queue delivery", () => {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
         calls.push([sql, params])
         if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) {
-          return { rows: [{ id: "outbox-1", aggregateId: "session-1", payload, attemptCount: 2 }], rowCount: 1 }
+          return { rows: [{ id: "outbox-1", aggregateId: "session-1", payload, attemptCount: 2, idempotencyKey: "turn-dispatch:turn-1" }], rowCount: 1 }
         }
         if (sql.includes('SELECT session."id"')) return { rows: [{ id: "session-1" }], rowCount: 1 }
         if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) return { rows: [{ id: "outbox-1" }], rowCount: 1 }
         if (sql.includes('FROM "agent_turns" AS turn')) return { rows: [{ id: "turn-1", source: "user", executionMode: null }], rowCount: 1 }
+        if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP')) return { rows: [{ id: "outbox-1" }], rowCount: 1 }
         return { rows: [], rowCount: 1 }
       }),
       release: vi.fn(),
@@ -59,8 +113,11 @@ describe("recovery scanner queue delivery", () => {
         }
         if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP')) {
           const row = rows.find(candidate => candidate.id === params?.[0])
-          if (row) row.publishedAt = new Date("2026-10-19T09:00:00Z")
-          return { rows: [], rowCount: row ? 1 : 0 }
+          if (row) {
+            row.publishedAt = new Date("2026-10-19T09:00:00Z")
+            row.attemptCount += 1
+          }
+          return { rows: row ? [{ id: row.id }] : [], rowCount: row ? 1 : 0 }
         }
         return { rows: [], rowCount: 1 }
       }),
@@ -140,11 +197,12 @@ describe("recovery scanner queue delivery", () => {
     const client = {
       query: vi.fn(async (sql: string) => {
         if (sql.includes('SELECT dispatch."id", dispatch."aggregateId"')) {
-          return { rows: [{ id: "outbox-1", aggregateId: "session-1", payload: { turnId: "turn-1", sessionId: "session-1", ownerId: "agent-run:turn-1" }, attemptCount: 0 }], rowCount: 1 }
+          return { rows: [{ id: "outbox-1", aggregateId: "session-1", payload: { turnId: "turn-1", sessionId: "session-1", ownerId: "agent-run:turn-1" }, attemptCount: 0, idempotencyKey: "turn-dispatch:turn-1" }], rowCount: 1 }
         }
         if (sql.includes('SELECT session."id"')) return { rows: [{ id: "session-1" }], rowCount: 1 }
         if (sql.includes('SELECT dispatch."id" FROM "agent_outbox"')) return { rows: [{ id: "outbox-1" }], rowCount: 1 }
         if (sql.includes('FROM "agent_turns" AS turn')) return { rows: [{ id: "turn-1", source: "automation", executionMode: "canonical_task_graph" }], rowCount: 1 }
+        if (sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP')) return { rows: [{ id: "outbox-1" }], rowCount: 1 }
         return { rows: [], rowCount: 1 }
       }),
       release: vi.fn(),
@@ -155,5 +213,46 @@ describe("recovery scanner queue delivery", () => {
     await expect(dispatchPendingTurnOutbox(pool, queue)).resolves.toBe(1)
 
     expect(queue.add).toHaveBeenCalledOnce()
+  })
+
+  it.each(["reviewed-fill-terminal-only:turn-private", "reviewed-fill-terminal-only-recovery:turn-private"])(
+    "retries a private dispatch failure at its same generation when reserved key %s exists",
+    async privateKey => {
+      const fake = privateDeliveryFixture(privateKey)
+      const failure = new Error("queue rejected")
+      const queue = { add: vi.fn().mockRejectedValueOnce(failure).mockResolvedValueOnce(undefined) }
+
+      await expect(dispatchPendingTurnOutbox(fake.pool, queue)).rejects.toBe(failure)
+
+      expect(fake.outbox).toMatchObject({ attemptCount: 8, publishedAt: null, lastError: null })
+      const guardedError = fake.calls.find(([sql]) => sql.startsWith('UPDATE "agent_outbox" AS dispatch'))
+      expect(guardedError?.[0]).toContain('private_receipt."idempotencyKey" IN')
+      expect(guardedError?.[0]).not.toContain('private_receipt."topic"')
+      expect(guardedError?.[1]?.[8]).toBe("turn-private")
+
+      await expect(dispatchPendingTurnOutbox(fake.pool, queue)).resolves.toBe(1)
+
+      expect(queue.add.mock.calls).toEqual([
+        ["turn", { turnId: "turn-private", sessionId: "session-private", ownerId: "recovery-worker" },
+          { jobId: turnJobId("turn-private", 8), attempts: 5 }],
+        ["turn", { turnId: "turn-private", sessionId: "session-private", ownerId: "recovery-worker" },
+          { jobId: turnJobId("turn-private", 8), attempts: 5 }],
+      ])
+      expect(fake.outbox).toMatchObject({ attemptCount: 9, publishedAt: new Date("2026-12-03T12:00:00Z"), lastError: null })
+    },
+  )
+
+  it.each(["attemptCount", "payload"] as const)("skips a stale $field selection before queue.add or acknowledgement", async field => {
+    const fake = privateDeliveryFixture(`reviewed-fill-terminal-only-recovery:turn-private`, field)
+    const queue = { add: vi.fn().mockResolvedValue(undefined) }
+
+    await expect(dispatchPendingTurnOutbox(fake.pool, queue)).resolves.toBe(0)
+
+    const pending = fake.calls.find(([sql]) => sql.startsWith('SELECT dispatch."id" FROM "agent_outbox" AS dispatch'))
+    expect(pending?.[0]).toContain('dispatch."attemptCount" = $5')
+    expect(pending?.[0]).toContain('dispatch."payload" = $6::jsonb')
+    expect(queue.add).not.toHaveBeenCalled()
+    expect(fake.calls.some(([sql]) => sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP'))).toBe(false)
+    expect(fake.outbox.publishedAt).toBeNull()
   })
 })

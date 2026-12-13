@@ -1,3 +1,5 @@
+import { APPROVED_FILL_RESUME_MODEL_GUIDANCE } from "../runtime/application-fill-resume-admission.ts"
+
 const HOST = "boards.greenhouse.io:443"
 const REVIEWED_SOURCE_GOAL = "FULL_LOOP_REVIEWED_SOURCE: produce and review a selected-job cover letter"
 const REVIEWED_COVER_LETTER = "SYNTHETIC REVIEWED COVER LETTER — isolated fill only."
@@ -217,6 +219,8 @@ function fillTaskDisposition(waitStatus, matchedTaskIds, targetTaskId, taskStatu
   failModel("application_fill_child_terminal_status_invalid")
 }
 
+export { reviewedMultipartOriginalPlanGate } from "./application-task-full-loop.multipart-original-plan-gate.mjs"
+
 export function reviewedMultipartFinalGate(userId, report) {
   const sessionId = "full-loop-reviewed-session-" + userId.slice("full-loop-user-".length)
   let fillTurnId, pendingRelease, held = false
@@ -252,6 +256,8 @@ export function reviewedMultipartFinalGate(userId, report) {
   }
 }
 
+const hasApprovedFillResumeGuidance = request => request.messages?.some(message => message.role === "system"
+  && message.content?.some(part => part?.type === "text" && part.text === `[harness context layer=system trust=system source=harness]\n${JSON.stringify(APPROVED_FILL_RESUME_MODEL_GUIDANCE)}`)) === true
 function fixtureModel({ beforeFinalResponse } = {}) {
   return {
     adapter: {
@@ -268,9 +274,8 @@ function fixtureModel({ beforeFinalResponse } = {}) {
           yield { type: "completed", finishReason: "tool_calls" }
           return
         }
-
         const { history: waitHistory, requestedCount } = agentWaitHistory(request, targetTaskId)
-        if (waitHistory.at(-1)?.disposition === "complete") {
+        if (waitHistory.at(-1)?.disposition === "complete" || hasApprovedFillResumeGuidance(request)) {
           await beforeFinalResponse?.(request)
           yield { type: "text_delta", text: "The synthetic application fill reached its durable review boundary." }
           yield { type: "completed", finishReason: "stop" }
@@ -288,11 +293,9 @@ function fixtureModel({ beforeFinalResponse } = {}) {
     registry: {}, candidates: [],
   }
 }
-
 function reviewedToolOutput(request, call) {
   return correlatedToolOutput(request, call, "reviewed_source_tool_receipt_invalid", "reviewed_source_tool_receipt_invalid")
 }
-
 function reviewedPlanModel() {
   return { ...fixtureModel(), adapter: {
     id: "application-task-full-loop-reviewed-root-model", profile: modelProfile(),
@@ -396,6 +399,5 @@ function reviewedChildModel(task, pool, userId) {
     },
   }
 }
-
 export { HOST, REVIEWED_COVER_LETTER, REVIEWED_FILL_BRIDGE_PATH, REVIEWED_SOURCE_GOAL,
   fixtureModel, required, reviewedChildModel, reviewedPlanModel, safeBlockedTarget }

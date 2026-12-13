@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { hashApprovalNonce } from "@jobcopilot/agent-protocol"
+import { OriginalFillCompletionAdmissionError, SUBMIT_NOT_READY } from "@/lib/auto-apply-submit-transaction"
 import { POST } from "./route"
 
 const mocks = vi.hoisted(() => ({
@@ -33,6 +34,7 @@ const mocks = vi.hoisted(() => ({
   jobUpdate: vi.fn(),
   applicationTaskUpdateMany: vi.fn(),
   applicationTaskFindFirst: vi.fn(),
+  agentOutboxFindUnique: vi.fn(),
   applicationTaskEventCreate: vi.fn(),
   queueApplicationFill: vi.fn(),
   confirmSubmissionNotReceived: vi.fn(),
@@ -79,7 +81,8 @@ vi.mock("@/lib/auto-apply", () => ({
   queueApplicationFill: mocks.queueApplicationFill,
   queueAutonomousApplication: mocks.queueAutonomousApplication,
 }))
-vi.mock("@/lib/auto-apply-guards", () => ({
+vi.mock("@/lib/auto-apply-guards", async importOriginal => ({
+  ...await importOriginal<typeof import("@/lib/auto-apply-guards")>(),
   assertActiveAccount: vi.fn(),
   assertUnattendedApplyEnabled: vi.fn(),
   validateAutoApplyUrl: (url: string) => url,
@@ -189,6 +192,7 @@ describe("agent session actions API", () => {
     mocks.jobUpdate.mockReset()
     mocks.applicationTaskUpdateMany.mockReset()
     mocks.applicationTaskFindFirst.mockReset().mockResolvedValue(null)
+    mocks.agentOutboxFindUnique.mockReset().mockResolvedValue(null)
     mocks.applicationTaskEventCreate.mockReset()
     mocks.queueApplicationFill.mockReset()
     mocks.confirmSubmissionNotReceived.mockReset()
@@ -197,7 +201,9 @@ describe("agent session actions API", () => {
     mocks.requireAuth.mockResolvedValue({ userId: "user_1" })
     mocks.sessionFindFirst.mockResolvedValue({ id: "session_1" })
     turnStatus = "waiting_for_approval"
-    mocks.queryRaw.mockResolvedValue([{ id: "session_1" }])
+    mocks.queryRaw.mockImplementation(async (query: TemplateStringsArray | { strings: readonly string[] }) => (
+      "strings" in query ? query.strings : query).join(" ").includes("pg_current_xact_id")
+      ? [{ transaction_id: "42" }] : [{ id: "session_1" }])
     mocks.agentTurnFindFirst.mockImplementation(async () => ({ id: "turn_1", status: turnStatus }))
     applicationTaskStatus = "waiting_for_authorization"
     mocks.applicationTaskUpdateMany.mockImplementation(async (args: { where: { status?: string }; data: { status: string } }) => {
@@ -214,6 +220,8 @@ describe("agent session actions API", () => {
     mocks.transaction.mockImplementation(async (work: (tx: unknown) => Promise<unknown>) => work({
       $queryRaw: mocks.queryRaw,
       agentTurn: { findFirst: mocks.agentTurnFindFirst, updateMany: mocks.agentTurnUpdateMany },
+      agentOutbox: { findUnique: mocks.agentOutboxFindUnique },
+      applicationTask: { updateMany: mocks.applicationTaskUpdateMany },
     }))
     mocks.sessionUpdate.mockResolvedValue({})
     mocks.approvalFindFirst.mockResolvedValue(approvalRecord())
@@ -843,6 +851,34 @@ describe("agent session actions API", () => {
       },
       data: { status: "waiting_for_authorization", checkpoint: "queue_retry", error: "submission handoff unavailable" },
     })
+  })
+
+  it("preserves the approved task when an intentional Fill deferral reaches the handler after completion", async () => {
+    const fillTurnId = "fill_turn_1", approvalId = `application-fill:task_1:${fillTurnId}`
+    mocks.approvalFindFirst.mockResolvedValueOnce(approvalRecord({
+      id: approvalId, type: "submit_application", taskId: "task_1", turnId: fillTurnId,
+    }))
+    mocks.jobFindFirst.mockResolvedValueOnce({ url: "https://jobs.example/apply" })
+    mocks.applicationTaskFindFirst.mockResolvedValueOnce({ workerTaskId: null })
+    mocks.resolveLegacyApproval.mockResolvedValueOnce(canonicalResolution("approved"))
+    mocks.queueAutonomousApplication.mockImplementationOnce(async () => {
+      const deferral = new OriginalFillCompletionAdmissionError("conflict", SUBMIT_NOT_READY)
+      turnStatus = "completed"
+      mocks.agentOutboxFindUnique.mockResolvedValue({ id: "private-receipt", publishedAt: new Date(), attemptCount: 1 })
+      throw deferral
+    })
+
+    const response = await callPost(postRequest({
+      type: "approval_response", approvalId, decision: "approved", receiptNonce: "nonce_1",
+    }), ctx)
+
+    expect(response.status).toBe(409)
+    await expect(response.json()).resolves.toEqual({ error: SUBMIT_NOT_READY })
+    expect(mocks.queueAutonomousApplication).toHaveBeenCalledTimes(1)
+    expect(turnStatus).toBe("completed")
+    expect(applicationTaskStatus).toBe("waiting_for_authorization")
+    expect(mocks.agentOutboxFindUnique).not.toHaveBeenCalled()
+    expect(mocks.applicationTaskUpdateMany).not.toHaveBeenCalled()
   })
 
   it("does not mark a successor Fill Turn retryable after an older handoff rejects", async () => {

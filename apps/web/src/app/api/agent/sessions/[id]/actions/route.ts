@@ -189,7 +189,7 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : "Could not queue the approved application."
-      if (retryAttempt) await markSubmitQueueRetry(retryAttempt, message)
+      if (retryAttempt) await markSubmitQueueRetry(retryAttempt, { cause: error, message, approvalId: action.approvalId!, receiptNonce: action.receiptNonce! })
       return err(message, 409)
     }
 
