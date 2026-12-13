@@ -17,6 +17,32 @@ beforeEach(() => {
   cleanupFailedRootTaskGraphMock.mockReset().mockResolvedValue(undefined)
 })
 
+describe("canonical terminal history option wiring", () => {
+  it("passes one exact private option to completed and no-progress writers while defaulting off", async () => {
+    const terminalModule = await import("./turn-engine-terminal-commit.js")
+    const noProgressModule = await import("./turn-engine-no-progress-terminalization.js")
+    const terminalWriter = vi.spyOn(terminalModule, "commitTurnTerminal").mockResolvedValue({ status: "completed", finalItemId: "final-1", events: [] } as never)
+    const noProgressWriter = vi.spyOn(noProgressModule, "commitTurnNoProgress").mockResolvedValue({ status: "no_progress", finalItemId: "final-1", events: [] } as never)
+    const capability = Object.freeze({ persistTerminalLocator: true, maintainEligibleDirectory: true } as const)
+    const pool = { connect: vi.fn() } as unknown as Pick<pg.Pool, "connect">
+    const optedIn = createPgTurnEngineStore(pool, undefined, { terminalLocatorOptions: capability })
+    const defaultStore = createPgTurnEngineStore(pool)
+    try {
+      await optedIn.recordFinalResponse({ owner, response: "{}", now, terminal: {} as never })
+      await optedIn.recordFinalResponse({ owner, response: "{}", now, noProgress: {} as never })
+      expect(terminalWriter).toHaveBeenLastCalledWith(pool, expect.anything(), undefined, capability)
+      expect(noProgressWriter.mock.lastCall?.at(-1)).toBe(capability)
+      await defaultStore.recordFinalResponse({ owner, response: "{}", now, terminal: {} as never })
+      await defaultStore.recordFinalResponse({ owner, response: "{}", now, noProgress: {} as never })
+      expect(terminalWriter.mock.lastCall?.at(-1)).toBeUndefined()
+      expect(noProgressWriter.mock.lastCall?.at(-1)).toBeUndefined()
+    } finally {
+      terminalWriter.mockRestore()
+      noProgressWriter.mockRestore()
+    }
+  })
+})
+
 const lease = {
   turnId: "turn-1", sessionId: "session-1", ownerId: "owner-1", userId: "user-1", leaseVersion: 3,
   leaseStartedAt: new Date("2026-09-01T00:00:00.000Z"), leaseExpiresAt: new Date("2026-09-01T00:01:00.000Z"),

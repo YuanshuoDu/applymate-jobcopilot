@@ -66,11 +66,12 @@ async function run() {
   let bootstrap, pool, deps
   try {
   deps = { closeSharedRedisConnections: redis.closeSharedRedisConnections }
-  const [pg, execution, session, runtime, roles, artifacts, dependency, reviewFeedback, child, protocol, graph, templates, flagsModule, bootstrapModule, worker, fixtureSupport] = await Promise.all([
+  const [pg, execution, session, runtime, roles, artifacts, dependency, reviewFeedback, child, jobRead, protocol, graph, templates, flagsModule, bootstrapModule, worker, fixtureSupport] = await Promise.all([
     import("pg"), import("../runtime/canonical-execution-projection.ts"), import("../runtime/canonical-session-projection.ts"),
     import("../runtime/canonical-turn-runtime.ts"), import("../runtime/subagents/role-results.ts"), import("../runtime/subagents/artifact-adapters.ts"),
     import("../runtime/subagents/task-graph-dependency-context.ts"), import("../runtime/subagents/task-graph-writer-review-feedback.ts"),
     import("../runtime/subagents/production-child-runtime.ts"),
+    import("../runtime/tools/job-read-output-redaction.ts"),
     import("@jobcopilot/agent-protocol"), import("../runtime/subagents/pg-task-graph-command-port.ts"),
     import("../runtime/subagents/task-graph-templates.ts"), import("../runtime/production-agent-flags.ts"),
     import("./production-bootstrap.ts"), import("./production-worker-runtime.ts"),
@@ -81,6 +82,7 @@ async function run() {
     createCanonicalTurnRuntime: runtime.createCanonicalTurnRuntime, ROLE_RESULT_SCHEMA: roles.ROLE_RESULT_SCHEMA,
     hashArtifactContent: artifacts.hashArtifactContent, writerArtifactReferenceFromTaskContext: dependency.writerArtifactReferenceFromTaskContext,
     writerReviewDependencyFromTaskContext: reviewFeedback.writerReviewDependencyFromTaskContext,
+    isCanonicalJobId: jobRead.isCanonicalJobId,
     createOptionalProductionChildExecutor: child.createOptionalProductionChildExecutor,
     selectedJobBatchTemplatesForSlot: protocol.selectedJobBatchTemplatesForSlot, createPgTaskGraphCommandPort: graph.createPgTaskGraphCommandPort,
     taskGraphRuntimeOptions: templates.taskGraphRuntimeOptions, resolveProductionAgentFlags: flagsModule.resolveProductionAgentFlags,
@@ -90,7 +92,17 @@ async function run() {
     coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
   const commandPort = deps.createPgTaskGraphCommandPort(pool)
   const authorizeUsage = async () => ({ outputReservationRequired: false, maxOutputTokens: null, settle: async () => undefined, settleUnknown: async () => undefined })
-  const models = fixtureSupport.createSelectedJobBatchCorrectionModels({ deps, userId, say, waitForCommand })
+  const modelPhase = process.env.SELECTED_JOB_BATCH_FULL_LOOP_MODEL_PHASE ?? "batch"
+  let models
+  if (modelPhase === "objective") {
+    const roles = required("SELECTED_JOB_BATCH_FULL_LOOP_OBJECTIVE_ROLES").split("\n")
+    const jobIds = required("SELECTED_JOB_BATCH_FULL_LOOP_OBJECTIVE_JOB_IDS").split(",")
+    if (roles.length !== 2 || roles.some(role => role.length > 128) || jobIds.length !== 2) throw new Error("fixture_objective_scope_invalid")
+    const objectiveFixture = await import("./selected-job-batch-objective.fixture-support.mjs")
+    models = objectiveFixture.createSelectedJobBatchObjectiveModels({ deps, userId, jobRoles: roles, jobIds, say })
+  } else if (modelPhase === "batch") {
+    models = fixtureSupport.createSelectedJobBatchCorrectionModels({ deps, userId, say, waitForCommand })
+  } else throw new Error("fixture_model_phase_invalid")
   process.stdin.setEncoding("utf8")
   process.stdin.on("data", onInput)
     bootstrap = await deps.startProductionWorkerRuntime({ pool, workerId: `selected-job-batch-${process.pid}`, productionFlags: flags,

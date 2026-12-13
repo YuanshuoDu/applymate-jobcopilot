@@ -10,6 +10,8 @@ describe("sponsorship final answer contract", () => {
     expect(parsed).not.toBeNull()
     const rendered = renderSponsorshipFinalAnswer(parsed, code => code === "IE" ? "Ireland" : null)
     expect(rendered).toEqual([expect.stringContaining("availability is unknown")])
+    expect(rendered?.[0]).toContain("Selected sponsorship country: Ireland")
+    expect(rendered?.[0]).not.toContain("in Ireland")
     expect(rendered?.[0]).toContain("An absent review is not evidence that sponsorship is unavailable")
   })
 
@@ -19,7 +21,8 @@ describe("sponsorship final answer contract", () => {
       reviewBindingDigest: `sha256:${"a".repeat(64)}` }] })
     expect(binding).not.toBeNull()
     const rendered = renderSponsorshipFinalAnswer(binding, code => code === "IE" ? "Ireland" : null)?.join("\n") ?? ""
-    expect(rendered).toContain('Saved listing assessment for "Backend Engineer" at "Example Ltd" in Ireland')
+    expect(rendered).toContain('Saved listing assessment for "Backend Engineer" at "Example Ltd". Selected sponsorship country: Ireland.')
+    expect(rendered).not.toContain("in Ireland")
     expect(rendered).toContain("listing text at review time, not employer policy or a guarantee")
     for (const secret of ["private-job-id", "private-reviewer-id", "sha256:"]) {
       expect(rendered).not.toContain(secret)
@@ -35,6 +38,18 @@ describe("sponsorship final answer contract", () => {
     expect(renderSponsorshipFinalAnswer(empty, () => null)).toBeNull()
   })
 
+  it("keeps listing location outside the closed projection while labeling the selected country", () => {
+    const outcome = { jobId: "job-1", company: "Example Ltd", role: "Backend Engineer", status: "inconclusive",
+      reviewerTaskId: "review-1", reviewerAttempt: 1, reviewBindingDigest: `sha256:${"b".repeat(64)}` }
+    const binding = parseSponsorshipFinalAnswerBinding({ ...empty, outcomes: [outcome] })
+    const rendered = renderSponsorshipFinalAnswer(binding, code => code === "IE" ? "Ireland" : null)?.[0] ?? ""
+    expect(rendered).toContain("Selected sponsorship country: Ireland")
+    expect(rendered).not.toContain("in Ireland")
+    expect(rendered).toContain("This describes listing text at review time, not employer policy or a guarantee")
+    expect(parseSponsorshipFinalAnswerBinding({ ...empty, outcomes: [{ ...outcome, jobLocation: "Berlin, Germany" }] })).toBeNull()
+    expect(parseSponsorshipFinalAnswerBinding({ ...empty, outcomes: [{ ...outcome, jobLocation: null }] })).toBeNull()
+  })
+
   it("distinguishes same-role assessments by their current employer labels", () => {
     const binding = parseSponsorshipFinalAnswerBinding({ ...empty, outcomes: [
       { jobId: "job-1", company: "Acme Systems", role: "Backend Engineer", status: "explicit", polarity: "available",
@@ -45,6 +60,8 @@ describe("sponsorship final answer contract", () => {
     const rendered = renderSponsorshipFinalAnswer(binding, code => code === "IE" ? "Ireland" : null) ?? []
     expect(rendered).toHaveLength(2)
     expect(rendered[0]).toContain('"Backend Engineer" at "Acme Systems"')
+    expect(rendered[0]).toContain("Selected sponsorship country: Ireland")
+    expect(rendered[0]).not.toContain("in Ireland")
     expect(rendered[1]).toContain('"Backend Engineer" at "Northstar Labs"')
     expect(rendered[0]).not.toBe(rendered[1])
     expect(JSON.stringify(rendered)).not.toMatch(/job-\d|review-\d|sha256:/u)

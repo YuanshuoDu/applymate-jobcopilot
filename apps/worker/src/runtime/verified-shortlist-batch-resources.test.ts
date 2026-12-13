@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest"
+import { hashContent } from "@jobcopilot/shared"
 
-const { loadGraphMock } = vi.hoisted(() => ({ loadGraphMock: vi.fn() }))
+const { loadGraphMock, readObjectiveMock } = vi.hoisted(() => ({ loadGraphMock: vi.fn(), readObjectiveMock: vi.fn() }))
+vi.mock("./subagents/objective-verified-shortlist-proof.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./subagents/objective-verified-shortlist-proof.js")>(),
+  readCompletedObjectiveShortlist: readObjectiveMock,
+}))
 vi.mock("./subagents/task-graph-pg-state.js", () => ({ loadTaskGraph: loadGraphMock }))
 
 import { loadVerifiedShortlistBatchResources, type VerifiedShortlistSelectionBinding } from "./verified-shortlist-batch-resources.js"
@@ -23,8 +28,17 @@ const shortlist = { schemaVersion: 1, status: "completed", failures: [], items: 
   { jobId: "job-2", score: 8, evidenceIds: ["read:job:job-2"] },
 ] }
 
+const objectiveJobs = ["job-1", "job-2", "job-3"].map(id => ({
+  id, company: "Synthetic company", role: "Engineer", location: "Dublin", url: null, source: null,
+  salary: null, description: "Synthetic description", keywords: null,
+}))
+const objectiveReceipt = { candidates: [objectiveJobs[2]!, ...objectiveJobs.slice(0, 2)].map(job => ({
+  jobId: job.id, materialDigest: hashContent(job),
+})) }
+
 type FixtureOptions = Readonly<{
   session?: boolean
+  objective?: boolean
   current?: Record<string, unknown> | null
   sourceTurn?: Record<string, unknown> | null
   root?: Record<string, unknown> | null
@@ -67,8 +81,8 @@ async function run(options: FixtureOptions = {}, selectedBinding: unknown = bind
     options.session === false ? [] : [{ id: lease.sessionId }],
     options.current === null ? [] : [options.current ?? currentTurn()],
     options.sourceTurn === null ? [] : [options.sourceTurn ?? sourceTurn()],
-    options.root === null ? [] : [options.root ?? root()],
-    [...(options.jobs ?? [{ id: "job-1" }, { id: "job-2" }])],
+    ...(options.objective ? [] : [options.root === null ? [] : [options.root ?? root()]]),
+    [...(options.jobs ?? (options.objective ? objectiveJobs.slice(0, 2) : [{ id: "job-1" }, { id: "job-2" }]))],
   ]
   const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
     calls.push({ sql, values })
@@ -87,6 +101,43 @@ async function run(options: FixtureOptions = {}, selectedBinding: unknown = bind
 }
 
 describe("verified shortlist batch resource revalidation", () => {
+  it("locks only the selected owned Objective material on the batch client before allocating ordered slots", async () => {
+    const prior = sourceTurn({ executionMode: "canonical_task_graph", input: { intent: { kind: "objective_task_graph_execution", version: 1 } } })
+    readObjectiveMock.mockResolvedValueOnce(objectiveReceipt)
+    const { result, calls, client } = await run({ sourceTurn: prior, objective: true })
+    expect(result).toEqual([{ slotId: "slot-1", jobId: "job-1" }, { slotId: "slot-2", jobId: "job-2" }])
+    expect(readObjectiveMock).toHaveBeenCalledWith(client, lease.userId, source)
+    expect(calls).toHaveLength(4)
+    expect(calls[3]!.values).toEqual([lease.userId, ["job-1", "job-2"]])
+    expect(calls[3]!.sql).toContain('ORDER BY "id" COLLATE "C" FOR SHARE SKIP LOCKED')
+    expect(calls[3]!.sql).toContain('"description", "keywords"')
+  })
+
+  it.each([
+    ["material edited after the first read", [objectiveJobs[0]!, { ...objectiveJobs[1]!, description: "changed" }]],
+    ["a busy selected row", [objectiveJobs[0]!]],
+    ["an incorrect ID with the expected row count", [objectiveJobs[0]!, objectiveJobs[2]!]],
+    ["a duplicate ID with the expected row count", [objectiveJobs[0]!, objectiveJobs[0]!]],
+  ])("returns no slots when the locked Objective read has %s", async (_reason, rows) => {
+    const prior = sourceTurn({ executionMode: "canonical_task_graph", input: { intent: { kind: "objective_task_graph_execution", version: 1 } } })
+    readObjectiveMock.mockResolvedValueOnce(objectiveReceipt)
+    const { result, calls } = await run({ sourceTurn: prior, objective: true, jobs: rows })
+    expect(result).toBeNull()
+    expect(calls).toHaveLength(4)
+    expect(calls[3]!.sql).toContain("FOR SHARE SKIP LOCKED")
+  })
+
+  it("rejects an unavailable or out-of-receipt ordinary source before reading owned Job slots", async () => {
+    const prior = sourceTurn({ executionMode: "canonical_task_graph", input: { intent: { kind: "objective_task_graph_execution", version: 1 } } })
+    const options = { sourceTurn: prior, objective: true }
+    readObjectiveMock.mockResolvedValueOnce(null)
+    expect((await run(options)).calls).toHaveLength(3)
+    readObjectiveMock.mockResolvedValueOnce(objectiveReceipt)
+    const rejected = await run(options, { ...binding, selectedJobIds: ["job-1", "outside-job"] })
+    expect(rejected.result).toBeNull()
+    expect(rejected.calls).toHaveLength(3)
+  })
+
   it("returns only canonical finite slots after same-client owner and source proof", async () => {
     const { result, calls, client } = await run()
 
@@ -104,6 +155,7 @@ describe("verified shortlist batch resource revalidation", () => {
     expect(JSON.parse(String(calls[1]!.values[6]))).toEqual(binding)
     expect(calls[2]!.sql).toContain("turn.\"executionMode\" IS NULL OR turn.\"executionMode\" = 'canonical_task_graph'")
     expect(calls[4]!.values[1]).toEqual(["job-1", "job-2"])
+    expect(calls[4]!.sql).toContain("FOR KEY SHARE")
   })
 
   it.each([

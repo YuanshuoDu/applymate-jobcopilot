@@ -16,8 +16,8 @@ function fakeDb(taskId: string | null = null) {
     content: { waitKind: "question", questionId: "question_1", toolCallId: "call_1", stage: "profile", question: "Work authorisation?", options: [{ value: "yes", label: "Yes" }], answerAvailable: false },
   }
   const approval: Row = {
-    id: "approval_1", sessionId: "session_1", userId: "user_1", turnId: "turn_1", taskId, toolCallId: "call_approval",
-    status: "pending", revision: 4, scopeHash: "scope_hash", expiresAt: new Date("2026-09-02T00:00:00.000Z"),
+    id: "approval_1", sessionId: "session_1", userId: "user_1", turnId: "turn_1", taskId, toolCallId: "call_approval", type: "submit_application",
+    status: "pending", revision: 4, scopeHash: "scope_hash", nonceHash: "nonce_hash", expiresAt: new Date("2026-09-02T00:00:00.000Z"),
   }
   const events: Row[] = []
   const outbox: Row[] = []
@@ -46,7 +46,7 @@ function fakeDb(taskId: string | null = null) {
     },
     agentApproval: {
       findFirst: vi.fn(async () => approval),
-      updateMany: vi.fn(async ({ data }: { data: Row }) => { Object.assign(approval, data); return { count: 1 } }),
+      updateMany: vi.fn(async ({ data }: { where: Row; data: Row }) => { Object.assign(approval, data); return { count: 1 } }),
     },
     agentEvent: {
       findFirst: vi.fn(async ({ where }: { where: Row }) => events.find((event) => event.idempotencyKey === where.idempotencyKey) ?? null),
@@ -55,7 +55,7 @@ function fakeDb(taskId: string | null = null) {
     agentOutbox: { create: vi.fn(async ({ data }: { data: Row }) => { outbox.push(data); return data }) },
   }
   const db = { $transaction: vi.fn(async (work: (value: typeof tx) => Promise<unknown>) => work(tx)) } as unknown as PrismaClient
-  return { db, tx, turn, item, approval, events, outbox }
+  return { db, tx, turn, item, approval, events, outbox, approvalUpdateMany: tx.agentApproval.updateMany }
 }
 
 describe("Agent wait broker", () => {
@@ -170,5 +170,52 @@ describe("Agent wait broker", () => {
     let state = reduceApprovalLedger(createApprovalLedgerState("session_1"), requested)
     state = reduceApprovalLedger(state, resolved)
     expect(selectApprovalLedgerProjection(state)).toMatchObject({ pendingCount: 0, approvals: [{ status: decision }] })
+  })
+
+  it("fails closed when the submit nonce rotates between validation and decision CAS", async () => {
+    const fake = fakeDb("application_task_1")
+    fake.turn.status = "waiting_for_approval"
+    fake.turn.revision = 5
+    fake.item.id = "agent-wait:approval:approval_1"
+    fake.item.status = "started"
+    fake.item.revision = 0
+    fake.item.content = { waitKind: "approval", approvalId: "approval_1", toolCallId: "call_approval", scopeHash: "scope_hash" }
+    fake.approvalUpdateMany.mockImplementationOnce(async ({ where, data }: { where: Row; data: Row }) => {
+      fake.approval.scopeHash = "rotated_scope"
+      fake.approval.nonceHash = "rotated_nonce"
+      if (where.scopeHash !== fake.approval.scopeHash || where.nonceHash !== fake.approval.nonceHash) return { count: 0 }
+      Object.assign(fake.approval, data)
+      return { count: 1 }
+    })
+
+    await expect(decideApproval(fake.db, {
+      waitId: "approval_1", sessionId: "session_1", userId: "user_1", expectedTurnId: "turn_1", expectedRevision: 5,
+      clientMessageId: "legacy-approval:approval_1:approved", decision: "approved", now: new Date("2026-09-01T00:00:00.000Z"),
+    }, { receiptFence: { type: "submit_application", scopeHash: "scope_hash", nonceHash: "nonce_hash" } })).rejects.toMatchObject({ code: "wait_not_pending" })
+
+    expect(fake.approvalUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ type: "submit_application", scopeHash: "scope_hash", nonceHash: "nonce_hash" }) }))
+    expect(fake.turn.revision).toBe(5)
+    expect(fake.item.status).toBe("started")
+    expect(fake.events).toHaveLength(0)
+    expect(fake.outbox).toHaveLength(0)
+  })
+
+  it("rejects a generic submit approval found inside the broker transaction", async () => {
+    const fake = fakeDb()
+    fake.turn.status = "waiting_for_approval"
+    fake.turn.revision = 5
+    fake.item.id = "agent-wait:approval:approval_1"
+    fake.item.status = "started"
+    fake.item.revision = 0
+    fake.item.content = { waitKind: "approval", approvalId: "approval_1", toolCallId: "call_approval", scopeHash: "scope_hash" }
+
+    await expect(decideApproval(fake.db, {
+      waitId: "approval_1", sessionId: "session_1", userId: "user_1", expectedTurnId: "turn_1", expectedRevision: 5,
+      clientMessageId: "generic-submit-guard", decision: "approved", now: new Date("2026-09-01T00:00:00.000Z"),
+    }, { rejectSubmitApproval: true })).rejects.toMatchObject({ code: "wait_scope_mismatch" })
+
+    expect(fake.approvalUpdateMany).not.toHaveBeenCalled()
+    expect(fake.events).toHaveLength(0)
+    expect(fake.outbox).toHaveLength(0)
   })
 })

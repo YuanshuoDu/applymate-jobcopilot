@@ -8,6 +8,8 @@ import { isScheduledAutomationTurn, scheduledAutomationCriteria, type ScheduledA
 import { resolveRootTaskObjective, resolveRootTaskSponsorshipTargetCountry, resolveRootTaskVerificationRequirements } from "./root-task-objective.js"
 import { readRootTaskHistoryChronologyWitness, type RootTaskHistoryChronologyWitness } from "./root-task-history-chronology-witness.js"
 import { rootTaskHistoryFootprintOrigin } from "./root-task-history-footprint-origin.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_ORIGIN, rootTaskHistoryOrigin } from "./root-task-history-origin.js"
+export { rootTaskHistoryOrigin } from "./root-task-history-origin.js"
 
 type Client = pg.PoolClient
 type Row = Record<string, unknown>
@@ -18,6 +20,8 @@ export type RootTaskHistoryFenceInput = Readonly<{
   stepId: string
   now: Date
   crossSessionRootTaskHistoryEnabled?: boolean
+  /** Set by the native certified reader only once its Objective coverage domain is wired. */
+  explicitObjectiveHistoryEnabled?: true
   objectiveHistoryIndexEnabled?: boolean
   searchFootprintReadAllowed?: boolean
 }>
@@ -64,30 +68,13 @@ export function hasSelectedJobPreparation(turnInput: unknown): boolean {
   return Boolean(nested && Object.keys(nested).length > 0 && Object.hasOwn(nested, "selectedJobPreparation"))
 }
 
-/** Encodes only a validated persisted Turn source and its narrow origin discriminator. */
-export function rootTaskHistoryOrigin(source: unknown, turnInput: unknown): string | undefined {
-  if (!text(source)) return undefined
-  const envelope = object(turnInput)
-  if (!envelope) return undefined
-  const hasNested = Object.hasOwn(envelope, "input"), nested = hasNested ? object(envelope.input) : null
-  if (hasNested && !nested) return undefined
-  const copies = [envelope, ...(nested ? [nested] : [])]
-    .filter(value => Object.hasOwn(value, "intent"))
-  if (!copies.length) return JSON.stringify([source, "none"])
-  for (const copy of copies) {
-    const intent = object(copy.intent)
-    if (!intent || Object.keys(intent).sort().join(",") !== "kind,version"
-      || intent.kind !== "interactive_discovery_shortlist" || intent.version !== 1) return undefined
-  }
-  return JSON.stringify([source, "interactive_discovery_shortlist", 1])
-}
-
 export function validateRootTaskHistoryFenceInput(input: RootTaskHistoryFenceInput): void {
   const { lease } = input
   if (!text(lease.userId) || !text(lease.sessionId) || !text(lease.turnId) || !text(lease.ownerId)
     || !Number.isSafeInteger(lease.leaseVersion) || lease.leaseVersion < 1 || !text(input.rootTaskId)
     || !Number.isSafeInteger(input.rootAttemptCount) || input.rootAttemptCount < 1 || !text(input.stepId)
     || (input.crossSessionRootTaskHistoryEnabled !== undefined && typeof input.crossSessionRootTaskHistoryEnabled !== "boolean")
+    || (input.explicitObjectiveHistoryEnabled !== undefined && input.explicitObjectiveHistoryEnabled !== true)
     || (input.objectiveHistoryIndexEnabled !== undefined && typeof input.objectiveHistoryIndexEnabled !== "boolean")
     || (input.searchFootprintReadAllowed !== undefined && typeof input.searchFootprintReadAllowed !== "boolean")
     || !(input.now instanceof Date) || !Number.isFinite(input.now.getTime())) {
@@ -137,11 +124,12 @@ export function rootTaskHistoryIndexKeys(
   turnInput: unknown,
   root: Row,
   includeCrossSession: boolean,
+  executionMode?: unknown,
 ): Readonly<{ objectiveDigest: string; canonicalOriginDigest?: string }> | undefined {
   const objectiveDigest = rootTaskHistoryObjectiveDigest(turnInput, root)
   if (!objectiveDigest) return undefined
   if (!includeCrossSession) return { objectiveDigest }
-  const canonicalOrigin = rootTaskHistoryOrigin(source, turnInput)
+  const canonicalOrigin = rootTaskHistoryOrigin(source, turnInput, executionMode)
   if (!canonicalOrigin) return undefined
   return {
     objectiveDigest,
@@ -195,7 +183,7 @@ export async function readRootTaskHistoryFence(
     throw new Error("root_task_history_current_step_fenced")
   }
 
-  const turn = await client.query<Row>(`SELECT "id", "sessionId", "userId", "rootTaskId", "status", "source", "input"
+  const turn = await client.query<Row>(`SELECT "id", "sessionId", "userId", "rootTaskId", "status", "source", "input", "executionMode"
     FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "rootTaskId" = $4
       AND "leaseOwnerId" = $5 AND "leaseVersion" = $6 AND "status" = 'in_progress' FOR UPDATE`,
   [lease.turnId, lease.sessionId, lease.userId, input.rootTaskId, lease.ownerId, lease.leaseVersion])
@@ -205,14 +193,15 @@ export async function readRootTaskHistoryFence(
   const scheduledTurn = isScheduledAutomationTurn(currentTurn.source, currentTurn.input)
   const scheduledCriteria = scheduledTurn ? scheduledAutomationCriteria(currentTurn.input) : undefined
   if (scheduledTurn && !scheduledCriteria) return undefined
-  const currentOrigin = input.crossSessionRootTaskHistoryEnabled ? rootTaskHistoryOrigin(currentTurn.source, currentTurn.input) : undefined
+  const origin = input.crossSessionRootTaskHistoryEnabled ? rootTaskHistoryOrigin(currentTurn.source, currentTurn.input, currentTurn.executionMode) : undefined
+  const currentOrigin = origin === EXPLICIT_OBJECTIVE_HISTORY_ORIGIN && input.explicitObjectiveHistoryEnabled !== true ? undefined : origin
   const searchFootprintOrigin = input.crossSessionRootTaskHistoryEnabled === true && input.searchFootprintReadAllowed === true
     ? rootTaskHistoryFootprintOrigin(currentTurn.source, currentTurn.input) : undefined
   const objectiveDigest = rootTaskHistoryObjectiveDigest(currentTurn.input, root)
   if (!objectiveDigest) return undefined
   const indexKeys = input.objectiveHistoryIndexEnabled === true
     ? rootTaskHistoryIndexKeys(currentTurn.source, currentTurn.input, root,
-      input.crossSessionRootTaskHistoryEnabled === true && currentOrigin !== undefined)
+      input.crossSessionRootTaskHistoryEnabled === true && currentOrigin !== undefined, currentTurn.executionMode)
     : undefined
   if (input.objectiveHistoryIndexEnabled === true && !indexKeys) return undefined
   const start = await currentStart(client, input)

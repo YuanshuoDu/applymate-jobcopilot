@@ -2011,6 +2011,9 @@ model AgentTurn {
   objectiveIndexSemanticsVersion Int?
   terminalEventSequence          BigInt?
   terminalEventAt                DateTime?
+  terminalEventId                String? @ignore
+  terminalWitnessEventId         String? @ignore
+  terminalWitnessXid8            Unsupported("xid8")?
   leaseOwnerId         String?
   leaseExpiresAt       DateTime?
   leaseStartedAt       DateTime?

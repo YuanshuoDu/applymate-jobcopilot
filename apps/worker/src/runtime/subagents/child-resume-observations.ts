@@ -75,13 +75,22 @@ function boundedNormalizedJson(normalized: RepositoryJsonValue, maxBytes: number
   }
   return { truncated: true, byteLength: marker.byteLength, preview: "" }
 }
-function boundedJson(value: unknown, maxBytes: number): RepositoryJsonValue { return boundedNormalizedJson(safeJson(value), maxBytes) }
 function boundedDiscoveryJson(value: unknown, maxBytes: number): RepositoryJsonValue {
   const reference = parseDurableDiscoveryReference(value)
   const normalized = reference
     ? { $ref: reference.ref, sizeBytes: reference.byteCount, sha256: reference.sha256 }
     : redactJobReadOutput("jobs.discover", value)
   return boundedNormalizedJson(normalized, maxBytes)
+}
+function verifiedDiscoveryReadInput(input: unknown, output: unknown): RepositoryJsonValue | undefined {
+  const request = object(input)
+  if (!request) return undefined
+  const reference = Object.getOwnPropertyDescriptor(request, "referenceId"), cursor = Object.getOwnPropertyDescriptor(request, "cursor")
+  const referenceId: unknown = reference?.value, offset: unknown = cursor?.value
+  if (!reference?.enumerable || typeof referenceId !== "string" || referenceId !== object(output)?.ref
+    || Reflect.ownKeys(request).length !== (cursor ? 2 : 1)) return undefined
+  if (!cursor) return { referenceId }
+  return cursor.enumerable && typeof offset === "string" && /^(0|[1-9]\d*)$/.test(offset) ? { referenceId, cursor: offset } : undefined
 }
 type RestoredScoutDelegate = Readonly<{ taskId: string; status: "queued" | "duplicate" }>
 export function buildChildResumeObservations(rows: readonly Row[], lease: SubagentLease, currentAttemptOrdinal?: number, durableWaits: readonly DurableWaitResume[] = []): ChildResumeObservationSet {
@@ -93,21 +102,23 @@ export function projectChildResumeObservations(replay: ChildResumeReplayReceiptS
   const verifiedScoutResults = new Set(replay.childToolReplayReceipts.filter(receipt =>
     receipt.toolName === "scout.results" && receipt.result.status === "completed" && receipt.result.errorCode === null).map(receipt => receipt.resultItem.id))
   const verifiedReads = verifiedChildDiscoveryReadPositions(replay.pairs)
+  const ordinaryScout = !!lease && ordinaryScoutHistory(lease)
   const restored = replay.pairs.map((item, index) => {
     const delegate = item.toolName === "scout.delegate" && item.status === "completed" ? delegateResults?.get(item.resultItemId) : undefined
     if (delegate && (!isSubagentTaskId(delegate.taskId) || delegate.status !== "queued" && delegate.status !== "duplicate")) throw new Error("child_resume_delegate_receipt_unavailable")
+    const verifiedRead = item.toolName === "tool_results.read" && verifiedReads.has(index)
+    const readInput = ordinaryScout && verifiedRead ? verifiedDiscoveryReadInput(item.input, item.output) : undefined
     return { id: "child-resume:" + item.resultItemId, content: { toolCallId: item.toolCallId, toolName: item.toolName,
-      input: boundedJson(item.input, MAX_TOOL_INPUT_BYTES), status: item.status,
+      input: boundedNormalizedJson(readInput ?? safeJson(item.input), MAX_TOOL_INPUT_BYTES), status: item.status,
       output: delegate ? boundedNormalizedJson({ taskId: delegate.taskId, status: delegate.status }, MAX_TOOL_OUTPUT_BYTES)
         : item.toolName === "scout.results" && item.status === "completed" && verifiedScoutResults.has(item.resultItemId)
           ? boundedNormalizedJson(prepareScoutResultsOutput(item.output) ?? safeJson(item.output), MAX_TOOL_OUTPUT_BYTES)
           : item.toolName === "jobs.discover" ? boundedDiscoveryJson(item.output, MAX_TOOL_OUTPUT_BYTES)
-            : item.toolName === "tool_results.read" && verifiedReads.has(index) ? boundedNormalizedJson(item.output as RepositoryJsonValue, MAX_TOOL_OUTPUT_BYTES) : boundedJson(item.output, MAX_TOOL_OUTPUT_BYTES),
+            : boundedNormalizedJson(verifiedRead ? item.output as RepositoryJsonValue : safeJson(item.output), MAX_TOOL_OUTPUT_BYTES),
       errorCode: item.status === "completed" ? null : "tool_execution_failed" } }
   })
-  if (Buffer.byteLength(JSON.stringify(restored), "utf8") > MAX_RESTORED_OBSERVATION_BYTES
-    && (!lease || !ordinaryScoutHistory(lease)
-      || Buffer.byteLength(JSON.stringify(projectChildDiscoveryHistory(restored)), "utf8") > MAX_RESTORED_OBSERVATION_BYTES)) {
+  if (Buffer.byteLength(JSON.stringify(restored), "utf8") > MAX_RESTORED_OBSERVATION_BYTES && (!ordinaryScout
+    || Buffer.byteLength(JSON.stringify(projectChildDiscoveryHistory(restored)), "utf8") > MAX_RESTORED_OBSERVATION_BYTES)) {
     throw new Error("child_resume_observation_limit")
   }
   return { observations: restored, childToolReplayReceipts: replay.childToolReplayReceipts, childWaitReplayReceipts: replay.childWaitReplayReceipts }

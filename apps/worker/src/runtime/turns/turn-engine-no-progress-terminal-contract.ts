@@ -51,6 +51,11 @@ export function sameCheckpoint(left: TaskGraphDenialCheckpoint, right: TaskGraph
     && left.verificationDigest === right.verificationDigest
 }
 
+export function sameInputIds(value: unknown, expected: readonly string[]): boolean {
+  return Array.isArray(value) && value.length === expected.length
+    && value.every((candidate: unknown, index: number) => candidate === expected[index])
+}
+
 export function terminalEntries(owner: ExecutionOwnerFence, denial: AtomicTurnNoProgressInput, final: RepositoryJsonValue) {
   const prefix = `turn:${owner.turnId}:event:`
   return [

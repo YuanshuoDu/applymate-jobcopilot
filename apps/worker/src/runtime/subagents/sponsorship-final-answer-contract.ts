@@ -111,11 +111,11 @@ export function renderSponsorshipFinalAnswer(value: unknown, countryName: (code:
   const country = countryName(binding.targetCountryCode)
   if (!country) return null
   if (binding.outcomes.length === 0) return [
-    `Sponsorship assessment for ${country}: no current completed listing review was available, so availability is unknown. An absent review is not evidence that sponsorship is unavailable.`,
+    `Selected sponsorship country: ${country}. No current completed listing review was available, so availability is unknown. An absent review is not evidence that sponsorship is unavailable.`,
   ]
   return binding.outcomes.map(outcome => outcome.status === "explicit"
-    ? `Saved listing assessment for ${listingLabel(outcome)} in ${country}: the listing explicitly states that work visa sponsorship is ${outcome.polarity}. This describes listing text at review time, not employer policy or a guarantee.`
-    : `Saved listing assessment for ${listingLabel(outcome)} in ${country}: no explicit same-role sponsorship statement was verified. This is inconclusive, not evidence that sponsorship is unavailable.`)
+    ? `Saved listing assessment for ${listingLabel(outcome)}. Selected sponsorship country: ${country}. The listing explicitly states that work visa sponsorship is ${outcome.polarity}. This describes listing text at review time, not employer policy or a guarantee.`
+    : `Saved listing assessment for ${listingLabel(outcome)}. Selected sponsorship country: ${country}. No explicit same-role sponsorship statement was verified. This is inconclusive, not evidence that sponsorship is unavailable. This describes listing text at review time, not employer policy or a guarantee.`)
 }
 
 function listingLabel(outcome: SponsorshipFinalAnswerOutcome): string {
