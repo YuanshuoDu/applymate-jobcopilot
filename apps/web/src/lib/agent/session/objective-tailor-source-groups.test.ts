@@ -88,4 +88,24 @@ describe('readObjectiveTailorSourceGroups', () => {
     } }
     expect(readObjectiveTailorSourceGroups(groups({ groups: { discoveredJobs: [], analyzedJobs: [analystKey] } }), manifest, unavailable)).toBeUndefined()
   })
+
+  it('keeps an eligible partial Analyst source separate from failed retained-result facts', () => {
+    const failedAnalystKey = canonicalTaskGraphSourceKey(finalItemId, graphRevision, 3)
+    const completedPartialAnalyst = { ...manifest.sources[2], roleResultStatus: 'partial' as const }
+    const eligiblePartialManifest = { ...manifest, sources: [...manifest.sources.slice(0, 2), completedPartialAnalyst] }
+    const partialOutcome = { ...outcome, sourceCounts: { ...outcome.sourceCounts,
+      analyzedJobs: { knownCount: 2, coverage: 'partial' as const } } }
+    const eligiblePartialGroup = groups({ groups: { discoveredJobs: [scoutKey, secondScoutKey], analyzedJobs: [analystKey] } })
+    expect(readObjectiveTailorSourceGroups(eligiblePartialGroup, eligiblePartialManifest, partialOutcome)).toEqual(eligiblePartialGroup)
+
+    const failedAnalyst = { sourceKey: failedAnalystKey, nodeIndex: 3, role: 'analyst', taskStatus: 'failed',
+      resultState: 'valid', roleResultStatus: 'partial' } as const
+    const manifestWithFailedResult = { ...eligiblePartialManifest, sources: [...eligiblePartialManifest.sources, failedAnalyst] }
+    const noExactGroup = groups({ groups: { discoveredJobs: [scoutKey, secondScoutKey], analyzedJobs: [] } })
+    const failedOnly = groups({ groups: { discoveredJobs: [scoutKey, secondScoutKey], analyzedJobs: [failedAnalystKey] } })
+    const mixed = groups({ groups: { discoveredJobs: [scoutKey, secondScoutKey], analyzedJobs: [analystKey, failedAnalystKey] } })
+    expect(readObjectiveTailorSourceGroups(noExactGroup, manifestWithFailedResult, partialOutcome)).toBeUndefined()
+    expect(readObjectiveTailorSourceGroups(failedOnly, manifestWithFailedResult, partialOutcome)).toBeUndefined()
+    expect(readObjectiveTailorSourceGroups(mixed, manifestWithFailedResult, partialOutcome)).toBeUndefined()
+  })
 })

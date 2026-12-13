@@ -193,7 +193,7 @@ const en = {
   confirmedSubmission: 'Submission confirmed with verified fill evidence.', viewFillEvidence: 'View fill evidence',
   evidenceNotVisible: 'The submission is confirmed, but its fill record is not visible in the current transcript.',
   overview: 'Journey totals', shortlisted: 'Shortlisted', ready: 'Ready', submitted: 'Site-confirmed', unresolved: 'Unresolved',
-  scoreFloor: 'Analyst-reported score floor', floorNotRequested: 'Not requested', floorUnavailable: 'Unavailable', qualifyingJobs: 'qualifying jobs',
+  scoreFloor: 'Report score threshold', floorNotRequested: 'Not requested', floorUnavailable: 'Unavailable', qualifyingJobs: 'qualifying jobs',
   requirements: 'Verified Job requirement evidence', requirementUnavailable: 'Unavailable',
   requirementSummary: (verified: number, checked: number, coverage: 'complete' | 'partial') =>
     `${verified} verified of ${checked} checked ready Jobs (${coverage} coverage)`,
@@ -217,7 +217,7 @@ const zh = {
   confirmedSubmission: '已通过验证确认提交。', viewFillEvidence: '查看填写记录',
   evidenceNotVisible: '已确认提交，但当前对话记录中没有显示填写记录。',
   overview: '申请进度', shortlisted: '已列入清单', ready: '已就绪', submitted: '网站已确认', unresolved: '待确认',
-  scoreFloor: '分析师报告的评分下限', floorNotRequested: '未请求', floorUnavailable: '不可用', qualifyingJobs: '个符合条件的职位',
+  scoreFloor: '报告评分门槛', floorNotRequested: '未请求', floorUnavailable: '不可用', qualifyingJobs: '个符合条件的职位',
   requirements: '已验证的职位要求证据', requirementUnavailable: '不可用',
   requirementSummary: (verified: number, checked: number, coverage: 'complete' | 'partial') =>
     `${checked} 个已检查的就绪职位中，${verified} 个职位的要求证据已验证（${coverage === 'complete' ? '完整覆盖' : '部分覆盖'}）`,

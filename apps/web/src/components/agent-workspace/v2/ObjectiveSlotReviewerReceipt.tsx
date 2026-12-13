@@ -6,8 +6,8 @@ import { parseObjectiveSlotReviewerReceiptResponse, type ObjectiveSlotReviewerRe
 import type { Lang } from '@/lib/i18n'
 
 type ReceiptRequest = Readonly<{ graphRevision: number; slotOrdinal: number }>
-type LoadState = Readonly<{ identity: string; state: 'idle' | 'loading' | 'unavailable' }> | Readonly<{
-  identity: string; state: 'ready'; receipt: ObjectiveSlotReviewerReceipt
+type LoadState = Readonly<{ state: 'idle' | 'loading' | 'unavailable' }> | Readonly<{
+  state: 'ready'; receipt: ObjectiveSlotReviewerReceipt
 }>
 
 export function buildObjectiveSlotReviewerReceiptUrl(sessionId: string, finalItemId: string, graphRevision: number, slotOrdinal: number): string {
@@ -23,40 +23,43 @@ export function ObjectiveSlotReviewerReceipt({ sessionId, finalItemId, graphRevi
   readonly ownedLabel: string | null
   readonly lang: Lang
 }) {
-  const identity = JSON.stringify([sessionId, finalItemId, graphRevision, slotOrdinal, ownedLabel, ready])
-  const valid = ready && Boolean(ownedLabel) && validScope(sessionId, finalItemId, graphRevision, slotOrdinal)
-  const [loadState, setLoadState] = React.useState<LoadState>({ identity, state: 'idle' })
+  if (!ready || !ownedLabel || !validScope(sessionId, finalItemId, graphRevision, slotOrdinal)) return null
+  const identity = JSON.stringify([sessionId, finalItemId, graphRevision, slotOrdinal, ownedLabel])
+  return <ReceiptDisclosure key={identity} request={{ sessionId, finalItemId, graphRevision, slotOrdinal }}
+    ownedLabel={ownedLabel} lang={lang} />
+}
+
+type ScopedReceiptRequest = ReceiptRequest & Readonly<{ sessionId: string; finalItemId: string }>
+
+function ReceiptDisclosure({ request, ownedLabel, lang }: {
+  readonly request: ScopedReceiptRequest
+  readonly ownedLabel: string
+  readonly lang: Lang
+}) {
+  const [current, setLoadState] = React.useState<LoadState>({ state: 'idle' })
   const controllerRef = React.useRef<AbortController | null>(null)
-  const current = loadState.identity === identity ? loadState : { identity, state: 'idle' as const }
   const copy = lang === 'zh' ? zh : en
   const disclosureId = React.useId()
 
-  React.useEffect(() => {
-    controllerRef.current?.abort()
-    setLoadState({ identity, state: 'idle' })
-    return () => controllerRef.current?.abort()
-  }, [identity])
+  React.useEffect(() => () => controllerRef.current?.abort(), [])
 
   const load = () => {
-    if (!valid || current.state === 'loading') return
+    if (current.state === 'loading') return
     if (current.state === 'ready') {
-      setLoadState({ identity, state: 'idle' })
+      setLoadState({ state: 'idle' })
       return
     }
     controllerRef.current?.abort()
     const controller = new AbortController()
     controllerRef.current = controller
-    setLoadState({ identity, state: 'loading' })
-    void loadObjectiveSlotReviewerReceipt({ sessionId, finalItemId, graphRevision, slotOrdinal }, controller.signal).then(receipt => {
+    setLoadState({ state: 'loading' })
+    void loadObjectiveSlotReviewerReceipt(request, controller.signal).then(receipt => {
       if (controller.signal.aborted) return
-      setLoadState(receipt ? { identity, state: 'ready', receipt } : { identity, state: 'unavailable' })
-    }).catch(() => {
-      if (!controller.signal.aborted) setLoadState({ identity, state: 'unavailable' })
+      setLoadState(receipt ? { state: 'ready', receipt } : { state: 'unavailable' })
     })
   }
 
-  if (!valid || !ownedLabel) return null
-  return <section aria-label={`${copy.heading}: ${ownedLabel}`} data-objective-slot-reviewer-receipt={slotOrdinal} style={sectionStyle}>
+  return <section aria-label={`${copy.heading}: ${ownedLabel}`} data-objective-slot-reviewer-receipt={request.slotOrdinal} style={sectionStyle}>
     <button type="button" aria-expanded={current.state === 'ready'} aria-controls={disclosureId}
       onClick={load} disabled={current.state === 'loading'} style={buttonStyle}>
       {current.state === 'ready' ? copy.hide : current.state === 'unavailable' ? copy.retry : copy.view}
@@ -69,16 +72,14 @@ export function ObjectiveSlotReviewerReceipt({ sessionId, finalItemId, graphRevi
   </section>
 }
 
-export async function loadObjectiveSlotReviewerReceipt(request: Readonly<{
-  sessionId: string; finalItemId: string; graphRevision: number; slotOrdinal: number
-}>, signal: AbortSignal, fetcher: typeof fetch = fetch): Promise<ObjectiveSlotReviewerReceipt | null> {
+export async function loadObjectiveSlotReviewerReceipt(request: ScopedReceiptRequest, signal: AbortSignal, fetcher: typeof fetch = fetch): Promise<ObjectiveSlotReviewerReceipt | null> {
   try {
     const response = await fetcher(buildObjectiveSlotReviewerReceiptUrl(request.sessionId, request.finalItemId, request.graphRevision, request.slotOrdinal), {
       credentials: 'same-origin', cache: 'no-store', signal,
     })
     const body = await response.json().catch(() => null) as unknown
     if (!response.ok) return null
-    const parsed = parseObjectiveSlotReviewerReceiptResponse(body, { graphRevision: request.graphRevision, slotOrdinal: request.slotOrdinal } satisfies ReceiptRequest)
+    const parsed = parseObjectiveSlotReviewerReceiptResponse(body, request)
     return parsed && !signal.aborted ? parsed : null
   } catch { return null }
 }

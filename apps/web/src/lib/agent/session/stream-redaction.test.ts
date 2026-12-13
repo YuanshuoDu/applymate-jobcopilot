@@ -5,8 +5,8 @@ import {
   TASK_GRAPH_SCHEMA_VERSION,
 } from "@jobcopilot/agent-protocol"
 import { projectFinalAnswerContent } from "./final-answer-evidence-projection"
-import { canonicalTaskGraphSourceKey } from "./final-task-graph-source-detail"
-import { TASK_GRAPH_SOURCES_SCHEMA_VERSION } from "./final-task-graph-source-manifest"
+import { canonicalTaskGraphSourceKey, projectFinalAnswerTaskGraphSourceContent } from "./final-task-graph-source-detail"
+import { TASK_GRAPH_SOURCES_SCHEMA_VERSION, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4 } from "./final-task-graph-source-manifest"
 
 import { isPrivateNativeVerificationEventType, redactStreamEventPayload, redactStreamString, redactStreamValue } from "./stream-redaction"
 
@@ -449,6 +449,46 @@ describe("agent stream redaction", () => {
     expect(invalid.content).not.toHaveProperty('objectiveTailorSourceGroups')
   })
 
+  it('keeps partial counts but omits an unsupported failed-Analyst source group in initial and stream reads', () => {
+    const finalItemId = 'objective-final-item', graphRevision = 5
+    const completedKey = canonicalTaskGraphSourceKey(finalItemId, graphRevision, 0)
+    const failedKey = canonicalTaskGraphSourceKey(finalItemId, graphRevision, 1)
+    const completedSource = { sourceKey: completedKey, nodeIndex: 0, role: 'analyst', taskStatus: 'completed',
+      resultState: 'valid', roleResultStatus: 'partial' }
+    const failedSource = { sourceKey: failedKey, nodeIndex: 1, role: 'analyst', taskStatus: 'failed',
+      resultState: 'valid', roleResultStatus: 'partial' }
+    const objectiveTailorFinalOutcomes = { schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA, graphRevision,
+      slots: [{ ordinal: 1, status: 'ready' }], sourceCounts: {
+        discoveredJobs: { knownCount: 0, coverage: 'complete' }, analyzedJobs: { knownCount: 2, coverage: 'partial' },
+      } }
+    const rawContent = (sources: readonly unknown[], analyzedJobs: readonly string[]) => ({ text: 'Safe answer',
+      final: { schemaVersion: 'agent-harness.v2.final', response: 'Safe answer' },
+      taskGraphSources: { schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION, graphRevision, sources }, objectiveTailorFinalOutcomes,
+      objectiveTailorSourceGroups: { schemaVersion: 'agent-harness.v2.objective-tailor-source-groups.v1', graphRevision,
+        groups: { discoveredJobs: [], analyzedJobs } },
+    })
+    const projectBoth = (content: ReturnType<typeof rawContent>) => ({
+      initial: projectFinalAnswerTaskGraphSourceContent(finalItemId, 'final_answer', 'completed', 'Safe answer', undefined, null, content),
+      streamed: redactStreamEventPayload('item.completed', { itemId: finalItemId, status: 'completed', content },
+        { ...identity, itemId: finalItemId }) as { content: Record<string, unknown> },
+    })
+
+    const eligible = projectBoth(rawContent([completedSource], [completedKey]))
+    expect(eligible.initial.objectiveTailorSourceGroups).toEqual({ schemaVersion: 'agent-harness.v2.objective-tailor-source-groups.v1',
+      graphRevision, groups: { discoveredJobs: [], analyzedJobs: [completedKey] } })
+    expect(eligible.streamed.content.objectiveTailorSourceGroups).toEqual(eligible.initial.objectiveTailorSourceGroups)
+    expect(eligible.streamed.content.objectiveTailorFinalOutcomes).toEqual(eligible.initial.objectiveTailorFinalOutcomes)
+
+    for (const keys of [[], [failedKey], [completedKey, failedKey]]) {
+      const rejected = projectBoth(rawContent([completedSource, failedSource], keys))
+      expect(rejected.initial).not.toHaveProperty('objectiveTailorSourceGroups')
+      expect(rejected.streamed.content).not.toHaveProperty('objectiveTailorSourceGroups')
+      expect(rejected.initial.objectiveTailorFinalOutcomes).toEqual(rejected.streamed.content.objectiveTailorFinalOutcomes)
+      expect(rejected.initial.objectiveTailorFinalOutcomes).toHaveProperty('sourceCounts.analyzedJobs', { knownCount: 2, coverage: 'partial' })
+      expect(rejected.streamed.content.taskGraphSources).toEqual(rejected.initial.taskGraphSources)
+    }
+  })
+
   it('keeps historical V1 final outcomes slot-only', () => {
     const legacy = { schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_SCHEMA, slots: [
       { ordinal: 1, status: 'ready' }, { ordinal: 2, status: 'needs_revision' },
@@ -460,6 +500,21 @@ describe("agent stream redaction", () => {
     expect(projected.content.objectiveTailorFinalOutcomes).toEqual(legacy)
     expect(projected.content.objectiveTailorFinalOutcomes).not.toHaveProperty('graphRevision')
     expect(projected.content.objectiveTailorFinalOutcomes).not.toHaveProperty('sourceCounts')
+  })
+
+  it("preserves a V3 opaque artifact-version proof without exposing artifact identity", () => {
+    const source = { sourceKey: canonicalTaskGraphSourceKey("final-item", 3, 0), nodeIndex: 0,
+      role: "writer", taskStatus: "completed", resultState: "valid", roleResultStatus: "completed",
+      artifactVersionProof: `avp_${"a".repeat(64)}` }
+    const manifest = { schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4, graphRevision: 3,
+      historicalNodeIndices: [], retiredNodeIndices: [], sources: [source] }
+    const payload = { itemId: "final-item", status: "completed", content: {
+      text: "Safe answer", final: { response: "Safe answer" }, taskGraphSources: manifest,
+      artifactId: "PRIVATE_ARTIFACT_ID", contentHash: `sha256:${"b".repeat(64)}`,
+    } }
+    const projected = redactStreamEventPayload("item.completed", payload, { ...identity, itemId: "final-item" })
+    expect(projected).toEqual({ itemId: "final-item", status: "completed", content: { text: "Safe answer", taskGraphSources: manifest } })
+    expect(JSON.stringify(projected)).not.toMatch(/PRIVATE_ARTIFACT_ID|contentHash|sourceDigest|jobId|taskId/)
   })
 
   it("redacts nested credential, resume, and raw payload keys", () => {

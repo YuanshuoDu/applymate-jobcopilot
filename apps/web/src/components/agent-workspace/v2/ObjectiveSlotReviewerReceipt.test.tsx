@@ -55,3 +55,101 @@ describe('ObjectiveSlotReviewerReceipt', () => {
       graphRevision={8} slotOrdinal={1} ready ownedLabel={null} lang="en" />)).toBe('')
   })
 })
+
+
+// Use the locally installed Chromium to exercise the browser without starting the app or contacting an API.
+it.runIf(Boolean(process.env.OBJECTIVE_RECEIPT_CHROMIUM))('only shows receipts from the current click and scope in Chromium', async () => {
+  const { resolve } = await import('node:path')
+  const { chromium } = await import('playwright-core')
+  const { createRequire } = await import('node:module')
+  const require = createRequire(import.meta.url)
+  const Vite = createRequire(require.resolve('vitest/package.json'))('vite') as typeof import('vitest/node')['Vite']
+  const entry = Vite.normalizePath(resolve('src/components/agent-workspace/v2/receipt-test-fixture.tsx'))
+  const built = await Vite.build({
+    configFile: false,
+    logLevel: 'error',
+    define: { 'process.env.NODE_ENV': JSON.stringify('production') },
+    resolve: { alias: { '@': resolve('src') } },
+    plugins: [{
+      name: 'objective-receipt-browser-fixture',
+      enforce: 'pre',
+      resolveId: id => Vite.normalizePath(resolve(id)) === entry ? entry : null,
+      load: id => id === entry ? browserFixture : null,
+    }],
+    build: { write: false, lib: { entry, name: 'ReceiptFixture', formats: ['iife'] } },
+  })
+  if (!Array.isArray(built)) throw new Error('Expected receipt fixture bundle')
+  const script = built.flatMap(bundle => bundle.output).find(output => output.type === 'chunk')
+  if (!script || script.type !== 'chunk') throw new Error('Missing receipt fixture script')
+
+  const browser = await chromium.launch({ executablePath: process.env.OBJECTIVE_RECEIPT_CHROMIUM })
+  try {
+    const page = await browser.newPage()
+    await page.route('**/*', route => route.abort())
+    await page.setContent('<div id="root"></div>')
+    await page.addScriptTag({ content: script.code })
+    const open = page.getByRole('button', { name: 'View Reviewer receipt' })
+    const close = page.getByRole('button', { name: 'Hide Reviewer receipt' })
+    const summary = page.locator('[data-objective-reviewer-receipt="verified"]')
+    await open.waitFor()
+    expect(await page.evaluate('window.receiptRequests.length')).toBe(0)
+    await open.click()
+    await page.getByRole('status').getByText('Loading the verified Reviewer receipt…').waitFor()
+    await page.getByRole('button', { name: 'Switch session' }).click()
+    await open.waitFor()
+    await page.waitForFunction('window.receiptRequests[0].signal.aborted')
+    await open.click()
+    expect(await page.evaluate('window.receiptRequests.map(request => request.url)')).toEqual([
+      buildObjectiveSlotReviewerReceiptUrl('old-session', 'final-1', 8, 1),
+      buildObjectiveSlotReviewerReceiptUrl('new-session', 'final-1', 8, 1),
+    ])
+
+    const settle = (index: number, status: number, body: unknown) => page.evaluate(
+      'window.receiptRequests[' + index + '].resolve(new Response(' + JSON.stringify(JSON.stringify(body)) + ', { status: ' + status + ' }))')
+    await settle(0, 200, { reviewerReceipt: { ...receipt, receiptKey: 'review-' + 'b'.repeat(64) } })
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    expect(await summary.count()).toBe(0)
+    await settle(1, 503, {})
+    await page.getByRole('alert').waitFor()
+    expect(await summary.count()).toBe(0)
+    await page.getByRole('button', { name: 'Retry Reviewer receipt' }).click()
+    await settle(2, 200, response)
+    await summary.getByText(receipt.receiptKey).waitFor()
+    expect(await summary.getByText(String(receipt.artifactVersion), { exact: true }).count()).toBe(1)
+    await close.click()
+    await summary.waitFor({ state: 'detached' })
+    await open.click()
+    await settle(3, 200, response)
+    await summary.waitFor()
+    await page.getByRole('button', { name: 'Invalidate slot' }).click()
+    await summary.waitFor({ state: 'detached' })
+    expect(await open.count()).toBe(0)
+    await page.getByRole('button', { name: 'Restore slot' }).click()
+    await open.waitFor()
+    expect(await page.evaluate('window.receiptRequests.length')).toBe(4)
+  } finally {
+    await browser.close()
+  }
+}, 30_000)
+
+const browserFixture = `
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import { ObjectiveSlotReviewerReceipt } from './ObjectiveSlotReviewerReceipt'
+
+window.receiptRequests = []
+window.fetch = (url, { signal }) => new Promise(resolve => window.receiptRequests.push({ url, signal, resolve }))
+
+function Fixture() {
+  const [session, setSession] = React.useState('old-session')
+  const [ready, setReady] = React.useState(true)
+  return <>
+    <button onClick={() => setSession('new-session')}>Switch session</button>
+    <button onClick={() => setReady(false)}>Invalidate slot</button>
+    <button onClick={() => setReady(true)}>Restore slot</button>
+    <ObjectiveSlotReviewerReceipt sessionId={session} finalItemId="final-1" graphRevision={8}
+      slotOrdinal={1} ready={ready} ownedLabel="Example — Engineer" lang="en" />
+  </>
+}
+createRoot(document.getElementById('root')).render(<React.StrictMode><Fixture /></React.StrictMode>)
+`

@@ -666,8 +666,10 @@ function spawnFixture(mode: "site" | "worker", workerUserId = ids.user,
   return child
 }
 
-function spawnObjectiveTailorWaveFixture(scope: { userId: string; sessionId: string; turnId: string }): Child {
-  const child = spawn(process.execPath, ["--import", "tsx", objectiveTailorWaveFixturePath, "resume", JSON.stringify(scope)], {
+function spawnObjectiveTailorWaveFixture(scope: { userId: string; sessionId: string; turnId: string },
+  receiptPhase?: "interrupt" | "recover"): Child {
+  const child = spawn(process.execPath, ["--import", "tsx", objectiveTailorWaveFixturePath, "resume", JSON.stringify(scope),
+    ...(receiptPhase ? [receiptPhase] : [])], {
     cwd: workerCwd,
     env: { ...process.env, ...objectiveTailorWorkerFlags("objective_wave"),
       DATABASE_URL: databaseUrl!, AGENT_RUNTIME_PG_TEST_URL: databaseUrl!,
@@ -3498,6 +3500,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     reviewedSessionIds.push(sessionId)
     reviewedSessionOwners.set(sessionId, userId)
     let sourceWorker: Child | undefined
+    const priorReportScoreFloorWrite = process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
     try {
       const user = await testDb.user.create({ data: { id: userId, email: `${userId}@example.test`,
         name: "Synthetic Score Floor Candidate", plan: "pro", phone: "+353000000000", location: "Dublin",
@@ -3539,6 +3542,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await stopFixture(worker)
       worker = undefined
       const { POST: startObjective } = await import("@/app/api/agent/sessions/[id]/start-objective/route")
+      process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = "true"
       const response = await startObjective(apiRequest(`/api/agent/sessions/${sessionId}/start-objective`, token, "POST", {
         schemaVersion, clientMessageId: startKey, objective, content: [{ type: "text", text: objective }],
         verificationRequirements: requirements, reportScoreFloor: 9,
@@ -3583,6 +3587,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         [1, "ready"], [2, "ready"], [3, "rejected"], [4, "ready"],
         [5, "ready"], [6, "ready"], [7, "ready"], [8, "rejected"],
       ])
+      delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      expect(process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED).toBeUndefined()
       const reportResponse = await getObjectiveJourneyReport(sessionId, finalItemId, token)
       expect(reportResponse.status).toBe(200)
       const report = jsonRecord((await jsonResponse(reportResponse)).report)
@@ -3641,6 +3647,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(foreignReport.status).toBe(404)
       selectedJobFullLoopPhase("objective_score_floor_nine_verified")
     } finally {
+      if (priorReportScoreFloorWrite === undefined) delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      else process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = priorReportScoreFloorWrite
       if (sourceWorker && worker === sourceWorker && !exited(sourceWorker)) {
         await stopFixture(sourceWorker)
         worker = undefined
@@ -4564,7 +4572,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     reviewedSessionIds.push(sessionId)
     reviewedSessionOwners.set(sessionId, userId)
     let sourceWorker: Child | undefined
+    let receiptReplayScoutTaskId: string | undefined
+    let receiptReplaySizeBytes: number | undefined
     let gate: ObjectiveFillWaveGate | undefined
+    const priorReportScoreFloorWrite = process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
     try {
       const waveUser = await testDb.user.create({ data: { id: userId, email: `${userId}@example.test`,
         name: "Synthetic Objective Wave Candidate", plan: "pro", phone: "+353000000000", location: "Dublin",
@@ -4623,6 +4634,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const { POST: startObjective } = await import("@/app/api/agent/sessions/[id]/start-objective/route")
       await stopFixture(worker)
       worker = undefined
+      process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = "true"
       const startResponse = await startObjective(apiRequest(`/api/agent/sessions/${sessionId}/start-objective`, token, "POST", {
         schemaVersion, clientMessageId: startKey, objective, content: [{ type: "text", text: objective }],
         verificationRequirements: requirements, reportScoreFloor: 8,
@@ -4630,10 +4642,58 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(startResponse.status).toBe(202)
       const started = await jsonResponse(startResponse), sourceTurnId = typeof started.turnId === "string" ? started.turnId : ""
       if (!sourceTurnId) throw new Error("Objective wave start returned no source Turn")
-      sourceWorker = spawnObjectiveTailorWaveFixture({ userId, sessionId, turnId: sourceTurnId })
+      sourceWorker = spawnObjectiveTailorWaveFixture({ userId, sessionId, turnId: sourceTurnId }, "interrupt")
       worker = sourceWorker
       await waitLine(sourceWorker, "TAILOR_WAVE_WORKER_READY resume", 90_000)
+      await waitLine(sourceWorker, "TAILOR_DISCOVERY_DURABLE_RESULT_READY", 240_000)
+      const interruptTurn = await testDb.agentTurn.findUniqueOrThrow({ where: { id: sourceTurnId }, select: {
+        userId: true, sessionId: true, rootTaskId: true, status: true,
+      } })
+      if (interruptTurn.userId !== userId || interruptTurn.sessionId !== sessionId || !interruptTurn.rootTaskId
+        || interruptTurn.status !== "in_progress") {
+        throw new Error("Objective discovery crash cut lost its owner Root")
+      }
+      const interruptScouts = await testDb.subAgentTask.findMany({ where: { sessionId, turnId: sourceTurnId,
+        rootTaskId: interruptTurn.rootTaskId, role: "scout", taskType: "job_discovery", goal: "Search lever for saved roles" },
+        select: { id: true, status: true, attemptCount: true } })
+      if (interruptScouts.length !== 1 || interruptScouts[0]?.status !== "running" || interruptScouts[0]?.attemptCount !== 1) {
+        throw new Error("Objective discovery crash cut did not retain the exact running Scout")
+      }
+      receiptReplayScoutTaskId = interruptScouts[0]!.id
+      const firstAttemptSteps = await testDb.agentStep.findMany({ where: { sessionId, turnId: sourceTurnId,
+        taskId: receiptReplayScoutTaskId, attempt: 1 }, select: { id: true } })
+      const firstAttemptItems = firstAttemptSteps.length ? await testDb.agentItem.findMany({ where: {
+        sessionId, turnId: sourceTurnId, taskId: receiptReplayScoutTaskId,
+        stepId: { in: firstAttemptSteps.map(step => step.id) },
+        type: { in: ["tool_call", "tool_result"] },
+      }, select: { type: true, content: true } }) : []
+      const discoveryCall = firstAttemptItems.map(item => jsonRecord(item.content)).find(content =>
+        content && content.toolName === "jobs.discover" && jsonString(content.input, "source") === "lever")
+      const discoveryCallId = discoveryCall && jsonString(discoveryCall, "toolCallId")
+      const discoveryResult = firstAttemptItems.map(item => jsonRecord(item.content)).find(content =>
+        content && content.toolCallId === discoveryCallId && Object.hasOwn(content, "output"))
+      const discoveryReference = jsonRecord(discoveryResult?.output)
+      if (!firstAttemptSteps.length || !discoveryCallId || discoveryCall?.status !== "completed"
+        || discoveryResult?.status !== "completed" || discoveryResult.errorCode !== null || !discoveryReference
+        || typeof discoveryReference.$ref !== "string" || !/^tool-result-[0-9a-f-]{36}$/.test(discoveryReference.$ref)
+        || !Number.isSafeInteger(discoveryReference.sizeBytes) || Number(discoveryReference.sizeBytes) <= 6 * 1024
+        || typeof discoveryReference.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(discoveryReference.sha256)) {
+        throw new Error("Objective discovery crash cut has no persisted durable result")
+      }
+      receiptReplaySizeBytes = Number(discoveryReference.sizeBytes)
+      const interruptedWorker = sourceWorker
+      interruptedWorker.kill("SIGKILL")
+      expect(await waitExit(interruptedWorker, 5_000)).toBe(true)
+      sourceWorker = undefined
+      worker = undefined
+      sourceWorker = spawnObjectiveTailorWaveFixture({ userId, sessionId, turnId: sourceTurnId }, "recover")
+      worker = sourceWorker
+      await waitLine(sourceWorker, "TAILOR_WAVE_WORKER_READY resume", 90_000)
+      await waitLine(sourceWorker, "TAILOR_DISCOVERY_REPLAY_READ_COMPLETE", 180_000)
+      await waitLine(sourceWorker, "TAILOR_DISCOVERY_INCOMPLETE_CONTROL_OBSERVED", 180_000)
       const sourceTerminal = await waitForAgentTurnTerminal(sourceTurnId, 240_000)
+      expect(sourceWorker.lines.some(line => line === "TAILOR_DISCOVERY_REPLAY_READ_COMPLETE")).toBe(true)
+      expect(sourceWorker.lines.some(line => line === "TAILOR_DISCOVERY_INCOMPLETE_CONTROL_OBSERVED")).toBe(true)
       if (sourceTerminal.status !== "completed") {
         const diagnostic = await objectiveSourceFailureSnapshot({ sessionId, turnId: sourceTurnId,
           lines: sourceWorker.lines, errors: sourceWorker.errors })
@@ -4680,7 +4740,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const taskById = new Map(sourceTasks.map(task => [task.id, task] as const))
       const candidates: Array<{ ordinal: number; jobId: string; resumeId: string; routeOrdinal: number;
         writerTaskId: string; reviewerTaskId: string; artifactRef: { artifactId: string; version: number; contentHash: string; sourceDigest: string };
-        expectedCoverLetterSha256: string; corrected: boolean }> = []
+        expectedReviewHash: string; expectedCoverLetterSha256: string; corrected: boolean }> = []
       for (const ordinal of selectedOrdinals) {
         const slot = marker.slots.find(value => value.slotId === `tailor-${ordinal}`)
         if (!slot || (ordinal === 2 || ordinal === 6) !== Boolean(slot.correction)) throw new Error("Objective wave correction shape is invalid")
@@ -4695,6 +4755,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const writerResult = await reviewedSourceStructuredResult(writer.status, writer.result, "writer")
         const reviewerResult = await reviewedSourceStructuredResult(reviewer.status, reviewer.result, "reviewer")
         expect(reviewerResult.reviewStatus).toBe("passed")
+        const expectedReviewHash = jsonString(reviewerResult, "reviewHash")
+        if (!expectedReviewHash || !/^sha256:[a-f0-9]{64}$/.test(expectedReviewHash)) {
+          throw new Error("Objective wave persisted Reviewer result is incomplete")
+        }
         const ref = jsonRecord(writerResult.artifactRef), jobId = jsonString(jsonRecord(writer.context)?.selectedJobPreparation, "jobId")
         const resumeId = jobId ? adaptedResumeByJob.get(jobId) : undefined
         if (!ref || !jobId || !resumeId || !Number.isSafeInteger(ref.version)
@@ -4715,7 +4779,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (typeof artifact.content !== "string") throw new Error("Objective wave approved artifact has no exact letter text")
         expect(artifact).toMatchObject({ contentHash: ref.contentHash, sourceDigest: ref.sourceDigest })
         expect(review.status).toBe("passed")
-        candidates.push({ ordinal, jobId, resumeId, routeOrdinal, writerTaskId, reviewerTaskId,
+        candidates.push({ ordinal, jobId, resumeId, routeOrdinal, writerTaskId, reviewerTaskId, expectedReviewHash,
           artifactRef: { artifactId: ref.artifactId, version: Number(ref.version), contentHash: ref.contentHash, sourceDigest: ref.sourceDigest },
           expectedCoverLetterSha256: createHash("sha256").update(artifact.content).digest("hex"),
           corrected: Boolean(slot.correction) })
@@ -4758,6 +4822,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         requirementFixture.OBJECTIVE_WAVE_REQUIREMENT_QUOTE, requirementFixture.OBJECTIVE_WAVE_RUST_REQUIREMENT_QUOTE]
         .some(privateId => initialReportJson.includes(privateId))).toBe(false)
 
+      delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      expect(process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED).toBeUndefined()
       if (sourceWorker && !exited(sourceWorker)) await stopFixture(sourceWorker)
       worker = spawnFixture("worker", userId, "objective_wave")
       await waitLine(worker, "WORKER_READY", 90_000)
@@ -5720,7 +5786,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
               return { applicationTaskId: proof.durable.task.id, fillTurnId: proof.durable.fillTurnId,
                 applicationStatus: proof.durable.task.status, checkpoint: proof.durable.task.checkpoint,
                 fillTurnStatus: proof.durable.turn.status, jobStatus: proof.durable.job.status,
-                jobWorkflowState: proof.durable.job.workflowState, fillAttemptOrdinal: fillers[0].attemptCount,
+                jobWorkflowState: proof.durable.job.workflowState, expectedFillAttemptCount: recorded.attemptCount,
+                fillAttemptOrdinal: fillers[0].attemptCount,
                 fillBrowserStartCount: 1 as const,
                 submitAttemptCount, resultReceiptCount: proof.durable.result.count,
                 executionSettlementCount: proof.durable.execution.settledCount }
@@ -5778,6 +5845,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(completedReportSlots).toHaveLength(8)
       expect(completedReportSlots.every(slot => slot && Object.keys(slot).sort().join(",") ===
         "applicationStatus,job,ordinal,retirementReason,reviewStatus,reviewTurnId,submissionEvidence,tailoringStatus")).toBe(true)
+      for (const { ordinal, jobId } of candidates) {
+        const slot = completedReportSlots[ordinal - 1]
+        const ownedJob = ownedJobLabelById.get(jobId)
+        if (!slot || !ownedJob) throw new Error("Objective completed report omitted an owned Job slot")
+        expect(slot.ordinal).toBe(ordinal)
+        expect(jsonRecord(slot.job)).toEqual({ company: ownedJob.company, role: ownedJob.role })
+        const proof = completedProofByOrdinal.get(ordinal)
+        if (proof) expect(proof.durable.job.id).toBe(ownedJob.id)
+      }
       for (const ordinal of currentOrdinals) {
         const proof = completedProofByOrdinal.get(ordinal), slot = completedReportSlots[ordinal - 1]
         if (!proof || !slot) throw new Error("Objective completed report omitted a submitted slot")
@@ -5846,6 +5922,75 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         if (!source) throw new Error(`Objective Job evidence source node is unavailable: ${nodeKey}`)
         return source.sourceKey
       }
+      const leverScoutTaskId = jsonString(nodeForKey("scout-lever"), "taskId")
+      if (!leverScoutTaskId || leverScoutTaskId !== receiptReplayScoutTaskId || !receiptReplaySizeBytes) {
+        throw new Error("fixture_receipt_replay_identity_invalid")
+      }
+      const recoveredLeverScouts = await testDb.subAgentTask.findMany({ where: { id: leverScoutTaskId, sessionId,
+        turnId: sourceTurnId, rootTaskId: sourceRootTaskId, role: "scout", taskType: "job_discovery",
+        status: "completed", attemptCount: 2 }, select: { id: true, attemptCount: true, status: true } })
+      if (recoveredLeverScouts.length !== 1) throw new Error("fixture_receipt_replay_terminal_invalid")
+      const replaySteps = await testDb.agentStep.findMany({ where: { sessionId, turnId: sourceTurnId,
+        taskId: leverScoutTaskId, attempt: 2 }, select: { id: true } })
+      const replayItems = replaySteps.length ? await testDb.agentItem.findMany({ where: { sessionId, turnId: sourceTurnId,
+        taskId: leverScoutTaskId, stepId: { in: replaySteps.map(step => step.id) },
+        type: { in: ["tool_call", "tool_result"] },
+      }, select: { type: true, content: true } }) : []
+      const replayCalls = replayItems.filter(item => item.type === "tool_call").map(item => jsonRecord(item.content))
+        .filter((content): content is Record<string, unknown> => content !== null)
+      const replayResults = replayItems.filter(item => item.type === "tool_result").map(item => jsonRecord(item.content))
+        .filter((content): content is Record<string, unknown> => content !== null)
+      const partialDiscovery = replayCalls.find(item => item.toolName === "jobs.discover"
+        && jsonString(item.input, "cursor") === "receipt-replay-incomplete-control")
+      const partialCallId = partialDiscovery && jsonString(partialDiscovery, "toolCallId")
+      const partialOutput = replayResults.find(item => item.toolCallId === partialCallId)
+      const partialReference = jsonString(partialOutput?.output, "$ref")
+      const incompleteReadCalls = replayCalls.filter(item => item.toolName === "tool_results.read"
+        && jsonString(item.input, "referenceId") === partialReference)
+      const incompleteReadCallIds = new Set(incompleteReadCalls.map(item => jsonString(item, "toolCallId")))
+      const incompleteReadResults = replayResults.filter(item => incompleteReadCallIds.has(jsonString(item, "toolCallId")))
+      const incompleteReadWasObserved = typeof partialReference === "string" && incompleteReadCalls.length === 1
+        && incompleteReadResults.length === 1 && typeof jsonString(incompleteReadResults[0]?.output, "nextCursor") === "string"
+      if (!incompleteReadWasObserved) throw new Error("fixture_receipt_incomplete_control_missing")
+      const { GET: getObjectiveToolReceipts } = await import("@/app/api/agent/sessions/[id]/final-items/[itemId]/task-graph-sources/[sourceKey]/tool-receipts/route")
+      const leverSourceKey = sourceKeyForNodeKey("scout-lever")
+      const toolReceiptPath = `/api/agent/sessions/${sessionId}/final-items/${finalItemId}/task-graph-sources/${leverSourceKey}/tool-receipts?graphRevision=${graphRow.revision}`
+      const toolReceiptContext = { params: Promise.resolve({ id: sessionId, itemId: finalItemId, sourceKey: leverSourceKey }) }
+      const readToolReceipts = (bearer: string) => getObjectiveToolReceipts(
+        apiRequest(toolReceiptPath, bearer, "GET"), toolReceiptContext)
+      const toolReceiptResponse = await readToolReceipts(postWaveOwnerToken)
+      expect(toolReceiptResponse.status).toBe(200)
+      expect(toolReceiptResponse.headers.get("Cache-Control")).toBe("private, no-store, max-age=0")
+      const toolReceiptEnvelope = await jsonResponse(toolReceiptResponse)
+      const toolReceiptEvidence = jsonRecord(toolReceiptEnvelope.toolReceiptEvidence)
+      if (!toolReceiptEvidence) throw new Error("fixture_receipt_owner_projection_missing")
+      const receipts = Array.isArray(toolReceiptEvidence.receipts) ? toolReceiptEvidence.receipts.map(jsonRecord) : []
+      const receiptsClosed = receipts.length > 0 && receipts.every(receipt => receipt
+        && Object.keys(receipt).sort().join(",") === "delivery,ordinal,receiptKey,toolName"
+        && Number.isSafeInteger(receipt.ordinal) && /^rcp_[A-Za-z0-9_-]{43}$/.test(String(receipt.receiptKey)))
+      expect(receiptsClosed).toBe(true)
+      expect(toolReceiptEvidence).toMatchObject({ schemaVersion: "agent-harness.v2.objective-tool-receipt-evidence.v1",
+        graphRevision: graphRow.revision, sourceKey: leverSourceKey, role: "scout" })
+      const discoveryReceipts = receipts.filter(receipt => receipt?.toolName === "jobs.discover")
+      expect(discoveryReceipts.map(receipt => receipt?.delivery)).toEqual(["replayed", "fresh"])
+      const durableReadReceipts = receipts.filter(receipt => receipt?.toolName === "tool_results.read")
+      expect(durableReadReceipts.length).toBeGreaterThan(1)
+      expect(durableReadReceipts.every(receipt => receipt?.delivery === "fresh")).toBe(true)
+      expect(durableReadReceipts.length).toBe(replayCalls.filter(item => item.toolName === "tool_results.read").length - 1)
+      const repeatedReceiptResponse = await readToolReceipts(postWaveOwnerToken)
+      expect(repeatedReceiptResponse.status).toBe(200)
+      const repeatedReceiptEnvelope = await jsonResponse(repeatedReceiptResponse)
+      const repeatedReceiptEvidence = jsonRecord(repeatedReceiptEnvelope.toolReceiptEvidence)
+      const receiptKeys = receipts.map(receipt => receipt?.receiptKey)
+      const repeatedReceiptKeys = Array.isArray(repeatedReceiptEvidence?.receipts)
+        ? repeatedReceiptEvidence.receipts.map(jsonRecord).map(receipt => receipt?.receiptKey) : []
+      expect(repeatedReceiptKeys).toEqual(receiptKeys)
+      expect(receiptKeys.every(key => typeof key === "string" && /^rcp_[A-Za-z0-9_-]{43}$/.test(key))).toBe(true)
+      const toolReceiptJson = JSON.stringify(toolReceiptEnvelope)
+      expect([userId, sessionId, sourceTurnId, sourceRootTaskId, finalItemId, leverScoutTaskId, ...jobIds]
+        .some(value => toolReceiptJson.includes(value))).toBe(false)
+      const foreignToolReceiptResponse = await readToolReceipts(postWaveForeignToken)
+      expect(foreignToolReceiptResponse.status).toBe(404)
       const greenhouseScoutTaskId = jsonString(nodeForKey("scout-greenhouse"), "taskId")
       if (!greenhouseScoutTaskId) throw objectiveScoutProofFailure("task_lookup", "missing_task_id")
       const greenhouseScoutTasks = await testDb.subAgentTask.findMany({ where: {
@@ -5982,7 +6127,43 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             && artifactRef.sourceDigest === candidate.artifactRef.sourceDigest)).toBe(true)
           expect(Boolean(reviewerReceipt && artifactRef && reviewerReceipt.artifactVersion === artifactRef.version
             && reviewerReceipt.outcome === "passed")).toBe(true)
-          if (!artifactRef || !reviewerReceipt) throw new Error("Objective artifact or Reviewer receipt evidence is unavailable")
+          if (!artifactRef || !reviewerReceipt || !candidate) throw new Error("Objective artifact or Reviewer receipt evidence is unavailable")
+          const persistedVersions = await testDb.agentArtifactVersion.findMany({ where: {
+            userId, sessionId, jobId: candidate.jobId, taskId: candidate.writerTaskId,
+            artifactId: artifactRef.artifactId, version: artifactRef.version,
+          }, take: 2, select: { id: true, userId: true, sessionId: true, jobId: true, taskId: true,
+            artifactId: true, version: true, contentHash: true, sourceDigest: true } })
+          const version = persistedVersions.length === 1 ? persistedVersions[0] : null
+          const persistedReviews = version ? await testDb.agentArtifactReview.findMany({ where: {
+            artifactVersionId: version.id, userId, sessionId, jobId: candidate.jobId, taskId: candidate.reviewerTaskId,
+            artifactId: artifactRef.artifactId, version: artifactRef.version, contentHash: artifactRef.contentHash,
+            sourceDigest: artifactRef.sourceDigest, currentSourceDigest: artifactRef.sourceDigest,
+            status: "passed", reviewHash: candidate.expectedReviewHash,
+          }, take: 2, select: { artifactVersionId: true, userId: true, sessionId: true, jobId: true, taskId: true,
+            artifactId: true, version: true, contentHash: true, sourceDigest: true, currentSourceDigest: true,
+            status: true, reviewHash: true, toolCallId: true } }) : []
+          const review = persistedReviews.length === 1 ? persistedReviews[0] : null
+          const exactPersistedPair = Boolean(version && review
+            && version.userId === userId && version.sessionId === sessionId && version.jobId === candidate.jobId
+            && version.taskId === candidate.writerTaskId && version.artifactId === artifactRef.artifactId
+            && version.version === artifactRef.version && version.contentHash === artifactRef.contentHash
+            && version.sourceDigest === artifactRef.sourceDigest
+            && review.artifactVersionId === version.id && review.userId === userId && review.sessionId === sessionId
+            && review.jobId === candidate.jobId && review.taskId === candidate.reviewerTaskId
+            && review.artifactId === artifactRef.artifactId && review.version === artifactRef.version
+            && review.contentHash === artifactRef.contentHash && review.sourceDigest === artifactRef.sourceDigest
+            && review.currentSourceDigest === artifactRef.sourceDigest && review.status === "passed"
+            && review.reviewHash === candidate.expectedReviewHash && typeof review.toolCallId === "string"
+            && review.toolCallId.length > 0)
+          const expectedReceiptKey = exactPersistedPair && version && review ? `review-${createHash("sha256").update(JSON.stringify([
+            "agent-harness.v2.objective-slot-reviewer-receipt", userId, sessionId, finalItemId, sourceTurnId,
+            sourceRootTaskId, graphRow.revision, ordinal, candidate.jobId, candidate.writerTaskId,
+            candidate.reviewerTaskId, version.id, artifactRef.artifactId, artifactRef.version,
+            artifactRef.contentHash, artifactRef.sourceDigest, review.artifactVersionId, review.toolCallId,
+            review.status, review.reviewHash,
+          ])).digest("hex")}` : null
+          expect(Boolean(exactPersistedPair && expectedReceiptKey
+            && reviewerReceipt.receiptKey === expectedReceiptKey)).toBe(true)
           artifactRefs.set(ordinal, artifactRef)
           reviewerReceipts.set(ordinal, reviewerReceipt)
           const serialized = JSON.stringify({ artifactEvidence: artifactEnvelope.artifactEvidence, reviewerReceipt: reviewerEnvelope.reviewerReceipt })
@@ -6023,6 +6204,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           expect(Object.hasOwn(await jsonResponse(staleReviewer), "reviewerReceipt")).toBe(false)
         }
         const postArtifactStats = await requestFixtureStats()
+        expect(isDeepStrictEqual(postArtifactStats, artifactBaselineStats)).toBe(true)
         expect(postArtifactStats.objectiveGetCounts).toEqual(artifactBaselineStats.objectiveGetCounts)
         expect(postArtifactStats.objectiveSubmitReceipts).toEqual(artifactBaselineStats.objectiveSubmitReceipts)
         expect(postArtifactStats.submitCount).toBe(artifactBaselineStats.submitCount)
@@ -6043,6 +6225,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         { nodeKey: "analyst-greenhouse-a", role: "analyst" as const, toolNames: ["jobs.get", "jobs.get"] as const },
       ] as const
       const selectedReceiptSources = receiptSources.map(source => ({ ...source, sourceKey: sourceKeyForNodeKey(source.nodeKey) }))
+      const preReceiptStats = await requestFixtureStats()
       const receiptReads = await Promise.all(selectedReceiptSources.map(source =>
         readSourceToolReceipts(postWaveOwnerToken, source.sourceKey, graphRow.revision)))
       const receiptEvidenceBySource = new Map<string, ReturnType<typeof parseObjectiveSourceToolReceiptEvidence>>()
@@ -6087,6 +6270,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         expect(await jsonResponse(staleResponse)).not.toHaveProperty("toolReceiptEvidence")
       }
       const postReceiptStats = await requestFixtureStats()
+      expect(postReceiptStats.requests.length).toBe(preReceiptStats.requests.length)
+      expect(postReceiptStats.blocked.length).toBe(preReceiptStats.blocked.length)
+      expect(postReceiptStats.reviewedGetCount).toBe(preReceiptStats.reviewedGetCount)
       expect(postReceiptStats.objectiveGetCounts).toEqual(postEvidenceStats.objectiveGetCounts)
       expect(postReceiptStats.objectiveSubmitReceipts).toEqual(postEvidenceStats.objectiveSubmitReceipts)
       expect(postReceiptStats.submitCount).toBe(postEvidenceStats.submitCount)
@@ -6097,6 +6283,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await verifyObjectiveArtifactReceipts()
       selectedJobFullLoopPhase("objective_wave_artifact_receipts_verified")
     } finally {
+      if (priorReportScoreFloorWrite === undefined) delete process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED
+      else process.env.AGENT_OBJECTIVE_REPORT_SCORE_FLOOR_WRITE_ENABLED = priorReportScoreFloorWrite
       if (sourceWorker && worker !== sourceWorker && !exited(sourceWorker)) await stopFixture(sourceWorker)
       if (worker && !exited(worker)) await stopFixture(worker)
       worker = undefined
