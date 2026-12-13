@@ -1,4 +1,4 @@
-import type { JobStatus, Prisma } from '@prisma/client'
+import { Prisma, type JobStatus } from '@prisma/client'
 import { db } from '@/lib/db'
 import { acquireSourceMaterialFence } from '@/lib/agent/source-material-fence'
 import { purgeTemporaryGeneratedCoverLetters } from '@/lib/cover-letter-retention'
@@ -47,10 +47,12 @@ export async function trackAndProjectLinkedStatusMessage(
   notificationPreferences: NotificationPreferences,
   trackedMessage: GmailTrackedMessageData,
 ): Promise<GmailStatusProjectionOutcome> {
+  assertTrackedMessageBindings(userId, matchedJob, receivedAt, kind, trackedMessage)
   const nextStatus = statusForGmailMessage(kind)
   if (!nextStatus) throw new TypeError('Gmail status projection requires a status-bearing message kind')
 
   let projection: ProjectionResult
+  let duplicateMessageConflict = false
   try {
     projection = await db.$transaction(async tx => {
       await acquireSourceMaterialFence(tx, [userId])
@@ -79,14 +81,21 @@ export async function trackAndProjectLinkedStatusMessage(
         statusUpdated = true
       }
 
-      await tx.gmailMessage.create({
-        data: current ? trackedMessage : { ...trackedMessage, jobId: null, matchConfidence: null },
-      })
+      try {
+        await tx.gmailMessage.create({
+          data: current ? trackedMessage : { ...trackedMessage, jobId: null, matchConfidence: null },
+        })
+      } catch (error) {
+        duplicateMessageConflict = isGmailMessageDeduplicationConflict(error)
+        throw error
+      }
       return { job: current, statusUpdated }
     })
   } catch (error) {
     if (error === STATUS_CAS_LOST) return { kind: 'retry', reason: 'cas_miss' }
-    if (isUniqueConstraintError(error)) return { kind: 'duplicate' }
+    if (duplicateMessageConflict && await hasPersistedGmailMessage(userId, trackedMessage.gmailMessageId)) {
+      return { kind: 'duplicate' }
+    }
     return { kind: 'retry', reason: 'transaction_error' }
   }
 
@@ -163,6 +172,45 @@ function colorForGmailKind(kind: GmailMessageKind): string {
   return '#4F46E5'
 }
 
-function isUniqueConstraintError(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'P2002'
+function assertTrackedMessageBindings(
+  userId: string,
+  matchedJob: GmailMatchableJob,
+  receivedAt: Date,
+  kind: GmailMessageKind,
+  trackedMessage: GmailTrackedMessageData,
+): void {
+  if (
+    !userId || !matchedJob.id || trackedMessage.userId !== userId || trackedMessage.jobId !== matchedJob.id ||
+    trackedMessage.kind !== kind || !sameDate(trackedMessage.receivedAt, receivedAt)
+  ) throw new TypeError('Gmail status projection input identity mismatch')
+}
+
+function sameDate(left: Date | string, right: Date): boolean {
+  const leftTime = left instanceof Date ? left.getTime() : Date.parse(left)
+  const rightTime = right.getTime()
+  return Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime === rightTime
+}
+
+function isGmailMessageDeduplicationConflict(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') return false
+  const target = error.meta?.target
+  const exactFieldTarget = Array.isArray(target) && target.length === 2 && (
+    (target[0] === 'userId' && target[1] === 'gmailMessageId') ||
+    (target[0] === 'user_id' && target[1] === 'gmail_message_id')
+  )
+  return error.meta?.modelName === 'GmailMessage' && (
+    exactFieldTarget || target === 'gmail_messages_user_id_gmail_message_id_key'
+  )
+}
+
+async function hasPersistedGmailMessage(userId: string, gmailMessageId: string): Promise<boolean> {
+  try {
+    const existing = await db.gmailMessage.findUnique({
+      where: { userId_gmailMessageId: { userId, gmailMessageId } },
+      select: { userId: true, gmailMessageId: true },
+    })
+    return existing?.userId === userId && existing.gmailMessageId === gmailMessageId
+  } catch {
+    return false
+  }
 }

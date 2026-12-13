@@ -297,6 +297,7 @@ describeWithPostgres('Gmail status projection source-material fence', () => {
     const fixture = await createJobFixture()
     const message = trackedMessage(fixture.userId, fixture.jobId)
     const receivedAt = new Date('2026-11-18T09:00:00Z')
+    expect(message.receivedAt).toEqual(receivedAt)
     const competingUpdate = startCompetingJobUpdate(fixture.userId, fixture.jobId)
     let writer: Promise<GmailStatusProjectionOutcome> | undefined
     let observedCasWait = false
@@ -338,6 +339,8 @@ describeWithPostgres('Gmail status projection source-material fence', () => {
     ])
 
     expect(results.filter(result => result.kind === 'tracked')).toHaveLength(1)
+    expect(results.filter(result => result.kind === 'duplicate')).toHaveLength(1)
+    expect(results.filter(result => result.kind === 'retry')).toHaveLength(0)
     expect(results.filter(result => result.kind === 'tracked' && result.statusUpdated)).toHaveLength(1)
     await expect(readJob(fixture.userId, fixture.jobId)).resolves.toEqual({ status: 'interview', workflowState: 'submitted' })
     await expect(db.gmailMessage.count({ where: { userId: fixture.userId, gmailMessageId: message.gmailMessageId } })).resolves.toBe(1)
