@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { Buffer } from "node:buffer"
+import { performance } from "node:perf_hooks"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { Pool as PgPool, type PoolClient } from "pg"
 import { parseTaskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId } from "../subagents/task-graph-snapshot.js"
@@ -109,15 +110,37 @@ function withTimeout<T>(promise: Promise<T>, message: string): Promise<T> {
   ]).finally(() => { if (timeout) clearTimeout(timeout) })
 }
 
-function observeQueries(pool: PgPool, afterQuery: (sql: string, values?: readonly unknown[], rows?: readonly unknown[]) => Promise<void>): Pick<PgPool, "connect"> {
+type QueryObserverEvent = "start" | "complete" | "rejected"
+type QueryObserverHooks = Readonly<{
+  connection?: (event: QueryObserverEvent) => void
+  query?: (event: QueryObserverEvent, sql: string) => void
+}>
+
+function observeQueries(pool: PgPool, afterQuery: (sql: string, values?: readonly unknown[], rows?: readonly unknown[]) => Promise<void>,
+  hooks?: QueryObserverHooks): Pick<PgPool, "connect"> {
   return {
     connect: async () => {
-      const client = await pool.connect()
+      hooks?.connection?.("start")
+      let client: PoolClient
+      try {
+        client = await pool.connect()
+        hooks?.connection?.("complete")
+      } catch (error: unknown) {
+        hooks?.connection?.("rejected")
+        throw error
+      }
       const originalQuery = client.query.bind(client)
       const query = async (sql: string, values?: readonly unknown[]) => {
-        const result = await originalQuery(sql, values ? [...values] : undefined)
-        await afterQuery(sql, values, result.rows)
-        return result
+        hooks?.query?.("start", sql)
+        try {
+          const result = await originalQuery(sql, values ? [...values] : undefined)
+          await afterQuery(sql, values, result.rows)
+          hooks?.query?.("complete", sql)
+          return result
+        } catch (error: unknown) {
+          hooks?.query?.("rejected", sql)
+          throw error
+        }
       }
       return new Proxy(client, {
         get(target, property) {
@@ -128,6 +151,28 @@ function observeQueries(pool: PgPool, afterQuery: (sql: string, values?: readonl
       })
     },
   }
+}
+
+type TypedContractPhase = "update_current" | "seed_sources" | "project_sources" | "enable_index"
+  | "indexed_load" | "reset_index" | "indexed_assertions" | "fallback_load" | "fallback_assertions"
+  | "restore_current" | "delete_sources" | "complete"
+type TypedContractQueryKind = "transaction" | "tenant_scope" | "readiness" | "fence" | "candidate_page"
+  | "graph" | "replacement_history" | "other"
+const TYPED_CONTRACT_PHASES: readonly TypedContractPhase[] = ["update_current", "seed_sources", "project_sources",
+  "enable_index", "indexed_load", "reset_index", "indexed_assertions", "fallback_load", "fallback_assertions",
+  "restore_current", "delete_sources"]
+const MAX_TYPED_CONTRACT_QUERY_EVENTS = 64
+
+function typedContractQueryKind(sql: string): TypedContractQueryKind {
+  const normalized = sql.toLowerCase()
+  if (normalized.includes("with terminal_window as materialized")) return "candidate_page"
+  if (normalized.includes('"agent_objective_history_index_readiness"')) return "readiness"
+  if (normalized.includes("steering_reconciliation")) return "replacement_history"
+  if (normalized.includes('"agent_items"') && normalized.includes("task_graph")) return "graph"
+  if (/^\s*(begin|commit|rollback)\b/.test(normalized)) return "transaction"
+  if (normalized.includes("set_config")) return "tenant_scope"
+  if (normalized.includes("for update") || normalized.includes("for share")) return "fence"
+  return "other"
 }
 
 function queryLevelDuplicateWitnessSql(sql: string, witnessIdParameter: number, fixtureScopeParameter: number): string {
@@ -1677,63 +1722,139 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
 
     expect(sources).toHaveLength(67)
     const fixturePool = pool!
-    let phase = "update_current"
+    let phase: TypedContractPhase = "update_current"
+    let phaseStartedAt = performance.now()
+    const phaseDurations = new Map<TypedContractPhase, number>()
+    const enterPhase = (next: TypedContractPhase) => {
+      const now = performance.now()
+      phaseDurations.set(phase, (phaseDurations.get(phase) ?? 0) + now - phaseStartedAt)
+      phase = next
+      phaseStartedAt = now
+    }
+    const elapsedFor = (value: TypedContractPhase, now = performance.now()) =>
+      (phaseDurations.get(value) ?? 0) + (phase === value ? now - phaseStartedAt : 0)
+    const millis = (value: number) => Math.max(0, Math.round(value))
+    const preparationMs = () => millis(elapsedFor("update_current") + elapsedFor("seed_sources") + elapsedFor("project_sources"))
+    const indexMs = () => millis(elapsedFor("enable_index") + elapsedFor("indexed_load")
+      + elapsedFor("reset_index") + elapsedFor("indexed_assertions"))
+    const fallbackMs = () => millis(elapsedFor("fallback_load") + elapsedFor("fallback_assertions"))
+    const cleanupMs = () => millis(elapsedFor("restore_current") + elapsedFor("delete_sources"))
     let checkouts = 0, releases = 0
     const acquired = () => { checkouts++ }
     const released = () => { releases++ }
     fixturePool.on("acquire", acquired)
     fixturePool.on("release", released)
+    let querySequence = 0, queryCompleted = 0, queryRejected = 0, omittedQueryEvents = 0
+    let activeQuery: Readonly<{ sequence: number; kind: TypedContractQueryKind; startedAt: number }> | undefined
+    let lastCompletedQuery: Readonly<{ sequence: number; kind: TypedContractQueryKind }> | undefined
+    const queryEvents: string[] = []
+    const recordQueryEvent = (value: string) => {
+      if (queryEvents.length < MAX_TYPED_CONTRACT_QUERY_EVENTS) queryEvents.push(value)
+      else omittedQueryEvents++
+    }
+    let connectionsStarted = 0, connectionsCompleted = 0, connectionsRejected = 0
+    let activeConnectionStartedAt: number | undefined
+    const observeConnection = (event: QueryObserverEvent) => {
+      if (event === "start") {
+        connectionsStarted++
+        activeConnectionStartedAt = performance.now()
+      } else {
+        if (event === "complete") connectionsCompleted++
+        else connectionsRejected++
+        activeConnectionStartedAt = undefined
+      }
+    }
+    const observeFallbackQuery = (event: QueryObserverEvent, sql: string) => {
+      if (event === "start") {
+        const sequence = ++querySequence, kind = typedContractQueryKind(sql)
+        activeQuery = { sequence, kind, startedAt: performance.now() }
+        recordQueryEvent("q" + sequence + ":start:" + kind)
+        return
+      }
+      const current = activeQuery
+      if (!current) return
+      if (event === "complete") {
+        queryCompleted++
+        lastCompletedQuery = { sequence: current.sequence, kind: current.kind }
+        recordQueryEvent("q" + current.sequence + ":complete:" + current.kind + ":" + millis(performance.now() - current.startedAt))
+      } else {
+        queryRejected++
+        recordQueryEvent("q" + current.sequence + ":rejected:" + current.kind + ":" + millis(performance.now() - current.startedAt))
+      }
+      activeQuery = undefined
+    }
     let reported = false
-    const report = () => {
+    const report = (outcome: "failed" | "complete" = "failed") => {
       if (reported) return
       reported = true
-      process.stderr.write(`[root-history-pg] typed_contract phase=${phase} checkouts=${checkouts} releases=${releases} pool_total=${fixturePool.totalCount} pool_idle=${fixturePool.idleCount} pool_waiting=${fixturePool.waitingCount}\n`)
+      const now = performance.now()
+      const phases = TYPED_CONTRACT_PHASES.map(value => value + ":" + millis(elapsedFor(value, now))).join(",")
+      const currentQuery = activeQuery
+        ? activeQuery.sequence + ":" + activeQuery.kind + ":" + millis(now - activeQuery.startedAt) : "none"
+      const lastQuery = lastCompletedQuery ? lastCompletedQuery.sequence + ":" + lastCompletedQuery.kind : "none"
+      const connection = activeConnectionStartedAt === undefined ? "idle" : "active:" + millis(now - activeConnectionStartedAt)
+      process.stderr.write("[root-history-pg] typed_contract outcome=" + outcome + " phase=" + phase
+        + " phase_elapsed_ms=" + millis(elapsedFor(phase, now))
+        + " prepare_ms=" + preparationMs() + " index_ms=" + indexMs()
+        + " fallback_ms=" + fallbackMs() + " cleanup_ms=" + cleanupMs()
+        + " phases_ms=" + phases + " connections=" + connectionsStarted + "/" + connectionsCompleted + "/"
+        + connectionsRejected + ":" + connection + " queries=" + querySequence + "/" + queryCompleted + "/" + queryRejected
+        + " active_query=" + currentQuery + " last_query=" + lastQuery
+        + " query_events=" + (queryEvents.join(",") || "none") + " query_events_omitted=" + omittedQueryEvents
+        + " checkouts=" + checkouts + " releases=" + releases + " pool_total=" + fixturePool.totalCount
+        + " pool_idle=" + fixturePool.idleCount + " pool_waiting=" + fixturePool.waitingCount + "\n")
     }
-    onTestFailed(report)
+    onTestFailed(() => report("failed"))
     try {
       await updateCurrentTurn("user", currentInput)
       try {
-        phase = "seed_sources"
+        enterPhase("seed_sources")
         await insertSourcesInBoundedBatches(sources, { batchBoundaryEvents: true })
-        phase = "project_sources"
+        enterPhase("project_sources")
         await projectSources(sources, { reuseTenantScope: true })
         const input: DirectRootTaskHistoryLoadInput = { lease, rootTaskId: currentRootTaskId,
           rootAttemptCount: 2, stepId: currentStepId, now: new Date(), objectiveHistoryIndexEnabled: true }
 
-        phase = "enable_index"
+        enterPhase("enable_index")
         const indexed = await withObjectiveHistoryIndexReady(async () => {
-          phase = "indexed_load"
+          enterPhase("indexed_load")
           try { return await createPgDirectRootTaskHistoryStore(fixturePool).load(input) }
-          catch (error) { report(); throw error }
-          finally { phase = "reset_index" }
+          catch (error) { report("failed"); throw error }
+          finally { enterPhase("reset_index") }
         })
-        phase = "indexed_assertions"
+        enterPhase("indexed_assertions")
         expect(indexed.map(item => item.sourceTurnId)).toEqual([exactRecent.turnId, exactOld.turnId])
 
-        phase = "fallback_load"
-        const fallback = await createPgDirectRootTaskHistoryStore(pool!).load({ ...input, objectiveHistoryIndexEnabled: false })
-        phase = "fallback_assertions"
+        enterPhase("fallback_load")
+        const observedFallbackPool = observeQueries(fixturePool, async () => undefined, {
+          connection: observeConnection,
+          query: observeFallbackQuery,
+        })
+        const fallback = await createPgDirectRootTaskHistoryStore(observedFallbackPool).load({ ...input, objectiveHistoryIndexEnabled: false })
+        enterPhase("fallback_assertions")
         expect(fallback.map(item => item.sourceTurnId)).toEqual([exactRecent.turnId, exactOld.turnId])
         expect(fallback.some(item => changed.some(source => source.turnId === item.sourceTurnId))).toBe(false)
       } catch (error) {
-        report()
+        report("failed")
         throw error
       } finally {
-        phase = "restore_current"
+        enterPhase("restore_current")
         try { await updateCurrentTurn("user", originalInput) }
-        catch (error) { report(); throw error }
+        catch (error) { report("failed"); throw error }
         finally {
-          phase = "delete_sources"
+          enterPhase("delete_sources")
           await deleteSourceFixtures(sources)
         }
       }
     } catch (error) {
-      report()
+      report("failed")
       throw error
     } finally {
       fixturePool.off("acquire", acquired)
       fixturePool.off("release", released)
     }
+    enterPhase("complete")
+    report("complete")
   })
 
   it("holds readiness through indexed candidate selection while an explicit reset is attempted", async () => {

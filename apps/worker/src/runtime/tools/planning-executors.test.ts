@@ -10,6 +10,8 @@ import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
 import { mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
 import { createCanonicalPolicy } from "../policy/canonical-policy.js"
 import { TASK_GRAPH_VERIFIER_VERSION } from "../subagents/task-graph-verification-report.js"
+import { createTaskGraphRepairRetryError, TASK_GRAPH_REPAIR_RETRY_EXHAUSTED } from "../subagents/task-graph-repair-retry-feedback.js"
+import { ToolExecutionError } from "./types.js"
 import { runTurnExecutionLoop } from "../turns/turn-execution-loop.js"
 import { toRepositoryJson } from "../turns/turn-engine-types.js"
 import { InMemoryToolLifecycleSink, ToolLifecycle } from "./lifecycle.js"
@@ -830,6 +832,93 @@ describe("agent.plan tool executor", () => {
     expect(tool.description).toContain("if none is active, correct the rejected batch so each target/criterion has only one proposed attempt")
     expect(tool.description).toContain("wait for it to become terminal and retry only if the criterion remains unresolved and capacity permits")
     expect(tool.description).toContain("An active repair is not evidence of success")
+  })
+
+  it("surfaces repair retry exhaustion through the safe code channel with bounded next-step guidance", async () => {
+    const { tool, commandPort } = setup()
+    const privateDetail = "owner-77 criterion private-location proof is stale"
+    const repairInput = { expectedRevision: 7, nodes: [
+      { ...proposal.nodes[0]!, key: "independent", goal: "Do independent research" },
+      { ...proposal.nodes[0]!, key: "repair", goal: "Retry one criterion", repairOf: {
+        nodeKey: "failed-target", taskId: "private-target-task", criterionIds: ["blocked-check", "open-check"],
+      }, verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout" as const, criteria: [
+        { id: "blocked-check", check: { kind: "candidate_count_gte" as const, minimum: 1 } },
+        { id: "open-check", check: { kind: "candidate_count_gte" as const, minimum: 2 } },
+      ] } },
+    ] }
+    vi.mocked(commandPort.appendAndSchedule).mockImplementation(async input => {
+      throw createTaskGraphRepairRetryError(input.proposal, [{ nodeIndex: 1, criterionIndexes: [0] }])
+    })
+
+    const error = await tool.execute(context(), repairInput).then(() => undefined, failure => failure)
+    expect(error).toMatchObject({
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      message: "TaskGraph proposal could not be durably scheduled",
+    })
+    expect(error?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }] })
+    expect(JSON.stringify(error)).not.toContain(privateDetail)
+    expect(JSON.stringify(error)).not.toContain("private-target-task")
+    expect(JSON.stringify(error)).not.toContain("private-location")
+    expect(commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(1)
+    expect(tool.description).toContain("After one failed repair, allow at most one retry of the same original target and unresolved criterion, subject to current capacity, permissions, and validation")
+    expect(tool.description).toContain("After two failed repairs, only a consumed newer user steer/follow_up or newly verified relevant dependency evidence permits another attempt")
+    expect(tool.description).toContain("renaming or rewording is not progress, and a retry is not verification success")
+    expect(tool.description).toContain("If agent.plan returns task_graph_repair_retry_exhausted, do not repeat that proposal")
+    expect(tool.description).toContain("nodeIndex points into that exact rejected call's nodes and criterionIndexes point into that node's repairOf.criterionIds")
+    expect(tool.description).toContain("Both are zero-based")
+    expect(tool.description).toContain("Nothing from that call was applied")
+    expect(tool.description).toContain("diagnostic only and grant no approval, proof, or scheduling authority")
+    expect(tool.description).toContain("refresh the current graph and evidence")
+    expect(tool.description).toContain("An unlisted item is neither approved nor proved runnable")
+  })
+
+  it("keeps lookalike or wrapped retry-exhaustion errors code only", async () => {
+    const { tool, commandPort } = setup()
+    const malicious = new ToolExecutionError(TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, "private error text", {
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: [{ nodeIndex: 99, criterionIndexes: [12] }], targetTaskId: "private-task",
+    })
+    vi.mocked(commandPort.appendAndSchedule).mockRejectedValue(malicious)
+
+    const error = await tool.execute(context(), proposal).then(() => undefined, failure => failure)
+    expect(error).toMatchObject({
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      message: "TaskGraph proposal could not be durably scheduled",
+    })
+    expect(error?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
+    expect(JSON.stringify(error)).not.toContain("private error text")
+    expect(JSON.stringify(error)).not.toContain("private-task")
+    expect(JSON.stringify(error)).not.toContain('"nodeIndex":99')
+  })
+
+  it("keeps the original plain retry-exhaustion guard code only", async () => {
+    const { tool, commandPort } = setup()
+    const privateDetail = "private proof for private-target-task and private-criterion"
+    vi.mocked(commandPort.appendAndSchedule).mockRejectedValue(Object.assign(new Error(privateDetail), {
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, targetTaskId: "private-target-task", criterionId: "private-criterion",
+    }))
+
+    const error = await tool.execute(context(), proposal).then(() => undefined, failure => failure)
+    expect(error?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED })
+    expect(JSON.stringify(error)).not.toContain(privateDetail)
+    expect(JSON.stringify(error)).not.toContain("private-target-task")
+    expect(JSON.stringify(error)).not.toContain("private-criterion")
+  })
+
+  it("sanitizes a ToolExecutionError whose code is accessor-backed", async () => {
+    const { tool, commandPort } = setup()
+    const target = new ToolExecutionError(TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, "private accessor code", { private: "secret" })
+    const accessor = new Proxy(target, {
+      getOwnPropertyDescriptor: (object, key) => key === "code"
+        ? { configurable: true, enumerable: true, get: () => TASK_GRAPH_REPAIR_RETRY_EXHAUSTED }
+        : Reflect.getOwnPropertyDescriptor(object, key),
+    })
+    vi.mocked(commandPort.appendAndSchedule).mockRejectedValue(accessor)
+
+    const error = await tool.execute(context(), proposal).then(() => undefined, failure => failure)
+    expect(error).toMatchObject({ code: "task_graph_schedule_failed", message: "TaskGraph proposal could not be durably scheduled" })
+    expect(error?.safeOutput).toEqual({ code: "task_graph_schedule_failed" })
+    expect(JSON.stringify(error)).not.toContain("private accessor code")
+    expect(JSON.stringify(error)).not.toContain("secret")
   })
 
   it("gives the model accurate branch-replanning and current-capacity guidance", () => {

@@ -3,13 +3,14 @@ import {
   parseTaskGraphSnapshot,
   TASK_GRAPH_SCHEMA_VERSION,
   type PlanLedger,
+  type TaskGraphVerificationDisplayCheck,
   type TaskGraphVerificationDisplayNode,
   type TaskGraphVerificationSummary,
 } from '@jobcopilot/agent-protocol'
-import { normalizeAgentLocationAllowlist } from '@jobcopilot/shared/agent-location-normalization'
 import { projectRepairTargetCheckIndexes } from './task-graph-repair-criteria'
+import { readWorkbenchTaskGraphSnapshot, WORKBENCH_TASK_GRAPH_READ_OPTIONS } from './task-graph-workbench-snapshot'
 
-export const WORKBENCH_TASK_GRAPH_READ_OPTIONS = Object.freeze({ normalizeWorkbenchScoutLocations: normalizeAgentLocationAllowlist })
+export { WORKBENCH_TASK_GRAPH_READ_OPTIONS }
 
 type PlanLedgerNode = PlanLedger['nodes'][number]
 export type PlanLedgerWithRepairTargetGoals = Omit<PlanLedger, 'nodes'> & {
@@ -178,6 +179,18 @@ export function projectRepairAttentionSummaries(
   })
 }
 
+/** A passing repair summary is emitted only after the owner read validates its exact receipt. */
+export function repairSummaryProvesChecks(
+  proof: TaskGraphVerificationDisplayNode | undefined,
+  attention: TaskGraphVerificationDisplayNode | undefined,
+): boolean {
+  if (proof?.status !== 'passed' || !attention || attention.status === 'unavailable'
+    || proof.passedCount !== attention.totalCount) return false
+  const definition = ({ status: _status, displayReason: _reason, ...check }: TaskGraphVerificationDisplayCheck) =>
+    JSON.stringify(check, Object.keys(check).sort())
+  return JSON.stringify(proof.checks.map(definition).sort()) === JSON.stringify(attention.checks.map(definition).sort())
+}
+
 /** Uses the strict public graph projection for task_graph timeline items. */
 export function redactTaskGraphTimelineContent(
   itemType: string,
@@ -185,7 +198,7 @@ export function redactTaskGraphTimelineContent(
   existingRedactor: (value: unknown) => unknown,
 ): unknown {
   if (itemType !== 'task_graph') return existingRedactor(content)
-  const snapshot = parseTaskGraphSnapshot(content, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
+  const snapshot = readWorkbenchTaskGraphSnapshot(content)?.snapshot
   if (!snapshot) return null
   const normalized = {
     schemaVersion: TASK_GRAPH_SCHEMA_VERSION,
