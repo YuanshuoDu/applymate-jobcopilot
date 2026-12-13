@@ -12,6 +12,26 @@ GRANT applymate_candidate TO CURRENT_USER;
 GRANT USAGE ON SCHEMA public TO applymate_candidate;
 GRANT EXECUTE ON FUNCTION app_current_user_id() TO applymate_candidate;
 
+-- Separate non-login owner for the Root Wait binding lock function. It must
+-- never become a member of, or inherit privileges from, any runtime role.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'applymate_root_budget_wait_binding_locker') THEN
+    CREATE ROLE applymate_root_budget_wait_binding_locker NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_roles AS role
+    WHERE role.rolname = 'applymate_root_budget_wait_binding_locker'
+      AND (role.rolcanlogin OR role.rolsuper OR role.rolcreatedb OR role.rolcreaterole OR role.rolinherit OR role.rolbypassrls)
+  ) OR EXISTS (
+    SELECT 1 FROM pg_auth_members AS membership
+    JOIN pg_roles AS role ON role.oid = membership.roleid OR role.oid = membership.member
+    WHERE role.rolname = 'applymate_root_budget_wait_binding_locker'
+  ) THEN
+    RAISE EXCEPTION 'Root Wait binding locker role attributes or membership are unsafe';
+  END IF;
+END $$;
+
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   "User", "Account", "Session", "user_plan_changes", "user_plan_subscriptions", "user_feature_overrides",
   "Job", "application_tasks", "application_task_events", "Resume", "ResumeVersion", "persona_facts",

@@ -4,7 +4,7 @@ import { postgresRootBudgetWaitScanCapability } from "./root-budget-wait-scan-ca
 
 type Row = Record<string, unknown>
 const complete = { superuser: false, bypassRls: false, ownsAllGlobalTables: true, accessComplete: true,
-  publicSchemaUsage: true, globalRlsActive: false, waitRlsEnabled: true, waitConstraintFunctions: true }
+  publicSchemaUsage: true, globalRlsActive: false, waitRlsEnabled: true, waitConstraintFunctions: true, bindingLockCapability: true }
 function client(row: Row = complete) {
   const query = vi.fn(async (..._args: unknown[]) => ({ rows: [row], rowCount: 1 }))
   return { query }
@@ -25,6 +25,13 @@ describe("root budget wait scan capability", () => {
     expect(sql).toContain("'public.agent_outbox', 'publishedAt', 'INSERT'")
     expect(sql).toContain("has_schema_privilege(current_user, 'public', 'USAGE')")
     expect(sql).toContain("agent_root_budget_wait_matched_ids_valid(jsonb,jsonb)")
+    expect(sql).toContain("agent_internal.lock_agent_root_budget_wait_binding(text,text,text,text,text,text)")
+    expect(sql).toContain("has_column_privilege(locker_role.rolname, 'public.agent_root_budget_wait_bindings', 'contextDigest', 'UPDATE')")
+    expect(sql).toContain("pg_auth_members AS membership")
+    expect(sql).toContain("pg_has_role(login.oid, reachable.oid, 'MEMBER')")
+    expect(sql).toContain("pg_has_role(SESSION_USER, 'applymate_candidate', 'MEMBER')")
+    expect(sql).toContain("pg_has_role(login.oid, candidate_role.oid, 'MEMBER')")
+    expect(sql).not.toContain("has_any_column_privilege(current_user, 'public.agent_root_budget_wait_bindings', 'UPDATE')")
   })
 
   it("fails closed when globally visible SELECT rights exist but a required Wait write is missing", async () => {
@@ -49,7 +56,8 @@ describe("root budget wait scan capability", () => {
     const sql = String(db.query.mock.calls[0]?.[0])
     expect(sql).toContain("has_any_column_privilege(current_user, 'public.agent_items', 'UPDATE')")
     expect(sql).toContain("has_any_column_privilege(current_user, 'public.agent_events', 'UPDATE')")
-    expect(sql).toContain("has_any_column_privilege(current_user, 'public.agent_root_budget_wait_bindings', 'UPDATE')")
+    expect(sql).toContain("has_any_column_privilege('applymate_candidate', 'public.agent_root_budget_wait_bindings', 'UPDATE')")
+    expect(sql).toContain("has_column_privilege(locker_role.rolname, 'public.agent_root_budget_wait_bindings', 'contextDigest', 'UPDATE')")
     expect(sql).toContain("has_column_privilege(current_user, 'public.agent_steps', 'status', 'UPDATE')")
   })
 
@@ -58,6 +66,7 @@ describe("root budget wait scan capability", () => {
     await expect(postgresRootBudgetWaitScanCapability.verify(client({ ...complete, globalRlsActive: true }) as never)).resolves.toBe(false)
     await expect(postgresRootBudgetWaitScanCapability.verify(client({ ...complete, publicSchemaUsage: false }) as never)).resolves.toBe(false)
     await expect(postgresRootBudgetWaitScanCapability.verify(client({ ...complete, waitConstraintFunctions: false }) as never)).resolves.toBe(false)
+    await expect(postgresRootBudgetWaitScanCapability.verify(client({ ...complete, bindingLockCapability: false }) as never)).resolves.toBe(false)
     const failed = { query: vi.fn(async () => { throw new Error("catalog unavailable") }) }
     await expect(postgresRootBudgetWaitScanCapability.verify(failed as never)).resolves.toBe(false)
   })

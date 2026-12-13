@@ -35,7 +35,7 @@ const WRITES: Readonly<{ insert: readonly Access[]; update: readonly Access[] }>
 }
 
 const LOCKS = ["agent_sessions", "agent_turns", "sub_agent_tasks", "agent_steps", "agent_root_budget_waits",
-  "agent_root_budget_wait_bindings", "agent_items", "agent_events", "agent_outbox"] as const
+  "agent_items", "agent_events", "agent_outbox"] as const
 const GLOBAL_TABLES = ["agent_sessions", "agent_turns", "agent_steps", "agent_outbox"] as const
 const WAIT_CONSTRAINTS = [
   "public.agent_root_budget_wait_string_array_valid(jsonb,integer,integer)",
@@ -74,6 +74,72 @@ const WAIT_RLS_CHECK = ["agent_root_budget_waits", "agent_root_budget_wait_bindi
   `COALESCE((SELECT relation.relrowsecurity FROM pg_class AS relation WHERE relation.oid = ${relation(table)}::regclass), FALSE)`).join(" AND ")
 const WAIT_CONSTRAINT_CHECK = WAIT_CONSTRAINTS.map(signature =>
   `has_function_privilege(current_user, ${quote(signature)}::regprocedure, 'EXECUTE')`).join(" AND ")
+const BINDING_LOCKER_ROLE = "applymate_root_budget_wait_binding_locker"
+const BINDING_LOCK_FUNCTION = "agent_internal.lock_agent_root_budget_wait_binding(text,text,text,text,text,text)"
+const BINDING_RUNTIME_MUTATION_CHECK = `NOT EXISTS (
+  SELECT 1 FROM pg_roles AS login
+  JOIN pg_proc AS fn ON fn.oid = ${quote(BINDING_LOCK_FUNCTION)}::regprocedure
+  JOIN pg_roles AS candidate_role ON candidate_role.rolname = 'applymate_candidate'
+  WHERE login.rolcanlogin AND NOT login.rolsuper
+    AND pg_has_role(login.oid, candidate_role.oid, 'MEMBER')
+    AND (
+      has_table_privilege(login.oid, 'public.agent_root_budget_wait_bindings', 'UPDATE')
+      OR has_any_column_privilege(login.oid, 'public.agent_root_budget_wait_bindings', 'UPDATE')
+      OR has_table_privilege(login.oid, 'public.agent_root_budget_wait_bindings', 'DELETE')
+      OR EXISTS (
+        SELECT 1 FROM pg_roles AS reachable
+        WHERE pg_has_role(login.oid, reachable.oid, 'MEMBER')
+          AND (has_table_privilege(reachable.oid, 'public.agent_root_budget_wait_bindings', 'UPDATE')
+            OR has_any_column_privilege(reachable.oid, 'public.agent_root_budget_wait_bindings', 'UPDATE')
+            OR has_table_privilege(reachable.oid, 'public.agent_root_budget_wait_bindings', 'DELETE'))
+      )
+    )
+)`
+const BINDING_LOCK_CAPABILITY = `(
+  has_schema_privilege(current_user, 'agent_internal', 'USAGE')
+  AND pg_has_role(SESSION_USER, 'applymate_candidate', 'MEMBER')
+  AND has_function_privilege(current_user, ${quote(BINDING_LOCK_FUNCTION)}::regprocedure, 'EXECUTE')
+  AND has_function_privilege('applymate_candidate', ${quote(BINDING_LOCK_FUNCTION)}::regprocedure, 'EXECUTE')
+  AND NOT has_table_privilege('applymate_candidate', 'public.agent_root_budget_wait_bindings', 'UPDATE')
+  AND NOT has_any_column_privilege('applymate_candidate', 'public.agent_root_budget_wait_bindings', 'UPDATE')
+  AND NOT has_table_privilege('applymate_candidate', 'public.agent_root_budget_wait_bindings', 'DELETE')
+  AND ${BINDING_RUNTIME_MUTATION_CHECK}
+  AND EXISTS (
+    SELECT 1 FROM pg_roles AS locker_role
+    JOIN pg_proc AS fn ON fn.oid = ${quote(BINDING_LOCK_FUNCTION)}::regprocedure
+    JOIN pg_namespace AS namespace ON namespace.oid = fn.pronamespace
+    JOIN pg_roles AS candidate_role ON candidate_role.rolname = 'applymate_candidate'
+    WHERE locker_role.rolname = ${quote(BINDING_LOCKER_ROLE)}
+      AND NOT locker_role.rolcanlogin AND NOT locker_role.rolsuper AND NOT locker_role.rolcreatedb
+      AND NOT locker_role.rolcreaterole AND NOT locker_role.rolinherit AND NOT locker_role.rolbypassrls
+      AND fn.proowner = locker_role.oid AND namespace.nspname = 'agent_internal'
+      AND fn.prosecdef AND fn.proconfig @> ARRAY['search_path=pg_catalog']
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_auth_members AS membership
+        WHERE membership.roleid = locker_role.oid OR membership.member = locker_role.oid
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_auth_members AS membership
+        WHERE membership.member = candidate_role.oid AND membership.roleid = locker_role.oid
+      )
+      AND NOT has_table_privilege(locker_role.rolname, 'public.agent_root_budget_wait_bindings', 'UPDATE')
+      AND NOT has_table_privilege(locker_role.rolname, 'public.agent_root_budget_wait_bindings', 'DELETE')
+      AND has_column_privilege(locker_role.rolname, 'public.agent_root_budget_wait_bindings', 'contextDigest', 'UPDATE')
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_attribute AS attribute
+        WHERE attribute.attrelid = 'public.agent_root_budget_wait_bindings'::regclass
+          AND attribute.attnum > 0 AND NOT attribute.attisdropped AND attribute.attname <> 'contextDigest'
+          AND has_column_privilege(locker_role.rolname, 'public.agent_root_budget_wait_bindings', attribute.attname, 'UPDATE')
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_proc AS secured_fn
+        CROSS JOIN LATERAL aclexplode(COALESCE(secured_fn.proacl, acldefault('f', secured_fn.proowner))) AS acl
+        WHERE secured_fn.oid = fn.oid AND acl.privilege_type = 'EXECUTE'
+          AND (acl.grantee = 0 OR acl.grantee NOT IN (secured_fn.proowner, candidate_role.oid)
+            OR acl.is_grantable OR acl.grantor <> secured_fn.proowner)
+      )
+  )
+)`
 
 /** Probes the role actually used by this connection; all uncertainty is unavailable. */
 export const postgresRootBudgetWaitScanCapability: RootBudgetWaitScanCapability = {
@@ -87,10 +153,12 @@ export const postgresRootBudgetWaitScanCapability: RootBudgetWaitScanCapability 
         (${privilegeExpression()}) AS "accessComplete",
         (${ROW_SECURITY_CHECK}) AS "globalRlsActive",
         (${WAIT_RLS_CHECK}) AS "waitRlsEnabled",
-        (${WAIT_CONSTRAINT_CHECK}) AS "waitConstraintFunctions"`)
+        (${WAIT_CONSTRAINT_CHECK}) AS "waitConstraintFunctions",
+        ${BINDING_LOCK_CAPABILITY} AS "bindingLockCapability"`)
       const row = result.rows[0]
       return !!row && row.publicSchemaUsage === true && row.accessComplete === true && row.waitRlsEnabled === true
         && row.waitConstraintFunctions === true && row.globalRlsActive === false
+        && row.bindingLockCapability === true
         && (row.superuser === true || row.bypassRls === true || row.ownsAllGlobalTables === true)
     } catch {
       return false

@@ -119,8 +119,10 @@ async function validateBoundRootBudgetWait(client: Queryable, wait: RootBudgetWa
     || waitStep.status !== "completed" || rootBudgetWaitDate(waitStep.completedAt) === null) return false
   const outcome = parseRootBudgetWaitOutcome(wait.result), digest = rootBudgetWaitOutcomeDigest(outcome), candidateId = rootBudgetWaitCandidateStepId(wait.id)
   if (!outcome || !digest || !candidateId) return false
-  const binding = (await client.query<RootBudgetWaitDbRow>(`SELECT "waitId", "userId", "sessionId", "turnId", "rootTaskId", "stepId", "inputThroughSequence", "consumedInputIds", "outcomeDigest", "contextDigest"
-    FROM "agent_root_budget_wait_bindings" WHERE "waitId" = $1 FOR SHARE`, [wait.id])).rows[0]
+  const bindings = (await client.query<RootBudgetWaitDbRow>(`SELECT * FROM agent_internal.lock_agent_root_budget_wait_binding($1, $2, $3, $4, $5, $6)`,
+  [wait.id, wait.userId, wait.sessionId, wait.turnId, wait.rootTaskId, candidateId])).rows
+  if (bindings.length !== 1) return false
+  const binding = bindings[0]
   const through = binding?.inputThroughSequence, consumed = jsonValue(binding?.consumedInputIds)
   if (!binding || binding.userId !== wait.userId || binding.sessionId !== wait.sessionId || binding.turnId !== wait.turnId || binding.rootTaskId !== wait.rootTaskId
     || binding.stepId !== candidateId || binding.outcomeDigest !== digest || typeof binding.contextDigest !== "string" || !/^[0-9a-f]{64}$/.test(binding.contextDigest)

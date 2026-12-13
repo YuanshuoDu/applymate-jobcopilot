@@ -1,12 +1,13 @@
 import { describe, expect, it, vi } from "vitest"
 import { SESSION_WORK_ADMISSION } from "../session-gate.js"
 import type { RootBudgetWaitRow } from "./root-budget-wait-db.js"
+import { rootBudgetWaitCandidateStepId, rootBudgetWaitOutcomeDigest, ROOT_BUDGET_WAIT_PROTOCOL_V1 } from "./root-budget-wait-protocol.js"
 
 vi.mock("./task-graph-pg-event-validation.js", () => ({ parsePersistedTaskGraphReceipt: vi.fn() }))
 vi.mock("./task-graph-snapshot.js", () => ({ parseTaskGraphSnapshot: vi.fn(() => ({})), TASK_GRAPH_ITEM_TYPE: "task_graph",
   taskGraphItemId: (rootTaskId: string) => `task-graph:${rootTaskId}` }))
 
-import { assertLatestRootBudgetWait, lockRootBudgetWaitScope, rootBudgetWaitWorkAdmitted,
+import { assertLatestRootBudgetWait, hasExactRootBudgetWaitBinding, lockRootBudgetWaitScope, rootBudgetWaitWorkAdmitted,
   validateRootBudgetWaitAnchor, writeRootBudgetWaitEvent } from "./root-budget-wait-db.js"
 
 type QueryCall = { sql: string; values: readonly unknown[] }
@@ -129,6 +130,34 @@ describe("root budget wait database fences", () => {
     })
 
     await expect(validateRootBudgetWaitAnchor(client as never, row)).resolves.toBe(true)
+  })
+
+  it("reads the binding through the exact definer lock and keeps a missing locked row fail closed", async () => {
+    const row = wait({ status: "ready", consumedAt: new Date("2026-12-07T09:30:00Z"), matchedTaskIds: ["child-1"] })
+    const candidateId = rootBudgetWaitCandidateStepId(row.id)!
+    const result = { protocol: ROOT_BUDGET_WAIT_PROTOCOL_V1, waitId: row.id, status: "ready", errorCode: null,
+      deadlineAt: "2026-12-07T10:00:00.000Z", targetTaskIds: ["child-1"], matchedTaskIds: ["child-1"],
+      tasks: [{ taskId: "child-1", status: "completed", role: "scout", subtreeComplete: true, pendingDescendantCount: 0,
+        resultSummary: null, failureReason: null }] }
+    row.result = result
+    const binding = { waitId: row.id, userId: row.userId, sessionId: row.sessionId, turnId: row.turnId, rootTaskId: row.rootTaskId,
+      stepId: candidateId, inputThroughSequence: "0", consumedInputIds: [], outcomeDigest: rootBudgetWaitOutcomeDigest(result), contextDigest: "a".repeat(64) }
+    const client = fakeClient((sql, values) => {
+      if (sql.includes('FROM "agent_steps"')) return values[0] === row.stepId
+        ? [{ id: row.stepId, taskId: row.rootTaskId, attempt: 1, ordinal: 3, status: "completed", completedAt: new Date() }]
+        : [{ id: candidateId, taskId: row.rootTaskId, attempt: 1, ordinal: 4, status: "streaming", inputThroughSequence: "0", consumedInputIds: [] }]
+      if (sql.includes("agent_internal.lock_agent_root_budget_wait_binding")) return [binding]
+      return []
+    })
+
+    await expect(hasExactRootBudgetWaitBinding(client as never, row)).resolves.toBe(true)
+    const lockCall = client.calls.find(call => call.sql.includes("agent_internal.lock_agent_root_budget_wait_binding"))
+    expect(lockCall?.values).toEqual([row.id, row.userId, row.sessionId, row.turnId, row.rootTaskId, candidateId])
+    expect(lockCall?.sql).not.toContain('FROM "agent_root_budget_wait_bindings"')
+
+    const missing = fakeClient(sql => sql.includes("agent_internal.lock_agent_root_budget_wait_binding") ? [] :
+      sql.includes('FROM "agent_steps"') ? [{ id: row.stepId, taskId: row.rootTaskId, attempt: 1, ordinal: 3, status: "completed", completedAt: new Date() }] : [])
+    await expect(hasExactRootBudgetWaitBinding(missing as never, row)).resolves.toBe(false)
   })
 
   it("writes an event and outbox atomically under one transaction client", async () => {
