@@ -1,6 +1,8 @@
-import type { HarnessModelRequest } from "@jobcopilot/agent-model"
+import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
 import type { BudgetReservation } from "../budget.js"
 import type { StepContext, StepContextSnapshot } from "../context/step-context-builder.js"
+import { canRefreshRootSettings, refreshRootModelAfterConflict, rememberConfirmedRootSettingsFailure } from "../root-model-settings-refresh.js"
+import { isUnstartedRootSettingsDenial } from "../model-usage-settings-version.js"
 
 import { runAdmittedModelStep } from "./admitted-model-step.js"
 import { settleAndPersistModelUsage } from "./turn-execution-budget-overrun.js"
@@ -9,7 +11,8 @@ import { buildModelRequest } from "./turn-engine-messages.js"
 import { runModelStep, type ModelStepResult } from "./turn-engine-model.js"
 import type { TurnExecutionEventWriter } from "./turn-execution-events.js"
 import { READ_TASK_GRAPH_DENIAL_CHECKPOINT, type TurnExecutionOptions } from "./turn-execution-types.js"
-import { commitUnknownAfterProviderFailure } from "./turn-provider-result-unknown-terminal.js"
+import { commitUnknownAfterProviderFailure, ProviderResultUnknownTerminalError } from "./turn-provider-result-unknown-terminal.js"
+import { retirePreAgendaStep } from "./turn-engine-helpers.js"
 
 export async function prepareTurnExecutionModelRequest(input: {
   readonly options: Pick<TurnExecutionOptions, "identity" | "model" | "tools" | "outputSchema" | "completionGate" | "resume">
@@ -62,20 +65,62 @@ export async function runTurnExecutionModelStep(input: {
   const identity = input.options.identity
   const classifyRootPlanSchemaRejection = input.classifyRootPlanSchemaRejection
     && identity.kind === "turn" && identity.taskId === identity.rootTaskId
-  const output = await runAdmittedModelStep({ writer: input.writer, stepId: input.stepId, taskId: identity.taskId,
+  let modelFailureConfirmed = false
+  const writer: Pick<TurnExecutionEventWriter, "append"> = canRefreshRootSettings(input.options.model) ? {
+    async append(...args) {
+      const id = await input.writer.append(...args)
+      if (args[0] === "model.failed" && args[1] === input.stepId && typeof id === "string" && id.trim()) modelFailureConfirmed = true
+      return id
+    },
+  } : input.writer
+  const output = await runAdmittedModelStep({ writer, stepId: input.stepId, taskId: identity.taskId,
     provider: input.request.provider, model: input.request.model, invoke: async () => {
       const result = await runModelStep(input.options.model, input.request, input.options.validateToolArguments, { classifyRootPlanSchemaRejection })
       if (classifyRootPlanSchemaRejection && result.planSchemaRejection === "invalid_arguments"
         && result.finishReason === "tool_calls" && result.toolCalls.length === 0) await persistPlanSchemaRejectionUsageCheckpoint(input, identity, result)
       return result
     },
-    ...(input.contextBindingRequired ? { onInvocationFailure: () => commitUnknownAfterProviderFailure({ store: input.options.store,
-      identity, stepId: input.stepId, agendaEventId: input.agendaEventId, contextDigest: input.contextDigest,
-      contextBindingRequired: true, now: input.now }) } : {}),
-    onStartDenied: () => input.reservation.settle({ inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }) })
+    ...(input.contextBindingRequired ? { onInvocationFailure: (error: unknown) =>
+      isUnstartedRootSettingsDenial(error, input.options.model, input.request) ? undefined
+        : commitUnknownAfterProviderFailure({ store: input.options.store, identity, stepId: input.stepId,
+          agendaEventId: input.agendaEventId, contextDigest: input.contextDigest, contextBindingRequired: true, now: input.now }) } : {}),
+    onStartDenied: () => input.reservation.settle({ inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }) }).catch((error: unknown) => {
+    if (modelFailureConfirmed) rememberConfirmedRootSettingsFailure(error, input)
+    throw error
+  })
   await settleAndPersistModelUsage({ reservation: input.reservation, output, stepId: input.stepId,
     taskId: input.options.identity.taskId, writer: input.writer, onUsageAccepted: () => input.onUsageAccepted(output) })
   return output
+}
+
+export async function recoverTurnExecutionModelStepFailure(input: {
+  readonly error: unknown
+  readonly options: TurnExecutionOptions
+  readonly stepId: string
+  readonly writer: Pick<TurnExecutionEventWriter, "append">
+  readonly signal: AbortSignal
+  readonly now: () => Date
+  readonly protectingReopen: boolean
+  readonly canRetireReopenedStep: boolean
+  readonly onClosed: () => void
+}): Promise<{ readonly kind: "terminal"; readonly errorCode: "provider_result_unknown" }
+  | { readonly kind: "refreshed"; readonly model: ModelAdapter }
+  | { readonly kind: "retired"; readonly eventId: string } | undefined> {
+  const { error, options, stepId, writer, signal, now, protectingReopen, canRetireReopenedStep } = input
+  if (error instanceof ProviderResultUnknownTerminalError) {
+    if (!error.commit) throw error
+    input.onClosed()
+    return { kind: "terminal", errorCode: error.commit.errorCode }
+  }
+  const model = await refreshRootModelAfterConflict({ error, options, stepId, writer, signal, now, onClosed: input.onClosed })
+  if (model) return { kind: "refreshed", model }
+  if (!protectingReopen) return undefined
+  if (!canRetireReopenedStep || signal.aborted || options.isOwnershipLost?.(error, signal)
+    || error instanceof Error && error.message === "pre_agenda_commit_unconfirmed") throw error
+  const retirement = await retirePreAgendaStep(options)
+  if (!retirement) throw error
+  input.onClosed()
+  return { kind: "retired", eventId: retirement.eventId }
 }
 
 async function persistPlanSchemaRejectionUsageCheckpoint(

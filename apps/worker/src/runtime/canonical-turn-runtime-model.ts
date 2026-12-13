@@ -3,7 +3,7 @@ import { hasSharedAiPrice } from "@jobcopilot/shared"
 import { resolveStartedOutput, settleWorkerUsage, type WorkerUsageAuthorization, type WorkerUsageAuthorizationInput, type WorkerUsageSettlementInput } from "../queue/ai-usage-bridge.js"
 import type { HarnessModelRuntime } from "./harness-model.js"
 import type { TurnLease } from "./turns/lease.js"
-import { modelUsageSettingsVersionInput, recoverModelSettingsVersionDenial } from "./model-usage-settings-version.js"
+import { modelUsageSettingsVersionInput, recordUnstartedRootSettingsDenial, recoverModelSettingsVersionDenial } from "./model-usage-settings-version.js"
 
 export type UsageAuthorization = WorkerUsageAuthorization
 export type UsageAuthorizationInput = WorkerUsageAuthorizationInput
@@ -72,7 +72,7 @@ function requestStepId(request: { readonly metadata: { readonly stepId?: unknown
 
 export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, authorize: UsageAuthorizer): ModelAdapter {
   const adapter = runtime.adapter
-  return {
+  const model: ModelAdapter = {
     ...adapter,
     async *stream(request) {
       type Attempt = {
@@ -90,7 +90,7 @@ export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, a
         settlementUnknown: boolean
       }
       const attempts = new Map<string, Attempt>()
-      let active: Attempt | undefined
+      let active: Attempt | undefined, emitted = false
       const routeKey = (route: HarnessPreProviderRoute) => `${route.provider}\u001f${route.model}`
       const interrupted = () => request.signal.reason ?? Object.assign(new Error("model_cancelled"), { code: "model_cancelled" })
       const settle = async (attempt: Attempt, input: WorkerUsageSettlementInput): Promise<void> => {
@@ -184,12 +184,14 @@ export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, a
             active.outputTokens = event.outputTokens
             active.estimatedCostUsd = knownCost(event, active.route.provider, active.route.model)
           }
+          emitted = true
           yield event
         }
         if (active) await settle(active, { status: "success", inputTokens: active.inputTokens, outputTokens: active.outputTokens, estimatedCostUsd: active.estimatedCostUsd })
       } catch (error: unknown) {
         await finishAttempts(modelErrorCode(error))
-        throw await recoverModelSettingsVersionDenial(error, active?.authorizationPromise)
+        const cause = await recoverModelSettingsVersionDenial(error, active?.authorizationPromise)
+        throw recordUnstartedRootSettingsDenial(cause, model, adapter, lease, request, !emitted && attempts.size === 1 ? active : undefined)
       } finally {
         await finishAttempts("model_stream_interrupted")
       }
@@ -236,6 +238,7 @@ export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, a
       },
     } : {}),
   }
+  return model
 }
 
 export function defaultAuthorization(): never {
