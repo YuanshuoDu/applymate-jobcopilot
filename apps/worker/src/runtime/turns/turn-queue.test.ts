@@ -327,6 +327,40 @@ describe("Turn queue processor", () => {
     expect(release?.[0]).toMatch(/"userId"\s*=\s*\$7\s+AND\s+"leaseExpiresAt"\s*>\s*\$6/)
   })
 
+  it("retries a typed state refresh below the Bull attempt cap after releasing only its current lease", async () => {
+    const fake = pool()
+    const refresh = new TurnStateRefreshRetryError()
+    const execute = vi.fn(async () => { throw refresh })
+    const now = new Date("2026-09-01T00:00:30.000Z")
+    leaseReleaseObservation.calls.length = 0
+    leaseReleaseObservation.override = undefined
+
+    try {
+      await expect(runTurnJob(
+        { data: { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }, attemptsMade: 0 },
+        { pool: fake.pool, execute, now: () => now, heartbeatMs: 120_000 },
+      )).rejects.toBe(refresh)
+
+      expect(execute).toHaveBeenCalledOnce()
+      const releaseCall = leaseReleaseObservation.calls.find(args => args[2] === "queued")
+      expect(releaseCall?.[0]).toBe(fake.pool)
+      expect(releaseCall?.[1]).toMatchObject({
+        turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1", userId: "user_1", leaseVersion: 1,
+      })
+      expect(releaseCall?.[2]).toBe("queued")
+      expect(releaseCall?.[3]).toBe(now)
+
+      const release = fake.queries.find(([sql, params]) => containsSql(sql, 'SET "status" = $5') && params?.[4] === "queued")
+      expect(release?.[1]).toEqual(["turn_1", "session_1", "owner_1", 1, "queued", now, "user_1"])
+      expect(containsSql(release?.[0] ?? "", 'WHERE "id" = $1 AND "sessionId" = $2 AND "leaseOwnerId" = $3 AND "leaseVersion" = $4')).toBe(true)
+      expect(release?.[0]).toMatch(/"userId"\s*=\s*\$7\s+AND\s+"leaseExpiresAt"\s*>\s*\$6/)
+      expect(fake.queries.some(([sql, params]) => sql.includes('INSERT INTO "agent_outbox"') && params?.[1] === "agent.turn.dlq")).toBe(false)
+    } finally {
+      leaseReleaseObservation.override = undefined
+      leaseReleaseObservation.calls.length = 0
+    }
+  })
+
   it("does not exempt unrelated state refresh retries from the exhausted-attempt DLQ", async () => {
     const fake = pool()
     const result = await runTurnJob(

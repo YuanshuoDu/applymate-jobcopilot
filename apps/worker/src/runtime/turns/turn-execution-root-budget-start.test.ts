@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
+import { RootBudgetWaitOrdinalRefreshRequiredError } from "./root-budget-wait-ordinal-refresh.js"
+import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 import { startRootBudgetLoopStep, type StepIntent } from "./turn-execution-root-budget-start.js"
 
 afterEach(() => vi.unstubAllEnvs())
@@ -66,6 +68,23 @@ describe("Root budget start and recheck orchestration", () => {
     expect(trace.seedCausationId).not.toHaveBeenCalled()
     expect(trace.append).not.toHaveBeenCalled()
   })
+  it("maps only the typed stale Root ordinal refresh signal to the existing state refresh retry", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const options = rootOptions({ startRootTerminalEvaluation: vi.fn(async () => ({ kind: "not_applicable" as const })),
+      startRootStepOrWait: vi.fn(async () => { throw new RootBudgetWaitOrdinalRefreshRequiredError() }) })
+    const error = await startRootBudgetLoopStep(options as never, writer() as never, intent).then(() => null, caught => caught)
+    expect(error).toBeInstanceOf(TurnStateRefreshRetryError)
+    expect(error).toMatchObject({ code: "turn_state_refresh_retry_required" })
+  })
+
+  it("does not upgrade a same-message plain error into a state refresh retry", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const options = rootOptions({ startRootTerminalEvaluation: vi.fn(async () => ({ kind: "not_applicable" as const })),
+      startRootStepOrWait: vi.fn(async () => { throw new Error("root_budget_wait_step_ordinal_refresh_required") }) })
+    await expect(startRootBudgetLoopStep(options as never, writer() as never, intent))
+      .rejects.toThrow("root_budget_wait_step_ordinal_refresh_required")
+  })
+
   it("keeps renewal marker and latest cause on the second terminal recheck", async () => {
     vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
     const order: string[] = [], trace = writer(order)

@@ -7,6 +7,8 @@ import type { RootBudgetWakeCandidate } from "./root-budget-wait-wake-store.js"
 import type { RootStepOrWaitResult } from "./root-budget-wait-step-store.js"
 import type { RootAllTerminalResultProjection } from "./turn-engine-root-terminal-result-projection.js"
 import type { RootTerminalEvaluationStartResult } from "./root-budget-terminal-result-store.js"
+import { RootBudgetWaitOrdinalRefreshRequiredError } from "./root-budget-wait-ordinal-refresh.js"
+import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 
 export type StepIntent = Readonly<{ stepId: string; ordinal: number; attempt: number; inputThroughSequence: bigint;
   consumedInputIds: readonly string[]; modelProfileSnapshot: RepositoryJsonValue; now: Date }>
@@ -44,6 +46,7 @@ export async function startRootBudgetLoopStep(options: TurnExecutionOptions, wri
   try {
     result = await options.store.startRootStepOrWait({ identity: owner, ...input, attempt: 1, causationId: writer.currentCausationId() })
   } catch (error: unknown) {
+    if (error instanceof RootBudgetWaitOrdinalRefreshRequiredError) throw new TurnStateRefreshRetryError()
     if (error instanceof Error && error.message === "root_budget_wait_all_terminal_evidence_unavailable") {
       return { kind: "blocked", errorCode: "root_budget_wait_all_terminal_evidence_unavailable" }
     }
