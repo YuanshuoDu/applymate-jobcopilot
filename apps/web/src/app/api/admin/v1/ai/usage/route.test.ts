@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { Prisma } from '@prisma/client'
 import { MODEL_USAGE_OBSERVATION_SCHEMA_VERSION } from '@jobcopilot/agent-model'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { parseUsageAccountingResponse } from '@/components/admin/AdminAiUsageTrends'
 
 const mocks = vi.hoisted(() => ({
   requireAdmin: vi.fn(),
@@ -69,6 +70,32 @@ function queryText(call: unknown[]): string {
   return String(call[0])
 }
 
+function installObservationPages(rows: ObservationRow[]) {
+  let totalReturned = 0
+  let observationQueries = 0
+  mocks.queryRaw.mockImplementation(async (...call: unknown[]) => {
+    const sql = String(call[0])
+    if (sql.includes("GROUP BY DATE_TRUNC('day', created_at)")) return []
+    if (sql.includes('GROUP BY provider, model')) return []
+    const values = call.slice(1)
+    const since = values[0] as Date
+    const hasCursor = sql.includes('(created_at, id) > ($2, $3)')
+    const cursorDate = hasCursor ? values[1] as Date : null
+    const cursorId = hasCursor ? String(values[2]) : ''
+    const limit = Number(values[values.length - 1])
+    const page = rows.filter(row => row.created_at >= since && (!hasCursor
+      || row.created_at.getTime() > cursorDate!.getTime()
+      || (row.created_at.getTime() === cursorDate!.getTime() && row.id > cursorId))).slice(0, limit)
+    totalReturned += page.length
+    observationQueries += 1
+    return page
+  })
+  return {
+    get totalReturned() { return totalReturned },
+    get observationQueries() { return observationQueries },
+  }
+}
+
 describe('GET /api/admin/v1/ai/usage', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -89,7 +116,7 @@ describe('GET /api/admin/v1/ai/usage', () => {
       (callback as TransactionCallback)(tx))
   })
 
-  afterEach(() => vi.useRealTimers())
+  afterEach(() => { vi.useRealTimers(); mocks.queryRaw.mockReset() })
 
   it('preserves legacy values and excludes pending rows under the original admin filter', async () => {
     mocks.queryRaw
@@ -224,6 +251,49 @@ describe('GET /api/admin/v1/ai/usage', () => {
     expect(payload.providers[0].costObservation.knownTotal).toBeCloseTo(0.3, 12)
     expect(payload.providers[0].costObservation.unknownCount).toBe(1)
     expect(payload.providers[1].costObservation).toEqual({ knownTotal: 0.05, unknownCount: 1 })
+  })
+
+  it('passes a 100,000-call route report through the dashboard parser within capped rounding tolerance', async () => {
+    const days = Array.from({ length: 100 }, (_, index) => ({
+      day: new Date(Date.UTC(2026, 7, 6 + index)), calls: 1_000, errors: 0,
+      knowncosttotal: 600, unknowncostcount: 0, latencytotal: 80_000, latencycount: 1_000,
+    }))
+    mocks.queryRaw
+      .mockResolvedValueOnce(days)
+      .mockResolvedValueOnce([{
+        provider: 'one-provider', model: 'one-model', calls: 100_000, errors: 0,
+        knowncosttotal: 60_000.0000009, unknowncostcount: 0, latencytotal: 8_000_000, latencycount: 100_000,
+      }])
+      .mockResolvedValueOnce([])
+
+    const response = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage?days=100&accounting=usage-observation.v1'))
+    const payload = await response.json()
+
+    expect(response.status).toBe(200)
+    expect(parseUsageAccountingResponse(payload)).not.toBeNull()
+    expect(payload.summary.costObservation.knownTotal).toBe(60_000)
+    expect(payload.providers[0].costObservation.knownTotal).toBe(60_000.0000009)
+  })
+
+  it('returns a non-cacheable work-limit failure without partial totals after one overflow witness', async () => {
+    const rows = Array.from({ length: 25_100 }, (_, index) =>
+      observation('overflow-' + String(index).padStart(6, '0')))
+    const reads = installObservationPages(rows)
+
+    const response = await GET(new NextRequest('http://localhost/api/admin/v1/ai/usage?accounting=usage-observation.v1'))
+    const payload = await response.json()
+
+    expect(response.status).toBe(503)
+    expect(response.headers.get('Cache-Control')).toBe('no-store')
+    expect(payload).toEqual({
+      error: 'AI usage observation window exceeds the read limit',
+      code: 'ai_usage_observation_work_limit_exceeded',
+    })
+    expect(JSON.stringify(payload)).not.toContain('knownTotal')
+    expect(reads.totalReturned).toBe(25_001)
+    expect(reads.observationQueries).toBe(51)
+    const pages = queryCalls().filter(call => queryText(call).includes('usage_observation_schema_version, usage_observation'))
+    expect(Number(pages.at(-1)?.at(-1))).toBe(1)
   })
 
   it('keyset-pages observations with a stable repeated-timestamp cursor and never falls back to placeholders', async () => {

@@ -108,8 +108,9 @@ function observationsMatch(rows: readonly { costObservation: CostObservation }[]
   const gamma = product / (1 - product)
   const scale = Math.max(Math.abs(knownTotal), Math.abs(expected.knownTotal))
   const absoluteBound = 2 * gamma * scale // Compare two bounded IEEE-754 summation paths.
-  return Number.isFinite(absoluteBound) && absoluteBound <= MAX_FLOAT_AGGREGATION_TOLERANCE &&
-    Math.abs(knownTotal - expected.knownTotal) <= absoluteBound
+  const difference = Math.abs(knownTotal - expected.knownTotal)
+  return Number.isFinite(absoluteBound) && Number.isFinite(difference) &&
+    difference <= Math.min(absoluteBound, MAX_FLOAT_AGGREGATION_TOLERANCE)
 }
 
 export function parseUsageAccountingResponse(value: unknown): Usage | null {

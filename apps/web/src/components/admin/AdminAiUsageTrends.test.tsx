@@ -32,6 +32,22 @@ const usage = {
   }],
 }
 
+function largeGroupedReport(providerDelta: number) {
+  const trend = Array.from({ length: 100 }, (_, index) => {
+    const day = new Date(Date.UTC(2026, 7, 6 + index)).toISOString()
+    return { day, calls: 1_000, errors: 0, cost: 600, costObservation: { knownTotal: 600, unknownCount: 0 }, avgLatency: 80 }
+  })
+  const providerCost = 60_000 + providerDelta
+  return {
+    days: 100,
+    accountingVersion: 'usage-observation.v1',
+    summary: { calls: 100_000, errors: 0, errorRate: 0, costUsd: 60_000, costObservation: { knownTotal: 60_000, unknownCount: 0 } },
+    trend,
+    providers: [{ provider: 'one-provider', model: 'one-model', calls: 100_000, errors: 0,
+      cost: providerCost, costObservation: { knownTotal: providerCost, unknownCount: 0 }, avgLatency: 80 }],
+  }
+}
+
 describe('parseUsageAccountingResponse', () => {
   it('accepts a structurally complete partial response with an explicitly unknown zero subtotal', () => {
     const allUnknown = {
@@ -100,6 +116,19 @@ describe('parseUsageAccountingResponse', () => {
       providers: [makeGroup('provider-a', 5e11), makeGroup('provider-b', 5e11 + 0.01)],
     }
     expect(parseUsageAccountingResponse(mismatchAboveAbsoluteCap)).toBeNull()
+  })
+
+  it('caps route-scale float tolerance at one microdollar for either rounding direction', () => {
+    const operations = 100_000 + 100 + 2
+    const product = operations * (Number.EPSILON / 2)
+    const theoreticalBound = 2 * (product / (1 - product)) * 60_000
+    expect(theoreticalBound).toBeGreaterThan(0.000001)
+    for (const delta of [0.0000009, -0.0000009]) {
+      expect(parseUsageAccountingResponse(largeGroupedReport(delta))).not.toBeNull()
+    }
+    for (const delta of [0.0000011, -0.0000011]) {
+      expect(parseUsageAccountingResponse(largeGroupedReport(delta))).toBeNull()
+    }
   })
 
   it('rejects duplicate trend days and provider/model keys after aggregate totals reconcile', () => {

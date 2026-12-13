@@ -7,18 +7,16 @@ import {
   projectStoredAiUsageEvent,
   type UsageMetricAggregate,
 } from '@/lib/ai-usage-read-model'
+import {
+  AdminAiUsageTrendWorkLimitError,
+  readAdminAiUsageTrendObservations,
+  type AdminAiUsageTrendObservationRow,
+} from '@/lib/admin-ai-usage-trend-observations'
 
 type LegacyUsageMetrics = { calls: number; errors: number; knowncosttotal: number; unknowncostcount: number; latencytotal: number; latencycount: number }
 type LegacyTrendRow = LegacyUsageMetrics & { day: Date }
 type LegacyProviderRow = LegacyUsageMetrics & { provider: string; model: string }
-type ObservationRow = {
-  id: string; created_at: Date; day: Date; provider: string; model: string; status: string
-  input_tokens: number; output_tokens: number; estimated_cost_usd: number; usage_observation_schema_version: string | null
-  usage_observation: unknown; usage_observation_is_sql_null: boolean; latency_ms: number | null
-}
 type UsageBucket = { day: Date; calls: number; errors: number; cost: UsageMetricAggregate; latencyTotal: number; latencyCount: number; provider?: string; model?: string }
-type Cursor = { createdAt: Date; id: string }
-const OBSERVATION_PAGE_SIZE = 500
 const OBSERVATION_ACCOUNTING = 'usage-observation.v1'
 const NO_DAY = new Date(0)
 const LEGACY_TREND_SQL = `
@@ -59,30 +57,6 @@ const LEGACY_PROVIDER_SQL = `
     AND usage_observation_schema_version IS NULL AND usage_observation IS NULL
   GROUP BY provider, model ORDER BY knowncosttotal DESC, calls DESC
 `
-const OBSERVATION_PAGE_SQL = `
-  SELECT id, created_at, DATE_TRUNC('day', created_at) AS day,
-    provider, model, status, input_tokens, output_tokens, estimated_cost_usd,
-    usage_observation_schema_version, usage_observation,
-    usage_observation IS NULL AS usage_observation_is_sql_null, latency_ms
-  FROM ai_usage_events
-  WHERE created_at >= $1 AND status IN ('success', 'error')
-    AND (usage_observation_schema_version IS NOT NULL OR usage_observation IS NOT NULL)
-    AND (created_at, id) > ($2, $3)
-  ORDER BY created_at ASC, id ASC
-  LIMIT $4
-`
-const FIRST_OBSERVATION_PAGE_SQL = `
-  SELECT id, created_at, DATE_TRUNC('day', created_at) AS day,
-    provider, model, status, input_tokens, output_tokens, estimated_cost_usd,
-    usage_observation_schema_version, usage_observation,
-    usage_observation IS NULL AS usage_observation_is_sql_null, latency_ms
-  FROM ai_usage_events
-  WHERE created_at >= $1 AND status IN ('success', 'error')
-    AND (usage_observation_schema_version IS NOT NULL OR usage_observation IS NOT NULL)
-  ORDER BY created_at ASC, id ASC
-  LIMIT $2
-`
-
 function emptyCost(): UsageMetricAggregate {
   return { knownTotal: 0, unknownCount: 0 }
 }
@@ -141,7 +115,7 @@ function mergeLegacy(bucket: UsageBucket, row: LegacyUsageMetrics): void {
   bucket.latencyCount = addCount(bucket.latencyCount, Number(row.latencycount))
 }
 
-function mergeObservation(bucket: UsageBucket, row: ObservationRow): void {
+function mergeObservation(bucket: UsageBucket, row: AdminAiUsageTrendObservationRow): void {
   bucket.calls = addCount(bucket.calls, 1)
   if (row.status === 'error') bucket.errors = addCount(bucket.errors, 1)
   const projected = projectStoredAiUsageEvent({
@@ -190,7 +164,8 @@ export async function GET(request: NextRequest) {
   if (accountingValues.length > 0 && !observationAccounting) return NextResponse.json({ error: 'Unsupported accounting mode', code: 'unsupported_accounting_mode' }, { status: 400, headers: { 'Cache-Control': 'no-store', 'x-request-id': actor.requestId } })
   const days = Math.min(Math.max(Number(request.nextUrl.searchParams.get('days') ?? '30') || 30, 1), 365)
   const since = new Date(Date.now() - days * 86_400_000)
-  const result = await db.$transaction(async tx => {
+  const headers = { 'Cache-Control': 'no-store', 'x-request-id': actor.requestId }
+  const readSnapshot = () => db.$transaction(async tx => {
     await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY')
     const legacyTrend = await tx.$queryRawUnsafe<LegacyTrendRow[]>(LEGACY_TREND_SQL, since)
     const legacyProviders = await tx.$queryRawUnsafe<LegacyProviderRow[]>(LEGACY_PROVIDER_SQL, since)
@@ -199,19 +174,10 @@ export async function GET(request: NextRequest) {
     for (const row of legacyTrend) mergeLegacy(getTrendBucket(trendBuckets, row.day), row)
     for (const row of legacyProviders) mergeLegacy(getProviderBucket(providerBuckets, row.provider, row.model), row)
 
-    let cursor: Cursor | null = null
-    while (true) {
-      const rows: ObservationRow[] = cursor
-        ? await tx.$queryRawUnsafe<ObservationRow[]>(OBSERVATION_PAGE_SQL, since, cursor.createdAt, cursor.id, OBSERVATION_PAGE_SIZE)
-        : await tx.$queryRawUnsafe<ObservationRow[]>(FIRST_OBSERVATION_PAGE_SQL, since, OBSERVATION_PAGE_SIZE)
-      for (const row of rows) {
-        mergeObservation(getTrendBucket(trendBuckets, row.day), row)
-        mergeObservation(getProviderBucket(providerBuckets, row.provider, row.model, row.day), row)
-      }
-      if (rows.length < OBSERVATION_PAGE_SIZE) break
-      const last: ObservationRow = rows[rows.length - 1]
-      cursor = { createdAt: last.created_at, id: last.id }
-    }
+    await readAdminAiUsageTrendObservations(tx, since, row => {
+      mergeObservation(getTrendBucket(trendBuckets, row.day), row)
+      mergeObservation(getProviderBucket(providerBuckets, row.provider, row.model, row.day), row)
+    })
 
     const trend = [...trendBuckets.values()].sort((a, b) => a.day.getTime() - b.day.getTime())
     const providers = [...providerBuckets.values()].sort((a, b) =>
@@ -232,8 +198,15 @@ export async function GET(request: NextRequest) {
       providers: providers.map(publicProviderBucket),
     }
   }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 30_000, maxWait: 5_000 })
+  type UsageSnapshot = Awaited<ReturnType<typeof readSnapshot>>
+  let result: UsageSnapshot
+  try {
+    result = await readSnapshot()
+  } catch (error: unknown) {
+    if (!(error instanceof AdminAiUsageTrendWorkLimitError)) throw error
+    return NextResponse.json({ error: 'AI usage observation window exceeds the read limit', code: 'ai_usage_observation_work_limit_exceeded' }, { status: 503, headers })
+  }
 
-  const headers = { 'Cache-Control': 'no-store', 'x-request-id': actor.requestId }
   if (!observationAccounting && result.cost.unknownCount > 0) return NextResponse.json({ error: 'AI usage cost unavailable', code: 'ai_usage_cost_unavailable' }, { status: 503, headers })
   const summary = { calls: result.calls, errors: result.errors, errorRate: result.calls ? Number((result.errors / result.calls * 100).toFixed(1)) : 0 }
   const exactCost = Number(result.cost.knownTotal.toFixed(6))
