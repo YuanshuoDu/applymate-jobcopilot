@@ -4,16 +4,25 @@ import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2 } from "../planning/task-grap
 import { TASK_GRAPH_SNAPSHOT_VERSION, parseTaskGraphSnapshot } from "./task-graph-snapshot.js"
 import { ROLE_RESULT_SCHEMA, validateRoleResult } from "./role-results.js"
 import { TASK_GRAPH_TEMPLATES } from "./task-graph-templates.js"
-import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "./task-graph-pg-verification.js"
-import { mergeReverifiedScoutLocationEvidence, reverifyCompletedScoutLocationRepair, reverifyFailedScoutLocationPartial, type ReverifiedScoutEvidencePiece } from "./task-graph-repair-evidence-projection.js"
+import { TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-verification-report.js"
+import { taskGraphResultDigest } from "./task-graph-pg-verification.js"
+import type { ReverifiedScoutEvidencePiece } from "./task-graph-repair-evidence-projection.js"
 
 const verifierMocks = vi.hoisted(() => ({ failed: vi.fn(), completed: vi.fn() }))
-vi.mock("./task-graph-pg-verification.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("./task-graph-pg-verification.js")>()
-  return { ...actual, reverifyFailedTaskGraphNodeEvidence: verifierMocks.failed, verifyCompletedTaskGraphNodeEvidence: verifierMocks.completed }
+
+afterEach(() => {
+  vi.clearAllMocks()
+  vi.doUnmock("./task-graph-pg-verification.js")
 })
 
-afterEach(() => vi.clearAllMocks())
+async function loadProjectionHelpers() {
+  vi.resetModules()
+  vi.doMock("./task-graph-pg-verification.js", async importOriginal => {
+    const actual = await importOriginal<typeof import("./task-graph-pg-verification.js")>()
+    return { ...actual, reverifyFailedTaskGraphNodeEvidence: verifierMocks.failed, verifyCompletedTaskGraphNodeEvidence: verifierMocks.completed }
+  })
+  return import("./task-graph-repair-evidence-projection.js")
+}
 
 function piece(jobId: string, source: string, location: string | null, status: "verified" | "missing" | "conflicting" = location ? "verified" : "missing", evidenceId = `read:job:${jobId}`): ReverifiedScoutEvidencePiece {
   const evidenceIds = [...new Set([`read:job:${jobId}`, evidenceId])]
@@ -34,48 +43,64 @@ function piece(jobId: string, source: string, location: string | null, status: "
 describe("reverified Scout repair evidence projection", () => {
   it("reverifies the persisted failed partial at its exact current attempt", async () => {
     const fixture = locationRepairFixture("failed")
+    const { reverifyFailedScoutLocationPartial } = await loadProjectionHelpers()
+    const client = { query: vi.fn() } as never
     verifierMocks.failed.mockResolvedValue({ verified: false, report: fixture.report, projection: fixture.projection, structuredResult: fixture.result })
     await expect(reverifyFailedScoutLocationPartial({
-      client: {} as never, scope: fixture.scope, snapshot: fixture.snapshot, node: fixture.node, row: fixture.row,
+      client, scope: fixture.scope, snapshot: fixture.snapshot, node: fixture.node, row: fixture.row,
       report: fixture.report, structuredResult: fixture.result,
     })).resolves.toEqual({ projection: fixture.projection, structuredResult: fixture.result })
-    expect(verifierMocks.failed).toHaveBeenCalledWith({}, expect.objectContaining({
+    expect(verifierMocks.failed).toHaveBeenCalledOnce()
+    expect(verifierMocks.failed).toHaveBeenCalledWith(client, {
       scope: { ...fixture.scope, taskId: fixture.node.taskId, attemptCount: 4 },
-      node: fixture.node, structuredResult: fixture.result, includeObservedLocation: true,
-    }))
+      snapshot: fixture.snapshot, node: fixture.node, structuredResult: fixture.result, includeObservedLocation: true,
+    })
   })
 
   it("rejects failed partials without exact persisted results or a matching report", async () => {
     const fixture = locationRepairFixture("failed")
+    const { reverifyFailedScoutLocationPartial } = await loadProjectionHelpers()
+    const client = { query: vi.fn() } as never
     const reportMismatch = { ...fixture.report, evidenceDigest: "d".repeat(64) }
     verifierMocks.failed.mockResolvedValue({ verified: false, report: reportMismatch, projection: fixture.projection, structuredResult: fixture.result })
     await expect(reverifyFailedScoutLocationPartial({
-      client: {} as never, scope: fixture.scope, snapshot: fixture.snapshot, node: fixture.node, row: fixture.row,
+      client, scope: fixture.scope, snapshot: fixture.snapshot, node: fixture.node, row: fixture.row,
       report: fixture.report, structuredResult: fixture.result,
     })).resolves.toBeUndefined()
     const reportOnly = { ...fixture.row, result: { status: "completed", taskGraphVerificationReport: fixture.report } }
     await expect(reverifyFailedScoutLocationPartial({
-      client: {} as never, scope: fixture.scope, snapshot: fixture.snapshot, node: fixture.node, row: reportOnly,
+      client, scope: fixture.scope, snapshot: fixture.snapshot, node: fixture.node, row: reportOnly,
       report: fixture.report, structuredResult: fixture.result,
     })).resolves.toBeUndefined()
     expect(verifierMocks.failed).toHaveBeenCalledOnce()
+    expect(verifierMocks.failed).toHaveBeenCalledWith(client, {
+      scope: { ...fixture.scope, taskId: fixture.node.taskId, attemptCount: 4 },
+      snapshot: fixture.snapshot, node: fixture.node, structuredResult: fixture.result, includeObservedLocation: true,
+    })
   })
 
   it("reverifies a repair's exact completed attempt and rejects a stale envelope", async () => {
     const fixture = locationRepairFixture("completed")
+    const { reverifyCompletedScoutLocationRepair } = await loadProjectionHelpers()
+    const client = { query: vi.fn() } as never
     const passedReport = { ...fixture.report, status: "passed" as const, reasonCode: "criteria_met" as const,
       criteria: [{ criterionId: "location", status: "passed" as const, reasonCode: "criteria_met" as const }] }
     const row = { ...fixture.row, status: "completed", failureReason: null, result: { status: "completed", structuredResult: fixture.result, taskGraphVerificationReport: passedReport } }
     verifierMocks.completed.mockResolvedValue({ verified: true, report: passedReport, projection: fixture.projection, structuredResult: fixture.result })
-    await expect(reverifyCompletedScoutLocationRepair({ client: {} as never, scope: fixture.scope, snapshot: fixture.snapshot, node: fixture.node, row, report: passedReport, structuredResult: fixture.result }))
+    await expect(reverifyCompletedScoutLocationRepair({ client, scope: fixture.scope, snapshot: fixture.snapshot, node: fixture.node, row, report: passedReport, structuredResult: fixture.result }))
       .resolves.toEqual({ projection: fixture.projection, structuredResult: fixture.result })
-    expect(verifierMocks.completed).toHaveBeenCalledWith({}, expect.objectContaining({ scope: { ...fixture.scope, taskId: fixture.node.taskId, attemptCount: 4 }, includeObservedLocation: true }))
+    expect(verifierMocks.completed).toHaveBeenCalledOnce()
+    expect(verifierMocks.completed).toHaveBeenCalledWith(client, {
+      scope: { ...fixture.scope, taskId: fixture.node.taskId, attemptCount: 4 },
+      snapshot: fixture.snapshot, node: fixture.node, structuredResult: fixture.result, includeObservedLocation: true,
+    })
     await expect(reverifyCompletedScoutLocationRepair({ client: {} as never, scope: fixture.scope, snapshot: fixture.snapshot, node: fixture.node, row: { ...row, attemptCount: 0 }, report: passedReport, structuredResult: fixture.result }))
       .resolves.toBeUndefined()
     expect(verifierMocks.completed).toHaveBeenCalledOnce()
   })
 
-  it("merges only receipt-bound duplicate candidates and evidence IDs", () => {
+  it("merges only receipt-bound duplicate candidates and evidence IDs", async () => {
+    const { mergeReverifiedScoutLocationEvidence } = await loadProjectionHelpers()
     const first = piece("job-1", "greenhouse", "dublin")
     const second = piece("job-1", "greenhouse", "dublin", "verified", "read:job:job-1-second")
     const merged = mergeReverifiedScoutLocationEvidence([first, second])
@@ -90,17 +115,20 @@ describe("reverified Scout repair evidence projection", () => {
     ["source", piece("job-1", "greenhouse", "dublin"), piece("job-1", "lever", "dublin")],
     ["location", piece("job-1", "greenhouse", "dublin"), piece("job-1", "greenhouse", "cork")],
     ["missing versus present", piece("job-1", "greenhouse", null), piece("job-1", "greenhouse", "dublin")],
-  ] as const)("marks conflicting repeated %s as unverified", (_label, first, second) => {
+  ] as const)("marks conflicting repeated %s as unverified", async (_label, first, second) => {
+    const { mergeReverifiedScoutLocationEvidence } = await loadProjectionHelpers()
     const merged = mergeReverifiedScoutLocationEvidence([first, second])
     expect(merged?.candidates).toEqual([{ jobId: "job-1", evidenceIds: ["read:job:job-1"], observedLocation: null, locationEvidenceStatus: "conflicting" }])
   })
 
-  it("keeps an observed conflicting status null", () => {
+  it("keeps an observed conflicting status null", async () => {
+    const { mergeReverifiedScoutLocationEvidence } = await loadProjectionHelpers()
     expect(mergeReverifiedScoutLocationEvidence([piece("job-1", "greenhouse", null, "conflicting")] )?.candidates)
       .toEqual([{ jobId: "job-1", evidenceIds: ["read:job:job-1"], observedLocation: null, locationEvidenceStatus: "conflicting" }])
   })
 
-  it("rejects v1 receipts, model/result identity mismatches, and empty composites", () => {
+  it("rejects v1 receipts, model/result identity mismatches, and empty composites", async () => {
+    const { mergeReverifiedScoutLocationEvidence } = await loadProjectionHelpers()
     const valid = piece("job-1", "greenhouse", "dublin")
     const v1 = { ...valid, projection: {
       schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, role: "scout",

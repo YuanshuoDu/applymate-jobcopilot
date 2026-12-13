@@ -3,6 +3,7 @@ import type pg from "pg"
 import { isCanonicalJobId } from "../tools/job-read-output-redaction.js"
 import { MAX_TOOL_RESULT_BYTES, prepareToolResultJson, type CanonicalToolSourceName } from "../tools/tool-result-reference-types.js"
 import { parseDurableDiscoveryReference } from "./child-durable-discovery.js"
+import { proveNormallyConsumedWaitStep, type ChildWaitResumeLease } from "./child-resume-consumed-wait.js"
 import type { TaskGraphReplayReceipt } from "./task-graph-pg-event-validation.js"
 import type { TaskGraphVerificationScope } from "./task-graph-pg-verification-receipt-validation.js"
 import type { StoredTaskGraphNode } from "./task-graph-snapshot.js"
@@ -68,14 +69,19 @@ function collectRequests(
 export async function readTaskGraphScoutJobGetArchives(
   client: Queryable, scope: TaskGraphVerificationScope, items: readonly Row[],
   outcomes: ReadonlyMap<string, "completed" | "failed">, replays: readonly TaskGraphReplayReceipt[], budget: number,
+  ownerLease?: ChildWaitResumeLease,
 ): Promise<ReadonlyMap<string, Row>> {
   const requests = collectRequests(items, outcomes, replays, budget)
   const outputs = new Map<string, Row>()
   if (requests.size === 0) return outputs
+  if (ownerLease && (ownerLease.id !== scope.taskId || ownerLease.userId !== scope.userId || ownerLease.sessionId !== scope.sessionId
+    || ownerLease.turnId !== scope.turnId || ownerLease.rootTaskId !== scope.rootTaskId || ownerLease.attemptCount !== scope.attemptCount
+    || !ownerLease.ownerId.trim() || !(ownerLease.leaseExpiresAt instanceof Date) || !Number.isFinite(ownerLease.leaseExpiresAt.getTime()))) throw invalidArchive()
   const bindings = [...requests.values()].map(({ ref, stepId, callId, byteCount, sha256 }) => ({ ref, stepId, callId, byteCount, sha256 }))
   const result = await client.query<Row>(`SELECT archive."id", archive."userId", archive."sessionId", archive."turnId",
       archive."taskId", archive."stepId", archive."toolCallId", archive."sanitizedJson", archive."sha256", archive."byteCount",
-      task."rootTaskId", task."parentTaskId", step."attempt"
+      task."rootTaskId", task."parentTaskId", task."status" AS "taskStatus", task."leaseOwner", task."leaseExpiresAt",
+      task."leaseExpiresAt" > clock_timestamp() AS "leaseActive", step."attempt", step."status" AS "stepStatus"
     FROM jsonb_to_recordset($8::jsonb) AS expected(ref text, "stepId" text, "callId" text, "byteCount" integer, sha256 text)
     JOIN "agent_tool_result_references" AS archive ON archive."id" = expected.ref AND archive."stepId" = expected."stepId"
       AND archive."toolCallId" = expected."callId" AND archive."sha256" = expected.sha256 AND archive."byteCount" = expected."byteCount"
@@ -87,21 +93,40 @@ export async function readTaskGraphScoutJobGetArchives(
     WHERE archive."taskId" = $1 AND archive."sessionId" = $2 AND archive."turnId" = $3
       AND task."rootTaskId" = $4 AND turn."rootTaskId" = $4 AND task."parentTaskId" = $5
       AND archive."userId" = $6 AND session."userId" = $6 AND turn."userId" = $6
-      AND step."attempt" = $7 AND task."attemptCount" = $7 AND task."role" = 'scout' AND task."taskType" = 'job_discovery'
+      AND step."attempt" = $7 AND task."attemptCount" = $7
+      AND (step."status" = 'completed' OR (step."status" = 'waiting_for_tool' AND $10::text IS NOT NULL
+        AND task."status" = 'running' AND task."leaseOwner" = $10
+        AND date_trunc('milliseconds', task."leaseExpiresAt") = date_trunc('milliseconds', $11::timestamptz)
+        AND task."leaseExpiresAt" > clock_timestamp() AND task."interruptRequestedAt" IS NULL))
+      AND task."role" = 'scout' AND task."taskType" = 'job_discovery'
       AND octet_length(archive."sanitizedJson"::text) <= expected."byteCount" * 2
     LIMIT $9`,
   [scope.taskId, scope.sessionId, scope.turnId, scope.rootTaskId, scope.parentTaskId, scope.userId, scope.attemptCount,
-    JSON.stringify(bindings), requests.size + 1])
+    JSON.stringify(bindings), requests.size + 1, ownerLease?.ownerId ?? null, ownerLease?.leaseExpiresAt ?? null])
   // PostgreSQL's JSONB text adds separators to the compact canonical encoding. The SQL bound keeps
   // corrupt values from being transferred on the strength of the byte count declared in their reference.
   if (result.rows.length > requests.size) throw new Error("task_graph_verification_archive_ambiguous")
   if (result.rows.length !== requests.size) throw invalidArchive()
+  const provenWaitSteps = new Set<string>()
   for (const row of result.rows) {
     const request = typeof row.id === "string" ? requests.get(row.id) : undefined
     if (!request || row.userId !== scope.userId || row.sessionId !== scope.sessionId || row.turnId !== scope.turnId
       || row.taskId !== scope.taskId || row.rootTaskId !== scope.rootTaskId || row.parentTaskId !== scope.parentTaskId
       || row.attempt !== scope.attemptCount || row.stepId !== request.stepId || row.toolCallId !== request.callId
       || row.byteCount !== request.byteCount || row.sha256 !== request.sha256) throw invalidArchive()
+    if (row.stepStatus === "waiting_for_tool") {
+      if (!ownerLease || row.taskStatus !== "running" || row.leaseOwner !== ownerLease.ownerId || row.leaseActive !== true
+        || !(row.leaseExpiresAt instanceof Date) || row.leaseExpiresAt.getTime() !== ownerLease.leaseExpiresAt.getTime()) throw invalidArchive()
+      if (!provenWaitSteps.has(request.stepId)) {
+        const proof = await proveNormallyConsumedWaitStep(client, ownerLease, request.stepId)
+        if (!proof || proof.schemaVersion !== "agent-harness.v2.child-consumed-wait-step-proof.v1"
+          || !proof.waitId.trim() || proof.stepId !== request.stepId || proof.attempt !== scope.attemptCount
+          || !proof.toolCallId.trim() || !proof.sourceResultItemId.trim() || proof.sourceResultItemId.startsWith("recovered-wait-result:")
+          || (proof.outcomeStatus !== "ready" && proof.outcomeStatus !== "timed_out")
+          || !proof.continuationStepId.trim() || !Number.isSafeInteger(proof.continuationOrdinal) || proof.continuationOrdinal < 1) throw invalidArchive()
+        provenWaitSteps.add(request.stepId)
+      }
+    } else if (row.stepStatus !== "completed") throw invalidArchive()
     if (outputs.has(request.callId)) throw new Error("task_graph_verification_archive_ambiguous")
     const prepared = prepareToolResultJson(row.sanitizedJson, JOBS_GET, scope.taskId, scope.attemptCount, "task")
     if (prepared.bytes !== request.byteCount || prepared.sha256 !== request.sha256

@@ -1,5 +1,6 @@
 import type pg from "pg"
 import { restoreToolCallState } from "../turns/persisted-tool-call-state.js"
+import type { ChildWaitResumeLease } from "./child-resume-consumed-wait.js"
 import { validateTaskGraphReplaySources, validateTaskGraphToolEvents, type TaskGraphReplayReceipt } from "./task-graph-pg-event-validation.js"
 import { readTaskGraphScoutJobGetArchives } from "./task-graph-pg-job-get-archive.js"
 import { canonicalTaskGraphReadObservations, validateTaskGraphVerificationItems, type TaskGraphVerificationScope } from "./task-graph-pg-verification-receipt-validation.js"
@@ -25,8 +26,9 @@ export async function loadTaskGraphVerificationReceipts(client: Queryable, scope
 }
 
 /** Current-attempt path for an ordinary typed Scout whose persisted node and task were verified by the caller. */
-export async function loadTaskGraphCurrentScoutReceipts(client: Queryable, scope: TaskGraphVerificationScope): Promise<TaskGraphVerificationReceipts> {
-  return loadTaskGraphReceipts(client, scope, "scout")
+export async function loadTaskGraphCurrentScoutReceipts(client: Queryable, scope: TaskGraphVerificationScope,
+  ownerLease?: ChildWaitResumeLease): Promise<TaskGraphVerificationReceipts> {
+  return loadTaskGraphReceipts(client, scope, "scout", ownerLease)
 }
 
 /** Sponsorship-only lane: validate archived jobs.get receipts without projecting them as generic evidence. */
@@ -34,7 +36,8 @@ export async function loadTaskGraphSponsorshipReceipts(client: Queryable, scope:
   return loadTaskGraphReceipts(client, scope, "sponsorship")
 }
 
-async function loadTaskGraphReceipts(client: Queryable, scope: TaskGraphVerificationScope, archiveLane?: "scout" | "sponsorship"): Promise<TaskGraphVerificationReceipts> {
+async function loadTaskGraphReceipts(client: Queryable, scope: TaskGraphVerificationScope, archiveLane?: "scout" | "sponsorship",
+  ownerLease?: ChildWaitResumeLease): Promise<TaskGraphVerificationReceipts> {
   if (scope.exclusiveBeforeOrdinal !== undefined
     && (!Number.isSafeInteger(scope.exclusiveBeforeOrdinal) || scope.exclusiveBeforeOrdinal < 0)) {
     throw new Error("task_graph_verification_ordinal_scope_invalid")
@@ -118,7 +121,7 @@ async function loadTaskGraphReceipts(client: Queryable, scope: TaskGraphVerifica
   const remainingBytes = MAX_TOTAL_BYTES - Buffer.byteLength(encoded, "utf8")
   if (remainingBytes < 0) throw new Error("task_graph_verification_observation_limit")
   const archivedJobsGet = archiveLane === "scout"
-    ? await readTaskGraphScoutJobGetArchives(client, scope, items, validation.outcomes, replayReceipts, remainingBytes) : undefined
+    ? await readTaskGraphScoutJobGetArchives(client, scope, items, validation.outcomes, replayReceipts, remainingBytes, ownerLease) : undefined
   const archivedJobEvents = archivedJobsGet?.size
     ? eventResult.rows.filter(event => archivedJobsGet.has(event.correlationId)).map(event => {
         if (typeof event.id !== "string" || !event.id) throw new Error("task_graph_verification_event_invalid")

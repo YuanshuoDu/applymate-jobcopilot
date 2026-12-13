@@ -149,12 +149,14 @@ async function insertSource(source: Source): Promise<void> {
   for (const child of childRows) {
     await pool!.query(`INSERT INTO "sub_agent_tasks" ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "goal",
       "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot",
-      "attemptCount", "maxAttempts", "completedAt", "failureReason", "result", "updatedAt")
+      "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "completedAt", "failureReason", "result", "updatedAt")
       VALUES ($1, $2, $3, $4, $4, $5, 1, 'scout', 'scout', $6, 'Find a suitable role', '[]'::jsonb, '["Find one role"]'::jsonb,
         '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 1, 1,
+        CASE WHEN $6 = 'running' THEN $9 ELSE NULL END,
+        CASE WHEN $6 = 'running' THEN CURRENT_TIMESTAMP + INTERVAL '5 minutes' ELSE NULL END,
         CASE WHEN $6 = 'running' THEN NULL ELSE CURRENT_TIMESTAMP END, $7, $8::jsonb, CURRENT_TIMESTAMP)`,
     [child.id, source.sessionId, source.turnId, source.rootTaskId, child.path, child.status, child.failureReason,
-      child.result ? JSON.stringify(child.result) : null])
+      child.result ? JSON.stringify(child.result) : null, workerId])
   }
   if (status === "completed") {
     if (!source.stepId) throw new Error("Completed history source needs its canonical Step ID")

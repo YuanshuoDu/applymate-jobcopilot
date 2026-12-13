@@ -30,7 +30,7 @@ export function createChildArchivedJobEvidenceReader(
       const ordinary = graph.state && isTypedScoutJobGetArchiveNode(node)
         && task?.status === "running" && task.attemptCount === scope.attemptCount
         && isScoutJobGetArchiveTask(task, task.hasPrivateSelectionContext)
-      const receipts = ordinary ? await loadTaskGraphCurrentScoutReceipts(client, scope) : undefined
+      const receipts = ordinary ? await loadTaskGraphCurrentScoutReceipts(client, scope, lease) : undefined
       return receipts?.archivedJobObservations ?? []
     })
   }
