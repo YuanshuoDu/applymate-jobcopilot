@@ -64,6 +64,28 @@ import { buildTaskGraphFinalSummaryBinding } from "../subagents/task-graph-final
 import { buildTaskGraphFinalSourceManifest } from "../subagents/task-graph-final-source-manifest.js"
 import { validateRoleResult } from "../subagents/role-results.js"
 
+const replaySourceBarrierPath = fileURLToPath(new URL("./root-task-history-owner-build-replay-source-barrier.fixture.mjs", import.meta.url))
+type ReplaySourceBarrier = {
+  arm(identity: unknown): boolean
+  waitAtReplaySourceRead(): Promise<unknown>
+  release(): boolean
+  record(token: unknown, query: unknown, code: unknown): boolean
+  consume(metadata: unknown): boolean
+  close(): void
+}
+type ReplaySourceReadControl = Pick<ReplaySourceBarrier, "waitAtReplaySourceRead"> & {
+  recordReplaySourceRead(token: unknown, query: unknown, code: unknown): boolean
+}
+const replaySourceBarrierFixture = await import(replaySourceBarrierPath) as unknown as {
+  createOwnerBuildProbeIdentityBinding(marker: (value: string) => void): {
+    bind(line: string, phase: string): boolean
+    read(): { turnId: string; rootTaskId: string } | undefined
+  }
+  createOwnerBuildReplaySourceReadBarrier(marker: (value: string) => void, expected: unknown): ReplaySourceBarrier
+  awaitOwnerBuildSourceRead(query: (statement: unknown, ...args: unknown[]) => Promise<unknown>, statement: unknown,
+    args: unknown[], reads: { replay: boolean }, control: ReplaySourceReadControl): Promise<unknown>
+}
+
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const REDIS_PATH = "/15"
 const OBJECTIVE = "Plan an engineering search"
@@ -1198,7 +1220,8 @@ const bootstrapLinkTopic = "agent.root-task-history.owner-build.bootstrap-contin
 const ownerBuildMarkers = new Set([
   "OWNER_BUILD_READY", "OWNER_BUILD_PROBE_ARMED", "OWNER_BUILD_CAPTURED", "OWNER_BUILD_PLAN_ACCEPTED", "OWNER_BUILD_REPLAYED", "OWNER_BUILD_CLOSED",
   "OWNER_BUILD_NOMINATOR_ATTESTED", "OWNER_BUILD_NOMINATION_HELD", "OWNER_BUILD_COLD_ARMED", "OWNER_BUILD_COLD_HISTORY_UNAVAILABLE",
-  "OWNER_BUILD_REPLAY_SOURCE_READ_ARMED", "OWNER_BUILD_REPLAY_SOURCE_READ_HELD", "OWNER_BUILD_LOCKED_REQUEST_NO_HISTORY",
+  "OWNER_BUILD_REPLAY_SOURCE_READ_ARMED", "OWNER_BUILD_REPLAY_SOURCE_READ_HELD", "OWNER_BUILD_REPLAY_SOURCE_READ_RELEASED",
+  "OWNER_BUILD_LOCKED_REQUEST_NO_HISTORY",
   "OWNER_BUILD_PROBE_IDENTITY_BOUND",
   "OWNER_BUILD_PROBE_MODEL_SELECTED", "OWNER_BUILD_PROBE_MODEL_NOT_SELECTED", "OWNER_BUILD_CAPTURE_FAILED", "OWNER_BUILD_CHILD_RESULT_VERIFIED",
   "OWNER_BUILD_CHILD_WAIT_ISSUED", "OWNER_BUILD_CHILD_WAIT_REPLY_SEEN", "OWNER_BUILD_CHILD_WAIT_RESUMED_RESULT_SEEN",
@@ -1510,6 +1533,171 @@ describe("native v3 probe failure checkpoint", () => {
     expect(closed.durable).toMatchObject({ available: true, turn: "other", turnLease: false, turnError: true, root: "absent",
       step: "failed", stepError: true, stepErrorCode: "other", stepStarted: false, inputCheckpoint: false, agendaPersisted: false })
     expect(JSON.stringify(closed)).not.toContain("private")
+  })
+})
+
+describe("owner build replay source-read proof", () => {
+  const expected = {
+    ownerId: "probe-owner", probeSessionId: "probe-session",
+    historyScope: {
+      removed: { sessionId: "removed-session", turnId: "removed-turn", rootTaskId: "removed-root" },
+      retained: { sessionId: "retained-session", turnId: "retained-turn", rootTaskId: "retained-root" },
+    },
+  } as const
+  const probe = { turnId: "probe-turn", rootTaskId: "probe-root" }
+  const request = { userId: expected.ownerId, sessionId: expected.probeSessionId, ...probe, taskId: probe.rootTaskId }
+  type ReplayLocator = { sessionId: string; turnId: string; rootTaskId: string }
+
+  function fixture() {
+    const markers: string[] = []
+    const barrier = replaySourceBarrierFixture.createOwnerBuildReplaySourceReadBarrier(value => markers.push(value), expected)
+    const control = { waitAtReplaySourceRead: barrier.waitAtReplaySourceRead,
+      recordReplaySourceRead: barrier.record }
+    return { barrier, control, markers }
+  }
+
+  function lockedRead(barrier: ReplaySourceBarrier, control: ReplaySourceReadControl,
+    source: ReplayLocator, code: string = "55P03", reads: { replay: boolean } = { replay: false }, queryOwner: string = expected.ownerId) {
+    const error = Object.assign(new Error("synthetic database lock outcome"), { code })
+    const query = vi.fn(async () => { throw error })
+    const values = [source.sessionId, queryOwner, source.turnId, source.rootTaskId]
+    const pending = replaySourceBarrierFixture.awaitOwnerBuildSourceRead(query, "SELECT", [values], reads, control)
+    return { pending, query, reads }
+  }
+
+  it("requires one positive release and both exact source 55P03 outcomes for the bound request", async () => {
+    const { barrier, control, markers } = fixture()
+    expect(barrier.arm(probe)).toBe(true)
+    const reads = { replay: false }
+    const removed = lockedRead(barrier, control, expected.historyScope.removed, "55P03", reads)
+    expect(markers).toContain("OWNER_BUILD_REPLAY_SOURCE_READ_HELD")
+    expect(barrier.release()).toBe(true)
+    await expect(removed.pending).rejects.toMatchObject({ code: "55P03" })
+    const retained = lockedRead(barrier, control, expected.historyScope.retained, "55P03", reads)
+    await expect(retained.pending).rejects.toMatchObject({ code: "55P03" })
+    expect(reads.replay).toBe(false)
+    expect(barrier.consume(request)).toBe(true)
+    expect(barrier.consume(request)).toBe(false)
+    expect(markers).toEqual([
+      "OWNER_BUILD_REPLAY_SOURCE_READ_ARMED", "OWNER_BUILD_REPLAY_SOURCE_READ_HELD", "OWNER_BUILD_REPLAY_SOURCE_READ_RELEASED",
+    ])
+  })
+
+  it("rejects one source, wrong owner, wrong source identity, and a mismatched model request", async () => {
+    const one = fixture()
+    expect(one.barrier.arm(probe)).toBe(true)
+    const onlySource = lockedRead(one.barrier, one.control, expected.historyScope.removed)
+    expect(one.barrier.release()).toBe(true)
+    await expect(onlySource.pending).rejects.toMatchObject({ code: "55P03" })
+    expect(one.barrier.consume(request)).toBe(false)
+
+    const wrongOwner = fixture()
+    expect(wrongOwner.barrier.arm(probe)).toBe(true)
+    const ownerReads = { replay: false }
+    const ownerRead = lockedRead(wrongOwner.barrier, wrongOwner.control, expected.historyScope.removed,
+      "55P03", ownerReads, "foreign-owner")
+    expect(wrongOwner.barrier.release()).toBe(true)
+    await expect(ownerRead.pending).rejects.toMatchObject({ code: "55P03" })
+    expect(ownerReads.replay).toBe(true)
+    expect(wrongOwner.barrier.consume({ ...request, userId: "foreign-owner" })).toBe(false)
+
+    const wrongSource = fixture()
+    expect(wrongSource.barrier.arm(probe)).toBe(true)
+    const mismatchedLocator = { ...expected.historyScope.removed, turnId: "foreign-turn" }
+    const sourceRead = lockedRead(wrongSource.barrier, wrongSource.control, mismatchedLocator)
+    expect(wrongSource.barrier.release()).toBe(true)
+    await expect(sourceRead.pending).rejects.toMatchObject({ code: "55P03" })
+    expect(sourceRead.reads.replay).toBe(true)
+    expect(wrongSource.barrier.consume(request)).toBe(false)
+
+    const mismatch = fixture()
+    expect(mismatch.barrier.arm(probe)).toBe(true)
+    const first = lockedRead(mismatch.barrier, mismatch.control, expected.historyScope.removed)
+    expect(mismatch.barrier.release()).toBe(true)
+    await expect(first.pending).rejects.toMatchObject({ code: "55P03" })
+    const second = lockedRead(mismatch.barrier, mismatch.control, expected.historyScope.retained)
+    await expect(second.pending).rejects.toMatchObject({ code: "55P03" })
+    expect(mismatch.barrier.consume({ ...request, turnId: "foreign-turn" })).toBe(false)
+  })
+
+  it("does not carry prior source outcomes across a new armed window", async () => {
+    const { barrier } = fixture()
+    expect(barrier.arm(probe)).toBe(true)
+    const waiting = barrier.waitAtReplaySourceRead()
+    expect(barrier.release()).toBe(true)
+    const priorToken = await waiting
+    const identity = (source: ReplayLocator) => ({ ownerId: expected.ownerId, ...source })
+    expect(barrier.record(priorToken, identity(expected.historyScope.removed), "55P03")).toBe(true)
+    expect(barrier.record(priorToken, identity(expected.historyScope.retained), "55P03")).toBe(true)
+    expect(barrier.consume(request)).toBe(true)
+
+    expect(barrier.arm(probe)).toBe(true)
+    const nextWaiting = barrier.waitAtReplaySourceRead()
+    expect(barrier.release()).toBe(true)
+    const currentToken = await nextWaiting
+    expect(barrier.record(priorToken, identity(expected.historyScope.removed), "55P03")).toBe(false)
+    expect(barrier.record(currentToken, identity(expected.historyScope.removed), "55P03")).toBe(false)
+    expect(barrier.consume(request)).toBe(false)
+  })
+
+  it("rejects duplicate outcomes and SQLSTATE 57014", async () => {
+    const duplicate = fixture()
+    expect(duplicate.barrier.arm(probe)).toBe(true)
+    const reads = { replay: false }
+    const first = lockedRead(duplicate.barrier, duplicate.control, expected.historyScope.removed, "55P03", reads)
+    expect(duplicate.barrier.release()).toBe(true)
+    await expect(first.pending).rejects.toMatchObject({ code: "55P03" })
+    const repeated = lockedRead(duplicate.barrier, duplicate.control, expected.historyScope.removed, "55P03", reads)
+    await expect(repeated.pending).rejects.toMatchObject({ code: "55P03" })
+    expect(duplicate.barrier.consume(request)).toBe(false)
+
+    const duplicateRelease = fixture()
+    expect(duplicateRelease.barrier.arm(probe)).toBe(true)
+    const held = duplicateRelease.barrier.waitAtReplaySourceRead()
+    expect(duplicateRelease.barrier.release()).toBe(true)
+    expect(duplicateRelease.barrier.release()).toBe(false)
+    const invalidatedToken = await held
+    expect(duplicateRelease.barrier.record(invalidatedToken, {
+      ownerId: expected.ownerId, ...expected.historyScope.removed,
+    }, "55P03")).toBe(false)
+    expect(duplicateRelease.barrier.consume(request)).toBe(false)
+
+    const cancelled = fixture()
+    expect(cancelled.barrier.arm(probe)).toBe(true)
+    const timeout = lockedRead(cancelled.barrier, cancelled.control, expected.historyScope.removed, "57014")
+    expect(cancelled.barrier.release()).toBe(true)
+    await expect(timeout.pending).rejects.toMatchObject({ code: "57014" })
+    expect(timeout.query).toHaveBeenCalledOnce()
+    expect(timeout.reads.replay).toBe(true)
+    expect(cancelled.barrier.consume(request)).toBe(false)
+  })
+
+  it("does not query or accept evidence when the barrier is unarmed or cancelled", async () => {
+    const unarmed = fixture()
+    const beforeArm = lockedRead(unarmed.barrier, unarmed.control, expected.historyScope.removed)
+    await expect(beforeArm.pending).rejects.toThrow("owner_build_replay_source_read_not_released")
+    expect(beforeArm.query).not.toHaveBeenCalled()
+    expect(unarmed.barrier.consume(request)).toBe(false)
+
+    const cancelled = fixture()
+    expect(cancelled.barrier.arm(probe)).toBe(true)
+    const pending = lockedRead(cancelled.barrier, cancelled.control, expected.historyScope.removed)
+    cancelled.barrier.close()
+    await expect(pending.pending).rejects.toThrow("owner_build_replay_source_read_not_released")
+    expect(pending.query).not.toHaveBeenCalled()
+    expect(cancelled.barrier.release()).toBe(false)
+    expect(cancelled.barrier.consume(request)).toBe(false)
+  })
+
+  it("binds the probe identity once and only during capture", () => {
+    const markers: string[] = []
+    const binding = replaySourceBarrierFixture.createOwnerBuildProbeIdentityBinding(value => markers.push(value))
+    const line = "bind-probe-identity " + JSON.stringify(probe)
+    expect(binding.bind(line, "replay")).toBe(false)
+    expect(binding.bind(line, "capture")).toBe(true)
+    expect(binding.read()).toEqual(probe)
+    expect(binding.bind(line, "capture")).toBe(false)
+    expect(markers).toEqual(["OWNER_BUILD_PROBE_IDENTITY_BOUND"])
   })
 })
 
@@ -2777,6 +2965,7 @@ async function runOwnerBuildRestartWitness(): Promise<void> {
     await ownerBuildMarker(workerB, "OWNER_BUILD_REPLAY_SOURCE_READ_HELD", 5_000)
     await withBusyOwnerBuildGraph(observer, [source.rootTaskId, retained.rootTaskId], async () => {
       buildWitnessCommand(workerB, "release-replay-source-read")
+      await ownerBuildMarker(workerB, "OWNER_BUILD_REPLAY_SOURCE_READ_RELEASED", 5_000)
       await ownerBuildMarker(workerB, "OWNER_BUILD_PLAN_ACCEPTED", 5_000)
       await ownerBuildMarker(workerB, "OWNER_BUILD_LOCKED_REQUEST_NO_HISTORY", 5_000)
     }, phase => setReplayStage("worker_" + phase))

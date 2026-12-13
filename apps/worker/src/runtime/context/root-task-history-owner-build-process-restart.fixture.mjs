@@ -123,12 +123,11 @@ function modelFactory(input, control, reads) {
         else yield { type: "tool_call_completed", callId: "owner-build-list", name: "agent.list", arguments: {} }
       } else {
         if (probe && !planReplayed) {
-          const identity = control.probeIdentity?.()
-          const lockedFullReplay = input.mode === "native-v3-b" && reads.lockedRemovedSource && reads.lockedRetainedSource && identity
+          const lockedFullReplay = input.mode === "native-v3-b"
+            && control.consumeReplaySourceReadProof?.(request.metadata) === true
           const replayMatches = () => control.phase() === "replay" && !reads.replay
             && (input.historyScope ? lockedFullReplay
-              ? request.metadata?.turnId === identity.turnId && request.metadata?.taskId === identity.rootTaskId
-                && historyFrames(request).length === 0 && !JSON.stringify(request.messages).includes("OWNER_BUILD_SOURCE_PRIVATE")
+              ? historyFrames(request).length === 0 && !JSON.stringify(request.messages).includes("OWNER_BUILD_SOURCE_PRIVATE")
               : reads.removedSourceRechecked && reads.retainedSourceRechecked && JSON.stringify(historyFrames(request)) === original
               : input.mode === "native-v3-b"
               ? reads.removedSourceRechecked && historyFrames(request).length === 0 && !JSON.stringify(request.messages).includes("OWNER_BUILD_SOURCE_PRIVATE")
@@ -215,7 +214,7 @@ async function run(input) {
   const pool = new Pool({ connectionString: pgUrl, application_name: "owner-build-witness-" + process.pid,
     max: 8, connectionTimeoutMillis: 5_000 })
   const control = ownerBuildFixtureControls(marker, input.mode === "native-v3-a", ["native-v3-b", "native-v3-c"].includes(input.mode),
-    input.mode === "native-v3-b", input.mode === "native-v3-c")
+    input.mode === "native-v3-b", input.mode === "native-v3-c", input)
   const reads = observeOwnerBuildQueries(pool, input, control.phase, control)
   let bootstrap, nominationPool
   try {
