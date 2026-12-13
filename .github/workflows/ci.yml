@@ -924,10 +924,18 @@ jobs:
             /^GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE[\s\S]*?^TO applymate_candidate;$/gm,
             "candidate broad table grant in role-grants.sql")
           for (const table of routeTables) {
+            if (table === "agent_steps") {
+              if (broadGrant.includes(`\"${table}\"`)) throw new Error("agent_steps must remain outside the candidate broad grant")
+              continue
+            }
             if (!broadGrant.includes(`\"${table}\"`)) throw new Error(`role-grants.sql broad grant must include ${table}`)
           }
           if (!broadGrant.includes("\"User\"")) throw new Error("role-grants.sql broad grant must include User for authenticated route lookup")
           if (broadGrant.includes("\"agent_wait_conditions\"")) throw new Error("Wait table must remain outside the candidate broad grant")
+          const stepGrant = extractGrantLine("GRANT SELECT, DELETE ON TABLE \"agent_steps\" TO applymate_candidate;", "candidate AgentStep SELECT and DELETE grant")
+          if (stepGrant !== "GRANT SELECT, DELETE ON TABLE \"agent_steps\" TO applymate_candidate;") {
+            throw new Error("AgentStep fixture must inspect the dedicated SELECT and DELETE grant without executing it")
+          }
           const client = new Client({ connectionString: process.env.DATABASE_URL })
           async function main() {
             await client.connect()
