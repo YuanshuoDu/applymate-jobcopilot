@@ -12,6 +12,7 @@ import { createCanonicalPolicy } from "../policy/canonical-policy.js"
 import { TASK_GRAPH_VERIFIER_VERSION } from "../subagents/task-graph-verification-report.js"
 import { createTaskGraphRepairRetryError, TASK_GRAPH_REPAIR_RETRY_EXHAUSTED } from "../subagents/task-graph-repair-retry-feedback.js"
 import { createRepairRepetitionEvidence } from "../subagents/task-graph-repair-repetition.js"
+import { sealRepairRepetitionPrior, type RepairRepetitionPrior } from "../subagents/task-graph-repair-restart.js"
 import { ToolExecutionError } from "./types.js"
 import { runTurnExecutionLoop } from "../turns/turn-execution-loop.js"
 import { toRepositoryJson } from "../turns/turn-engine-types.js"
@@ -47,7 +48,10 @@ function context(overrides: Partial<ToolExecutionContext> = {}): ToolExecutionCo
 
 function setup(templates: Readonly<Record<string, TaskGraphTaskTemplate>> = {
   scout: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.search"] },
-}, verificationRequirements: ReturnType<typeof resolveRootTaskVerificationRequirements> = { status: "absent" }) {
+}, verificationRequirements: ReturnType<typeof resolveRootTaskVerificationRequirements> = { status: "absent" }, restart: {
+  repairRepetitionPrior?: RepairRepetitionPrior; turnLeaseOwner?: string; turnLeaseVersion?: number
+  parentLeaseOwner?: string; parentAttemptCount?: () => number
+} = {}) {
   let received: Parameters<TaskGraphCommandPort["appendAndSchedule"]>[0] | undefined
   let operation: Parameters<NonNullable<TaskGraphCommandPort["appendAndScheduleWithReconciliation"]>>[1] | undefined
   const appendAndSchedule = vi.fn(async (input: Parameters<TaskGraphCommandPort["appendAndSchedule"]>[0]) => { received = input; return receipt })
@@ -61,12 +65,22 @@ function setup(templates: Readonly<Record<string, TaskGraphTaskTemplate>> = {
     commandPort,
     templates,
     verificationRequirements,
-    turnLeaseOwner: "server-worker",
-    turnLeaseVersion: 9,
-    parentLeaseOwner: "server-worker",
-    parentAttemptCount: () => 1,
+    turnLeaseOwner: restart.turnLeaseOwner ?? "server-worker",
+    turnLeaseVersion: restart.turnLeaseVersion ?? 9,
+    parentLeaseOwner: restart.parentLeaseOwner ?? "server-worker",
+    parentAttemptCount: restart.parentAttemptCount ?? (() => 1),
+    repairRepetitionPrior: restart.repairRepetitionPrior,
   })
   return { tool, commandPort, getReceived: () => received, getOperation: () => operation }
+}
+
+function recoveredRepairPrior(inputThroughSequence = 12n): RepairRepetitionPrior | undefined {
+  const priorProposal = { expectedRevision: 7, nodes: [{ ...proposal.nodes[0]!, key: "old-repair", goal: "Prior wording",
+    successCriteria: ["Prior words"], repairOf: { graphRootTaskId: "runtime-root", nodeKey: "failed-target",
+      taskId: "private-target-task", criterionIds: ["candidate-count"] } }] }
+  return sealRepairRepetitionPrior({ scope: { userId: "runtime-user", sessionId: "runtime-session", turnId: "runtime-turn", rootTaskId: "runtime-root" },
+    stepId: "completed-prior-root-step", inputThroughSequence, proposal: priorProposal,
+    blocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
 }
 
 function issueTrustedRepairDenial(
@@ -948,6 +962,33 @@ describe("agent.plan tool executor", () => {
     await expect(fixture.tool.execute(context({ stepId: "root-step-3" }), proposal)).resolves.toEqual(receipt)
     expect(scheduled).toEqual([["research"]])
     expect(fixture.commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(3)
+  })
+
+  it("matches one recovered denial in a fresh planner after lease takeover", async () => {
+    const fixture = setup(undefined, undefined, { repairRepetitionPrior: recoveredRepairPrior(), turnLeaseOwner: "new-worker",
+      turnLeaseVersion: 10, parentLeaseOwner: "new-root-attempt", parentAttemptCount: () => 2 })
+    vi.mocked(fixture.commandPort.appendAndSchedule).mockImplementation(async input => issueTrustedRepairDenial(fixture, input, 12n))
+    const input = { expectedRevision: 7, nodes: [{ ...proposal.nodes[0]!, key: "new-repair", goal: "Rephrase after restart",
+      successCriteria: ["Use a different explanation"], repairOf: { nodeKey: "failed-target", taskId: "private-target-task",
+        criterionIds: ["candidate-count"] } }] }
+    const failure = await fixture.tool.execute(context({ stepId: "new-root-step-after-restart" }), input)
+      .then(() => undefined, error => error)
+    expect(failure?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }], nextAction: "change_strategy" })
+    expect(fixture.commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledOnce()
+  })
+
+  it("consumes recovered history on an intervening successful plan", async () => {
+    const fixture = setup(undefined, undefined, { repairRepetitionPrior: recoveredRepairPrior() })
+    await expect(fixture.tool.execute(context({ stepId: "new-root-step-success" }), proposal)).resolves.toEqual(receipt)
+    vi.mocked(fixture.commandPort.appendAndSchedule).mockImplementation(async input => issueTrustedRepairDenial(fixture, input, 12n))
+    const input = { expectedRevision: 7, nodes: [{ ...proposal.nodes[0]!, key: "repair-after-success", goal: "Try repair",
+      repairOf: { nodeKey: "failed-target", taskId: "private-target-task", criterionIds: ["candidate-count"] } }] }
+    const first = await fixture.tool.execute(context({ stepId: "step-after-success-1" }), input).then(() => undefined, error => error)
+    expect(first?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    const second = await fixture.tool.execute(context({ stepId: "step-after-success-2" }), input).then(() => undefined, error => error)
+    expect(second?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }], nextAction: "change_strategy" })
   })
 
   it("requires consecutive different Steps and resets after early failures, cursor changes, or a new tool", async () => {

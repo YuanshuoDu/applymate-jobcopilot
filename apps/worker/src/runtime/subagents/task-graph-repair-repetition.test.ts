@@ -8,6 +8,7 @@ import {
   createRepairRepetitionTracker,
   type RepairRepetitionEvidence,
 } from "./task-graph-repair-repetition.js"
+import { sealRepairRepetitionPrior } from "./task-graph-repair-restart.js"
 
 const scope: TaskGraphExecutionScope = {
   userId: "user-a", sessionId: "session-a", turnId: "turn-a", rootTaskId: "root-a", parentTaskId: "root-a",
@@ -77,17 +78,17 @@ describe("repair repetition evidence", () => {
 
   it("changes the fingerprint when a valid partial exhausted subset changes", () => {
     const twoCriteriaVerification = { ...verification, criteria: [...verification.criteria,
-      { id: "location", check: { kind: "candidate_location_in" as const, locations: ["Dublin"] } }] }
-    const relation = { ...proposalNode.repairOf!, criterionIds: ["count", "location"] }
+      { id: "evidence", check: { kind: "evidence_count_gte" as const, minimum: 1 } }] }
+    const relation = { ...proposalNode.repairOf!, criterionIds: ["count", "evidence"] }
     const twoCriteriaTarget = { ...target, verification: twoCriteriaVerification }
     const twoCriteriaNode = { ...proposalNode, verification: twoCriteriaVerification, repairOf: relation }
     const count = evidence({ target: twoCriteriaTarget, rootTarget: twoCriteriaTarget, proposalNode: twoCriteriaNode,
       exhaustedCriterionIds: ["count"] })
-    const location = evidence({ target: twoCriteriaTarget, rootTarget: twoCriteriaTarget, proposalNode: twoCriteriaNode,
-      exhaustedCriterionIds: ["location"] })
+    const second = evidence({ target: twoCriteriaTarget, rootTarget: twoCriteriaTarget, proposalNode: twoCriteriaNode,
+      exhaustedCriterionIds: ["evidence"] })
     expect(count).toBeDefined()
-    expect(location).toBeDefined()
-    expect(location?.fingerprint).not.toBe(count?.fingerprint)
+    expect(second).toBeDefined()
+    expect(second?.fingerprint).not.toBe(count?.fingerprint)
   })
 
   it("accepts ordinary and nested targets while binding the nested lineage", () => {
@@ -110,6 +111,65 @@ describe("repair repetition evidence", () => {
 })
 
 describe("per-instance repair repetition tracker", () => {
+  it("matches one sealed prior after lease and Root attempt change, using a distinct new Step", () => {
+    const prior = sealRepairRepetitionPrior({ scope: { userId: scope.userId, sessionId: scope.sessionId,
+      turnId: scope.turnId, rootTaskId: scope.rootTaskId }, stepId: "step-before-restart", inputThroughSequence: 11n,
+    proposal: { expectedRevision: 7, nodes: [proposalNode] }, blocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    expect(prior).toBeDefined()
+    const tracker = createRepairRepetitionTracker(prior)
+    const current = evidence({ scope: { ...scope, stepId: "step-after-restart", turnLeaseOwner: "new-worker",
+      turnLeaseVersion: 5, parentLeaseOwner: "new-root-attempt", parentAttemptCount: 3 },
+      proposalNode: { ...proposalNode, key: "renamed", goal: "Changed wording", successCriteria: ["New words"] } })!
+    expect(observe(tracker, current)).toBe(true)
+  })
+
+  it.each([
+    ["another owner", { scope: { ...scope, userId: "user-b" } }],
+    ["new input", { currentInputCheckpoint: { inputThroughSequence: 12n } }],
+    ["new revision", { graphRevision: 8, expectedRevision: 8 }],
+    ["new dependency", { proposalNode: { ...proposalNode, dependsOn: ["other"] } }],
+    ["new typed check", { proposalNode: { ...proposalNode, verification: { ...verification, criteria: [
+      { id: "count", check: { kind: "candidate_count_gte" as const, minimum: 3 } },
+    ] } } }],
+  ])("does not match recovered evidence after %s", (_name, change) => {
+    const prior = sealRepairRepetitionPrior({ scope: { userId: scope.userId, sessionId: scope.sessionId,
+      turnId: scope.turnId, rootTaskId: scope.rootTaskId }, stepId: "step-before-restart", inputThroughSequence: 11n,
+    proposal: { expectedRevision: 7, nodes: [proposalNode] }, blocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    const tracker = createRepairRepetitionTracker(prior)
+    const current = evidence({ scope: { ...scope, stepId: "step-after-restart" },
+      ...(change as Partial<Parameters<typeof createRepairRepetitionEvidence>[0]>) })
+    expect(current).toBeDefined()
+    expect(observe(tracker, current!)).toBe(false)
+  })
+
+  it("consumes recovered evidence on an early call and cannot reuse it in a second tool", () => {
+    const prior = sealRepairRepetitionPrior({ scope: { userId: scope.userId, sessionId: scope.sessionId,
+      turnId: scope.turnId, rootTaskId: scope.rootTaskId }, stepId: "step-before-restart", inputThroughSequence: 11n,
+    proposal: { expectedRevision: 7, nodes: [proposalNode] }, blocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    const first = createRepairRepetitionTracker(prior), second = createRepairRepetitionTracker(prior)
+    const early = first.begin()
+    first.finish(early)
+    const current = evidence({ scope: { ...scope, stepId: "step-after-restart" } })!
+    expect(observe(first, current)).toBe(false)
+    expect(observe(second, current)).toBe(false)
+  })
+
+  it("does not hint for the prior Step itself or an overlapping recovered attempt", () => {
+    const prior = sealRepairRepetitionPrior({ scope: { userId: scope.userId, sessionId: scope.sessionId,
+      turnId: scope.turnId, rootTaskId: scope.rootTaskId }, stepId: "step-before-restart", inputThroughSequence: 11n,
+    proposal: { expectedRevision: 7, nodes: [proposalNode] }, blocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    const replayTracker = createRepairRepetitionTracker(prior)
+    expect(observe(replayTracker, evidence({ scope: { ...scope, stepId: "step-before-restart" } })!)).toBe(false)
+
+    const overlappingTracker = createRepairRepetitionTracker(prior), first = overlappingTracker.begin(), second = overlappingTracker.begin()
+    expect(first(evidence({ scope: { ...scope, stepId: "parallel-a" } })!)).toBe(false)
+    expect(second(evidence({ scope: { ...scope, stepId: "parallel-b" } })!)).toBe(false)
+    overlappingTracker.finish(first)
+    overlappingTracker.finish(second)
+    expect(observe(overlappingTracker, evidence({ scope: { ...scope, stepId: "after-overlap-a" } })!)).toBe(false)
+    expect(observe(overlappingTracker, evidence({ scope: { ...scope, stepId: "after-overlap-b" } })!)).toBe(true)
+  })
+
   it("needs the same fingerprint on a distinct step and has no state in a new tool instance", () => {
     const first = evidence()!, second = evidence({ scope: { ...scope, stepId: "step-b" } })!
     const tracker = createRepairRepetitionTracker()

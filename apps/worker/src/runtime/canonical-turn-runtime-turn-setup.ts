@@ -23,6 +23,7 @@ import type { RootTaskStore } from "./subagents/root-task-store.js"
 import { taskGraphDenialCheckpointFromDecision } from "./turns/task-graph-terminal-assessment.js"
 import type { TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
 import { registerTaskGraphPlanningTool } from "./tools/planning-executors.js"
+import { takeRepairRepetitionPrior } from "./turns/task-graph-repair-repetition-resume.js"
 import { registerTaskGraphSupersededScoutRetirementTool } from "./tools/task-graph-retire-superseded-scout.js"
 import { registerAgentTailorTool } from "./tools/agent-tailor.js"
 import { assertCanonicalCoordinationSurface, assertCanonicalQuestionSurface, isNativeQuestionWaitEnabled } from "./turns/canonical-runtime-tool-recovery.js"
@@ -158,10 +159,12 @@ export async function prepareCanonicalTurnSetup(input: {
   const toolRuntime = options.toolRuntimeFactory?.({ pool, policy: selectedPolicy, manager, state })
     ?? createWorkerToolRuntime(pool, { sink: sinkProxy, resolveOwner }, selectedPolicy, coordination,
       undefined, undefined, undefined, undefined, undefined, recordPolicyDecision)
+  const repairRepetitionPrior = takeRepairRepetitionPrior(state)
   registerTaskGraphPlanningTool(toolRuntime.registry, graph.enabled, { commandPort: options.taskGraphCommandPort,
     templates: turnTaskGraphTemplates, verificationRequirements,
     turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion, parentLeaseOwner: lease.ownerId,
     parentAttemptCount: () => lifecycle.taskGraphParentAttemptCount, rootInputId: state.rootInputId ?? null,
+    ...(repairRepetitionPrior ? { repairRepetitionPrior } : {}),
     ...(selectedJobBatch ? { selectedJobBatchSlots: selectedJobBatch.slots } : {}),
   })
   registerTaskGraphSupersededScoutRetirementTool(toolRuntime.registry, objectiveTaskGraphMode, {
