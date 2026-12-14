@@ -1,4 +1,4 @@
-import type { Prisma } from "@prisma/client"
+import { Prisma } from "@prisma/client"
 import { parseObjectiveApplicationReviewMemberProof } from "@jobcopilot/shared"
 import { parseObjectiveApprovalSetMemberEnvelope, type LoadedObjectiveApprovalSetMember } from "./objective-approval-set-decision-data"
 
@@ -25,10 +25,14 @@ export async function recordObjectiveApplicationApprovalRetirement(
 ): Promise<void> {
   const scope = scopeFromMember(member, setId, sourceTurnId)
   if (!scope || !isReason(reason)) return deny()
-  const tasks = await tx.applicationTask.findMany({ where: { id: scope.applicationTaskId, userId: scope.userId,
-    sessionId: scope.sessionId, jobId: scope.jobId }, take: 2, select: { id: true, userId: true, sessionId: true, jobId: true } })
-  if (tasks.length === 0) return
-  if (tasks.length !== 1 || !sameTask(tasks[0], scope)) return deny()
+  const lockedTasks = await tx.$queryRaw<Array<{ id: string; userId: string; sessionId: string; jobId: string }>>(Prisma.sql`
+    SELECT "id", "userId", "sessionId", "jobId" FROM "application_tasks"
+    WHERE "id" = ${scope.applicationTaskId} AND "userId" = ${scope.userId}
+      AND "sessionId" = ${scope.sessionId} AND "jobId" = ${scope.jobId} FOR UPDATE
+  `)
+  if (lockedTasks.length === 0) return
+  if (lockedTasks.length !== 1 || lockedTasks[0]?.id !== scope.applicationTaskId) return deny()
+  if (!sameTask(lockedTasks[0], scope)) return deny()
   const prior = await tx.applicationTaskEvent.findMany({ where: { taskId: scope.applicationTaskId, type: EVENT_TYPE,
     data: { path: ["approvalId"], equals: scope.approvalId } }, take: 2,
     select: { id: true, taskId: true, type: true, actor: true, body: true, data: true } })

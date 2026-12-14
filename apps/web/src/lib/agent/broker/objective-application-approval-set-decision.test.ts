@@ -97,12 +97,19 @@ function seededEvents(rows: Row[]) {
 }
 function fixture(rows: Row[]) {
   const events: Event[] = [], outbox: Event[] = [], taskEvents: Event[] = []
+  const applicationTasks: { id: string; userId: string; sessionId: string | null; jobId: string }[] = rows.map(row =>
+    ({ id: row.taskId, userId: row.userId, sessionId: row.sessionId, jobId: row.jobId }))
   const session = { id: sessionId, status: "running" }, turn = { id: turnId, status: "waiting_for_approval", revision: 5 }
   const item = { id: itemId, sessionId, turnId, type: "approval_request", status: "started", revision: 0, content: setContent }
   const tx: FixtureTx = {
     events, outbox,
     $queryRaw: vi.fn(async (query: unknown) => {
       const sql = String((query as { sql?: unknown }).sql ?? "")
+      if (sql.includes('FROM "application_tasks"')) {
+        const [id, ownerId, taskSessionId, jobId] = (query as { values?: unknown[] }).values ?? []
+        return applicationTasks.filter(task => task.id === id && task.userId === ownerId
+          && task.sessionId === taskSessionId && task.jobId === jobId)
+      }
       if (sql.includes('FROM "agent_sessions"')) return [{ id: sessionId, status: session.status }]
       if (sql.includes('FROM "agent_turns"')) return [{ id: turnId, status: turn.status, revision: turn.revision }]
       if (sql.includes('FROM "agent_items"')) return [{ id: itemId }]
@@ -131,8 +138,8 @@ function fixture(rows: Row[]) {
     agentEvent: {
       findFirst: vi.fn(async ({ where }: { where: Row }) => events.find(event => event.idempotencyKey === where.idempotencyKey) ?? null),
     },
-    applicationTask: { findMany: vi.fn(async ({ where }: { where: Row }) => [{ id: where.id, userId: where.userId,
-      sessionId: where.sessionId, jobId: where.jobId }]) },
+    applicationTask: { findMany: vi.fn(async ({ where }: { where: Row }) => applicationTasks.filter(task =>
+      task.id === where.id && task.userId === where.userId && task.sessionId === where.sessionId && task.jobId === where.jobId)) },
     applicationTaskEvent: {
       findMany: vi.fn(async ({ where }: { where: Row }) => taskEvents.filter(event => event.taskId === where.taskId
         && event.type === where.type && (event.data as Row)?.approvalId === (where.data as Row).equals)),
@@ -140,7 +147,7 @@ function fixture(rows: Row[]) {
       create: vi.fn(async ({ data }: { data: Row }) => { taskEvents.push(data); return data }),
     },
   }
-  return { tx, rows, events, outbox, taskEvents, turn, item }
+  return { tx, rows, events, outbox, taskEvents, applicationTasks, turn, item }
 }
 const request = (row: Row, decision: "approved" | "rejected" = "approved") => ({
   approvalId: row.id, userId, sessionId, expectedTurnId: turnId, expectedRevision: 5,
@@ -242,10 +249,11 @@ describe("Objective application approval-set member decision", () => {
     expect(mocks.resume).not.toHaveBeenCalled()
   })
 
-  it("still closes an expired set when a deleted member task cannot hold private retirement evidence", async () => {
+  it.each(["deleted", "detached"] as const)("still closes an expired set when a %s member task cannot hold private retirement evidence", async disposition => {
     const rows = await makeRows(Array(6).fill("pending")), fake = fixture(rows), selected = rows[2]!
-    fake.tx.applicationTask.findMany.mockImplementation(async ({ where }: { where: Row }) =>
-      where.id === selected.taskId ? [] : [{ id: where.id, userId: where.userId, sessionId: where.sessionId, jobId: where.jobId }])
+    const task = fake.applicationTasks.find(candidate => candidate.id === selected.taskId)!
+    if (disposition === "deleted") fake.applicationTasks.splice(fake.applicationTasks.indexOf(task), 1)
+    else task.sessionId = null
     mocks.freshness.mockRejectedValue(new ApprovalStoreError("approval_revision_mismatch", "stale"))
     const result = await decideObjectiveApplicationApprovalSetMemberInTransaction(fake.tx as never,
       { ...request(selected), now: new Date(expiresAt.getTime() + 1) }, hooks())

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import { buildObjectiveApplicationResumeWitness, buildObjectiveApplicationReviewMemberProof } from "@jobcopilot/shared"
 import {
   OBJECTIVE_APPLICATION_APPROVAL_RETIREMENT_REASONS, parseObjectiveApplicationApprovalRetirement,
-  readObjectiveApplicationApprovalRetirement,
+  readObjectiveApplicationApprovalRetirement, recordObjectiveApplicationApprovalRetirement,
 } from "./objective-application-approval-retirement"
 
 const scope = {
@@ -36,12 +36,26 @@ function approval(overrides: Record<string, unknown> = {}) {
       sourceTurnId: scope.sourceTurnId, slotOrdinal: scope.slotOrdinal, proof }, ...overrides }
 }
 
-function client(options: { tasks?: readonly unknown[]; approvals?: readonly unknown[]; events?: readonly unknown[] } = {}) {
+function loadedMember() {
+  const row = approval({ status: "pending" }), proof = row.payload.proof
+  return { slotOrdinal: scope.slotOrdinal, row, member: { approvalId: row.id, taskId: row.taskId,
+    userId: row.userId, sessionId: row.sessionId, turnId: row.turnId, jobId: row.jobId, toolCallId: "tool-2",
+    scopeHash: "a".repeat(64), revision: row.revision, expiresAt: new Date("2030-01-01T00:00:00.000Z"),
+    proof, resumeWitness: proof.resumeWitness } }
+}
+
+function client(options: { tasks?: readonly unknown[]; lockedTasks?: readonly unknown[]; approvals?: readonly unknown[]; events?: readonly unknown[] } = {}) {
   return {
+    $queryRaw: vi.fn(async (_query: unknown) => options.lockedTasks ?? [{ id: scope.applicationTaskId, userId: scope.userId,
+      sessionId: scope.sessionId, jobId: scope.jobId }]),
     applicationTask: { findMany: vi.fn(async () => options.tasks ?? [{ id: scope.applicationTaskId,
       userId: scope.userId, sessionId: scope.sessionId, jobId: scope.jobId }]) },
     agentApproval: { findMany: vi.fn(async () => options.approvals ?? [approval()]) },
-    applicationTaskEvent: { findMany: vi.fn(async () => options.events ?? [event()]) },
+    applicationTaskEvent: {
+      findMany: vi.fn(async () => options.events ?? [event()]),
+      findUnique: vi.fn(async () => null),
+      create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => data),
+    },
   }
 }
 
@@ -69,6 +83,35 @@ describe("Objective application approval retirement evidence", () => {
         turnId: scope.reviewTurnId, taskId: scope.applicationTaskId, jobId: scope.jobId, type: "review_application",
         status: "expired", revision: scope.receiptRevision }), take: 2,
     }))
+  })
+
+  it("locks the full task scope before writing its private retirement fact", async () => {
+    const tx = client({ events: [] })
+    await recordObjectiveApplicationApprovalRetirement(tx as never, loadedMember() as never,
+      scope.setId, scope.sourceTurnId, reason)
+    const query = tx.$queryRaw.mock.calls[0]?.[0] as { sql?: unknown; values?: unknown[] } | undefined
+    const sql = String(query?.sql ?? "").replace(/\s+/g, " ")
+    expect(sql).toContain('FROM "application_tasks"')
+    expect(sql).toContain('"id" =')
+    expect(sql).toContain('"userId" =')
+    expect(sql).toContain('"sessionId" =')
+    expect(sql).toContain('"jobId" =')
+    expect(sql).toContain("FOR UPDATE")
+    expect(query?.values).toEqual([scope.applicationTaskId, scope.userId, scope.sessionId, scope.jobId])
+    expect(tx.applicationTask.findMany).not.toHaveBeenCalled()
+    expect(tx.applicationTaskEvent.create).toHaveBeenCalledOnce()
+    expect(tx.applicationTaskEvent.create.mock.calls[0]?.[0].data).toMatchObject({
+      taskId: scope.applicationTaskId, data: { userId: scope.userId, sessionId: scope.sessionId,
+        jobId: scope.jobId, approvalId: scope.approvalId },
+    })
+  })
+
+  it("does not write a retirement fact when the task was detached before its exact lock", async () => {
+    const tx = client({ lockedTasks: [], events: [] })
+    await expect(recordObjectiveApplicationApprovalRetirement(tx as never, loadedMember() as never,
+      scope.setId, scope.sourceTurnId, reason)).resolves.toBeUndefined()
+    expect(tx.$queryRaw).toHaveBeenCalledOnce()
+    expect(tx.applicationTaskEvent.create).not.toHaveBeenCalled()
   })
 
   it.each([
