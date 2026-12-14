@@ -1,6 +1,8 @@
 import type { PoolClient } from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { readSelectedJobBatchToolReceipt } from "./selected-job-batch-reviewed-tool-receipt.js"
+import { createPrivateArtifactSafeStore } from "./subagents/child-private-artifact.js"
+import { PRIVATE_MODEL_TEXT_PLACEHOLDER, redactPrivateModelText } from "./subagents/child-private-model-text.js"
 import { executeToolWithItems, TurnExecutionEventWriter } from "./turns/turn-execution-events.js"
 import type { TurnExecutionIdentity, TurnExecutionOptions, TurnExecutionStore } from "./turns/turn-execution-types.js"
 
@@ -12,8 +14,12 @@ type StoredEvent = { id: string; sequence: string; sessionId: string; turnId: st
 type Records = { items: StoredItem[]; events: StoredEvent[] }
 
 function inputFor(role: Role, artifactRef = ref): Record<string, unknown> {
-  return role === "writer" ? { baseArtifactId: "base-artifact", baseHash: `sha256:${"c".repeat(64)}` }
-    : { artifactRef: { ...artifactRef }, decision: role, findings: [] }
+  return role === "writer" ? { baseArtifactId: "base-artifact", baseHash: `sha256:${"c".repeat(64)}`, content: "private writer content", constraints: {} }
+    : { artifactRef: { ...artifactRef }, decision: role, findings: [{
+      id: "private-finding", code: "private-source", severity: "warning", message: "private reviewer prose",
+      artifactHash: artifactRef.contentHash,
+      evidence: [{ artifactHash: artifactRef.contentHash, path: "body", summary: "private source excerpt" }],
+    }] }
 }
 
 async function produceDurableReceipt(role: Role, options: { taskId?: string; toolCallId?: string; artifactRef?: typeof ref; input?: Record<string, unknown>; attemptCount?: number } = {}) {
@@ -23,6 +29,7 @@ async function produceDurableReceipt(role: Role, options: { taskId?: string; too
   const artifactRef = options.artifactRef ?? ref, records: Records = { items: [], events: [] }
   const identity: TurnExecutionIdentity = { kind: "task", userId: "user-1", sessionId: scope.sessionId, turnId: scope.sourceTurnId,
     taskId, rootTaskId: "root-1", ownerId: "worker-1", leaseExpiresAt: new Date("2026-12-01T00:00:00.000Z"), attemptCount }
+  const privateCallIds = new Set<string>()
   const store: TurnExecutionStore = {
     startStep: async ({ ordinal }) => ({ id: "step-1", ordinal }), updateStep: async () => undefined,
     createItem: async ({ identity: owner, itemId, stepId, type, content }) => {
@@ -43,14 +50,18 @@ async function produceDurableReceipt(role: Role, options: { taskId?: string; too
       return { id }
     },
   }
+  const safeStore = createPrivateArtifactSafeStore(store, privateCallIds, { redactModelText: true })
   const toolName = role === "writer" ? "cover_letter.draft" : "artifact.review"
   const toolInput = options.input ?? inputFor(role, artifactRef)
   const executionOptions: TurnExecutionOptions = {
     identity, scope: { userId: identity.userId }, goal: "Prepare one reviewed draft.",
     snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
-    contextBuilder: { build: async () => { throw new Error("context_not_used") } }, store, model: {} as TurnExecutionOptions["model"], tools: [],
+    contextBuilder: { build: async () => { throw new Error("context_not_used") } }, store: safeStore, model: {} as TurnExecutionOptions["model"], tools: [],
     actorRole: "subagent", idFactory: prefix => `${prefix}:attempt:${attemptCount}`,
-    executeTool: async ({ call }) => ({ id: call.id, toolName: call.toolName, toolVersion: "1", status: "completed", output: { artifactRef: { ...artifactRef } }, errorCode: null }),
+    executeTool: async ({ call }) => {
+      privateCallIds.add(call.id)
+      return { id: call.id, toolName: call.toolName, toolVersion: "1", status: "completed", output: { artifactRef: { ...artifactRef } }, errorCode: null }
+    },
   }
   await executeToolWithItems(executionOptions, new TurnExecutionEventWriter(executionOptions), { id: "step-1", ordinal: 0 },
     { id: toolCallId, name: toolName, arguments: toolInput }, () => new Date("2026-12-01T00:00:00.000Z"))
@@ -94,6 +105,34 @@ function event(records: Records, type: string, itemId?: string | null): StoredEv
 describe("selected Job batch reviewed tool receipt", () => {
   it.each(["writer", "passed", "needs_revision"] as const)("accepts an actual completed %s Writer/Reviewer record", async role => {
     const state = await produceDurableReceipt(role), { client, query } = clientFor(state.records)
+    const callRow = state.records.items.find(item => item.type === "tool_call")!
+    const resultRow = state.records.items.find(item => item.type === "tool_result")!
+    const call = callRow.content as Record<string, unknown>
+    const input = call.input as Record<string, unknown>
+    for (const [row, completed] of [
+      [callRow, event(state.records, "item.completed", callRow.id)],
+      [resultRow, event(state.records, "item.completed", resultRow.id)],
+    ] as const) {
+      const projected = (completed.payload as Record<string, unknown>).content
+      expect(projected).toEqual(redactPrivateModelText(row.content, "content"))
+      expect(JSON.stringify(projected).includes("private writer content")).toBe(false)
+      expect(JSON.stringify(projected).includes("private reviewer prose")).toBe(false)
+      expect(JSON.stringify(projected).includes("private source excerpt")).toBe(false)
+    }
+    if (role === "writer") {
+      expect(Object.hasOwn(input ?? {}, "content")).toBe(false)
+      expect(Object.hasOwn(input ?? {}, "constraints")).toBe(false)
+      expect(((event(state.records, "item.completed", callRow.id).payload as Record<string, unknown>).content as Record<string, unknown>).toolCallId === PRIVATE_MODEL_TEXT_PLACEHOLDER).toBe(true)
+    } else {
+      expect(input.decision === role).toBe(true)
+      expect(JSON.stringify(input).includes("private reviewer prose")).toBe(false)
+      expect(JSON.stringify(input).includes("private source excerpt")).toBe(false)
+      expect(input.findings).toEqual([{
+        id: PRIVATE_MODEL_TEXT_PLACEHOLDER, code: PRIVATE_MODEL_TEXT_PLACEHOLDER, severity: "warning",
+        message: PRIVATE_MODEL_TEXT_PLACEHOLDER, artifactHash: ref.contentHash,
+        evidence: [{ artifactHash: ref.contentHash, path: "body", summary: PRIVATE_MODEL_TEXT_PLACEHOLDER }],
+      }])
+    }
     expect(Math.max(...state.records.events.map(event => event.idempotencyKey.length))).toBeGreaterThan(256)
     expect(state.records.events.every(event => event.id === `${event.idempotencyKey}:attempt:1`)).toBe(true)
     const accepted = await readSelectedJobBatchToolReceipt(client, scope, state.taskId, state.toolCallId, role, ref)
@@ -139,6 +178,16 @@ describe("selected Job batch reviewed tool receipt", () => {
       payload: { itemId: "unrelated-item", status: "streaming", content: { toolCallId: nestedItemConflict.toolCallId, output: {} } } })
     await expect(readSelectedJobBatchToolReceipt(clientFor(nestedItemConflict.records).client, scope, nestedItemConflict.taskId,
       nestedItemConflict.toolCallId, "passed", ref)).resolves.toBe(false)
+  })
+
+  it.each(["tool_call", "tool_result"] as const)("rejects a completed %s event that bypasses the private event projection", async type => {
+    const state = await produceDurableReceipt("writer")
+    const item = state.records.items.find(candidate => candidate.type === type)!
+    const completion = event(state.records, "item.completed", item.id)
+    const payload = completion.payload as Record<string, unknown>
+    payload.content = structuredClone(item.content)
+    await expect(readSelectedJobBatchToolReceipt(clientFor(state.records).client, scope, state.taskId,
+      state.toolCallId, "writer", ref)).resolves.toBe(false)
   })
 
   it("accepts the selected receipt when the same task has an unrelated call lifecycle", async () => {
@@ -242,7 +291,13 @@ describe("selected Job batch reviewed tool receipt", () => {
   it("rejects an unbound Writer base or a tool call with extra input", async () => {
     const state = await produceDurableReceipt("writer", { input: { baseArtifactId: "base", baseHash: "bad" } })
     await expect(readSelectedJobBatchToolReceipt(clientFor(state.records).client, scope, state.taskId, state.toolCallId, "writer", ref)).resolves.toBe(false)
-    const extra = await produceDurableReceipt("passed", { input: { artifactRef: { ...ref }, decision: "passed", findings: [], extra: true } })
+    const extra = await produceDurableReceipt("passed")
+    const callRow = extra.records.items.find(item => item.type === "tool_call")!
+    const callInput = (callRow.content as Record<string, unknown>).input as Record<string, unknown>
+    callInput.extra = true
+    const callCompletion = event(extra.records, "item.completed", callRow.id)
+    const eventInput = ((callCompletion.payload as Record<string, unknown>).content as Record<string, unknown>).input as Record<string, unknown>
+    eventInput.extra = true
     await expect(readSelectedJobBatchToolReceipt(clientFor(extra.records).client, scope, extra.taskId, extra.toolCallId, "passed", ref)).resolves.toBe(false)
   })
 })

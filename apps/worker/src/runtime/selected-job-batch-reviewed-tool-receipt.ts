@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg"
 import type { TaskGraphArtifactProjectionReference } from "./subagents/task-graph-command-port.js"
+import { redactPrivateModelText } from "./subagents/child-private-model-text.js"
 import { restoreToolCallState } from "./turns/persisted-tool-call-state.js"
 import { stableJson } from "./turns/turn-engine-replay.js"
 
@@ -76,13 +77,13 @@ export async function readSelectedJobBatchToolReceipt(
     || !eventMatches(callStarted, scope, taskId, "tool_call.started", callRow.id, toolCallId, eventKeys[1]!,
       attempt, { toolCallId, toolName, taskId }, callStartedItem)
     || !eventMatches(callCompleted, scope, taskId, "item.completed", callRow.id, callRow.id, eventKeys[2]!,
-      attempt, { itemId: callRow.id, status: "completed", content: call }, callStarted)
+      attempt, privateItemCompletionPayload(callRow.id, call), callStarted)
     || !eventMatches(terminal, scope, taskId, "tool_call.completed", callRow.id, toolCallId, eventKeys[3]!,
       attempt, { toolCallId, toolName, status: "completed", errorCode: null, taskId }, callCompleted)
     || !eventMatches(resultStartedItem, scope, taskId, "item.started", resultRow.id, resultRow.stepId, eventKeys[4]!,
       attempt, { itemId: resultRow.id, type: "tool_result", phase: null }, terminal)
     || !eventMatches(resultCompleted, scope, taskId, "item.completed", resultRow.id, resultRow.id, eventKeys[5]!,
-      attempt, { itemId: resultRow.id, status: "completed", content: result }, resultStartedItem)
+      attempt, privateItemCompletionPayload(resultRow.id, result), resultStartedItem)
     || !inSequence([callStartedItem, callStarted, callCompleted, terminal, resultStartedItem, resultCompleted])
     || !call || !keys(call, "errorCode,input,status,toolCallId,toolName,toolVersion") || call.toolCallId !== toolCallId
     || call.toolName !== toolName || call.toolVersion !== "1" || call.status !== "completed" || call.errorCode !== null
@@ -104,6 +105,9 @@ function sameRef(value: unknown, ref: TaskGraphArtifactProjectionReference): boo
   const row = record(value)
   return !!row && keys(row, "artifactId,contentHash,sourceDigest,version") && row.artifactId === ref.artifactId
     && row.version === ref.version && row.contentHash === ref.contentHash && row.sourceDigest === ref.sourceDigest
+}
+function privateItemCompletionPayload(itemId: string, content: Row): unknown {
+  return { itemId, status: "completed", content: redactPrivateModelText(content, "content") }
 }
 function eventMatches(event: Row, scope: Scope, taskId: string, type: string, itemId: string, correlationId: string,
   expectedKey: string, attempt: number, payload: unknown, cause?: Row): boolean {
