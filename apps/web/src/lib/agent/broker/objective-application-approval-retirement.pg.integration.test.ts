@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto"
 import { PrismaClient } from "@prisma/client"
+import { hashApprovalNonce, hashApprovalScope, parseObjectiveApplicationApprovalSet } from "@jobcopilot/agent-protocol"
 import { buildObjectiveApplicationResumeWitness, buildObjectiveApplicationReviewMemberProof } from "@jobcopilot/shared"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
-import type { LoadedObjectiveApprovalSetMember } from "./objective-approval-set-decision-data"
+import { protocolScope } from "../approval/types"
+import { hashArtifactContent } from "../artifacts/hash"
+import {
+  loadLockedObjectiveApprovalSetMembers, type LoadedObjectiveApprovalSetMember,
+} from "./objective-approval-set-decision-data"
 import {
   parseObjectiveApplicationApprovalRetirement, readObjectiveApplicationApprovalRetirement,
   recordObjectiveApplicationApprovalRetirement,
@@ -70,18 +75,37 @@ async function createFixture(db: PrismaClient) {
   } })
   if (!proof) throw new Error("Synthetic review proof could not be built")
   const expiresAt = new Date(Date.now() + 60_000)
+  const approvalId = `objective-review:${setId}:${slotOrdinal}`
+  const resourceHash = bareHash(hashArtifactContent({ kind: "review_application", userId, sessionId: session.id,
+    jobId: job.id, applicationTaskId: task.id, slotOrdinal }))
+  const materialHash = proof.materialProofHash
+  const answersHash = bareHash(hashArtifactContent({ kind: "review_application", formAnswers: null }))
+  const nonceHash = await hashApprovalNonce(`objective-retirement-${suffix}`)
+  const scopeHash = await hashApprovalScope(protocolScope({ userId, sessionId: session.id, turnId: reviewTurn.id,
+    jobId: job.id, toolCallId, action: "review_application", resourceHash, materialHash, answersHash,
+    revision: 0, expiresAt }, nonceHash))
   const approval = await db.agentApproval.create({ data: { userId, sessionId: session.id, turnId: reviewTurn.id,
-    taskId: task.id, jobId: job.id, toolCallId, type: "review_application", status: "pending",
+    id: approvalId, taskId: task.id, jobId: job.id, toolCallId, type: "review_application", status: "pending",
     title: "Synthetic review", body: "Synthetic review", payload: { schema: "objective-application-approval-set-member.v1",
-      setId, sourceTurnId: sourceTurn.id, slotOrdinal, proof }, expiresAt } })
-  const member: LoadedObjectiveApprovalSetMember = { slotOrdinal, row: approval, member: {
-    approvalId: approval.id, taskId: task.id, userId, sessionId: session.id, turnId: reviewTurn.id, jobId: job.id,
-    toolCallId, scopeHash: "synthetic-scope", revision: approval.revision, expiresAt, proof, resumeWitness,
-  } }
+      setId, sourceTurnId: sourceTurn.id, slotOrdinal, proof }, resourceHash, materialHash, answersHash, scopeHash, nonceHash,
+    revision: 0, expiresAt } })
+  const approvalSet = parseObjectiveApplicationApprovalSet({ schema: "objective-application-approval-set.v1",
+    waitKind: "approval_set", setId, sourceTurnId: sourceTurn.id, intentHash: "d".repeat(64),
+    expiresAt: expiresAt.toISOString(), members: [{ slotOrdinal, approvalId }] })
+  if (!approvalSet) throw new Error("Synthetic approval set could not be built")
+  const members = await db.$transaction(tx => loadLockedObjectiveApprovalSetMembers(tx,
+    { userId, sessionId: session.id, expectedTurnId: reviewTurn.id, approvalId }, approvalSet))
+  if (members.length !== 1 || members[0]?.row.id !== approval.id) throw new Error("Synthetic scoped approval could not be loaded")
+  const member: LoadedObjectiveApprovalSetMember = members[0]
   const expected = { userId, sessionId: session.id, reviewTurnId: reviewTurn.id, sourceTurnId: sourceTurn.id,
     setId, slotOrdinal, jobId: job.id, applicationTaskId: task.id, approvalId: approval.id,
     receiptRevision: approval.revision }
   return { task, approval, member, expected }
+}
+
+function bareHash(value: string): string {
+  if (!/^sha256:[a-f0-9]{64}$/.test(value)) throw new Error("Synthetic approval hash is invalid")
+  return value.slice("sha256:".length)
 }
 
 async function waitForBlocker(blockerPid: number, waitingPid: number): Promise<boolean> {
