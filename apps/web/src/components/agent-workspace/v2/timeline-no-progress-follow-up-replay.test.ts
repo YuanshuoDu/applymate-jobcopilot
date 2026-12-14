@@ -15,12 +15,22 @@ const message: TimelineItem = {
   createdAt: '2026-10-20T12:00:00.000Z', updatedAt: '2026-10-20T12:00:00.000Z', source: 'replay', sequence: null,
 }
 
+function queuedMessage(id: string, clientMessageId: string): TimelineItem {
+  return { ...message, id, content: { ...(message.content as Record<string, unknown>), clientMessageId } }
+}
+
 function accepted(overrides: Record<string, unknown> = {}) {
   return { schemaVersion: 'agent-harness.v2', id: acceptedId, sessionId: 'session-1', turnId: 'turn-1',
     itemId: message.id, taskId: null, type: 'input.accepted', actor: 'user', correlationId: 'turn-1',
     causationId: null, idempotencyKey: `ik_${'d'.repeat(64)}`, sequence: '1',
     payload: { inputId: 'input-1', clientMessageId: 'message-key-1', delivery: 'follow_up', source: 'user', disposition: 'queued_follow_up' },
     ...overrides }
+}
+
+function acceptedFor(item: TimelineItem, inputId: string, id: string, sequence: string, key: string) {
+  const base = accepted()
+  return { ...base, id, itemId: item.id, sequence, idempotencyKey: `ik_${key.repeat(64)}`,
+    payload: { ...base.payload, inputId, clientMessageId: (item.content as Record<string, unknown>).clientMessageId } }
 }
 
 function failed(overrides: Record<string, unknown> = {}) {
@@ -38,8 +48,8 @@ function cancelled(overrides: Record<string, unknown> = {}) {
     payload: { delivery: 'follow_up', reasonCode: 'no_progress' }, ...overrides }
 }
 
-function highWaterState() {
-  return timelineReducer(createTimelineState('session-1'), { type: 'hydrate', items: [message], tail: [{
+function highWaterState(items: TimelineItem[] = [message]) {
+  return timelineReducer(createTimelineState('session-1'), { type: 'hydrate', items, tail: [{
     schemaVersion: 'agent-harness.v2', id: 'agenda-high', sessionId: 'session-1', turnId: 'turn-1',
     itemId: null, taskId: 'root-1', type: 'cognitive.agenda', actor: 'orchestrator', sequence: '12', payload: {
       schemaVersion: 'agent-harness.cognitive-agenda-receipt.v1', sessionId: 'session-1', turnId: 'turn-1',
@@ -100,6 +110,71 @@ describe('timeline no-progress follow-up replay', () => {
     expect(state.events.filter(event => event.type === 'input.cancelled')).toHaveLength(1)
     expect(state.staleFollowUpAcceptances.size).toBe(1)
     expect(state.staleNoProgressFailures.size).toBe(1)
+  })
+
+  it('clears only cancellation labels made ambiguous by a late duplicate input id', () => {
+    const first = queuedMessage('user-message-first', 'message-key-first')
+    const second = queuedMessage('user-message-second', 'message-key-second')
+    const independent = queuedMessage('user-message-independent', 'message-key-independent')
+    const firstAccepted = acceptedFor(first, 'shared-input', acceptedId, '1', '1')
+    const lateAccepted = acceptedFor(second, 'shared-input', `evt_${'6'.repeat(64)}`, '2', '2')
+    const independentAccepted = acceptedFor(independent, 'independent-input', `evt_${'7'.repeat(64)}`, '3', '3')
+
+    let state = highWaterState([first, second, independent])
+    state = applyStale(state, firstAccepted)!
+    state = applyStale(state, independentAccepted)!
+    state = applyStale(state, failed({ sequence: '4' }))!
+    state = reduceNoProgressCancellation(state, normalizeTimelineEvent(cancelled({
+      causationId: firstAccepted.id, sequence: '5',
+    }))!)
+    state = reduceNoProgressCancellation(state, normalizeTimelineEvent(cancelled({
+      id: `evt_${'8'.repeat(64)}`, idempotencyKey: `ik_${'9'.repeat(64)}`,
+      causationId: independentAccepted.id, sequence: '6',
+    }))!)
+
+    expect(state.itemsById[first.id]?.content).toMatchObject({ deliveryStatus: 'cancelled', deliveryCancellationReason: 'no_progress' })
+    expect(state.itemsById[independent.id]?.content).toMatchObject({ deliveryStatus: 'cancelled', deliveryCancellationReason: 'no_progress' })
+    const cursor = state.lastSequence
+    const lastEventId = state.lastEventId
+
+    state = applyStale(state, lateAccepted)!
+
+    expect(state.itemsById[first.id]?.content).not.toHaveProperty('deliveryStatus')
+    expect(state.itemsById[first.id]?.content).not.toHaveProperty('deliveryCancellationReason')
+    expect(state.itemsById[second.id]?.content).not.toHaveProperty('deliveryStatus')
+    expect(state.itemsById[second.id]?.content).not.toHaveProperty('deliveryCancellationReason')
+    expect(state.itemsById[independent.id]?.content).toMatchObject({ deliveryStatus: 'cancelled', deliveryCancellationReason: 'no_progress' })
+    expect(state.lastSequence).toBe(cursor)
+    expect(state.lastEventId).toBe(lastEventId)
+    expect(state.staleFollowUpAcceptances.size).toBe(3)
+    expect(state.staleNoProgressFailures.size).toBe(1)
+    expect(state.events.filter(event => event.type === 'input.cancelled')).toHaveLength(2)
+  })
+
+  it('keeps an ambiguous acceptance fence local to its message', () => {
+    const conflicting = queuedMessage('user-message-conflicting', 'message-key-conflicting')
+    const independent = queuedMessage('user-message-independent-late', 'message-key-independent-late')
+    const conflictingAccepted = acceptedFor(conflicting, 'conflicting-input', acceptedId, '1', '1')
+    const independentAccepted = acceptedFor(independent, 'independent-input', `evt_${'7'.repeat(64)}`, '2', '2')
+
+    let state = highWaterState([conflicting, independent])
+    state = applyStale(state, conflictingAccepted)!
+    state = applyStale(state, independentAccepted)!
+    state = applyStale(state, failed({ sequence: '3' }))!
+    state = reduceNoProgressCancellation(state, normalizeTimelineEvent(cancelled({ sequence: '4' }))!)
+    expect(state.itemsById[conflicting.id]?.content).toMatchObject({ deliveryStatus: 'cancelled' })
+
+    state = applyStale(state, acceptedFor(conflicting, 'conflicting-input', `evt_${'6'.repeat(64)}`, '5', '6'))!
+    expect(state.staleFollowUpAcceptances.get(conflicting.id)).toBeNull()
+    expect(state.itemsById[conflicting.id]?.content).not.toHaveProperty('deliveryStatus')
+
+    state = reduceNoProgressCancellation(state, normalizeTimelineEvent(cancelled({
+      id: `evt_${'8'.repeat(64)}`, idempotencyKey: `ik_${'9'.repeat(64)}`,
+      causationId: independentAccepted.id, sequence: '6',
+    }))!)
+    expect(state.itemsById[conflicting.id]?.content).not.toHaveProperty('deliveryStatus')
+    expect(state.itemsById[independent.id]?.content).toMatchObject({ deliveryStatus: 'cancelled', deliveryCancellationReason: 'no_progress' })
+    expect(state.lastSequence).toBe('12')
   })
 
   it('does not retain an unknown cancellation cause or duplicate receipt', () => {

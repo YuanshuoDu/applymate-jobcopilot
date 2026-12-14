@@ -63,7 +63,7 @@ function retainStaleFailure(state: TimelineState, raw: unknown, event: TimelineE
 }
 
 function reconcileNoProgressCancellations(state: TimelineState, turnId: string): TimelineState {
-  let next = state
+  let next = clearAmbiguousInputCancellations(state, turnId)
   for (const event of next.byTurnId.get(turnId) ?? []) {
     if (event.type !== 'input.cancelled') continue
     const message = cancellationTarget(next, event)
@@ -77,7 +77,6 @@ function reconcileNoProgressCancellations(state: TimelineState, turnId: string):
 
 function cancellationTarget(state: TimelineState, event: TimelineEvent): TimelineItem | null {
   if (!isCanonicalCancellation(event) || state.staleNoProgressFailures.get(event.turnId) === null) return null
-  if ([...state.staleFollowUpAcceptances.entries()].some(([itemId, accepted]) => accepted === null && state.itemsById[itemId]?.turnId === event.turnId)) return null
   const receipts = (state.byTurnId.get(event.turnId) ?? []).filter(candidate => candidate.type === 'input.cancelled' && candidate.causationId === event.causationId)
   if (receipts.length !== 1) return null
   const acceptances = uniqueEvents([
@@ -86,6 +85,7 @@ function cancellationTarget(state: TimelineState, event: TimelineEvent): Timelin
   ])
   const accepted = acceptances.find(candidate => candidate.id === event.causationId)
   if (!accepted || !isCanonicalAcceptanceEvent(accepted) || !accepted.itemId || !isAfter(event.sequence!, accepted.sequence!)) return null
+  if (state.staleFollowUpAcceptances.get(accepted.itemId) === null) return null
   const payload = accepted.payload as Record<string, unknown>
   if (acceptances.filter(candidate => isRecord(candidate.payload) && candidate.payload.inputId === payload.inputId).length !== 1) return null
   const failures = uniqueEvents([
@@ -95,6 +95,30 @@ function cancellationTarget(state: TimelineState, event: TimelineEvent): Timelin
   if (failures.length !== 1 || !isAfter(failures[0]!.sequence!, accepted.sequence!) || !isAfter(event.sequence!, failures[0]!.sequence!)) return null
   const message = state.itemsById[accepted.itemId]
   return isQueuedMessage(message, accepted, payload) ? message : null
+}
+
+function clearAmbiguousInputCancellations(state: TimelineState, turnId: string): TimelineState {
+  const acceptances = uniqueEvents([
+    ...(state.byTurnId.get(turnId) ?? []).filter(event => event.type === 'input.accepted'),
+    ...[...state.staleFollowUpAcceptances.values()].filter((event): event is TimelineEvent => event !== null && event.turnId === turnId),
+  ]).filter(isCanonicalAcceptanceEvent)
+  const byInputId = new Map<string, TimelineEvent[]>()
+  for (const accepted of acceptances) {
+    if (accepted.sessionId !== state.sessionId || !accepted.itemId
+      || !isQueuedMessage(state.itemsById[accepted.itemId], accepted, accepted.payload)) continue
+    const payload = isRecord(accepted.payload) ? accepted.payload : null
+    const inputId = payload?.inputId
+    if (typeof inputId !== 'string') continue
+    const matches = byInputId.get(inputId) ?? []
+    matches.push(accepted)
+    byInputId.set(inputId, matches)
+  }
+  let next = state
+  for (const matches of byInputId.values()) {
+    if (matches.length < 2) continue
+    for (const accepted of matches) if (accepted.itemId) next = clearCancelledMessage(next, accepted.itemId)
+  }
+  return next
 }
 
 function hasCancellationProof(state: TimelineState, event: TimelineEvent): boolean {
@@ -167,11 +191,20 @@ function isQueuedMessage(item: TimelineItem | undefined, event: TimelineEvent, p
   const contentKeys = content ? Object.keys(content).sort().join(',') : ''
   const baseKeys = 'clientMessageId,disposition,parts,source'
   const mergedKeys = 'clientMessageId,delivery,disposition,inputId,parts,source'
-  return Boolean(item && payload && content && (contentKeys === baseKeys || contentKeys === mergedKeys)
+  const cancelledBaseKeys = 'clientMessageId,deliveryCancellationReason,deliveryStatus,disposition,parts,source'
+  const cancelledMergedKeys = 'clientMessageId,delivery,deliveryCancellationReason,deliveryStatus,disposition,inputId,parts,source'
+  const hasCancellationProjection = Object.hasOwn(content ?? {}, 'deliveryStatus')
+    || Object.hasOwn(content ?? {}, 'deliveryCancellationReason')
+  const hasCanonicalCancellationProjection = content?.deliveryStatus === 'cancelled'
+    && content.deliveryCancellationReason === 'no_progress'
+  const hasMergedAcceptance = contentKeys === mergedKeys || contentKeys === cancelledMergedKeys
+  return Boolean(item && payload && content
+    && ([baseKeys, mergedKeys, cancelledBaseKeys, cancelledMergedKeys].includes(contentKeys))
+    && (!hasCancellationProjection || hasCanonicalCancellationProjection)
     && item.type === 'user_message' && item.status === 'completed' && item.sessionId === event.sessionId
     && item.turnId === event.turnId && item.taskId === null && item.stepId === null
     && content.clientMessageId === payload.clientMessageId && content.source === 'user' && content.disposition === 'queued_follow_up'
-    && Array.isArray(content.parts) && (contentKeys !== mergedKeys || content.delivery === 'follow_up' && content.inputId === payload.inputId))
+    && Array.isArray(content.parts) && (!hasMergedAcceptance || content.delivery === 'follow_up' && content.inputId === payload.inputId))
 }
 
 function uniqueEvents(events: TimelineEvent[]): TimelineEvent[] {
