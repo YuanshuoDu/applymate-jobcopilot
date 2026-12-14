@@ -214,7 +214,8 @@ describeWithDatabase("Objective approval retirement task-row lock on disposable 
       release.resolve()
       await Promise.all([holder, detachTransaction])
       const events = await ownerClient!.applicationTaskEvent.findMany({ where: { taskId: fixture.task.id,
-        type: "objective_application_review_retired" } })
+        type: "objective_application_review_retired" }, select: { id: true, taskId: true, type: true,
+        actor: true, body: true, data: true } })
       expect(events).toHaveLength(1)
       expect(parseObjectiveApplicationApprovalRetirement(events[0], fixture.expected)).toBe("approval_ttl_reached")
       await expect(readObjectiveApplicationApprovalRetirement(ownerClient!, fixture.expected)).resolves.toBeUndefined()
