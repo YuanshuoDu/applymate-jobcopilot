@@ -8,6 +8,7 @@ vi.mock("./subagents/selected-job-artifact-context.js", () => ({ readSelectedJob
 vi.mock("../db/agent-artifact-repo.js", () => ({ findCurrentDraftHeadWithClient: mocks.head, findReviewReceiptWithClient: mocks.review }))
 
 import { hashArtifactContent } from "./subagents/artifact-adapters.js"
+import { createPrivateArtifactSafeStore } from "./subagents/child-private-artifact.js"
 import { taskGraphItemId } from "./subagents/task-graph-snapshot.js"
 import { readSelectedJobBatchReviewedArtifactWithClient } from "./selected-job-batch-reviewed-artifact-read.js"
 import { executeToolWithItems, TurnExecutionEventWriter } from "./turns/turn-execution-events.js"
@@ -46,6 +47,7 @@ async function persistToolCall(records: DurableToolRecords, taskId: string, call
   input: Record<string, unknown>, artifactRef: typeof ref1): Promise<void> {
   const identity: TurnExecutionIdentity = { kind: "task", userId: scope.userId, sessionId: scope.sessionId, turnId: scope.sourceTurnId,
     taskId, rootTaskId: scope.rootTaskId, ownerId: "worker-1", leaseExpiresAt: new Date("2026-12-01T00:00:00.000Z"), attemptCount: 1 }
+  const privateCallIds = new Set<string>()
   const store: TurnExecutionStore = {
     startStep: async ({ ordinal }) => ({ id: "step-1", ordinal }), updateStep: async () => undefined,
     createItem: async ({ identity: owner, itemId, stepId, type, content }) => {
@@ -66,11 +68,15 @@ async function persistToolCall(records: DurableToolRecords, taskId: string, call
       return { id }
     },
   }
+  const safeStore = createPrivateArtifactSafeStore(store, privateCallIds, { redactModelText: true })
   const executionOptions: TurnExecutionOptions = {
     identity, scope: { userId: identity.userId }, goal, snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
-    contextBuilder: { build: async () => { throw new Error("context_not_used") } }, store, model: {} as TurnExecutionOptions["model"], tools: [],
+    contextBuilder: { build: async () => { throw new Error("context_not_used") } }, store: safeStore, model: {} as TurnExecutionOptions["model"], tools: [],
     actorRole: "subagent", idFactory: prefix => `${prefix}:attempt:1`,
-    executeTool: async ({ call }) => ({ id: call.id, toolName: call.toolName, toolVersion: "1", status: "completed", output: { artifactRef: { ...artifactRef } }, errorCode: null }),
+    executeTool: async ({ call }) => {
+      privateCallIds.add(call.id)
+      return { id: call.id, toolName: call.toolName, toolVersion: "1", status: "completed", output: { artifactRef: { ...artifactRef } }, errorCode: null }
+    },
   }
   await executeToolWithItems(executionOptions, new TurnExecutionEventWriter(executionOptions), { id: "step-1", ordinal: 0 },
     { id: callId, name: toolName, arguments: input }, () => new Date("2026-12-01T00:00:00.000Z"))
