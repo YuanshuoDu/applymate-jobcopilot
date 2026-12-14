@@ -114,6 +114,13 @@ const DISCOVERY_RESTART_DIAGNOSTIC_CALL_IDS = new Set([
   DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
   OBJECTIVE_LOCATION_ANALYST_WAIT_CALL_ID,
 ])
+type ScoutRecoveryWaitReadyPhase = "inline_ready" | "archive_ready"
+function scoutRecoveryWaitReadyPhase(checkpoints: readonly string[]): ScoutRecoveryWaitReadyPhase | null {
+  const ready = checkpoints.filter(stage => stage.endsWith(" root_scout_recovery_wait_inline_ready")
+    || stage.endsWith(" root_scout_recovery_wait_archive_ready"))
+  if (ready.length !== 1) return null
+  return ready[0]!.endsWith(" root_scout_recovery_wait_inline_ready") ? "inline_ready" : "archive_ready"
+}
 // 565s to the latest failing phase: 45s parent suspend + 20s dispatch poll + 10s Worker 1 join,
 // 45s Worker 2 readiness + 120s first history + 10s Worker 2 join, 45s Worker 3 readiness,
 // 180s resumed history, and 90s Root completion. Cleanup can add 210s: 45s recovery Worker
@@ -11083,6 +11090,16 @@ describe("Worker 2 private artifact fixture boundary", () => {
 })
 
 describe("Scout restart timeout recovery fixture boundary", () => {
+  it("keeps inline-ready and suspended archive-ready waits as distinct durable phases", () => {
+    expect(scoutRecoveryWaitReadyPhase(["P3_SCOUT_RESTART_CHECKPOINT root_scout_recovery_wait_inline_ready"])).toBe("inline_ready")
+    expect(scoutRecoveryWaitReadyPhase(["P3_SCOUT_RESTART_CHECKPOINT root_scout_recovery_wait_archive_ready"])).toBe("archive_ready")
+    expect(scoutRecoveryWaitReadyPhase([])).toBeNull()
+    expect(scoutRecoveryWaitReadyPhase([
+      "P3_SCOUT_RESTART_CHECKPOINT root_scout_recovery_wait_inline_ready",
+      "P3_SCOUT_RESTART_CHECKPOINT root_scout_recovery_wait_archive_ready",
+    ])).toBeNull()
+  })
+
   it("allows one new wait only after the exact durable timeout and rejects repeat, foreign, or stale evidence", async () => {
     const owner = fixture()
     const worker = startTaskGraphRestartWorker("scout-restart-timeout-self-test", {
@@ -18450,8 +18467,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         .filter(line => line.startsWith("P3_SCOUT_RESTART_CHECKPOINT root_scout_recovery_wait_"))
       const rootWaits = await pool!.query<{
         id: string; stepId: string; idempotencyKey: string; status: string; targetTaskIds: unknown
-        matchedTaskIds: unknown; result: unknown; consumedAt: Date | null
-      }>(`SELECT "id", "stepId", "idempotencyKey", "status", "targetTaskIds", "matchedTaskIds", "result", "consumedAt"
+        matchedTaskIds: unknown; result: unknown; suspendedAt: Date | null; consumedAt: Date | null
+      }>(`SELECT "id", "stepId", "idempotencyKey", "status", "targetTaskIds", "matchedTaskIds", "result", "suspendedAt", "consumedAt"
           FROM "agent_wait_conditions" WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3
             AND "parentTaskId" = $4 AND "idempotencyKey" = ANY($5::text[]) ORDER BY "idempotencyKey"`,
       [value.userId, value.sessionId, value.turnId, rootTaskIdForCleanup!, [
@@ -18475,20 +18492,48 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         expect(recoveryCheckpoints.filter(line => line.endsWith("root_scout_recovery_wait_requested"))).toHaveLength(1)
         expect(recoveryCheckpoints.filter(line => line.endsWith("root_scout_recovery_wait_inline_ready")
           || line.endsWith("root_scout_recovery_wait_archive_ready"))).toHaveLength(1)
+        const readyPhase = scoutRecoveryWaitReadyPhase(recoveryCheckpoints)
+        if (readyPhase === null) throw new Error("Scout recovery wait ready phase is ambiguous")
         expect(recoveryWait).toMatchObject({
           status: "ready", targetTaskIds: [scoutTaskIdForCleanup!], matchedTaskIds: [scoutTaskIdForCleanup!],
-          consumedAt: expect.any(Date),
         })
         expect(recoveryWait!.id).not.toBe(originalWait.id)
         expect(recoveryWait!.stepId).not.toBe(originalWait.stepId)
-        const recoveryOutcome = record(record(recoveryWait!.result)?.outcome)
-        expect(recoveryOutcome).toMatchObject({
-          waitId: recoveryWait!.id, status: "ready", targetTaskIds: [scoutTaskIdForCleanup!],
-          matchedTaskIds: [scoutTaskIdForCleanup!],
-        })
-        const recoveryTasks = Array.isArray(recoveryOutcome?.tasks) ? recoveryOutcome.tasks.map(record) : []
-        expect(recoveryTasks).toHaveLength(1)
-        expect(recoveryTasks[0]).toMatchObject({ taskId: scoutTaskIdForCleanup, role: "scout", status: "completed" })
+        const recoveryResult = record(recoveryWait!.result)
+        const wakeEffects = await pool!.query<{ eventCount: number; outboxCount: number; dispatchRowCount: number }>(
+          `SELECT
+             (SELECT COUNT(*)::int FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2
+               AND "type" = 'turn.resumed' AND "causationId" = $3
+               AND "idempotencyKey" = 'agent-wait:' || $3 || ':resumed') AS "eventCount",
+             (SELECT COUNT(*)::int FROM "agent_outbox" WHERE "topic" = 'agent.session.event' AND "aggregateId" = $1
+               AND "payload"->>'turnId' = $2 AND "payload"->>'type' = 'turn.resumed'
+               AND "payload"->>'causationId' = $3
+               AND "payload"->>'idempotencyKey' = 'agent-wait:' || $3 || ':resumed') AS "outboxCount",
+             (SELECT COUNT(*)::int FROM "agent_outbox" WHERE "topic" = 'agent.turn.dispatch' AND "aggregateId" = $1
+               AND "idempotencyKey" = 'turn-dispatch:' || $2) AS "dispatchRowCount"`,
+          [value.sessionId, value.turnId, recoveryWait!.id],
+        )
+        // Durable wait handoff writes this causation-bound resume event and the dispatch in one transaction.
+        expect(wakeEffects.rows).toEqual(readyPhase === "inline_ready"
+          ? [{ eventCount: 0, outboxCount: 0, dispatchRowCount: 1 }]
+          : [{ eventCount: 1, outboxCount: 1, dispatchRowCount: 1 }])
+        if (readyPhase === "inline_ready") {
+          expect(recoveryWait).toMatchObject({ suspendedAt: null, consumedAt: null })
+          expect(recoveryResult?.request).toMatchObject({
+            targetTaskIds: [scoutTaskIdForCleanup!], mode: "all", timeoutMs: 30_000,
+          })
+          expect(recoveryResult?.outcome).toBeUndefined()
+        } else {
+          expect(recoveryWait).toMatchObject({ suspendedAt: expect.any(Date), consumedAt: expect.any(Date) })
+          const recoveryOutcome = record(recoveryResult?.outcome)
+          expect(recoveryOutcome).toMatchObject({
+            waitId: recoveryWait!.id, status: "ready", targetTaskIds: [scoutTaskIdForCleanup!],
+            matchedTaskIds: [scoutTaskIdForCleanup!],
+          })
+          const recoveryTasks = Array.isArray(recoveryOutcome?.tasks) ? recoveryOutcome.tasks.map(record) : []
+          expect(recoveryTasks).toHaveLength(1)
+          expect(recoveryTasks[0]).toMatchObject({ taskId: scoutTaskIdForCleanup, role: "scout", status: "completed" })
+        }
       } else {
         expect(rootWaits.rows).toHaveLength(2)
         expect(recoveryWait).toBeUndefined()
