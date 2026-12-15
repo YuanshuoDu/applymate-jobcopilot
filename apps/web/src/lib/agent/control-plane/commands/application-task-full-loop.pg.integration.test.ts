@@ -1751,6 +1751,7 @@ type SelectedJobFullLoopPhase = "cleanup_started" | "cleanup_completed" | "setup
   | "objective_single_source_completed" | "objective_single_worker_ready" | "objective_single_review_started"
   | "objective_single_approval_pending" | "objective_single_approval_accepted" | "objective_single_handoff_published"
   | "objective_single_fill_ready" | "objective_single_submit_approved" | "objective_single_completed"
+  | "objective_restore_review_started" | "objective_restore_approval_accepted" | "objective_restore_rejected"
   | "objective_wave_source_ready" | "objective_wave_set_issued" | "objective_wave_stale_retired"
   | "objective_wave_five_decided" | "objective_wave_first_handoff" | "objective_wave_completed"
   | "fill_form_wait_started" | "fill_form_filled" | "final_checks_started" | "final_checks_completed"
@@ -5271,6 +5272,379 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(proofs.every(proof => proof.durable.task.status === "submitted" && proof.durable.turn.status === "completed"
         && proof.durable.job.status === "applied" && proof.durable.finalization.itemStatus === "completed")).toBe(true)
       selectedJobFullLoopPhase("objective_wave_completed")
+      const restoreSelection = { schema: "agent-harness.v2.objective-application-review-intent.v1", sourceTurnId,
+        rootTaskId: sourceRootTaskId, graphItemId: graphRow.id, graphRevision: graphRow.revision, slotOrdinals: [staleOrdinal] }
+      const originalSetItemId = objectiveApplicationApprovalSetItemId(setId)
+      const originalSetItemBeforeRestore = await testDb.agentItem.findUniqueOrThrow({ where: { id: originalSetItemId },
+        select: { id: true, sessionId: true, turnId: true, type: true, status: true, phase: true, revision: true,
+          content: true, startedAt: true, completedAt: true } })
+      const originalSetContent = parseObjectiveApplicationApprovalSet(originalSetItemBeforeRestore.content)
+      expect(originalSetContent?.members).toHaveLength(6)
+      expect(originalSetContent?.members.find(member => member.slotOrdinal === staleOrdinal))
+        .toEqual({ slotOrdinal: staleOrdinal, approvalId: staleApprovalId })
+      const readOriginalSetEvents = () => Promise.all([
+        testDb.agentEvent.findMany({ where: { sessionId, turnId: reviewTurnId,
+          idempotencyKey: `agent-wait:${originalSetItemId}:completed` },
+          select: { id: true, type: true, actor: true, itemId: true, correlationId: true, causationId: true,
+            idempotencyKey: true, payload: true } }),
+        testDb.agentEvent.findMany({ where: { sessionId, turnId: reviewTurnId,
+          idempotencyKey: `approval-set:${setId}:wakeup` },
+          select: { id: true, type: true, actor: true, itemId: true, correlationId: true, causationId: true,
+            idempotencyKey: true, payload: true } }),
+        testDb.agentEvent.findMany({ where: { sessionId, turnId: reviewTurnId,
+          idempotencyKey: `approval-set:${setId}:${staleApprovalId}:expired` },
+          select: { id: true, type: true, actor: true, itemId: true, correlationId: true, causationId: true,
+            idempotencyKey: true, payload: true } }),
+      ])
+      const originalSetEventsBeforeRestore = await readOriginalSetEvents()
+      expect(originalSetEventsBeforeRestore[0]).toHaveLength(1)
+      expect(originalSetEventsBeforeRestore[1]).toHaveLength(1)
+      expect(originalSetEventsBeforeRestore[2]).toHaveLength(1)
+      const staleApprovalBeforeRestore = await testDb.agentApproval.findFirstOrThrow({ where: {
+        id: staleApprovalId, userId, sessionId, turnId: reviewTurnId, taskId: staleApplicationTaskId,
+        jobId: staleCandidate.jobId, type: "review_application",
+      }, select: { id: true, userId: true, sessionId: true, turnId: true, taskId: true, jobId: true, type: true,
+        status: true, revision: true, payload: true, resourceHash: true, materialHash: true, answersHash: true,
+        scopeHash: true, expiresAt: true, decidedAt: true, consumedAt: true } })
+      expect(staleApprovalBeforeRestore.status).toBe("expired")
+      expect(originalSetEventsBeforeRestore[2][0]).toMatchObject({ type: "approval.expired", actor: "system",
+        correlationId: staleApprovalId, causationId: originalSetItemId })
+      const staleReusableTaskBeforeRestore = await testDb.applicationTask.findFirstOrThrow({ where: {
+        id: staleApplicationTaskId, userId, sessionId, jobId: staleCandidate.jobId,
+      }, select: { id: true, userId: true, sessionId: true, jobId: true, resumeId: true, status: true,
+        checkpoint: true, fillTurnId: true, fillTurnSessionId: true, fillTurnUserId: true, workerTaskId: true,
+        startedAt: true, completedAt: true } })
+      expect(staleReusableTaskBeforeRestore).toEqual({ id: staleApplicationTaskId, userId, sessionId,
+        jobId: staleCandidate.jobId, resumeId: staleCandidate.resumeId, status: "waiting_for_user",
+        checkpoint: "materials_ready", fillTurnId: null, fillTurnSessionId: null, fillTurnUserId: null,
+        workerTaskId: null, startedAt: null, completedAt: null })
+
+      const submittedWaveApprovalIds = submissionSlots.map(slot => slot.reviewApprovalId)
+      const submittedWaveOutboxIds = submittedWaveApprovalIds.map(approvalId => {
+        const outboxId = outboxIdByApprovalId.get(approvalId)
+        if (!outboxId) throw new Error("Five submitted Objective member outboxes are incomplete")
+        return outboxId
+      })
+      if (submittedWaveApprovalIds.length !== 5) throw new Error("Five submitted Objective member approvals are incomplete")
+      const readSubmittedWaveMemberSnapshot = async () => {
+        const [approvals, tasks, approvedEvents, resultEvents, outboxes] = await Promise.all([
+          testDb.agentApproval.findMany({ where: { id: { in: submittedWaveApprovalIds }, userId, sessionId,
+            turnId: reviewTurnId, type: "review_application" }, orderBy: { id: "asc" },
+            select: { id: true, userId: true, sessionId: true, turnId: true, taskId: true, jobId: true, type: true,
+              status: true, revision: true, payload: true, resourceHash: true, materialHash: true, answersHash: true,
+              scopeHash: true, expiresAt: true, decidedAt: true, consumedAt: true } }),
+          testDb.applicationTask.findMany({ where: { id: { in: submissionSlots.map(slot => slot.applicationTaskId) },
+            userId, sessionId }, orderBy: { id: "asc" },
+            select: { id: true, userId: true, sessionId: true, jobId: true, status: true, checkpoint: true,
+              resumeId: true, fillTurnId: true, workerTaskId: true, startedAt: true, completedAt: true } }),
+          testDb.applicationTaskEvent.findMany({ where: { taskId: { in: submissionSlots.map(slot => slot.applicationTaskId) },
+            type: "objective_application_review_approved", actor: "user" }, orderBy: { id: "asc" },
+            select: { id: true, taskId: true, type: true, actor: true, body: true, data: true, createdAt: true } }),
+          testDb.applicationTaskEvent.findMany({ where: { taskId: { in: submissionSlots.map(slot => slot.applicationTaskId) },
+            type: "objective_application_submit_result_recorded", actor: "worker" }, orderBy: { id: "asc" },
+            select: { id: true, taskId: true, type: true, actor: true, body: true, data: true, createdAt: true } }),
+          testDb.agentOutbox.findMany({ where: { id: { in: submittedWaveOutboxIds },
+            topic: "agent.objective-reviewed-fill.dispatch", aggregateId: sessionId }, orderBy: { id: "asc" },
+            select: { id: true, topic: true, aggregateId: true, idempotencyKey: true, payload: true,
+              publishedAt: true, attemptCount: true } }),
+        ])
+        expect(approvals).toHaveLength(5)
+        expect(approvals.every(row => row.status === "approved" && row.turnId === reviewTurnId)).toBe(true)
+        expect(tasks).toHaveLength(5)
+        expect(tasks.every(row => row.status === "submitted" && row.checkpoint === "submission_verified"
+          && row.completedAt instanceof Date && row.fillTurnId !== null)).toBe(true)
+        expect(approvedEvents).toHaveLength(5)
+        expect(resultEvents).toHaveLength(5)
+        expect(outboxes).toHaveLength(5)
+        return { approvals, tasks, approvedEvents, resultEvents, outboxes }
+      }
+
+      const restoreStartKey = `objective-wave-stale-slot-${staleOrdinal}-restore-${runId}`
+      const restoreReviewStarted = await startObjectiveApplicationReview({ sessionId, token,
+        key: restoreStartKey, selection: restoreSelection })
+      expect(restoreReviewStarted.response.status).toBe(202)
+      selectedJobFullLoopPhase("objective_restore_review_started")
+      const restoreReviewTurnId = typeof restoreReviewStarted.body.turnId === "string" ? restoreReviewStarted.body.turnId : ""
+      if (!restoreReviewTurnId || restoreReviewTurnId === reviewTurnId || restoreReviewTurnId === sourceTurnId) {
+        throw new Error("Stale Objective slot restore did not create an independent review Turn")
+      }
+      const restoreReviewReplay = await startObjectiveApplicationReview({ sessionId, token,
+        key: restoreStartKey, selection: restoreSelection })
+      expect(restoreReviewReplay.response.status).toBe(200)
+      expect(restoreReviewReplay.body).toEqual({ turnId: restoreReviewTurnId, disposition: "duplicate" })
+      const keyedRestoreTurns = (await testDb.agentTurn.findMany({ where: { userId, sessionId },
+        select: { id: true, input: true } })).filter(turn => jsonString(turn.input, "clientMessageId") === restoreStartKey)
+      expect(keyedRestoreTurns.map(turn => turn.id)).toEqual([restoreReviewTurnId])
+      const restorePendingSnapshot = await waitForObjectiveApplicationReviewSnapshot({ userId, sessionId,
+        turnId: restoreReviewTurnId, token }, snapshot => {
+        const members = Array.isArray(snapshot.members) ? snapshot.members.map(jsonRecord) : []
+        const member = members[0]
+        return snapshot.setStatus === "pending" && members.length === 1 && member?.slotOrdinal === staleOrdinal
+          && member.status === "pending" && member.decisionAvailable === true
+      }, 120_000, staleOrdinal)
+      const restoreMember = jsonRecord(Array.isArray(restorePendingSnapshot.members) ? restorePendingSnapshot.members[0] : null)
+      const restoreApprovalId = typeof restoreMember?.approvalId === "string" ? restoreMember.approvalId : ""
+      if (!restoreMember || !restoreApprovalId || restoreApprovalId === staleApprovalId
+        || !Number.isSafeInteger(restoreMember.receiptRevision)) {
+        throw new Error("Independent stale-slot restore approval is unavailable")
+      }
+      expect(restoreMember).toMatchObject({ slotOrdinal: staleOrdinal, status: "pending", decisionAvailable: true,
+        resumeId: staleCandidate.resumeId, artifactRef: staleCandidate.artifactRef })
+      expect(await testDb.agentApproval.count({ where: { userId, sessionId, turnId: restoreReviewTurnId,
+        type: "review_application" } })).toBe(1)
+      const restoreApproval = await waitForReviewedApproval(restoreApprovalId)
+      expect(restoreApproval).toMatchObject({ id: restoreApprovalId, userId, sessionId, turnId: restoreReviewTurnId,
+        taskId: staleApplicationTaskId, jobId: staleCandidate.jobId, type: "review_application", status: "pending" })
+      expect(restoreApproval.payload).not.toEqual(staleApprovalBeforeRestore.payload)
+      const restoreApplicationTaskId = restoreApproval.taskId
+      if (restoreApplicationTaskId !== staleApplicationTaskId) {
+        throw new Error("Fresh Objective approval did not reuse the untouched stale-member ApplicationTask")
+      }
+      const restoreTaskAfterIssue = await testDb.applicationTask.findFirstOrThrow({ where: {
+        id: restoreApplicationTaskId, userId, sessionId, jobId: staleCandidate.jobId,
+      }, select: { id: true, userId: true, sessionId: true, jobId: true, resumeId: true, status: true,
+        checkpoint: true, fillTurnId: true, fillTurnSessionId: true, fillTurnUserId: true, workerTaskId: true,
+        startedAt: true, completedAt: true } })
+      expect(restoreTaskAfterIssue).toEqual(staleReusableTaskBeforeRestore)
+      const restoreTurnFence = await testDb.agentTurn.findFirstOrThrow({ where: {
+        id: restoreReviewTurnId, userId, sessionId,
+      }, select: { revision: true } })
+      expect(restorePendingSnapshot.turnRevision).toBe(restoreTurnFence.revision)
+
+      const siteReceiptSnapshot = (stats: FixtureStats) => ({
+        objectiveGetCounts: stats.objectiveGetCounts, objectiveMaterialExactCount: stats.objectiveMaterialExactCount,
+        objectiveSubmitReceipts: stats.objectiveSubmitReceipts, objectiveBrowserEvents: stats.objectiveBrowserEvents,
+        submitCount: stats.submitCount, reviewedSubmitCount: stats.reviewedSubmitCount, requests: stats.requests,
+      })
+      const restoreTraceAtApproval = await requestFixtureStats()
+      expect(siteReceiptSnapshot(restoreTraceAtApproval)).toEqual(siteReceiptSnapshot(finalWaveStats))
+      const staleSiteReceiptBeforeRestore = routeReceipt(restoreTraceAtApproval, staleSlot)
+      expect(staleSiteReceiptBeforeRestore).toMatchObject({ attempts: 0, validAttempts: 0, malformedAttempts: 0 })
+
+      if (objectiveFillDeliveryHold) throw new Error("Objective fill delivery hold is already occupied")
+      dropNextReviewedFillAcknowledgement = false
+      const restoreDeliveryHold = armObjectiveFillDeliveryHold(sessionId, restoreApprovalId)
+      try {
+        const { POST: decideObjectiveReview } = await import("@/app/api/agent/sessions/[id]/objective-application-review/[turnId]/route")
+        const restoreDecision = await decideObjectiveReview(apiRequest(
+          `/api/agent/sessions/${sessionId}/objective-application-review/${restoreReviewTurnId}`, token, "POST", {
+            approvalId: restoreApprovalId, expectedRevision: restoreTurnFence.revision,
+            expectedReceiptRevision: restoreMember.receiptRevision,
+            idempotencyKey: `objective-review-stale-slot-${staleOrdinal}-restore-${runId}`, decision: "approved",
+          }), { params: Promise.resolve({ id: sessionId, turnId: restoreReviewTurnId }) })
+        await expectObjectiveDecisionAccepted(testDb, restoreDecision, {
+          turnId: restoreReviewTurnId, approvalId: restoreApprovalId,
+          snapshotTurnRevision: restorePendingSnapshot.turnRevision, snapshotReceiptRevision: restoreMember.receiptRevision,
+          expectedTurnRevision: restoreTurnFence.revision, expectedReceiptRevision: restoreMember.receiptRevision,
+        })
+        selectedJobFullLoopPhase("objective_restore_approval_accepted")
+        const restoreOutboxId = await waitForObjectiveFillDeliveryHold(restoreDeliveryHold)
+        expect(await waitForAgentTurnTerminal(restoreReviewTurnId)).toMatchObject({ status: "completed" })
+        expect(await testDb.agentOutbox.count({ where: { topic: "agent.objective-reviewed-fill.dispatch",
+          aggregateId: sessionId, idempotencyKey: `agent-objective-reviewed-fill:${restoreApprovalId}` } })).toBe(1)
+        const heldRestoreOutbox = await testDb.agentOutbox.findUniqueOrThrow({ where: { id: restoreOutboxId },
+          select: { id: true, topic: true, aggregateId: true, idempotencyKey: true, payload: true,
+            publishedAt: true, attemptCount: true } })
+        expect(heldRestoreOutbox).toMatchObject({ topic: "agent.objective-reviewed-fill.dispatch", aggregateId: sessionId,
+          idempotencyKey: `agent-objective-reviewed-fill:${restoreApprovalId}`, publishedAt: null, attemptCount: 0 })
+        expect(heldRestoreOutbox.payload).toEqual({ schemaVersion: "agent-harness.v2.objective-reviewed-fill-handoff.v1",
+          userId, sessionId, applicationTaskId: restoreApplicationTaskId, approvalId: restoreApprovalId,
+          predecessorTurnId: restoreReviewTurnId })
+        const approvedRestoreReceipt = await testDb.agentApproval.findFirstOrThrow({ where: {
+          id: restoreApprovalId, userId, sessionId, turnId: restoreReviewTurnId, taskId: restoreApplicationTaskId,
+          jobId: staleCandidate.jobId, type: "review_application",
+        }, select: { id: true, userId: true, sessionId: true, turnId: true, taskId: true, jobId: true, type: true,
+          status: true, revision: true, payload: true, resourceHash: true, materialHash: true, answersHash: true,
+          scopeHash: true, expiresAt: true, decidedAt: true, consumedAt: true } })
+        expect(approvedRestoreReceipt.status).toBe("approved")
+        const approvedRestoreEvents = await testDb.applicationTaskEvent.findMany({ where: {
+          taskId: restoreApplicationTaskId, type: "objective_application_review_approved", actor: "user",
+        }, select: { id: true, taskId: true, type: true, actor: true, body: true, data: true, createdAt: true } })
+        expect(approvedRestoreEvents).toHaveLength(1)
+        const approvedRestoreIntent = jsonRecord(approvedRestoreEvents[0]?.data)
+        expect(approvedRestoreIntent).toMatchObject({ schemaVersion: "objective-application-review-approved-intent.v1",
+          userId, sessionId, reviewTurnId: restoreReviewTurnId, applicationTaskId: restoreApplicationTaskId,
+          jobId: staleCandidate.jobId, approvalId: restoreApprovalId, slotOrdinal: staleOrdinal, sourceTurnId,
+          setId: expect.any(String), materialProofHash: expect.stringMatching(/^[a-f0-9]{64}$/) })
+        const restoreSetId = jsonString(approvedRestoreIntent, "setId")
+        if (!restoreSetId) throw new Error("Approved stale-slot restore omitted its set identity")
+        const restoreSetItemId = objectiveApplicationApprovalSetItemId(restoreSetId)
+        const restoreSetItems = await testDb.agentItem.findMany({ where: {
+          sessionId, turnId: restoreReviewTurnId, type: "approval_request",
+        }, select: { id: true, sessionId: true, turnId: true, type: true, status: true, phase: true, revision: true,
+          content: true, startedAt: true, completedAt: true } })
+        expect(restoreSetItems).toHaveLength(1)
+        const restoreSetItem = restoreSetItems[0]!
+        expect(restoreSetItem).toMatchObject({ id: restoreSetItemId, sessionId, turnId: restoreReviewTurnId,
+          type: "approval_request", status: "completed", revision: 1, phase: "commentary" })
+        const restoreSetContent = parseObjectiveApplicationApprovalSet(restoreSetItem.content)
+        expect(restoreSetContent).toMatchObject({ schema: "objective-application-approval-set.v1",
+          waitKind: "approval_set", setId: restoreSetId, sourceTurnId,
+          members: [{ slotOrdinal: staleOrdinal, approvalId: restoreApprovalId }] })
+        expect(restoreSetContent?.members).toHaveLength(1)
+        expect(typeof restoreSetContent?.intentHash).toBe("string")
+        const [restoreCompletedEvents, restoreWakeEvents] = await Promise.all([
+          testDb.agentEvent.findMany({ where: { sessionId, turnId: restoreReviewTurnId,
+            itemId: restoreSetItemId, type: "item.completed" },
+            select: { id: true, type: true, actor: true, itemId: true, correlationId: true, causationId: true,
+              idempotencyKey: true, payload: true } }),
+          testDb.agentEvent.findMany({ where: { sessionId, turnId: restoreReviewTurnId,
+            itemId: restoreSetItemId, type: "turn.wakeup" },
+            select: { id: true, type: true, actor: true, itemId: true, correlationId: true, causationId: true,
+              idempotencyKey: true, payload: true } }),
+        ])
+        expect(restoreCompletedEvents).toHaveLength(1)
+        expect(restoreWakeEvents).toHaveLength(1)
+        expect(restoreCompletedEvents[0]).toMatchObject({ type: "item.completed", actor: "orchestrator",
+          itemId: restoreSetItemId, correlationId: restoreSetItemId, causationId: restoreSetItemId,
+          idempotencyKey: `agent-wait:${restoreSetItemId}:completed`,
+          payload: { itemId: restoreSetItemId, status: "completed" } })
+        expect(restoreWakeEvents[0]).toMatchObject({ type: "turn.wakeup", actor: "user", itemId: restoreSetItemId,
+          correlationId: restoreReviewTurnId, causationId: restoreCompletedEvents[0]?.id,
+          idempotencyKey: `approval-set:${restoreSetId}:wakeup`,
+          payload: { waitKind: "approval_set", waitId: restoreSetId, itemId: restoreSetItemId,
+            turnId: restoreReviewTurnId, toolCallId: null, status: "resolved",
+            nextTurnRevision: restoreTurnFence.revision + 1 } })
+
+        const boundRestoreWitness = jsonRecord(jsonRecord(approvedRestoreReceipt.payload)?.proof)?.resumeWitness
+        const boundRestoreWitnessRecord = jsonRecord(boundRestoreWitness)
+        if (!boundRestoreWitnessRecord || typeof boundRestoreWitnessRecord.materialRevision !== "number"
+          || typeof boundRestoreWitnessRecord.resumeMaterialHash !== "string") {
+          throw new Error("Approved stale-slot receipt has no Resume material witness")
+        }
+        const originalRestoreResume = await testDb.resume.findFirstOrThrow({ where: {
+          id: staleCandidate.resumeId, userId,
+        }, select: { content: true, name: true, materialRevision: true, targetJobId: true, kind: true } })
+        expect(originalRestoreResume).toMatchObject({ targetJobId: staleCandidate.jobId, kind: "adapted",
+          materialRevision: boundRestoreWitnessRecord.materialRevision })
+        const submittedWaveMembersBeforeRestore = await readSubmittedWaveMemberSnapshot()
+        const restoreTraceBefore = await requestFixtureStats()
+        expect(siteReceiptSnapshot(restoreTraceBefore)).toEqual(siteReceiptSnapshot(restoreTraceAtApproval))
+
+        const { readObjectiveApplicationResumeWitness } = await import("@/lib/agent/approval/objective-application-resume-witness")
+        const { acquireSourceMaterialFence } = await import("@/lib/agent/source-material-fence")
+        const readRestoreWitness = () => testDb.$transaction(async tx => {
+          await acquireSourceMaterialFence(tx, [userId])
+          return readObjectiveApplicationResumeWitness(tx, { userId, jobId: staleCandidate.jobId })
+        })
+        const { PATCH: patchRestoreResume } = await import("@/app/api/resume/[id]/route")
+        const restoreCaseEdit = await withObjectiveResumeAmbientAuth(token, () => patchRestoreResume(apiRequest(
+          `/api/resume/${staleCandidate.resumeId}`, token, "PATCH", {
+            content: { text: "Synthetic Objective Resume edit before historical restore." },
+          }), { params: Promise.resolve({ id: staleCandidate.resumeId }) }))
+        expect(restoreCaseEdit.status).toBe(200)
+        const editedRestoreResume = await testDb.resume.findFirstOrThrow({ where: {
+          id: staleCandidate.resumeId, userId,
+        }, select: { content: true, materialRevision: true, targetJobId: true, kind: true } })
+        expect(editedRestoreResume).toMatchObject({ targetJobId: staleCandidate.jobId, kind: "adapted",
+          content: { text: "Synthetic Objective Resume edit before historical restore." } })
+        expect(editedRestoreResume.materialRevision).toBe(originalRestoreResume.materialRevision + 1)
+        const editedRestoreWitness = await readRestoreWitness()
+        if (!editedRestoreWitness) throw new Error("Edited stale-slot Resume witness is unavailable")
+        expect(editedRestoreWitness.materialRevision).toBe(boundRestoreWitnessRecord.materialRevision + 1)
+        expect(editedRestoreWitness.resumeMaterialHash).not.toBe(boundRestoreWitnessRecord.resumeMaterialHash)
+        const restoreSnapshots = await testDb.resumeVersion.findMany({ where: {
+          resumeId: staleCandidate.resumeId, userId,
+        }, select: { id: true, content: true, name: true } })
+        const exactOriginalSnapshot = restoreSnapshots.filter(version => version.name === originalRestoreResume.name
+          && isDeepStrictEqual(version.content, originalRestoreResume.content))
+        expect(exactOriginalSnapshot).toHaveLength(1)
+        const { POST: restoreHistoricalVersion } = await import("@/app/api/resume/[id]/versions/route")
+        const historicalRestore = await withObjectiveResumeAmbientAuth(token, () => restoreHistoricalVersion(apiRequest(
+          `/api/resume/${staleCandidate.resumeId}/versions`, token, "POST",
+          { versionId: exactOriginalSnapshot[0]!.id }),
+        { params: Promise.resolve({ id: staleCandidate.resumeId }) }))
+        expect(historicalRestore.status).toBe(200)
+        const restoredResume = await testDb.resume.findFirstOrThrow({ where: {
+          id: staleCandidate.resumeId, userId,
+        }, select: { content: true, materialRevision: true, targetJobId: true, kind: true } })
+        expect(restoredResume).toMatchObject({ content: originalRestoreResume.content, targetJobId: staleCandidate.jobId, kind: "adapted" })
+        expect(restoredResume.content).toEqual(originalRestoreResume.content)
+        expect(restoredResume.materialRevision).toBe(editedRestoreResume.materialRevision + 1)
+        const currentRestoreWitness = await readRestoreWitness()
+        if (!currentRestoreWitness) throw new Error("Restored stale-slot Resume witness is unavailable")
+        expect(currentRestoreWitness.finalResumeAssignmentRevision)
+          .toBe(boundRestoreWitnessRecord.finalResumeAssignmentRevision)
+        expect(currentRestoreWitness.resumeMaterialHash).toBe(boundRestoreWitnessRecord.resumeMaterialHash)
+        expect(currentRestoreWitness.materialRevision).toBe(editedRestoreWitness.materialRevision + 1)
+        expect(currentRestoreWitness).not.toEqual(boundRestoreWitness)
+        expect(await readSubmittedWaveMemberSnapshot()).toEqual(submittedWaveMembersBeforeRestore)
+        expect(await testDb.agentApproval.findFirstOrThrow({ where: { id: staleApprovalId, userId, sessionId,
+          turnId: reviewTurnId, taskId: staleApplicationTaskId, jobId: staleCandidate.jobId, type: "review_application" },
+          select: { id: true, userId: true, sessionId: true, turnId: true, taskId: true, jobId: true, type: true,
+            status: true, revision: true, payload: true, resourceHash: true, materialHash: true, answersHash: true,
+            scopeHash: true, expiresAt: true, decidedAt: true, consumedAt: true } })).toEqual(staleApprovalBeforeRestore)
+        expect(await readOriginalSetEvents()).toEqual(originalSetEventsBeforeRestore)
+        const restoreTraceAfterMaterialChange = await requestFixtureStats()
+        expect(siteReceiptSnapshot(restoreTraceAfterMaterialChange)).toEqual(siteReceiptSnapshot(restoreTraceBefore))
+
+        releaseObjectiveFillDeliveryHold(restoreDeliveryHold)
+        const publishedRestoreHandoff = await waitForOutboxPublished(restoreOutboxId)
+        expect(publishedRestoreHandoff.attemptCount).toBeGreaterThan(0)
+        const restoreBridgeAttempts = reviewedFillBridgeAttempts.filter(attempt => attempt.outboxId === restoreOutboxId)
+        expect(restoreBridgeAttempts.length).toBeGreaterThan(0)
+        expect(restoreBridgeAttempts.every(attempt => attempt.status === 200
+          && (attempt.acknowledgement === "terminal" || attempt.acknowledgement === "deferred")
+          && attempt.predecessorStatus === "completed" && attempt.acknowledgementDropped === false)).toBe(true)
+        expect(restoreBridgeAttempts.some(attempt => attempt.acknowledgement === "terminal")).toBe(true)
+        expect(await testDb.agentOutbox.findUniqueOrThrow({ where: { id: restoreOutboxId },
+          select: { publishedAt: true } })).toMatchObject({ publishedAt: expect.any(Date) })
+        expect(await testDb.applicationTask.findFirstOrThrow({ where: {
+          id: restoreApplicationTaskId, userId, sessionId, jobId: staleCandidate.jobId,
+        }, select: { status: true, checkpoint: true, fillTurnId: true, fillTurnSessionId: true,
+          fillTurnUserId: true, workerTaskId: true, startedAt: true, completedAt: true } })).toEqual({
+          status: "waiting_for_user", checkpoint: "materials_ready", fillTurnId: null, fillTurnSessionId: null,
+          fillTurnUserId: null, workerTaskId: null, startedAt: null, completedAt: null,
+        })
+        expect(await testDb.applicationTaskEvent.count({ where: { taskId: restoreApplicationTaskId,
+          type: "reviewed_application_fill_browser_started" } })).toBe(0)
+        const approvedRestoreReceiptAfterDelivery = await testDb.agentApproval.findFirstOrThrow({ where: {
+          id: restoreApprovalId, userId, sessionId, turnId: restoreReviewTurnId, taskId: restoreApplicationTaskId,
+          jobId: staleCandidate.jobId, type: "review_application",
+        }, select: { id: true, userId: true, sessionId: true, turnId: true, taskId: true, jobId: true, type: true,
+          status: true, revision: true, payload: true, resourceHash: true, materialHash: true, answersHash: true,
+          scopeHash: true, expiresAt: true, decidedAt: true, consumedAt: true } })
+        expect(approvedRestoreReceiptAfterDelivery).toEqual(approvedRestoreReceipt)
+        expect(await testDb.applicationTaskEvent.findMany({ where: {
+          taskId: restoreApplicationTaskId, type: "objective_application_review_approved", actor: "user",
+        }, select: { id: true, taskId: true, type: true, actor: true, body: true, data: true, createdAt: true } }))
+          .toEqual(approvedRestoreEvents)
+        expect(await testDb.agentApproval.findFirstOrThrow({ where: { id: staleApprovalId, userId, sessionId,
+          turnId: reviewTurnId, taskId: staleApplicationTaskId, jobId: staleCandidate.jobId, type: "review_application" },
+          select: { id: true, userId: true, sessionId: true, turnId: true, taskId: true, jobId: true, type: true,
+            status: true, revision: true, payload: true, resourceHash: true, materialHash: true, answersHash: true,
+            scopeHash: true, expiresAt: true, decidedAt: true, consumedAt: true } })).toEqual(staleApprovalBeforeRestore)
+        expect(await testDb.agentItem.findUniqueOrThrow({ where: { id: restoreSetItemId },
+          select: { id: true, sessionId: true, turnId: true, type: true, status: true, phase: true, revision: true,
+            content: true, startedAt: true, completedAt: true } })).toEqual(restoreSetItem)
+        const [restoreCompletedEventsAfterDelivery, restoreWakeEventsAfterDelivery] = await Promise.all([
+          testDb.agentEvent.findMany({ where: { sessionId, turnId: restoreReviewTurnId,
+            itemId: restoreSetItemId, type: "item.completed" },
+            select: { id: true, type: true, actor: true, itemId: true, correlationId: true, causationId: true,
+              idempotencyKey: true, payload: true } }),
+          testDb.agentEvent.findMany({ where: { sessionId, turnId: restoreReviewTurnId,
+            itemId: restoreSetItemId, type: "turn.wakeup" },
+            select: { id: true, type: true, actor: true, itemId: true, correlationId: true, causationId: true,
+              idempotencyKey: true, payload: true } }),
+        ])
+        expect(restoreCompletedEventsAfterDelivery).toEqual(restoreCompletedEvents)
+        expect(restoreWakeEventsAfterDelivery).toEqual(restoreWakeEvents)
+        const restoreSessionTurns = await testDb.agentTurn.findMany({ where: { userId, sessionId }, select: { input: true } })
+        expect(restoreSessionTurns.filter(turn => jsonString(turn.input, "clientMessageId")
+          === `agent-objective-reviewed-fill:${restoreApprovalId}`)).toHaveLength(0)
+        expect(await testDb.agentOutbox.count({ where: { aggregateId: sessionId,
+          topic: "agent.objective-reviewed-fill.dispatch", idempotencyKey: `agent-objective-reviewed-fill:${restoreApprovalId}` } })).toBe(1)
+        expect(await readSubmittedWaveMemberSnapshot()).toEqual(submittedWaveMembersBeforeRestore)
+        expect(await testDb.agentItem.findUniqueOrThrow({ where: { id: originalSetItemId },
+          select: { id: true, sessionId: true, turnId: true, type: true, status: true, phase: true, revision: true,
+            content: true, startedAt: true, completedAt: true } })).toEqual(originalSetItemBeforeRestore)
+        expect(await readOriginalSetEvents()).toEqual(originalSetEventsBeforeRestore)
+        const restoreTraceAfter = await requestFixtureStats()
+        expect(siteReceiptSnapshot(restoreTraceAfter)).toEqual(siteReceiptSnapshot(restoreTraceBefore))
+        selectedJobFullLoopPhase("objective_restore_rejected")
+      } finally {
+        releaseObjectiveFillDeliveryHold(restoreDeliveryHold)
+      }
     } finally {
       if (sourceWorker && worker !== sourceWorker && !exited(sourceWorker)) await stopFixture(sourceWorker)
       if (worker && !exited(worker)) await stopFixture(worker)
