@@ -129,7 +129,51 @@ function waitingFinishDiagnosticCode(error) {
     return WAITING_FINISH_ERROR_CLASSES.get(code) ?? (WAITING_FINISH_SQLSTATES.has(code) ? `pg_${code.toLowerCase()}` : "other")
   } catch { return "other" }
 }
-function withWaitingFinishDiagnostics(store) { const finish = store.finish.bind(store); store.finish = input => finish(input).catch(error => { if (input.status === "waiting") say(`P1143_WAITING_FINISH_DIAGNOSTIC:${waitingFinishDiagnosticCode(error)}`); throw error }); return store }
+async function waitingFinishGraphState(input) {
+  const missing = { role: "missing", taskType: "missing", depth: "missing", taskStatus: "missing", nodeStatus: "missing", revision: "missing", attempt: "missing" }
+  try {
+    const result = await pool.query(`SELECT task."role", task."taskType", task."depth", task."status" AS "taskStatus",
+        task."attemptCount" AS "attempt", graph."revision", node.value->>'status' AS "nodeStatus"
+      FROM "sub_agent_tasks" AS task
+      LEFT JOIN "agent_items" AS graph ON graph."sessionId" = task."sessionId" AND graph."turnId" = task."turnId"
+        AND graph."taskId" = task."rootTaskId" AND graph."type" = 'task_graph'
+      LEFT JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(graph."content"->'nodes') = 'array'
+        THEN graph."content"->'nodes' ELSE '[]'::jsonb END) AS node(value) ON node.value->>'taskId' = task."id"
+      WHERE task."id" = $1 AND task."sessionId" = $2 AND task."attemptCount" = $3
+        AND task."leaseOwner" IS NOT DISTINCT FROM $4 ORDER BY graph."revision" DESC LIMIT 2`,
+    [input.taskId ?? null, input.sessionId ?? null, input.attemptCount ?? null, input.ownerId ?? null])
+    if (result.rows.length !== 1) return { ...missing, role: result.rows.length ? "ambiguous" : "missing" }
+    const row = result.rows[0]
+    const token = (value, allowed, minimum, maximum) => {
+      if (value === null || value === undefined) return "missing"
+      const number = Number(value)
+      return Number.isSafeInteger(number) && number >= minimum && number <= maximum ? number : allowed
+    }
+    const state = (value, allowed) => allowed.includes(value) ? value : value === null || value === undefined ? "missing" : "other"
+    return {
+      role: state(row.role, ["scout", "analyst", "prepare", "writer", "reviewer", "auditor", "executor"]),
+      taskType: row.taskType === "job_discovery" ? row.taskType : row.taskType === null ? "missing" : "other",
+      depth: row.depth === 1 || row.depth === 2 ? row.depth : "other",
+      taskStatus: state(row.taskStatus, ["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"]),
+      nodeStatus: state(row.nodeStatus, ["queued", "running", "waiting", "waiting_for_user", "retrying", "completed", "failed", "interrupted", "cancelled", "closed"]),
+      revision: token(row.revision, "invalid", 1, 1_000_000), attempt: token(row.attempt, "invalid", 0, 1_000),
+    }
+  } catch { return missing }
+}
+function withWaitingFinishDiagnostics(store) {
+  const finish = store.finish.bind(store)
+  store.finish = async input => {
+    try { return await finish(input) }
+    catch (error) {
+      if (input.status === "waiting") {
+        const state = await waitingFinishGraphState(input)
+        say(`P1143_WAITING_FINISH_DIAGNOSTIC:${waitingFinishDiagnosticCode(error)}:${state.role}:${state.taskType}:${state.depth}:${state.taskStatus}:${state.nodeStatus}:${state.revision}:${state.attempt}`)
+      }
+      throw error
+    }
+  }
+  return store
+}
 async function start(mode) {
   installWaitResolverDiagnostics(say)
   const ownerId = `p1143-worker-${process.pid}`

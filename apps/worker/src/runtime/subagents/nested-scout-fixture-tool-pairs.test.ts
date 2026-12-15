@@ -104,6 +104,26 @@ describe("nested Scout fixture tool/result pairing", () => {
       .toEqual({ callId: "latest-wait", output: { status: "ready", turn: 2 }, isError: false })
   })
 
+  it("selects one bounded continuation by its new key and never reuses the timed-out receipt", async () => {
+    const find = await resolver()
+    const initial = { idempotencyKey: `final-dependency-wait:${"a".repeat(64)}`, taskIds: ["child-a", "child-b"], mode: "all", timeoutMs: 30_000 }
+    const continuation = { ...initial, idempotencyKey: `final-dependency-wait:${"b".repeat(64)}` }
+    const resumed = { messages: [
+      { role: "assistant", content: [{ type: "tool_use", id: "initial-wait", name: "wait_subagents", input: initial }] },
+      { role: "tool", content: [{ type: "tool_result", toolUseId: "initial-wait", content: JSON.stringify({ status: "timed_out" }) }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "bounded-continuation", name: "wait_subagents", input: continuation }] },
+      { role: "tool", content: [{ type: "tool_result", toolUseId: "bounded-continuation", content: JSON.stringify({ status: "ready" }) }] },
+    ] }
+    const latest = find.findUniqueWaitInput(resumed, ["child-a", "child-b"])
+    expect(latest).toEqual(continuation)
+    expect(find.findExactToolResult(resumed, { name: "wait_subagents", input: latest }))
+      .toEqual({ callId: "bounded-continuation", output: { status: "ready" }, isError: false })
+
+    const missingContinuationResult = { messages: resumed.messages.slice(0, 3) }
+    expect(() => find.findExactToolResult(missingContinuationResult, { name: "wait_subagents", input: latest }))
+      .toThrow("p1143_fixture_tool_pair_result_invalid")
+  })
+
   it("selects and validates the last wait input without falling back to an earlier valid wait", async () => {
     const find = await resolver()
     const valid = { idempotencyKey: `final-dependency-wait:${"a".repeat(64)}`, taskIds: ["child-a", "child-b"], mode: "all", timeoutMs: 30_000 }

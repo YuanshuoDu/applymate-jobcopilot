@@ -46,6 +46,7 @@ const MAIN_PROGRESS_MARKERS = new Set([
   "P1143_PARENT_SCOUT_RESULTS_NOT_ISSUED",
   "P1143_PARENT_MODEL_STREAM_ENTERED", "P1143_PARENT_RESUME_MODEL_FIRST_ATTEMPT", "P1143_PARENT_RESUME_MODEL_RETRIED",
   "P1143_PARENT_RESUME_FINAL_CANDIDATE",
+  "P1143_PARENT_BOUNDED_WAIT_CONTINUATION_REQUESTED",
   "P1143_PARENT_RESUME_WAIT_INPUT_PRESENT", "P1143_PARENT_RESUME_WAIT_INPUT_MISSING",
   "P1143_PARENT_RESUME_WAIT_RESULT_PRESENT", "P1143_PARENT_RESUME_WAIT_RESULT_MISSING",
   "P1143_PARENT_RESUME_WAIT_CONTEXT_READY", "P1143_PARENT_RESUME_WAIT_CONTEXT_TIMED_OUT",
@@ -171,10 +172,33 @@ async function readMainProgressDiagnostic(ids: FixtureIds, output: string[]) {
   const safeWaitingFinishCodes = ["idempotency_conflict", "revision_mismatch", "graph_invalid_transition", "graph_state_missing",
     "graph_child_missing", "graph_attempt_invalid", "graph_wait_identity_invalid", "graph_revision_mismatch", "graph_resume_blocked",
     "wait_invalid", "wait_scope_error", "wait_conflict", "pg_40001", "pg_40p01", "pg_55p03", "pg_57014", "pg_08000", "pg_08003", "pg_08006", "pg_57p01", "other"] as const
-  const waitingFinishFailures = output.flatMap(value => {
-    const match = value.match(/^P1143_WAITING_FINISH_DIAGNOSTIC:([a-z0-9_]+)$/)
-    return match && safeWaitingFinishCodes.includes(match[1] as typeof safeWaitingFinishCodes[number]) ? [match[1]] : []
-  })
+  const safeRoles = ["scout", "analyst", "prepare", "writer", "reviewer", "auditor", "executor", "other", "missing", "ambiguous"] as const
+  const safeTaskTypes = ["job_discovery", "other", "missing"] as const
+  const safeDepths = ["1", "2", "other", "missing"] as const
+  const safeTaskStatuses = ["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed", "other", "missing"] as const
+  const safeGraphStatuses = ["queued", "running", "waiting", "waiting_for_user", "retrying", "completed", "failed", "interrupted", "cancelled", "closed", "other", "missing"] as const
+  const safeCount = (value: string, minimum: number, maximum: number) => {
+    if (["missing", "invalid"].includes(value)) return value
+    const number = Number(value)
+    return /^\d+$/.test(value) && Number.isSafeInteger(number) && number >= minimum && number <= maximum ? number : "invalid"
+  }
+  const waitingFinishDiagnostics = output.flatMap(value => {
+    const match = value.match(/^P1143_WAITING_FINISH_DIAGNOSTIC:([a-z0-9_]+):([a-z0-9_]+):([a-z0-9_]+):([a-z0-9_]+):([a-z0-9_]+):([a-z0-9_]+):([a-z0-9_]+):([a-z0-9_]+)$/)
+    if (match) {
+      const [, code, role, taskType, depth, taskStatus, nodeStatus, revision, attempt] = match
+      if (safeWaitingFinishCodes.includes(code as typeof safeWaitingFinishCodes[number]) && safeRoles.includes(role as typeof safeRoles[number])
+        && safeTaskTypes.includes(taskType as typeof safeTaskTypes[number]) && safeDepths.includes(depth as typeof safeDepths[number])
+        && safeTaskStatuses.includes(taskStatus as typeof safeTaskStatuses[number]) && safeGraphStatuses.includes(nodeStatus as typeof safeGraphStatuses[number])) {
+        return [{ code, role, taskType, depth, taskStatus, nodeStatus, revision: safeCount(revision, 1, 1_000_000), attempt: safeCount(attempt, 0, 1_000) }]
+      }
+      return []
+    }
+    const legacy = value.match(/^P1143_WAITING_FINISH_DIAGNOSTIC:([a-z0-9_]+)$/)
+    return legacy && safeWaitingFinishCodes.includes(legacy[1] as typeof safeWaitingFinishCodes[number])
+      ? [{ code: legacy[1], role: "missing", taskType: "missing", depth: "missing", taskStatus: "missing", nodeStatus: "missing", revision: "missing", attempt: "missing" }]
+      : []
+  }).slice(-8)
+  const waitingFinishFailures = waitingFinishDiagnostics.map(diagnostic => diagnostic.code)
   const waitResolverErrorCodes = waitResolverErrorCodesFromOutput(output)
   try {
     const [turn, graph, steps, tasks, parentSteps, waits, tools] = await Promise.all([
@@ -255,7 +279,7 @@ async function readMainProgressDiagnostic(ids: FixtureIds, output: string[]) {
       readPendingChildWaitDiagnostic(ids), readWaitCallLineageDiagnostic(ids),
     ])
     return {
-      observedPhases, fixtureFailure, waitResumeCommitFailures, waitingFinishFailures, waitResolverErrorCodes,
+      observedPhases, fixtureFailure, waitResumeCommitFailures, waitingFinishFailures, waitingFinishDiagnostics, waitResolverErrorCodes,
       turnStatus: turn.rows[0]?.status ?? "missing",
       graphRecordCount: graph.rows.length,
       graphNodeCount: graph.rows[0]?.nodeCount ?? 0,
@@ -271,7 +295,7 @@ async function readMainProgressDiagnostic(ids: FixtureIds, output: string[]) {
       waitCallLineage,
     }
   } catch {
-    return { observedPhases, fixtureFailure, waitResumeCommitFailures, waitingFinishFailures, databaseDiagnosticAvailable: false }
+    return { observedPhases, fixtureFailure, waitResumeCommitFailures, waitingFinishFailures, waitingFinishDiagnostics, databaseDiagnosticAvailable: false }
   }
 }
 
@@ -1394,6 +1418,8 @@ describePg("nested Scout delegation: disposable Worker and PostgreSQL", () => {
       await waitForMainMarker(ids, restarted, "P1143_CHILD_SCOUT_RECLAIMED", 30_000)
       const reclaimedOwner = await waitForReclaimedCrashChild(ids, crashedChild.id, crashedChild.leaseOwner!, 30_000)
       const resumedWaits = await waitForFinalWaitAfterTimeout(ids, parent.rows[0]!.id, initialWaitId, 60_000, restarted)
+      expect(restarted.output.filter(value => value === "P1143_PARENT_BOUNDED_WAIT_CONTINUATION_REQUESTED")).toHaveLength(1)
+      expect(restarted.output).not.toContain("P1143_PARENT_RESUME_FINAL_CANDIDATE")
       await waitForMainMarker(ids, restarted, "P1143_TWO_CHILDREN_RUNNING_IN_PARALLEL", 240_000)
       await waitForMainMarker(ids, restarted, "P1143_ROOT_GRAPH_COMPLETED", 240_000)
 
@@ -1424,6 +1450,17 @@ describePg("nested Scout delegation: disposable Worker and PostgreSQL", () => {
       expect(new Set(waitHistory.rows.map(row => row.idempotencyKey)).size).toBe(2)
       expect(waitHistory.rows.map(row => row.targetTaskIds).map(value => Array.isArray(value) ? [...value].sort() : []))
         .toEqual([targets.sort(), targets.sort()])
+      const waitCalls = await pool.query<{ input: unknown; status: string }>(`SELECT "content"->'input' AS "input", "status"
+        FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "type" = 'tool_call'
+          AND "content"->>'toolName' = 'wait_subagents' ORDER BY "createdAt", "id"`,
+      [ids.sessionId, ids.turnId, parent.rows[0]!.id])
+      expect(waitCalls.rows).toHaveLength(2)
+      expect(waitCalls.rows.every(row => row.status === "completed")).toBe(true)
+      const waitInputs = waitCalls.rows.map(row => row.input as Record<string, unknown>)
+      expect(waitInputs.every(input => input.mode === "all" && input.timeoutMs === 30_000
+        && typeof input.idempotencyKey === "string" && /^final-dependency-wait:[a-f0-9]{64}$/.test(input.idempotencyKey)
+        && Array.isArray(input.taskIds) && isDeepStrictEqual(input.taskIds, [...targets].sort()))).toBe(true)
+      expect(new Set(waitInputs.map(input => input.idempotencyKey)).size).toBe(2)
       const waitLifecycleRows = await pool.query<{ idempotencyKey: string; payload: unknown }>(
         `SELECT "idempotencyKey", "payload" FROM "agent_events"
          WHERE "sessionId" = $1 AND "turnId" = $2 AND "itemId" = $3 AND "taskId" = $4
