@@ -8,6 +8,7 @@ import { createAgentArtifactRepository } from "../../db/agent-artifact-repo.js"
 import { createCanonicalScheduledDraftRuntime } from "../scheduled-draft-runtime.js"
 import { createPgTaskGraphCommandPort } from "./pg-task-graph-command-port.js"
 import { loadTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
+import { createPgRootTaskStore } from "./root-task-store.js"
 import { StepContextBuilder } from "../context/step-context-builder.js"
 import { createPgInputClaimStore } from "../context/input-claim-store.js"
 import { buildModelRequest } from "../turns/turn-engine-messages.js"
@@ -1964,14 +1965,15 @@ describeWithPostgres("PostgreSQL TaskGraph command port (P3 acceptance slice)", 
     const templates = { scout: TASK_GRAPH_TEMPLATES.scout }
     const node = { key: "setup-scout", templateId: "scout", goal: "Find current roles",
       successCriteria: ["Return grounded candidates"], verification: SCHEDULED_DRAFT_SCOUT_VERIFICATION, dependsOn: [] } as const
-    const input: TaskGraphScheduleInput = { scope: { ...readScope(value), stepId: value.stepId }, templates,
-      proposal: { expectedRevision: 0, nodes: [node] } }
     const rootAllowedActions = selectedJobRootAllowedActions(templates)
-    const rootUpdate = await adminPool!.query(`UPDATE "sub_agent_tasks" SET "allowedActions" = $2::jsonb
-      WHERE "id" = $1 AND "sessionId" = $3 AND "turnId" = $4 AND "rootTaskId" = $1 AND "parentTaskId" IS NULL
-        AND "leaseOwner" = $5 AND "attemptCount" = 1 AND "status" = 'running'`,
-    [value.rootTaskId, JSON.stringify(rootAllowedActions), value.sessionId, value.turnId, value.parentLeaseOwner])
-    expect(rootUpdate.rowCount).toBe(1)
+    const leaseNow = new Date()
+    const lease: TurnLease = { turnId: value.turnId, sessionId: value.sessionId, userId: value.userId,
+      ownerId: value.turnLeaseOwner, leaseVersion: 1, leaseStartedAt: new Date(leaseNow.getTime() - 1_000),
+      leaseExpiresAt: new Date(leaseNow.getTime() + 5 * 60_000) }
+    const root = await createPgRootTaskStore(commandPool!).ensure({ lease, goal: ROOT_TASK_GOAL, allowedActions: rootAllowedActions, now: leaseNow })
+    expect(root).toMatchObject({ id: value.rootTaskId, leaseOwner: lease.ownerId, attemptCount: 1, status: "running" })
+    const input: TaskGraphScheduleInput = { scope: { ...readScope(value), parentLeaseOwner: lease.ownerId, stepId: value.stepId }, templates,
+      proposal: { expectedRevision: 0, nodes: [node] } }
     await seedReconciliationAgenda(adminPool!, value, { id: value.stepId, sequence: await nextEventSequence(adminPool!, value),
       cursor: 0n, planRevision: 0, consumedInputIds: [] })
     await seedReconciliationToolCall(adminPool!, value, { id: value.planCallId, stepId: value.stepId, toolName: "agent.plan",
@@ -2001,9 +2003,6 @@ describeWithPostgres("PostgreSQL TaskGraph command port (P3 acceptance slice)", 
     try {
       const currentCommand = createPgTaskGraphCommandPort(restrictedTransactionPool(freshPool, roleName, value.userId))
       const now = new Date()
-      const lease: TurnLease = { turnId: value.turnId, sessionId: value.sessionId, userId: value.userId,
-        ownerId: value.turnLeaseOwner, leaseVersion: 1, leaseStartedAt: new Date(now.getTime() - 1_000),
-        leaseExpiresAt: new Date(now.getTime() + 60_000) }
       const currentSnapshot = await loadTaskGraphCurrentObservation({ system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
         currentCommand, lease, { id: value.rootTaskId, attemptCount: 1 })
       const context = await new StepContextBuilder(createPgInputClaimStore(freshPool, { userId: value.userId })).build({
