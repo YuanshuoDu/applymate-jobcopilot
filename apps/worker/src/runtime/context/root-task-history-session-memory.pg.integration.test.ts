@@ -940,7 +940,8 @@ async function buildPlannerHistoryContext(fixture: Fixture, contextPool: Pick<Po
 
 async function buildObservedCertifiedHistory(current: Fixture, source: Fixture, connectionPool: Pick<Pool, "connect">) {
   const reads = { coverage: false, priorHistory: false, liveConsent: false }, sourceIds = new Set([source.sessionId, source.turnId, source.rootTaskId])
-  let backendPid = 0, eventWrites = false
+  let backendPid = 0, eventWrites = false, locatorQueries = 0, lockTimeoutFailures = 0
+  const locatorLockTimeouts: string[] = []
   const contextPool = {
     async connect() {
       const client = await connectionPool.connect()
@@ -959,6 +960,23 @@ async function buildObservedCertifiedHistory(current: Fixture, source: Fixture, 
             || values.some(value => typeof value === "string" && sourceIds.has(value))
           reads.liveConsent ||= sql.includes('"agentTaskHistoryMemoryConsentVersion"=$2')
           eventWrites ||= sql.startsWith('INSERT INTO "agent_events"') || sql.startsWith('INSERT INTO "agent_outbox"')
+          const parameters = Array.isArray(args[1]) ? args[1] as unknown[] : undefined
+          const sourceLocator = sql.includes('SELECT turn."terminalEventId"')
+            && sql.includes("FOR UPDATE OF turn FOR SHARE OF session, root, graph") && parameters?.length === 6
+            && parameters[0] === source.turnId && parameters[1] === source.sessionId && parameters[2] === source.userId
+            && parameters[3] === source.rootTaskId && parameters[4] === "completed"
+            && parameters[5] === taskGraphItemId(source.rootTaskId)
+          if (sourceLocator) {
+            locatorQueries += 1
+            return client.query<{ value: string }>("SELECT current_setting('lock_timeout') AS value").then(setting => {
+              locatorLockTimeouts.push(setting.rows[0]?.value ?? "missing")
+              return client.query(sql, values).catch((error: unknown) => {
+                if (error !== null && typeof error === "object" && "code" in error && error.code === "55P03")
+                  lockTimeoutFailures += 1
+                throw error
+              })
+            })
+          }
         }
         return client.query(...args)
       }
@@ -972,7 +990,7 @@ async function buildObservedCertifiedHistory(current: Fixture, source: Fixture, 
     },
   }
   const context = await buildPlannerHistoryContext(current, contextPool, true)
-  return { context, reads, backendPid, eventWrites }
+  return { context, reads, backendPid, eventWrites, locatorQueries, locatorLockTimeouts, lockTimeoutFailures }
 }
 
 function observedHistory(context: StepContext) {
@@ -2057,6 +2075,20 @@ describePg("root task history Session authorization PostgreSQL serialization", (
           try { await probe.query("ROLLBACK") } finally { probe.release() }
         }
 
+        const builderStartedAt = Date.now()
+        const blockedBuilder = await buildObservedCertifiedHistory(current, fixture, resumePool)
+        const builderElapsedMs = Date.now() - builderStartedAt
+        expect(blockedBuilder.backendPid).toBeGreaterThan(0)
+        expect(blockedBuilder.reads).toEqual({ coverage: true, priorHistory: true, liveConsent: true })
+        expect(blockedBuilder.locatorQueries).toBe(1)
+        expect(blockedBuilder.locatorLockTimeouts).toEqual(["1ms"])
+        expect(blockedBuilder.lockTimeoutFailures).toBe(1)
+        expect(builderElapsedMs).toBeLessThan(BLOCKING_PROOF_TIMEOUT_MS)
+        expect(blockedBuilder.context.inputThroughSequence).toBe(fallback.context.inputThroughSequence)
+        expect(observedHistory(blockedBuilder.context)).toEqual({ present: true, historical: false, turns: [[true]] })
+        expect(blockedBuilder.eventWrites).toBe(false)
+        const blockedWrites = await readObjectiveWrites(current)
+        expect([blockedWrites.events.length, blockedWrites.outboxes.length]).toEqual([0, 0])
         const locatorLockTimeouts: string[] = []
         let locatorQueries = 0, lockTimeoutFailures = 0
         const observedPool: Pick<Pool, "connect"> = {
