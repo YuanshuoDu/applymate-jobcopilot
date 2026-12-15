@@ -114,6 +114,67 @@ const DISCOVERY_RESTART_DIAGNOSTIC_CALL_IDS = new Set([
   DISCOVERY_RESTART_ANALYST_PLAN_CALL_ID, DISCOVERY_RESTART_ANALYST_WAIT_CALL_ID,
   OBJECTIVE_LOCATION_ANALYST_WAIT_CALL_ID,
 ])
+type ScoutRecoveryWaitReadyPhase = "inline_ready" | "archive_ready"
+function scoutRecoveryWaitReadyPhase(checkpoints: readonly string[]): ScoutRecoveryWaitReadyPhase | null {
+  const ready = checkpoints.filter(stage => stage.endsWith(" root_scout_recovery_wait_inline_ready")
+    || stage.endsWith(" root_scout_recovery_wait_archive_ready"))
+  if (ready.length !== 1) return null
+  return ready[0]!.endsWith(" root_scout_recovery_wait_inline_ready") ? "inline_ready" : "archive_ready"
+}
+function durableEventSequence(value: unknown): string | null {
+  const sequence = typeof value === "bigint" ? value.toString()
+    : typeof value === "number" && Number.isSafeInteger(value) ? String(value)
+      : typeof value === "string" ? value : ""
+  return /^[1-9]\d*$/.test(sequence) ? sequence : null
+}
+function scoutWaitResumeEventCandidate(event: RecordValue, waitId: string, resumeKey: string): boolean {
+  return event.idempotencyKey === resumeKey || event.type === "turn.resumed"
+    && (event.causationId === waitId || record(event.payload)?.waitId === waitId)
+}
+function scoutWaitResumeOutboxCandidate(
+  outbox: RecordValue,
+  waitId: string,
+  resumeKey: string,
+  eventIds: readonly string[],
+  eventOutboxKeys: readonly string[],
+  eventOutboxIds: readonly string[],
+): boolean {
+  const payload = record(outbox.payload), nested = record(payload?.payload)
+  const linkedByEvent = typeof payload?.eventId === "string" && eventIds.includes(payload.eventId)
+    || typeof outbox.idempotencyKey === "string" && eventOutboxKeys.includes(outbox.idempotencyKey)
+    || typeof outbox.id === "string" && eventOutboxIds.includes(outbox.id)
+  return outbox.idempotencyKey === resumeKey || payload?.idempotencyKey === resumeKey || linkedByEvent
+    || outbox.topic === "agent.session.event" && payload?.type === "turn.resumed"
+      && (payload.causationId === waitId || nested?.waitId === waitId)
+}
+function scoutRecoveryWaitWakeAuditMatches(
+  phase: ScoutRecoveryWaitReadyPhase,
+  sessionId: string,
+  turnId: string,
+  waitId: string,
+  scoutTaskId: string,
+  events: readonly RecordValue[],
+  outboxes: readonly RecordValue[],
+): boolean {
+  if (!sessionId || !turnId || !waitId || !scoutTaskId) return false
+  if (phase === "inline_ready") return events.length === 0 && outboxes.length === 0
+  if (events.length !== 1 || outboxes.length !== 1) return false
+  const event = events[0]!, eventId = event.id, sequence = durableEventSequence(event.sequence)
+  const resumeKey = `agent-wait:${waitId}:resumed`
+  if (typeof eventId !== "string" || !eventId.trim() || !sequence
+    || event.sessionId !== sessionId || event.turnId !== turnId || event.itemId !== null || event.taskId !== null
+    || event.type !== "turn.resumed" || event.actor !== "system" || event.correlationId !== turnId
+    || event.causationId !== waitId || event.idempotencyKey !== resumeKey
+    || !isDeepStrictEqual(event.payload, { waitId, turnId, status: "ready", matchedTaskIds: [scoutTaskId] })) return false
+  const outbox = outboxes[0]!, outboxPayload = record(outbox.payload)
+  return outbox.id === `agent-outbox-${eventId}` && outbox.topic === "agent.session.event"
+    && outbox.aggregateId === sessionId && outbox.idempotencyKey === `agent-event:${eventId}`
+    && isDeepStrictEqual(outboxPayload, {
+      eventId, sessionId, turnId, itemId: null, taskId: null, sequence, type: "turn.resumed", actor: "system",
+      correlationId: turnId, causationId: waitId, idempotencyKey: resumeKey,
+      payload: { waitId, turnId, status: "ready", matchedTaskIds: [scoutTaskId] },
+    })
+}
 // 565s to the latest failing phase: 45s parent suspend + 20s dispatch poll + 10s Worker 1 join,
 // 45s Worker 2 readiness + 120s first history + 10s Worker 2 join, 45s Worker 3 readiness,
 // 180s resumed history, and 90s Root completion. Cleanup can add 210s: 45s recovery Worker
@@ -11083,6 +11144,79 @@ describe("Worker 2 private artifact fixture boundary", () => {
 })
 
 describe("Scout restart timeout recovery fixture boundary", () => {
+  it("keeps inline-ready and suspended archive-ready waits as distinct durable phases", () => {
+    expect(scoutRecoveryWaitReadyPhase(["P3_SCOUT_RESTART_CHECKPOINT root_scout_recovery_wait_inline_ready"])).toBe("inline_ready")
+    expect(scoutRecoveryWaitReadyPhase(["P3_SCOUT_RESTART_CHECKPOINT root_scout_recovery_wait_archive_ready"])).toBe("archive_ready")
+    expect(scoutRecoveryWaitReadyPhase([])).toBeNull()
+    expect(scoutRecoveryWaitReadyPhase([
+      "P3_SCOUT_RESTART_CHECKPOINT root_scout_recovery_wait_inline_ready",
+      "P3_SCOUT_RESTART_CHECKPOINT root_scout_recovery_wait_archive_ready",
+    ])).toBeNull()
+  })
+
+  it("requires no inline wake or one exact archive resume event/outbox pair", () => {
+    const identity = { sessionId: "session-a", turnId: "turn-a", waitId: "wait-a", scoutTaskId: "scout-a" }
+    const resumeKey = `agent-wait:${identity.waitId}:resumed`
+    const event = {
+      id: "event-a", sessionId: identity.sessionId, turnId: identity.turnId, itemId: null, taskId: null,
+      sequence: "42", type: "turn.resumed", actor: "system", correlationId: identity.turnId,
+      causationId: identity.waitId, idempotencyKey: resumeKey,
+      payload: { waitId: identity.waitId, turnId: identity.turnId, status: "ready", matchedTaskIds: [identity.scoutTaskId] },
+    }
+    const outbox = {
+      id: `agent-outbox-${event.id}`, topic: "agent.session.event", aggregateId: identity.sessionId,
+      idempotencyKey: `agent-event:${event.id}`,
+      payload: {
+        eventId: event.id, sessionId: identity.sessionId, turnId: identity.turnId, itemId: null, taskId: null,
+        sequence: event.sequence, type: "turn.resumed", actor: "system", correlationId: identity.turnId,
+        causationId: identity.waitId, idempotencyKey: resumeKey, payload: event.payload,
+      },
+    }
+    const matches = (phase: ScoutRecoveryWaitReadyPhase, events: readonly RecordValue[], outboxes: readonly RecordValue[]) =>
+      scoutRecoveryWaitWakeAuditMatches(phase, identity.sessionId, identity.turnId, identity.waitId, identity.scoutTaskId, events, outboxes)
+
+    expect(matches("inline_ready", [], [])).toBe(true)
+    expect(matches("inline_ready", [event], [outbox])).toBe(false)
+    expect(matches("inline_ready", [], [outbox])).toBe(false)
+    expect(matches("archive_ready", [event], [outbox])).toBe(true)
+    expect(matches("archive_ready", [event, { ...event, id: "event-duplicate" }], [outbox])).toBe(false)
+    expect(matches("archive_ready", [event], [])).toBe(false)
+    expect(matches("archive_ready", [event], [outbox, { ...outbox, id: "outbox-duplicate" }])).toBe(false)
+    expect(matches("archive_ready", [{ ...event, causationId: "wait-foreign" }], [outbox])).toBe(false)
+    expect(matches("archive_ready", [{ ...event, sessionId: "session-foreign" }], [outbox])).toBe(false)
+    expect(matches("archive_ready", [event], [{ ...outbox, aggregateId: "session-foreign" }])).toBe(false)
+    expect(matches("archive_ready", [event], [{ ...outbox, idempotencyKey: "outbox-foreign" }])).toBe(false)
+    expect(matches("archive_ready", [event], [{ ...outbox, payload: { ...outbox.payload, eventId: "event-foreign" } }])).toBe(false)
+
+    const sameWaitNonResumeEvent = { ...event, type: "turn.waiting", idempotencyKey: "wait-requested",
+      payload: { ...event.payload, waitId: identity.waitId } }
+    const sameWaitStepEvent = { ...event, type: "step.completed", idempotencyKey: "step-completed",
+      payload: { ...event.payload, waitId: identity.waitId } }
+    expect(scoutWaitResumeEventCandidate(sameWaitNonResumeEvent, identity.waitId, resumeKey)).toBe(false)
+    expect(scoutWaitResumeEventCandidate(sameWaitStepEvent, identity.waitId, resumeKey)).toBe(false)
+    const wrongTypeResumeEvent = { ...sameWaitNonResumeEvent, idempotencyKey: resumeKey }
+    expect(scoutWaitResumeEventCandidate(wrongTypeResumeEvent, identity.waitId, resumeKey)).toBe(true)
+    expect(matches("archive_ready", [wrongTypeResumeEvent], [outbox])).toBe(false)
+
+    const sameWaitNonResumeOutbox = { ...outbox, idempotencyKey: "wait-event-outbox",
+      payload: { ...outbox.payload, idempotencyKey: "wait-requested", type: "turn.waiting" } }
+    const sameWaitStepOutbox = { ...outbox, idempotencyKey: "step-event-outbox",
+      payload: { ...outbox.payload, idempotencyKey: "step-completed", type: "step.completed" } }
+    const eventOutboxKeys = [`agent-event:${event.id}`], eventOutboxIds = [`agent-outbox-${event.id}`]
+    expect(scoutWaitResumeOutboxCandidate(sameWaitNonResumeOutbox, identity.waitId, resumeKey, [], [], [])).toBe(false)
+    expect(scoutWaitResumeOutboxCandidate(sameWaitStepOutbox, identity.waitId, resumeKey, [], [], [])).toBe(false)
+    const wrongTypeResumeOutbox = { ...sameWaitNonResumeOutbox,
+      payload: { ...sameWaitNonResumeOutbox.payload, idempotencyKey: resumeKey } }
+    expect(scoutWaitResumeOutboxCandidate(wrongTypeResumeOutbox, identity.waitId, resumeKey, [], [], [])).toBe(true)
+    expect(scoutWaitResumeOutboxCandidate({ ...wrongTypeResumeOutbox, payload: { ...wrongTypeResumeOutbox.payload, type: "turn.resumed" } }, identity.waitId, resumeKey, [], [], [])).toBe(true)
+    expect(matches("archive_ready", [event], [wrongTypeResumeOutbox])).toBe(false)
+    expect(scoutWaitResumeOutboxCandidate({ ...sameWaitNonResumeOutbox, payload: { ...sameWaitNonResumeOutbox.payload, eventId: event.id } }, identity.waitId, resumeKey, [event.id], eventOutboxKeys, eventOutboxIds)).toBe(true)
+    const unrelatedEvents = [sameWaitNonResumeEvent, sameWaitStepEvent].filter(candidate => scoutWaitResumeEventCandidate(candidate, identity.waitId, resumeKey))
+    const unrelatedOutboxes = [sameWaitNonResumeOutbox, sameWaitStepOutbox].filter(candidate =>
+      scoutWaitResumeOutboxCandidate(candidate, identity.waitId, resumeKey, [], [], []))
+    expect(matches("inline_ready", unrelatedEvents, unrelatedOutboxes)).toBe(true)
+  })
+
   it("allows one new wait only after the exact durable timeout and rejects repeat, foreign, or stale evidence", async () => {
     const owner = fixture()
     const worker = startTaskGraphRestartWorker("scout-restart-timeout-self-test", {
@@ -18450,8 +18584,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         .filter(line => line.startsWith("P3_SCOUT_RESTART_CHECKPOINT root_scout_recovery_wait_"))
       const rootWaits = await pool!.query<{
         id: string; stepId: string; idempotencyKey: string; status: string; targetTaskIds: unknown
-        matchedTaskIds: unknown; result: unknown; consumedAt: Date | null
-      }>(`SELECT "id", "stepId", "idempotencyKey", "status", "targetTaskIds", "matchedTaskIds", "result", "consumedAt"
+        matchedTaskIds: unknown; result: unknown; suspendedAt: Date | null; consumedAt: Date | null
+      }>(`SELECT "id", "stepId", "idempotencyKey", "status", "targetTaskIds", "matchedTaskIds", "result", "suspendedAt", "consumedAt"
           FROM "agent_wait_conditions" WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3
             AND "parentTaskId" = $4 AND "idempotencyKey" = ANY($5::text[]) ORDER BY "idempotencyKey"`,
       [value.userId, value.sessionId, value.turnId, rootTaskIdForCleanup!, [
@@ -18475,20 +18609,60 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         expect(recoveryCheckpoints.filter(line => line.endsWith("root_scout_recovery_wait_requested"))).toHaveLength(1)
         expect(recoveryCheckpoints.filter(line => line.endsWith("root_scout_recovery_wait_inline_ready")
           || line.endsWith("root_scout_recovery_wait_archive_ready"))).toHaveLength(1)
+        const readyPhase = scoutRecoveryWaitReadyPhase(recoveryCheckpoints)
+        if (readyPhase === null) throw new Error("Scout recovery wait ready phase is ambiguous")
         expect(recoveryWait).toMatchObject({
           status: "ready", targetTaskIds: [scoutTaskIdForCleanup!], matchedTaskIds: [scoutTaskIdForCleanup!],
-          consumedAt: expect.any(Date),
         })
         expect(recoveryWait!.id).not.toBe(originalWait.id)
         expect(recoveryWait!.stepId).not.toBe(originalWait.stepId)
-        const recoveryOutcome = record(record(recoveryWait!.result)?.outcome)
-        expect(recoveryOutcome).toMatchObject({
-          waitId: recoveryWait!.id, status: "ready", targetTaskIds: [scoutTaskIdForCleanup!],
-          matchedTaskIds: [scoutTaskIdForCleanup!],
-        })
-        const recoveryTasks = Array.isArray(recoveryOutcome?.tasks) ? recoveryOutcome.tasks.map(record) : []
-        expect(recoveryTasks).toHaveLength(1)
-        expect(recoveryTasks[0]).toMatchObject({ taskId: scoutTaskIdForCleanup, role: "scout", status: "completed" })
+        const recoveryResult = record(recoveryWait!.result)
+        const resumeKey = `agent-wait:${recoveryWait!.id}:resumed`
+        const wakeEvents = await pool!.query<RecordValue>(
+          `SELECT "id", "sessionId", "turnId", "itemId", "taskId", "sequence", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload"
+           FROM "agent_events"
+           WHERE ("type" = 'turn.resumed' AND ("causationId" = $1 OR "payload"->>'waitId' = $1))
+              OR "idempotencyKey" = $2
+           ORDER BY "sessionId", "turnId", "sequence", "id"`,
+          [recoveryWait!.id, resumeKey],
+        )
+        const resumeEventIds = wakeEvents.rows.flatMap(event => typeof event.id === "string" && event.id.trim() ? [event.id] : [])
+        const resumeOutboxKeys = resumeEventIds.map(eventId => `agent-event:${eventId}`)
+        const resumeOutboxIds = resumeEventIds.map(eventId => `agent-outbox-${eventId}`)
+        const wakeOutboxes = await pool!.query<RecordValue>(
+          `SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload"
+           FROM "agent_outbox"
+           WHERE ("topic" = 'agent.session.event' AND "payload"->>'type' = 'turn.resumed'
+                  AND ("payload"->>'causationId' = $1 OR "payload"->'payload'->>'waitId' = $1))
+             OR "payload"->>'idempotencyKey' = $2 OR "idempotencyKey" = $2
+             OR "payload"->>'eventId' = ANY($3::text[])
+             OR "idempotencyKey" = ANY($4::text[]) OR "id" = ANY($5::text[])
+           ORDER BY "aggregateId", "topic", "idempotencyKey", "id"`,
+          [recoveryWait!.id, resumeKey, resumeEventIds, resumeOutboxKeys, resumeOutboxIds],
+        )
+        // The Worker writes the resumed event, its session-event outbox, and turn dispatch in one transaction.
+        // The stable dispatch row is upserted, so its row count cannot prove an attempt delta without a pre-wait snapshot.
+        expect(scoutRecoveryWaitWakeAuditMatches(
+          readyPhase, value.sessionId, value.turnId, recoveryWait!.id, scoutTaskIdForCleanup!,
+          wakeEvents.rows, wakeOutboxes.rows,
+        )).toBe(true)
+        if (readyPhase === "inline_ready") {
+          expect(recoveryWait).toMatchObject({ suspendedAt: null, consumedAt: null })
+          expect(recoveryResult?.request).toMatchObject({
+            targetTaskIds: [scoutTaskIdForCleanup!], mode: "all", timeoutMs: 30_000,
+          })
+          expect(recoveryResult?.outcome).toBeUndefined()
+        } else {
+          expect(recoveryWait).toMatchObject({ suspendedAt: expect.any(Date), consumedAt: expect.any(Date) })
+          const recoveryOutcome = record(recoveryResult?.outcome)
+          expect(recoveryOutcome).toMatchObject({
+            waitId: recoveryWait!.id, status: "ready", targetTaskIds: [scoutTaskIdForCleanup!],
+            matchedTaskIds: [scoutTaskIdForCleanup!],
+          })
+          const recoveryTasks = Array.isArray(recoveryOutcome?.tasks) ? recoveryOutcome.tasks.map(record) : []
+          expect(recoveryTasks).toHaveLength(1)
+          expect(recoveryTasks[0]).toMatchObject({ taskId: scoutTaskIdForCleanup, role: "scout", status: "completed" })
+        }
       } else {
         expect(rootWaits.rows).toHaveLength(2)
         expect(recoveryWait).toBeUndefined()
