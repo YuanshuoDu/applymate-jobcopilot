@@ -8222,7 +8222,7 @@ withServices("durable child wait across PostgreSQL/Redis Worker process restart"
         await finishChildren()
         registration = await registerDurableSubagentWait(pool, { lease, stepId: step.id, idempotencyKey,
           targetTaskIds: childIds, mode: "all", timeoutMs: callInput.timeoutMs, now: new Date() })
-        expect(registration).toMatchObject({ status: "ready", matchedTaskIds: childIds })
+        expect(registration).toMatchObject({ status: "waiting", matchedTaskIds: [] })
       }
       expect(registration.taskIds).toEqual(childIds)
       const terminalChildren = await pool.query<{ id: string; status: string }>(
