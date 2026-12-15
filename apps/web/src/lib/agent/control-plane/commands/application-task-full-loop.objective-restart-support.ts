@@ -19,6 +19,7 @@ type ProjectionRestartInput<Worker extends ObjectiveRestartWorker> = Readonly<{
   assertCommittedResult(phase: "blocked" | "crashed"): Promise<void>
   startExactlyOneWorker(): Worker
   waitUntilReady(worker: Worker, timeoutMs: number): Promise<void>
+  onBarrierWaitFailure?(phase: "waiting_for_projection_block" | "waiting_for_projection_unblock"): Promise<void>
 }>
 
 /** Polls only the one advisory key held by the exact synthetic Job barrier. */
@@ -46,10 +47,10 @@ export async function restartObjectiveWorkerAtProjectionBarrier<Worker extends O
   try {
     barrier = await input.installBarrier()
     await input.publishFinalApproval()
-    await barrier.waitUntilBlocked()
+    await waitForBarrier(input, barrier.waitUntilBlocked, "waiting_for_projection_block")
     await input.assertCommittedResult("blocked")
     await terminate(input.worker, input.waitForExit)
-    await barrier.waitUntilUnblocked()
+    await waitForBarrier(input, barrier.waitUntilUnblocked, "waiting_for_projection_unblock")
     await input.assertCommittedResult("crashed")
     await barrier.cleanup()
     barrierCleaned = true
@@ -61,12 +62,23 @@ export async function restartObjectiveWorkerAtProjectionBarrier<Worker extends O
       if (successor) await terminate(successor, input.waitForExit)
       if (barrier && !barrierCleaned) {
         await terminate(input.worker, input.waitForExit)
-        await barrier.waitUntilUnblocked()
+        await waitForBarrier(input, barrier.waitUntilUnblocked, "waiting_for_projection_unblock")
         await barrier.cleanup()
       }
     } catch (cleanupError) {
       throw new AggregateError([error, cleanupError], "objective_projection_restart_cleanup_failed")
     }
+    throw error
+  }
+}
+
+async function waitForBarrier<Worker extends ObjectiveRestartWorker>(
+  input: ProjectionRestartInput<Worker>, wait: () => Promise<void>,
+  phase: "waiting_for_projection_block" | "waiting_for_projection_unblock",
+): Promise<void> {
+  try { await wait() }
+  catch (error: unknown) {
+    try { await input.onBarrierWaitFailure?.(phase) } catch { /* Diagnostics must not replace the barrier failure. */ }
     throw error
   }
 }

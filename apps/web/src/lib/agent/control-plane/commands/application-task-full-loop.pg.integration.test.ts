@@ -449,6 +449,23 @@ type ObjectiveSubmitBoundary = Readonly<{
   fenceUnavailable: boolean; stopped: boolean; requestStarted: boolean; requestForwarded: boolean
 }>
 type ObjectiveSubmitBoundaryTrace = Readonly<{ child: Child; lineOffset: number }>
+type ObjectiveSubmitDiagnosticStage =
+  | "single_outbox_read_started" | "single_outbox_read_completed"
+  | "single_publication_wait_started" | "single_publication_wait_completed"
+  | "single_terminal_task_read_started" | "single_terminal_task_read_completed"
+  | "wave_outbox_read_started" | "wave_outbox_read_completed"
+  | "wave_final_approval_started" | "wave_final_approval_accepted"
+  | "wave_publication_wait_started" | "wave_publication_wait_completed"
+  | "wave_terminal_turn_wait_started" | "wave_terminal_turn_wait_completed"
+  | "wave_terminal_task_read_started" | "wave_terminal_task_read_completed"
+  | "wave_projection_wait_blocked_started" | "wave_projection_wait_blocked_failed" | "wave_projection_wait_blocked_completed"
+  | "wave_projection_wait_unblocked_started" | "wave_projection_wait_unblocked_failed" | "wave_projection_wait_unblocked_completed"
+type ObjectiveSubmitDiagnosticScope = Readonly<{
+  userId: string; sessionId: string; jobId: string; applicationTaskId: string; fillTurnId: string; approvalId: string
+  slotOrdinal: number; routeGetBaseline: number; routePostBaseline: Readonly<{ attempts: number; valid: number; malformed: number }>
+  browserEventBaseline?: ObjectiveBrowserEventStats; reviewedFillOutboxId?: string
+  boundaryTrace?: ObjectiveSubmitBoundaryTrace; projectionBarrierJobId?: string; worker?: Child
+}>
 const OBJECTIVE_SUBMIT_BOUNDARY_PREFIX = "OBJECTIVE_SUBMIT_BOUNDARY "
 const OBJECTIVE_SUBMIT_BOUNDARY_KEYS = ["armed", "candidateSeen", "fenceEntered", "taskInactive",
   "fenceUnavailable", "stopped", "requestStarted", "requestForwarded"] as const
@@ -1742,6 +1759,10 @@ function selectedJobFullLoopPhase(phase: SelectedJobFullLoopPhase): void {
   process.stdout.write(`SELECTED_JOB_FULL_LOOP_PHASE ${phase}\n`)
 }
 
+function objectiveSubmitDiagnosticStage(stage: ObjectiveSubmitDiagnosticStage): void {
+  process.stdout.write(`OBJECTIVE_SUBMIT_DIAGNOSTIC_STAGE ${stage}\n`)
+}
+
 describe("Objective fixture worker isolation", () => {
   it("pins Objective and TaskGraph gates for each spawned worker profile", () => {
     const inherited = { ENABLE_AGENT_OBJECTIVE_TAILOR: "1", ENABLE_AGENT_OBJECTIVE_TAILOR_WAVES: "1" }
@@ -1997,69 +2018,227 @@ async function waitForReviewedApplicationTask(jobId: string, predicate: (task: A
   throw new Error(`Reviewed ApplicationTask did not reach the expected state; status=${latest?.status ?? "missing"}; checkpoint=${latest?.checkpoint ?? "missing"}`)
 }
 
+const OBJECTIVE_SUBMIT_DIAGNOSTIC_TIMEOUT_MS = 4_000
+const OBJECTIVE_SUBMIT_QUEUE_STATES = new Set([
+  "waiting", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized",
+])
+const OBJECTIVE_SUBMIT_ZERO_BROWSER_EVENTS: ObjectiveBrowserEventStats = {
+  buttonClicks: 0, formSubmits: 0, invalidResume: 0, invalidCoverLetter: 0, invalidOther: 0,
+}
+
 async function objectiveSubmitTimeoutSnapshot(input: {
-  sessionId: string; jobId: string; applicationTaskId: string; fillTurnId: string; approvalId: string
-  constraintHash: string; workerTaskId: string; slotOrdinal: number; routeGetBaseline: number
-  browserEventBaseline: ObjectiveBrowserEventStats | undefined
-  boundaryTrace?: ObjectiveSubmitBoundaryTrace
+  stage: ObjectiveSubmitDiagnosticStage; scope: ObjectiveSubmitDiagnosticScope
 }) {
-  const objectiveSubmitBoundary = objectiveSubmitBoundaryFromLines(
-    input.boundaryTrace?.child.lines, input.boundaryTrace?.lineOffset)
-  try {
-    const [task, approval, starts, attempts, stats] = await Promise.all([
-      testDb.applicationTask.findFirst({ where: { id: input.applicationTaskId, userId: ids.user,
-        sessionId: input.sessionId, jobId: input.jobId, fillTurnId: input.fillTurnId } }),
-      testDb.agentApproval.findFirst({ where: { id: input.approvalId, userId: ids.user, sessionId: input.sessionId,
-        turnId: input.fillTurnId, taskId: input.applicationTaskId, jobId: input.jobId, type: "submit_application" } }),
-      testDb.applicationTaskEvent.findMany({ where: { taskId: input.applicationTaskId,
-        type: "submission_execution_started", actor: "worker" }, take: 2,
-        select: { id: true, taskId: true, type: true, actor: true, body: true, data: true } }),
-      testDb.submissionAttempt.findMany({ where: { userId: ids.user, jobId: input.jobId, receiptId: input.approvalId,
-        constraintHash: input.constraintHash }, take: 2,
-        select: { state: true, errorCode: true, constraintHash: true } }),
-      requestFixtureStats(500).catch(() => null),
-    ])
-    const taskErrorCategory = await objectiveSubmitTaskErrorCategory(task?.error)
-    const startData = starts.length === 1 ? jsonRecord(starts[0]?.data) : null
-    const startExecutionId = typeof startData?.executionId === "string" ? startData.executionId : ""
-    const expectedStart = { applicationTaskId: input.applicationTaskId, approvalId: input.approvalId,
-      constraintHash: input.constraintHash, executionId: startExecutionId, fillTurnId: input.fillTurnId,
-      jobId: input.jobId, sessionId: input.sessionId, userId: ids.user, workerTaskId: input.workerTaskId }
-    const exactStartMarker = Boolean(starts.length === 1 && startExecutionId.length > 0
-      && starts[0]?.id === `evt_${startExecutionId}`
-      && starts[0]?.taskId === input.applicationTaskId && starts[0]?.type === "submission_execution_started"
-      && starts[0]?.actor === "worker" && starts[0]?.body === "Submit execution started"
-      && isDeepStrictEqual(startData, expectedStart))
-    const receipt = input.slotOrdinal >= 1 && input.slotOrdinal <= 8
-      ? stats?.objectiveSubmitReceipts[input.slotOrdinal - 1] : undefined
-    const observedGets = stats?.objectiveGetCounts[input.slotOrdinal - 1]
-    return {
-      available: Boolean(task),
-      task: task ? { status: reviewedFillDiagnosticValue(task.status, REVIEWED_FILL_DIAGNOSTIC_STATUSES),
-        checkpoint: reviewedFillDiagnosticValue(task.checkpoint, REVIEWED_FILL_DIAGNOSTIC_CHECKPOINTS),
-        errorCategory: taskErrorCategory } : null,
-      selectedRouteGetDelta: Number.isSafeInteger(observedGets)
-        ? Math.min(1000, Math.max(0, Number(observedGets) - input.routeGetBaseline)) : null,
-      objectiveBrowserEvents: objectiveBrowserEventDelta(
-        stats?.objectiveBrowserEvents?.[input.slotOrdinal - 1], input.browserEventBaseline),
-      post: receipt ? { attempted: Math.min(1000, Math.max(0, receipt.attempts)),
-        valid: Math.min(1000, Math.max(0, receipt.validAttempts)), rejected: Math.min(1000, Math.max(0, receipt.malformedAttempts)) } : null,
-      receiptOutcome: { present: approval !== null,
-        status: approval ? reviewedFillDiagnosticValue(approval.status, new Set(["pending", "approved", "consumed", "rejected", "expired"])) : null,
-        consumedAtValid: approval?.consumedAt instanceof Date, sameScopeHash: approval?.scopeHash === input.constraintHash },
-      submissionAttempt: { count: Math.min(2, attempts.length),
-        state: attempts.length === 1 ? diagnosticSubmissionAttemptState(attempts[0]?.state) : attempts.length > 1 ? "other" : null,
-        errorCategory: attempts.length === 1 ? diagnosticSubmissionAttemptErrorCode(attempts[0]?.errorCode) : null,
-        sameScopeHash: attempts.length === 1 && attempts[0]?.constraintHash === input.constraintHash },
-      consumedReceipt: Boolean(approval && approval.status === "consumed" && approval.consumedAt instanceof Date
-        && approval.scopeHash === input.constraintHash),
-      exactSubmissionStartMarker: exactStartMarker,
-      currentlyInRequestStartedCheckpoint: task?.status === "filling" && task.checkpoint === "submission_request_started",
-      objectiveSubmitBoundary: objectiveSubmitBoundary ?? null,
-    }
-  } catch {
-    return { available: false, objectiveSubmitBoundary: objectiveSubmitBoundary ?? null }
+  const { scope } = input
+  const objectiveSubmitBoundary = objectiveSubmitBoundaryFromLines(scope.boundaryTrace?.child.lines, scope.boundaryTrace?.lineOffset)
+  if (!enabled || !databaseUrl || !validObjectiveSubmitDiagnosticScope(scope)) {
+    return { stage: input.stage, database: { available: false }, objectiveSubmitBoundary: objectiveSubmitBoundary ?? null }
   }
+
+  const { Client } = workerRequire("pg") as { Client: new (options: {
+    connectionString: string; connectionTimeoutMillis: number; query_timeout: number; statement_timeout: number
+  }) => {
+    connect(): Promise<void>
+    query(sql: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>
+    end(): Promise<void>
+  } }
+  const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 1_000,
+    query_timeout: 1_500, statement_timeout: 1_000 })
+  const readDatabase = async () => {
+    try {
+      await client.connect()
+      const result = await client.query(`SELECT
+        (SELECT to_jsonb(task) FROM (SELECT "status", "checkpoint", "error", "workerTaskId" FROM "application_tasks"
+          WHERE "id"=$4 AND "userId"=$1 AND "sessionId"=$2 AND "jobId"=$3 AND "fillTurnId"=$5 LIMIT 1) AS task) AS task,
+        (SELECT to_jsonb(approval) FROM (SELECT "type", "status", "revision", "consumedAt", "scopeHash" FROM "agent_approvals"
+          WHERE "id"=$6 AND "userId"=$1 AND "sessionId"=$2 AND "turnId"=$5 AND "taskId"=$4 AND "jobId"=$3
+            AND "type"='submit_application' LIMIT 1) AS approval) AS approval,
+        COALESCE((SELECT jsonb_agg(to_jsonb(outbox)) FROM (SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload",
+          "publishedAt", "attemptCount", "lastError" FROM "agent_outbox" WHERE "topic"='application.submit.dispatch'
+          AND "aggregateId"=$2 AND "payload"->>'userId'=$1 AND "payload"->>'sessionId'=$2
+          AND "payload"->>'jobId'=$3 AND "payload"->>'applicationTaskId'=$4 AND "payload"->>'fillTurnId'=$5
+          AND "payload"->>'receiptId'=$6 ORDER BY "createdAt" DESC LIMIT 2) AS outbox), '[]'::jsonb) AS outboxes,
+        COALESCE((SELECT jsonb_agg(to_jsonb(attempt)) FROM (SELECT "state", "errorCode", "constraintHash"
+          FROM "submission_attempt" WHERE "userId"=$1 AND "jobId"=$3 AND "receiptId"=$6 LIMIT 2) AS attempt), '[]'::jsonb) AS attempts,
+        COALESCE((SELECT jsonb_agg(to_jsonb(event)) FROM (SELECT "id", "taskId", "type", "actor", "body", "data"
+          FROM "application_task_events" WHERE "taskId"=$4 AND "type"='submission_execution_started'
+            AND "actor"='worker' ORDER BY "createdAt" DESC LIMIT 2) AS event), '[]'::jsonb) AS starts,
+        CASE WHEN $8::boolean THEN (SELECT count(*)::int FROM pg_locks WHERE "locktype"='advisory'
+          AND "classid"=((hashtextextended($7::text,1338)::bigint >> 32) & 4294967295)::oid
+          AND "objid"=(hashtextextended($7::text,1338)::bigint & 4294967295)::oid
+          AND "objsubid"=1 AND NOT "granted") ELSE NULL END AS "projectionWaiterCount"`, [
+        scope.userId, scope.sessionId, scope.jobId, scope.applicationTaskId, scope.fillTurnId,
+        scope.approvalId, scope.projectionBarrierJobId ?? scope.jobId, Boolean(scope.projectionBarrierJobId),
+      ])
+      return result.rows[0] ?? null
+    } finally { await client.end().catch(() => undefined) }
+  }
+
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined
+  const boundedRead = await Promise.race([
+    readDatabase().then(value => ({ kind: "read" as const, value }), () => ({ kind: "unavailable" as const })),
+    new Promise<{ kind: "timeout" }>(resolve => { deadlineTimer = setTimeout(() => resolve({ kind: "timeout" }), OBJECTIVE_SUBMIT_DIAGNOSTIC_TIMEOUT_MS) }),
+  ])
+  if (deadlineTimer) clearTimeout(deadlineTimer)
+  const row = boundedRead.kind === "read" ? boundedRead.value : null
+  const task = jsonRecord(row?.task), approval = jsonRecord(row?.approval)
+  const outboxes = diagnosticRecordArray(row?.outboxes, 2), attempts = diagnosticRecordArray(row?.attempts, 2)
+  const starts = diagnosticRecordArray(row?.starts, 2), outbox = outboxes.length === 1 ? outboxes[0] : null
+  const payload = jsonRecord(outbox?.payload), taskWorkerTaskId = task?.workerTaskId
+  const workerTaskId = typeof payload?.workerTaskId === "string" ? payload.workerTaskId : null
+  const scopeHash = typeof approval?.scopeHash === "string" ? approval.scopeHash : null
+  const dispatchDigest = createHash("sha256").update(JSON.stringify([scope.applicationTaskId, scope.fillTurnId, scope.approvalId])).digest("hex")
+  const expectedWorkerTaskId = `apply-submit-${dispatchDigest}`
+  const outboxScopeMatches = Boolean(outbox && payload && outbox.topic === "application.submit.dispatch"
+    && outbox.id === `application-submit-outbox-${dispatchDigest}`
+    && outbox.idempotencyKey === `application-submit:${dispatchDigest}` && outbox.aggregateId === scope.sessionId
+    && payload.userId === scope.userId && payload.sessionId === scope.sessionId
+    && payload.jobId === scope.jobId && payload.applicationTaskId === scope.applicationTaskId
+    && payload.fillTurnId === scope.fillTurnId && payload.receiptId === scope.approvalId
+    && payload.workerTaskId === expectedWorkerTaskId && workerTaskId === expectedWorkerTaskId
+    && /^[a-f0-9]{64}$/.test(String(payload.constraintHash ?? "")))
+  const [taskErrorCategory, queue] = await Promise.all([
+    task ? objectiveSubmitTaskErrorCategory(task.error).catch(() => "other") : Promise.resolve(null),
+    readObjectiveSubmitQueueState(outboxScopeMatches && workerTaskId === expectedWorkerTaskId ? workerTaskId : null, scope),
+  ])
+  const start = starts.length === 1 ? starts[0] : null, startData = jsonRecord(start?.data)
+  const executionId = typeof startData?.executionId === "string" ? startData.executionId : ""
+  const expectedStart = { applicationTaskId: scope.applicationTaskId, approvalId: scope.approvalId,
+    constraintHash: scopeHash, executionId, fillTurnId: scope.fillTurnId, jobId: scope.jobId,
+    sessionId: scope.sessionId, userId: scope.userId, workerTaskId }
+  const exactStart = Boolean(start && executionId && start.id === `evt_${executionId}`
+    && start.taskId === scope.applicationTaskId && start.type === "submission_execution_started"
+    && start.actor === "worker" && start.body === "Submit execution started"
+    && isDeepStrictEqual(startData, expectedStart) && outboxScopeMatches && scopeHash === payload?.constraintHash)
+  const attempt = attempts.length === 1 ? attempts[0] : null
+  const attemptScopeMatches = Boolean(attempt && scopeHash && attempt.constraintHash === scopeHash
+    && payload?.constraintHash === scopeHash)
+  const projectionWaiterCount = boundedDiagnosticWaiterCount(row?.projectionWaiterCount)
+  const stats = await requestFixtureStats(500).catch(() => null)
+  const receipt = stats && scope.slotOrdinal >= 1 && scope.slotOrdinal <= 8
+    ? stats.objectiveSubmitReceipts[scope.slotOrdinal - 1] : undefined
+  const eventBaseline = scope.browserEventBaseline ?? OBJECTIVE_SUBMIT_ZERO_BROWSER_EVENTS
+  const bridge = scope.reviewedFillOutboxId
+    ? reviewedFillBridgeAttempts.filter(value => value.outboxId === scope.reviewedFillOutboxId) : []
+  return {
+    stage: input.stage,
+    database: row ? {
+      available: true,
+      task: { present: Boolean(task), status: task ? reviewedFillDiagnosticValue(task.status, REVIEWED_FILL_DIAGNOSTIC_STATUSES) : null,
+        checkpoint: task ? reviewedFillDiagnosticValue(task.checkpoint, REVIEWED_FILL_DIAGNOSTIC_CHECKPOINTS) : null,
+        errorCategory: taskErrorCategory, workerTaskMatched: Boolean(taskWorkerTaskId && taskWorkerTaskId === workerTaskId) },
+      approval: { present: Boolean(approval), status: approval
+        ? reviewedFillDiagnosticValue(approval.status, new Set(["pending", "approved", "consumed", "rejected", "expired"])) : null,
+        consumedAtPresent: Boolean(approval?.consumedAt), scopeHashMatchesOutbox: Boolean(scopeHash && payload?.constraintHash === scopeHash) },
+      outbox: { count: diagnosticCountBucket(outboxes.length), published: outbox ? Boolean(outbox.publishedAt) : null,
+        attempts: outbox ? diagnosticCounter(outbox.attemptCount) : null,
+        lastErrorCategory: outbox ? diagnosticSubmitOutboxErrorCategory(outbox.lastError) : null,
+        exactScope: outboxScopeMatches },
+      queue,
+      submissionAttempt: { count: diagnosticCountBucket(attempts.length),
+        state: attempt ? diagnosticSubmissionAttemptState(attempt.state) : null,
+        errorCategory: attempt ? diagnosticSubmissionAttemptErrorCode(attempt.errorCode) : null,
+        scopeHashMatches: attemptScopeMatches },
+      startMarker: { count: diagnosticCountBucket(starts.length), exact: exactStart },
+      projectionWaiterCount,
+    } : { available: false },
+    site: {
+      routeGetDelta: diagnosticCounterDelta(stats?.objectiveGetCounts?.[scope.slotOrdinal - 1], scope.routeGetBaseline),
+      browserEvents: objectiveBrowserEventDelta(stats?.objectiveBrowserEvents?.[scope.slotOrdinal - 1], eventBaseline),
+      post: receipt ? {
+        attempted: diagnosticCounterDelta(receipt.attempts, scope.routePostBaseline.attempts),
+        valid: diagnosticCounterDelta(receipt.validAttempts, scope.routePostBaseline.valid),
+        malformed: diagnosticCounterDelta(receipt.malformedAttempts, scope.routePostBaseline.malformed),
+      } : null,
+    },
+    reviewedFillBridge: {
+      count: Math.min(20, bridge.length), overflow: bridge.length > 20,
+      http200: Math.min(20, bridge.filter(value => value.status === 200).length),
+      deferred: Math.min(20, bridge.filter(value => value.acknowledgement === "deferred").length),
+      queued: Math.min(20, bridge.filter(value => value.acknowledgement === "queued").length),
+      duplicate: Math.min(20, bridge.filter(value => value.acknowledgement === "duplicate").length),
+      terminal: Math.min(20, bridge.filter(value => value.acknowledgement === "terminal").length),
+      other: Math.min(20, bridge.filter(value => !["deferred", "queued", "duplicate", "terminal"].includes(String(value.acknowledgement))).length),
+      dropped: Math.min(20, bridge.filter(value => value.acknowledgementDropped).length),
+    },
+    workerRunning: scope.worker ? !exited(scope.worker) : null,
+    objectiveSubmitBoundary: objectiveSubmitBoundary ?? null,
+  }
+}
+
+async function safeObjectiveSubmitTimeoutSnapshot(input: Parameters<typeof objectiveSubmitTimeoutSnapshot>[0]) {
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  const fallback = { stage: input.stage, database: { available: false } }
+  try {
+    return await Promise.race([objectiveSubmitTimeoutSnapshot(input),
+      new Promise<typeof fallback>(resolve => { timeout = setTimeout(() => resolve(fallback), OBJECTIVE_SUBMIT_DIAGNOSTIC_TIMEOUT_MS) })])
+  } catch { return fallback }
+  finally { if (timeout) clearTimeout(timeout) }
+}
+
+async function readObjectiveSubmitQueueState(workerTaskId: string | null, scope: ObjectiveSubmitDiagnosticScope) {
+  if (!workerTaskId || !applyQueue) return { state: "unavailable", attemptsMade: null, scopeMatches: false }
+  const operation = (async () => {
+    const job = await applyQueue!.getJob(workerTaskId)
+    if (!job) return { state: "absent", attemptsMade: 0, scopeMatches: false }
+    const state = await job.getState(), data = jsonRecord(job.data)
+    return {
+      state: OBJECTIVE_SUBMIT_QUEUE_STATES.has(state) ? state : "other",
+      attemptsMade: diagnosticCounter(job.attemptsMade),
+      scopeMatches: job.id === workerTaskId && data?.userId === scope.userId && data?.sessionId === scope.sessionId
+        && data?.jobId === scope.jobId && data?.applicationTaskId === scope.applicationTaskId
+        && data?.fillTurnId === scope.fillTurnId && data?.receiptId === scope.approvalId,
+    }
+  })()
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  const result = await Promise.race([
+    operation.then(value => ({ kind: "value" as const, value }), () => ({ kind: "unavailable" as const })),
+    new Promise<{ kind: "timeout" }>(resolve => { timeout = setTimeout(() => resolve({ kind: "timeout" }), 1_500) }),
+  ])
+  if (timeout) clearTimeout(timeout)
+  return result.kind === "value" ? result.value : { state: "unavailable", attemptsMade: null, scopeMatches: false }
+}
+
+function validObjectiveSubmitDiagnosticScope(scope: ObjectiveSubmitDiagnosticScope): boolean {
+  const expectedSession = scope.userId === ids.user ? `full-loop-objective-session-${runId}`
+    : scope.userId === `${ids.user}-objective-wave` ? `full-loop-objective-wave-session-${runId}` : null
+  return expectedSession !== null
+    ? scope.sessionId === expectedSession && reviewedSessionIds.includes(scope.sessionId)
+      && reviewedJobIds.includes(scope.jobId)
+      && (!scope.projectionBarrierJobId || scope.projectionBarrierJobId === scope.jobId)
+      && [scope.applicationTaskId, scope.fillTurnId, scope.approvalId].every(value => typeof value === "string"
+        && value.length > 0 && value.length <= 256 && value.trim() === value)
+      && Number.isInteger(scope.slotOrdinal) && scope.slotOrdinal >= 1 && scope.slotOrdinal <= 8
+      && Number.isSafeInteger(scope.routeGetBaseline) && scope.routeGetBaseline >= 0
+      && [scope.routePostBaseline.attempts, scope.routePostBaseline.valid, scope.routePostBaseline.malformed]
+        .every(value => Number.isSafeInteger(value) && value >= 0)
+    : false
+}
+
+function diagnosticRecordArray(value: unknown, limit: number): Record<string, unknown>[] {
+  if (!Array.isArray(value)) return []
+  return value.slice(0, limit).flatMap(entry => {
+    const row = jsonRecord(entry)
+    return row ? [row] : []
+  })
+}
+
+function diagnosticCounter(value: unknown): number | null {
+  return Number.isSafeInteger(value) && Number(value) >= 0 ? Math.min(1000, Number(value)) : null
+}
+
+function diagnosticCounterDelta(value: unknown, baseline: number): number | null {
+  if (!Number.isSafeInteger(value) || Number(value) < baseline || !Number.isSafeInteger(baseline) || baseline < 0) return null
+  return Math.min(1000, Number(value) - baseline)
+}
+
+function diagnosticCountBucket(value: number): "zero" | "one" | "multiple" {
+  return value === 0 ? "zero" : value === 1 ? "one" : "multiple"
+}
+
+function boundedDiagnosticWaiterCount(value: unknown): "zero" | "one" | "multiple" | "unavailable" {
+  if (!Number.isSafeInteger(value) || Number(value) < 0) return "unavailable"
+  return diagnosticCountBucket(Number(value))
 }
 
 async function objectiveSubmitTaskErrorCategory(value: unknown): Promise<string | null> {
@@ -3235,6 +3414,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
   it("fills the corrected Objective slot without submission, then separately approves and verifies synthetic submission on the same Turn", () => {
     const completeStandaloneScenario = beginObjectiveStandaloneScenario()
+    let submitDiagnosticScope: ObjectiveSubmitDiagnosticScope | null = null
+    let submitDiagnosticStage: ObjectiveSubmitDiagnosticStage = "single_outbox_read_started"
+    let submitDiagnosticEmitted = false
+    onTestFailed(async () => {
+      if (!submitDiagnosticScope || submitDiagnosticEmitted) return
+      submitDiagnosticEmitted = true
+      const snapshot = await safeObjectiveSubmitTimeoutSnapshot({ stage: submitDiagnosticStage, scope: submitDiagnosticScope })
+      process.stderr.write(`OBJECTIVE_FINAL_SUBMIT_FAILURE ${JSON.stringify(snapshot)}\n`)
+    })
     return (async () => {
     const sessionId = `full-loop-objective-session-${runId}`
     const suffix = `full-loop-objective-${runId}`
@@ -3912,27 +4100,49 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
       expect(approvalResponse.status).toBe(200)
       selectedJobFullLoopPhase("objective_single_submit_approved")
+      submitDiagnosticScope = {
+        userId: ids.user, sessionId, jobId: selectedJobId, applicationTaskId: applicationTaskId!, fillTurnId,
+        approvalId: submitApproval.id, slotOrdinal: selectedFixtureOrdinal,
+        routeGetBaseline: beforeFinalApproval.objectiveGetCounts[selectedFixtureOrdinal - 1] ?? 0,
+        routePostBaseline: {
+          attempts: beforeFinalApproval.objectiveSubmitReceipts[selectedFixtureOrdinal - 1]?.attempts ?? 0,
+          valid: beforeFinalApproval.objectiveSubmitReceipts[selectedFixtureOrdinal - 1]?.validAttempts ?? 0,
+          malformed: beforeFinalApproval.objectiveSubmitReceipts[selectedFixtureOrdinal - 1]?.malformedAttempts ?? 0,
+        }, ...(beforeFinalApproval.objectiveBrowserEvents[selectedFixtureOrdinal - 1]
+          ? { browserEventBaseline: beforeFinalApproval.objectiveBrowserEvents[selectedFixtureOrdinal - 1] } : {}),
+        reviewedFillOutboxId: handoff.id, boundaryTrace: objectiveSubmitBoundaryTrace,
+        ...(worker ? { worker } : {}),
+      }
+      submitDiagnosticStage = "single_outbox_read_started"
+      objectiveSubmitDiagnosticStage(submitDiagnosticStage)
       const submitDispatches = await testDb.agentOutbox.findMany({ where: {
         aggregateId: sessionId, topic: "application.submit.dispatch",
       }, select: { id: true, idempotencyKey: true, publishedAt: true, payload: true } })
+      submitDiagnosticStage = "single_outbox_read_completed"
+      objectiveSubmitDiagnosticStage(submitDiagnosticStage)
       expect(submitDispatches).toHaveLength(1)
       const submitDispatch = submitDispatches[0]!
       expect(jsonString(submitDispatch.payload, "constraintHash")).toBe(submitConstraintHash)
       const submitWorkerTaskId = jsonString(submitDispatch.payload, "workerTaskId")
       if (!submitWorkerTaskId) throw new Error("Submit outbox Worker task identity is missing")
+      submitDiagnosticStage = "single_publication_wait_started"
+      objectiveSubmitDiagnosticStage(submitDiagnosticStage)
       await waitForOutboxPublished(submitDispatch.id)
+      submitDiagnosticStage = "single_publication_wait_completed"
+      objectiveSubmitDiagnosticStage(submitDiagnosticStage)
 
       let submittedTask: ApplicationTaskRow
       try {
+        submitDiagnosticStage = "single_terminal_task_read_started"
+        objectiveSubmitDiagnosticStage(submitDiagnosticStage)
         submittedTask = await waitForReviewedApplicationTask(selectedJobId,
           task => task.status === "submitted" && task.checkpoint === "submission_verified", 120_000)
+        submitDiagnosticStage = "single_terminal_task_read_completed"
+        objectiveSubmitDiagnosticStage(submitDiagnosticStage)
       } catch {
-        const diagnostic = await objectiveSubmitTimeoutSnapshot({ sessionId, jobId: selectedJobId,
-          applicationTaskId: applicationTaskId!, fillTurnId, approvalId: submitApproval.id,
-          constraintHash: submitConstraintHash, workerTaskId: submitWorkerTaskId, slotOrdinal: selectedFixtureOrdinal,
-          routeGetBaseline: beforeFinalApproval.objectiveGetCounts[selectedFixtureOrdinal - 1] ?? 0,
-          browserEventBaseline: beforeFinalApproval.objectiveBrowserEvents[selectedFixtureOrdinal - 1],
-          boundaryTrace: objectiveSubmitBoundaryTrace })
+        const diagnostic = await safeObjectiveSubmitTimeoutSnapshot({ stage: submitDiagnosticStage, scope: submitDiagnosticScope })
+        submitDiagnosticEmitted = true
+        process.stderr.write(`OBJECTIVE_FINAL_SUBMIT_FAILURE ${JSON.stringify(diagnostic)}\n`)
         throw new Error(`Objective final submit timeout snapshot ${JSON.stringify(diagnostic)}`)
       }
       expect(submittedTask).toMatchObject({ id: applicationTaskId, userId: ids.user, sessionId,
@@ -4127,6 +4337,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   }, 360_000)
 
   it("submits five approved Objective slots with one stale Resume, guarded restart, and bounded rate windows", async () => {
+    let waveSubmitDiagnosticScope: ObjectiveSubmitDiagnosticScope | null = null
+    let waveSubmitDiagnosticStage: ObjectiveSubmitDiagnosticStage = "wave_outbox_read_started"
+    let waveSubmitDiagnosticEmitted = false
+    onTestFailed(async () => {
+      if (!waveSubmitDiagnosticScope || waveSubmitDiagnosticEmitted) return
+      waveSubmitDiagnosticEmitted = true
+      const snapshot = await safeObjectiveSubmitTimeoutSnapshot({ stage: waveSubmitDiagnosticStage, scope: waveSubmitDiagnosticScope })
+      process.stderr.write(`OBJECTIVE_WAVE_SUBMIT_FAILURE ${JSON.stringify(snapshot)}\n`)
+    })
     await requireObjectiveStandaloneScenarioCompletion(objectiveStandaloneScenarioCompletion)
     const userId = `${ids.user}-objective-wave`
     const sessionId = `full-loop-objective-wave-session-${runId}`
@@ -4625,6 +4844,22 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           || browserBinding.attemptCount !== filler.attemptCount) throw new Error("Objective browser-start Filler identity changed")
         return { task, fillTurnId, approval, scopeHash, ...filler }
       }
+      const trackWaveSubmitDiagnostic = (slot: typeof submissionSlots[number], handoff: ObjectiveWaveHandoffProof,
+        prepared: Awaited<ReturnType<typeof prepareFilledSlot>>, child: Child, projectionBarrier = false) => {
+        const boundaryTrace = !exited(child) ? { child, lineOffset: child.lines.length } : undefined
+        waveSubmitDiagnosticScope = {
+          userId, sessionId, jobId: slot.jobId, applicationTaskId: slot.applicationTaskId,
+          fillTurnId: handoff.fillTurnId, approvalId: prepared.approval.id, slotOrdinal: slot.routeOrdinal,
+          routeGetBaseline: handoff.routeGetsBefore,
+          routePostBaseline: { attempts: handoff.routePostAttemptsBefore, valid: handoff.routePostValidBefore,
+            malformed: handoff.routePostMalformedBefore },
+          reviewedFillOutboxId: handoff.outboxId, ...(boundaryTrace ? { boundaryTrace } : {}), worker: child,
+          ...(projectionBarrier ? { projectionBarrierJobId: slot.jobId } : {}),
+        }
+        waveSubmitDiagnosticStage = "wave_final_approval_started"
+        objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
+        waveSubmitDiagnosticEmitted = false
+      }
       const approveFinalSubmission = async (slot: typeof submissionSlots[number], prepared: Awaited<ReturnType<typeof prepareFilledSlot>>) => {
         const freshToken = await signedBearer(userId)
         const { GET: getApproval } = await import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route")
@@ -4643,24 +4878,42 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           type: "approval_response", approvalId: prepared.approval.id, decision: "approved", receiptNonce,
         }), { params: Promise.resolve({ id: sessionId }) })
         if (response.status !== 200) throw new Error("Objective final approval action was rejected")
+        waveSubmitDiagnosticStage = "wave_final_approval_accepted"
+        objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
+        waveSubmitDiagnosticStage = "wave_outbox_read_started"
+        objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
         const rows = await testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" },
           select: { id: true, payload: true } })
+        waveSubmitDiagnosticStage = "wave_outbox_read_completed"
+        objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
         const matches = rows.filter(row => jsonString(row.payload, "applicationTaskId") === slot.applicationTaskId)
         if (matches.length !== 1) throw new Error("Objective submit dispatch was not unique")
         const dispatchId = matches[0]!.id
         if (jsonString(matches[0]!.payload, "constraintHash") !== rotatedScopeHash) {
           throw new Error("Objective submit dispatch did not retain the rotated receipt scope")
         }
+        waveSubmitDiagnosticStage = "wave_publication_wait_started"
+        objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
         const dispatch = await waitForOutboxPublished(dispatchId)
+        waveSubmitDiagnosticStage = "wave_publication_wait_completed"
+        objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
         if (dispatch.attemptCount !== 1 || !dispatch.publishedAt) throw new Error("Objective submit dispatch was not acknowledged once")
         return rotatedScopeHash
       }
       const completeSubmittedSlot = async (slot: typeof submissionSlots[number], handoff: ObjectiveWaveHandoffProof,
         prepared: Awaited<ReturnType<typeof prepareFilledSlot>>, restartCount: 0 | 1) => {
+        waveSubmitDiagnosticStage = "wave_terminal_turn_wait_started"
+        objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
         const terminalFill = await waitForAgentTurnTerminal(handoff.fillTurnId, 180_000)
+        waveSubmitDiagnosticStage = "wave_terminal_turn_wait_completed"
+        objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
         if (terminalFill.status !== "completed") throw new Error("Objective Fill Turn did not complete")
+        waveSubmitDiagnosticStage = "wave_terminal_task_read_started"
+        objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
         const task = await waitForReviewedApplicationTask(slot.jobId, value => value.id === slot.applicationTaskId
           && value.status === "submitted" && value.checkpoint === "submission_verified", 180_000, userId)
+        waveSubmitDiagnosticStage = "wave_terminal_task_read_completed"
+        objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
         if (task.fillTurnId !== handoff.fillTurnId) throw new Error("Objective submitted task changed Fill Turn")
         const filler = waveFillerAttempts.get(slot.applicationTaskId)
         if (!filler) throw new Error("Objective completed slot has no recorded Filler attempt")
@@ -4847,6 +5100,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           },
           async approveSubmitAndReadProof(slot, handoff) {
             const prepared = await prepareFilledSlot(slot, handoff)
+            if (worker && !exited(worker)) trackWaveSubmitDiagnostic(slot, handoff, prepared, worker)
             const scopeHash = await approveFinalSubmission(slot, prepared)
             return completeSubmittedSlot(slot, handoff, { ...prepared, scopeHash }, 0)
           },
@@ -4855,6 +5109,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             let approved = prepared
             const captured = worker
             if (!captured || exited(captured)) throw new Error("Objective pre-submit Worker is unavailable")
+            trackWaveSubmitDiagnostic(slot, handoff, prepared, captured, true)
             let connection: InstanceType<typeof Client> | undefined
             let committed: { eventId: string; attemptId: string; applyResultId: number } | undefined
             try {
@@ -4862,8 +5117,37 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
                 installBarrier: async () => {
                   connection = new Client({ connectionString: databaseUrl! })
                   await connection.connect()
-                  return installObjectiveJobProjectionBarrier({ client: connection, environment: process.env,
+                  const installed = await installObjectiveJobProjectionBarrier({ client: connection, environment: process.env,
                     runId, userId, jobId: slot.jobId })
+                  return {
+                    ...installed,
+                    async waitUntilBlocked() {
+                      waveSubmitDiagnosticStage = "wave_projection_wait_blocked_started"
+                      objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
+                      try {
+                        await installed.waitUntilBlocked()
+                        waveSubmitDiagnosticStage = "wave_projection_wait_blocked_completed"
+                        objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
+                      } catch (error: unknown) {
+                        waveSubmitDiagnosticStage = "wave_projection_wait_blocked_failed"
+                        objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
+                        throw error
+                      }
+                    },
+                    async waitUntilUnblocked() {
+                      waveSubmitDiagnosticStage = "wave_projection_wait_unblocked_started"
+                      objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
+                      try {
+                        await installed.waitUntilUnblocked()
+                        waveSubmitDiagnosticStage = "wave_projection_wait_unblocked_completed"
+                        objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
+                      } catch (error: unknown) {
+                        waveSubmitDiagnosticStage = "wave_projection_wait_unblocked_failed"
+                        objectiveSubmitDiagnosticStage(waveSubmitDiagnosticStage)
+                        throw error
+                      }
+                    },
+                  }
                 },
                 publishFinalApproval: async () => {
                   const scopeHash = await approveFinalSubmission(slot, prepared)
@@ -4871,6 +5155,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
                 },
                 worker: captured,
                 waitForExit: waitExit,
+                async onBarrierWaitFailure(phase) {
+                  const stage = phase === "waiting_for_projection_block"
+                    ? "wave_projection_wait_blocked_failed" : "wave_projection_wait_unblocked_failed"
+                  waveSubmitDiagnosticStage = stage
+                  objectiveSubmitDiagnosticStage(stage)
+                  if (!waveSubmitDiagnosticScope || waveSubmitDiagnosticEmitted) return
+                  waveSubmitDiagnosticEmitted = true
+                  const snapshot = await safeObjectiveSubmitTimeoutSnapshot({ stage, scope: waveSubmitDiagnosticScope })
+                  process.stderr.write(`OBJECTIVE_WAVE_BARRIER_FAILURE ${JSON.stringify(snapshot)}\n`)
+                },
                 async assertCommittedResult(phase) {
                   const next = await proveCommittedResult(slot, handoff, approved, phase, committed)
                   if (phase === "blocked") committed = next
