@@ -93,7 +93,7 @@ function fixture() {
       { id: "outbox-current", ...currentOutbox, publishedAt: null, lastError: null },
     ]) },
     agentTurn: { findMany: vi.fn(async (): Promise<unknown[]> => [{
-      id: fillId, createdAt: new Date("2026-11-24T10:01:00Z"), status: "completed", source: "user",
+      id: fillId, sessionId, userId, createdAt: new Date("2026-11-24T10:01:00Z"), status: "completed", source: "user",
       executionMode: "canonical_task_graph", input: finalTurnInput, finalResponse: JSON.stringify(final), error: null,
       rootTaskId: "root-prior", completedAt: new Date(), leaseOwnerId: null, leaseExpiresAt: null,
     }]) },
@@ -101,7 +101,7 @@ function fixture() {
       clientMessageId: objectiveReviewedFillHandoffIdempotencyKey(approval(4)), acceptedSequence: 5n,
       delivery: "follow_up", cancelledAt: null }]) },
     job: { findFirst: vi.fn(async () => ({ id: jobId, userId, status: "applied", workflowState: "submitted", appliedAt: new Date() })) },
-    subAgentTask: { findFirst: vi.fn(async () => ({ id: "root-prior", status: "completed", leaseOwner: null,
+    subAgentTask: { findFirst: vi.fn(async () => ({ id: "root-prior", status: "completed", leaseOwner: null, leaseExpiresAt: null,
       attemptCount: 1, result: { status: "completed", finalItemId, waitId: null } })) },
     agentItem: { findMany: vi.fn(async (args: { select: { taskId?: boolean } }) => [{ id: finalItemId,
       ...(args.select.taskId ? { taskId: "root-prior" } : {}), type: "agent_message", status: "completed",
@@ -155,7 +155,7 @@ describe("Objective reviewed Fill continuation", () => {
   it("defers on a non-successful latest Fill rather than opening a sibling", async () => {
     const { tx } = fixture()
     tx.agentTurn.findMany = vi.fn(async (): Promise<unknown[]> => [{
-      id: fillId, createdAt: new Date(), status: "waiting_for_approval", source: "user",
+      id: fillId, sessionId, userId, createdAt: new Date(), status: "waiting_for_approval", source: "user",
       executionMode: "canonical_task_graph", input: {}, finalResponse: null, error: null, rootTaskId: "root-prior",
       completedAt: null, leaseOwnerId: null, leaseExpiresAt: null,
     }])
