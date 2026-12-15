@@ -884,6 +884,65 @@ describe("reviewed source turn diagnostics", () => {
   })
 })
 
+describe("Objective submit diagnostic PostgreSQL deadline", () => {
+  it("destroys a hung query and waits for its operation to settle before returning timeout", async () => {
+    const events: string[] = []
+    let rejectQuery: ((reason: unknown) => void) | undefined
+    let resolveEnd: (() => void) | undefined
+    let querySettled = false, endSettled = false
+    const client: ObjectiveSubmitDiagnosticPgClient = {
+      async connect() { events.push("connected") },
+      query: () => new Promise<{ rows: Record<string, unknown>[] }>((_resolve, reject) => {
+        events.push("query")
+        rejectQuery = reason => { querySettled = true; reject(reason) }
+      }),
+      end: () => new Promise<void>(resolve => {
+        events.push("end")
+        resolveEnd = () => { endSettled = true; resolve() }
+      }),
+      connection: { stream: { destroy() {
+        events.push("destroy")
+        rejectQuery?.(new Error("synthetic socket close"))
+        resolveEnd?.()
+      } } },
+    }
+    const result = await readObjectiveSubmitDiagnosticPg({ client, deadlineMs: 20, cleanupTimeoutMs: 20,
+      read: async connectedClient => (await connectedClient.query("SELECT 1")).rows })
+    expect(result).toEqual({ kind: "timeout" })
+    expect(events).toEqual(["connected", "query", "end", "destroy"])
+    expect(querySettled).toBe(true)
+    expect(endSettled).toBe(true)
+  })
+
+  it("does not start a query when connect resolves after the deadline", async () => {
+    const events: string[] = []
+    let resolveConnect: (() => void) | undefined
+    let resolveEnd: (() => void) | undefined
+    let queryCount = 0
+    const client: ObjectiveSubmitDiagnosticPgClient = {
+      connect: () => new Promise<void>(resolve => {
+        events.push("connecting")
+        resolveConnect = () => { events.push("late-connect"); resolve() }
+      }),
+      query: async () => { queryCount++; return { rows: [] } },
+      end: () => new Promise<void>(resolve => {
+        events.push("end")
+        resolveEnd = resolve
+      }),
+      connection: { stream: { destroy() {
+        events.push("destroy")
+        resolveEnd?.()
+        resolveConnect?.()
+      } } },
+    }
+    const result = await readObjectiveSubmitDiagnosticPg({ client, deadlineMs: 20, cleanupTimeoutMs: 20,
+      read: async connectedClient => (await connectedClient.query("SELECT 1")).rows })
+    expect(result).toEqual({ kind: "timeout" })
+    expect(queryCount).toBe(0)
+    expect(events).toEqual(["connecting", "end", "destroy", "late-connect"])
+  })
+})
+
 describe("ApplicationTask submit outbox diagnostic classifier", () => {
   it("preserves only fixed allowlisted outbox categories", () => {
     for (const category of SAFE_SUBMIT_OUTBOX_ERROR_CATEGORIES) {
@@ -2020,11 +2079,95 @@ async function waitForReviewedApplicationTask(jobId: string, predicate: (task: A
 }
 
 const OBJECTIVE_SUBMIT_DIAGNOSTIC_TIMEOUT_MS = 4_000
+const OBJECTIVE_SUBMIT_DIAGNOSTIC_CLEANUP_TIMEOUT_MS = 250
 const OBJECTIVE_SUBMIT_QUEUE_STATES = new Set([
   "waiting", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized",
 ])
 const OBJECTIVE_SUBMIT_ZERO_BROWSER_EVENTS: ObjectiveBrowserEventStats = {
   buttonClicks: 0, formSubmits: 0, invalidResume: 0, invalidCoverLetter: 0, invalidOther: 0,
+}
+
+type ObjectiveSubmitDiagnosticPgClient = Readonly<{
+  connect(): Promise<void>
+  query(sql: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>
+  end(): Promise<void>
+  connection?: Readonly<{ stream?: Readonly<{ destroy(): void }> }>
+}>
+type ObjectiveSubmitDiagnosticPgRead<T> = Readonly<
+  { kind: "read"; value: T } | { kind: "unavailable" } | { kind: "timeout" }
+>
+
+async function readObjectiveSubmitDiagnosticPg<T>(input: {
+  client: ObjectiveSubmitDiagnosticPgClient
+  read(client: ObjectiveSubmitDiagnosticPgClient): Promise<T>
+  deadlineMs: number
+  cleanupTimeoutMs: number
+}): Promise<ObjectiveSubmitDiagnosticPgRead<T>> {
+  let deadlineElapsed = false
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined
+  const operation: Promise<ObjectiveSubmitDiagnosticPgRead<T>> = (async () => {
+    try {
+      await input.client.connect()
+      if (deadlineElapsed) return { kind: "unavailable" }
+      return { kind: "read", value: await input.read(input.client) }
+    } catch { return { kind: "unavailable" } }
+  })()
+  const result = await Promise.race([
+    operation,
+    new Promise<Readonly<{ kind: "timeout" }>>(resolve => {
+      deadlineTimer = setTimeout(() => { deadlineElapsed = true; resolve({ kind: "timeout" }) }, input.deadlineMs)
+    }),
+  ])
+  if (deadlineTimer) clearTimeout(deadlineTimer)
+  const closed = await closeObjectiveSubmitDiagnosticPgClient(input.client, operation, input.cleanupTimeoutMs)
+  if (!closed) return { kind: "unavailable" }
+  return result
+}
+
+async function closeObjectiveSubmitDiagnosticPgClient<T>(
+  client: ObjectiveSubmitDiagnosticPgClient,
+  operation: Promise<T>,
+  timeoutMs: number,
+): Promise<boolean> {
+  const endAttempt = Promise.resolve().then(() => client.end()).then(() => true, () => false)
+  const endCompleted = await objectiveSubmitDiagnosticPromiseWithin(endAttempt, timeoutMs)
+  let forceClosed = false
+  if (endCompleted !== true) forceClosed = forceCloseObjectiveSubmitDiagnosticPgClient(client)
+
+  let operationSettled = await objectiveSubmitDiagnosticPromiseSettledWithin(operation, timeoutMs)
+  if (!operationSettled) {
+    if (!forceClosed) forceClosed = forceCloseObjectiveSubmitDiagnosticPgClient(client)
+    operationSettled = await objectiveSubmitDiagnosticPromiseSettledWithin(operation, timeoutMs)
+  }
+  return operationSettled && (endCompleted === true || forceClosed)
+}
+
+async function objectiveSubmitDiagnosticPromiseWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const result = await Promise.race([
+    promise.then(value => ({ settled: true as const, value }), () => ({ settled: false as const })),
+    new Promise<{ settled: false }>(resolve => { timer = setTimeout(() => resolve({ settled: false }), timeoutMs) }),
+  ])
+  if (timer) clearTimeout(timer)
+  return result.settled ? result.value : undefined
+}
+
+async function objectiveSubmitDiagnosticPromiseSettledWithin(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const result = await Promise.race([
+    promise.then(() => true, () => true),
+    new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), timeoutMs) }),
+  ])
+  if (timer) clearTimeout(timer)
+  return result
+}
+
+function forceCloseObjectiveSubmitDiagnosticPgClient(client: ObjectiveSubmitDiagnosticPgClient): boolean {
+  try {
+    if (!client.connection?.stream) return false
+    client.connection.stream.destroy()
+    return true
+  } catch { return false }
 }
 
 async function objectiveSubmitTimeoutSnapshot(input: {
@@ -2038,17 +2181,12 @@ async function objectiveSubmitTimeoutSnapshot(input: {
 
   const { Client } = workerRequire("pg") as { Client: new (options: {
     connectionString: string; connectionTimeoutMillis: number; query_timeout: number; statement_timeout: number
-  }) => {
-    connect(): Promise<void>
-    query(sql: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>
-    end(): Promise<void>
-  } }
+  }) => ObjectiveSubmitDiagnosticPgClient }
   const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 1_000,
     query_timeout: 1_500, statement_timeout: 1_000 })
-  const readDatabase = async () => {
-    try {
-      await client.connect()
-      const result = await client.query(`SELECT
+  const boundedRead = await readObjectiveSubmitDiagnosticPg({ client, deadlineMs: OBJECTIVE_SUBMIT_DIAGNOSTIC_TIMEOUT_MS,
+    cleanupTimeoutMs: OBJECTIVE_SUBMIT_DIAGNOSTIC_CLEANUP_TIMEOUT_MS, read: async connectedClient => {
+      const result = await connectedClient.query(`SELECT
         (SELECT to_jsonb(task) FROM (SELECT "status", "checkpoint", "error", "workerTaskId" FROM "application_tasks"
           WHERE "id"=$4 AND "userId"=$1 AND "sessionId"=$2 AND "jobId"=$3 AND "fillTurnId"=$5 LIMIT 1) AS task) AS task,
         (SELECT to_jsonb(approval) FROM (SELECT "type", "status", "revision", "consumedAt", "scopeHash" FROM "agent_approvals"
@@ -2072,15 +2210,7 @@ async function objectiveSubmitTimeoutSnapshot(input: {
         scope.approvalId, scope.projectionBarrierJobId ?? scope.jobId, Boolean(scope.projectionBarrierJobId),
       ])
       return result.rows[0] ?? null
-    } finally { await client.end().catch(() => undefined) }
-  }
-
-  let deadlineTimer: ReturnType<typeof setTimeout> | undefined
-  const boundedRead = await Promise.race([
-    readDatabase().then(value => ({ kind: "read" as const, value }), () => ({ kind: "unavailable" as const })),
-    new Promise<{ kind: "timeout" }>(resolve => { deadlineTimer = setTimeout(() => resolve({ kind: "timeout" }), OBJECTIVE_SUBMIT_DIAGNOSTIC_TIMEOUT_MS) }),
-  ])
-  if (deadlineTimer) clearTimeout(deadlineTimer)
+    } })
   const row = boundedRead.kind === "read" ? boundedRead.value : null
   const task = jsonRecord(row?.task), approval = jsonRecord(row?.approval)
   const outboxes = diagnosticRecordArray(row?.outboxes, 2), attempts = diagnosticRecordArray(row?.attempts, 2)
@@ -2168,13 +2298,9 @@ async function objectiveSubmitTimeoutSnapshot(input: {
 }
 
 async function safeObjectiveSubmitTimeoutSnapshot(input: Parameters<typeof objectiveSubmitTimeoutSnapshot>[0]) {
-  let timeout: ReturnType<typeof setTimeout> | undefined
   const fallback = { stage: input.stage, database: { available: false } }
-  try {
-    return await Promise.race([objectiveSubmitTimeoutSnapshot(input),
-      new Promise<typeof fallback>(resolve => { timeout = setTimeout(() => resolve(fallback), OBJECTIVE_SUBMIT_DIAGNOSTIC_TIMEOUT_MS) })])
-  } catch { return fallback }
-  finally { if (timeout) clearTimeout(timeout) }
+  try { return await objectiveSubmitTimeoutSnapshot(input) }
+  catch { return fallback }
 }
 
 async function readObjectiveSubmitQueueState(workerTaskId: string | null, scope: ObjectiveSubmitDiagnosticScope) {
