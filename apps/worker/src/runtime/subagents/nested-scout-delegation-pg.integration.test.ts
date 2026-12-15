@@ -172,33 +172,10 @@ async function readMainProgressDiagnostic(ids: FixtureIds, output: string[]) {
   const safeWaitingFinishCodes = ["idempotency_conflict", "revision_mismatch", "graph_invalid_transition", "graph_state_missing",
     "graph_child_missing", "graph_attempt_invalid", "graph_wait_identity_invalid", "graph_revision_mismatch", "graph_resume_blocked",
     "wait_invalid", "wait_scope_error", "wait_conflict", "pg_40001", "pg_40p01", "pg_55p03", "pg_57014", "pg_08000", "pg_08003", "pg_08006", "pg_57p01", "other"] as const
-  const safeRoles = ["scout", "analyst", "prepare", "writer", "reviewer", "auditor", "executor", "other", "missing", "ambiguous"] as const
-  const safeTaskTypes = ["job_discovery", "other", "missing"] as const
-  const safeDepths = ["1", "2", "other", "missing"] as const
-  const safeTaskStatuses = ["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed", "other", "missing"] as const
-  const safeGraphStatuses = ["queued", "running", "waiting", "waiting_for_user", "retrying", "completed", "failed", "interrupted", "cancelled", "closed", "other", "missing"] as const
-  const safeCount = (value: string, minimum: number, maximum: number) => {
-    if (["missing", "invalid"].includes(value)) return value
-    const number = Number(value)
-    return /^\d+$/.test(value) && Number.isSafeInteger(number) && number >= minimum && number <= maximum ? number : "invalid"
-  }
-  const waitingFinishDiagnostics = output.flatMap(value => {
-    const match = value.match(/^P1143_WAITING_FINISH_DIAGNOSTIC:([a-z0-9_]+):([a-z0-9_]+):([a-z0-9_]+):([a-z0-9_]+):([a-z0-9_]+):([a-z0-9_]+):([a-z0-9_]+):([a-z0-9_]+)$/)
-    if (match) {
-      const [, code, role, taskType, depth, taskStatus, nodeStatus, revision, attempt] = match
-      if (safeWaitingFinishCodes.includes(code as typeof safeWaitingFinishCodes[number]) && safeRoles.includes(role as typeof safeRoles[number])
-        && safeTaskTypes.includes(taskType as typeof safeTaskTypes[number]) && safeDepths.includes(depth as typeof safeDepths[number])
-        && safeTaskStatuses.includes(taskStatus as typeof safeTaskStatuses[number]) && safeGraphStatuses.includes(nodeStatus as typeof safeGraphStatuses[number])) {
-        return [{ code, role, taskType, depth, taskStatus, nodeStatus, revision: safeCount(revision, 1, 1_000_000), attempt: safeCount(attempt, 0, 1_000) }]
-      }
-      return []
-    }
-    const legacy = value.match(/^P1143_WAITING_FINISH_DIAGNOSTIC:([a-z0-9_]+)$/)
-    return legacy && safeWaitingFinishCodes.includes(legacy[1] as typeof safeWaitingFinishCodes[number])
-      ? [{ code: legacy[1], role: "missing", taskType: "missing", depth: "missing", taskStatus: "missing", nodeStatus: "missing", revision: "missing", attempt: "missing" }]
-      : []
-  }).slice(-8)
-  const waitingFinishFailures = waitingFinishDiagnostics.map(diagnostic => diagnostic.code)
+  const waitingFinishFailures = output.flatMap(value => {
+    const match = value.match(/^P1143_WAITING_FINISH_DIAGNOSTIC:([a-z0-9_]+)$/)
+    return match && safeWaitingFinishCodes.includes(match[1] as typeof safeWaitingFinishCodes[number]) ? [match[1]] : []
+  })
   const waitResolverErrorCodes = waitResolverErrorCodesFromOutput(output)
   try {
     const [turn, graph, steps, tasks, parentSteps, waits, tools] = await Promise.all([
@@ -279,7 +256,7 @@ async function readMainProgressDiagnostic(ids: FixtureIds, output: string[]) {
       readPendingChildWaitDiagnostic(ids), readWaitCallLineageDiagnostic(ids),
     ])
     return {
-      observedPhases, fixtureFailure, waitResumeCommitFailures, waitingFinishFailures, waitingFinishDiagnostics, waitResolverErrorCodes,
+      observedPhases, fixtureFailure, waitResumeCommitFailures, waitingFinishFailures, waitResolverErrorCodes,
       turnStatus: turn.rows[0]?.status ?? "missing",
       graphRecordCount: graph.rows.length,
       graphNodeCount: graph.rows[0]?.nodeCount ?? 0,
@@ -295,7 +272,7 @@ async function readMainProgressDiagnostic(ids: FixtureIds, output: string[]) {
       waitCallLineage,
     }
   } catch {
-    return { observedPhases, fixtureFailure, waitResumeCommitFailures, waitingFinishFailures, waitingFinishDiagnostics, databaseDiagnosticAvailable: false }
+    return { observedPhases, fixtureFailure, waitResumeCommitFailures, waitingFinishFailures, databaseDiagnosticAvailable: false }
   }
 }
 
