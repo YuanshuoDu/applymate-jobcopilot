@@ -204,7 +204,7 @@ describe("current TaskGraph query footprint projection", () => {
       parentLeaseOwner: "root-lease", parentAttemptCount: 1 }
     const cue = createTaskGraphTerminalFailureCue({ ...binding, status: "failed", retry: false,
       failureReason: "selected_job_context_unavailable", hasNative: false, hasRepair: false,
-      templateId: "scout", role: "scout", taskType: "job_discovery" })!
+      templateId: "scout", role: "scout", taskType: "job_discovery", turnEligibility: "ordinary" })!
     const fixture = loaded({ status: "failed", failureReason: "task_graph_verification_unverified", attemptCount: 2,
       result: { status: "failed", taskGraphVerificationReport: unverifiedReport, taskGraphTerminalFailureCue: cue } })
     const projected = currentTaskGraph(fixture, scope).nodes[0]!
