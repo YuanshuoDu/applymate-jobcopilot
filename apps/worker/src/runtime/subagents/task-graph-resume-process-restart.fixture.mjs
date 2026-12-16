@@ -4028,6 +4028,7 @@ async function runDiscoveryFirstWorker() {
 async function runDiscoverySecondWorker() {
   assertNoPrivateArtifactFixtureData(ids)
   const ownerId = "p3-process-restart-discovery-worker-" + process.pid
+  if (ids.scoutHistoryWitness === true) armSubagentRecoveryTrace()
   const runtime = await startDiscoveryRuntime(ownerId, true)
   const { createProductionChildExecutor } = await import("./production-child-runtime.ts")
   const historyModule = ids.scoutHistoryWitness === true
@@ -4190,7 +4191,6 @@ async function runDiscoverySecondWorker() {
   })
   const { createProductionWorkerBootstrap } = await import("../../queue/production-bootstrap.ts")
   if (ids.scoutHistoryWitness === true) {
-    armSubagentRecoveryTrace()
     if (subagentRecoveryTrace) {
       void waitForCommand("emit-discovery-scout-recovery-trace").then(emitSubagentRecoveryTrace)
     }
