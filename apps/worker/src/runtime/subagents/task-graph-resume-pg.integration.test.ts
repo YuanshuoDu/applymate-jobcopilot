@@ -9444,13 +9444,20 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(JSON.stringify(projected)).not.toContain("agent_sessions")
     expect(JSON.stringify(projected)).not.toContain("12345")
 
+    const cappedBlockers = Array.from({ length: 4 }, () => raw.blockers[0])
+    expect(scoutClaimBlockerDiagnostic({ ...raw, blockerCount: 8, blockers: cappedBlockers, blockersTruncated: true }))
+      .toMatchObject({ available: true, blockerCount: 8, blockersTruncated: true })
+
     const privateField = { ...raw, pid: 12345 }
     const foreignScope = { ...raw, scope: "foreign_attempt" }
     const unknownCategory = { ...raw, waiterWaitType: "private wait type" }
     const overLimit = { ...raw, blockerCount: 9 }
+    const inconsistentTruncation = { ...raw, blockerCount: 5, blockers: cappedBlockers, blockersTruncated: false }
+    const underfilledTruncation = { ...raw, blockerCount: 8, blockers: cappedBlockers.slice(0, 3), blockersTruncated: true }
     const malformedBlocker = { ...raw, blockers: [{ ...raw.blockers[0], query: "SELECT secret" }] }
     const duplicateBlocker = { ...raw, blockers: [raw.blockers[0], raw.blockers[0]], blockerCount: 1 }
-    for (const invalid of [privateField, foreignScope, unknownCategory, overLimit, malformedBlocker, duplicateBlocker]) {
+    for (const invalid of [privateField, foreignScope, unknownCategory, overLimit, inconsistentTruncation,
+      underfilledTruncation, malformedBlocker, duplicateBlocker]) {
       expect(scoutClaimBlockerDiagnostic(invalid)).toEqual({ available: false })
     }
     expect(scoutClaimBlockerDiagnostic({ available: false, scope: "exact_scout_claim_wait", reason: "query_unavailable" }))

@@ -218,32 +218,55 @@ async function scoutClaimBlockerDiagnostic(observation) {
   try {
     client = await diagnosticPool.connect()
     const result = await client.query({
-      text: `SELECT waiter."state" AS "waiterState", waiter."wait_event_type" AS "waiterWaitType",
-          waiter."wait_event" AS "waiterWaitEvent", waiter."xact_start" AS "waiterXactStart",
-          blocking.pid AS "blockerPid", blocker."state" AS "blockerState",
-          blocker."wait_event_type" AS "blockerWaitType", blocker."wait_event" AS "blockerWaitEvent",
-          blocker."xact_start" AS "blockerXactStart", blocker."query" AS "blockerQuery"
-        FROM pg_stat_activity AS waiter
-        LEFT JOIN LATERAL unnest(pg_blocking_pids(waiter.pid)) AS blocking(pid) ON TRUE
-        LEFT JOIN pg_stat_activity AS blocker ON blocker.pid = blocking.pid
-        WHERE waiter.pid = $1 AND waiter.datname = current_database()`,
+      text: `WITH waiter AS MATERIALIZED (
+          SELECT activity."pid", activity."state" AS "waiterState",
+            activity."wait_event_type" AS "waiterWaitType", activity."wait_event" AS "waiterWaitEvent",
+            activity."xact_start" AS "waiterXactStart", pg_blocking_pids(activity."pid") AS "blockingPids"
+          FROM pg_stat_activity AS activity
+          WHERE activity."pid" = $1 AND activity."datname" = current_database()
+        ), blocker_summary AS (
+          SELECT LEAST(cardinality(waiter."blockingPids"), 8)::integer AS "blockerCount",
+            cardinality(waiter."blockingPids") > 4 AS "blockersTruncated"
+          FROM waiter
+        ), limited_blockers AS MATERIALIZED (
+          SELECT blocking."pid" AS "blockerPid", blocker."state" AS "blockerState",
+            blocker."wait_event_type" AS "blockerWaitType", blocker."wait_event" AS "blockerWaitEvent",
+            blocker."xact_start" AS "blockerXactStart", LEFT(blocker."query", 512) AS "blockerQuery"
+          FROM waiter CROSS JOIN LATERAL unnest(waiter."blockingPids") WITH ORDINALITY AS blocking("pid", "ordinal")
+          LEFT JOIN pg_stat_activity AS blocker ON blocker."pid" = blocking."pid"
+          ORDER BY blocking."ordinal" LIMIT 4
+        )
+        SELECT waiter."waiterState", waiter."waiterWaitType", waiter."waiterWaitEvent", waiter."waiterXactStart",
+          blocker_summary."blockerCount", blocker_summary."blockersTruncated", limited_blockers.*
+        FROM waiter CROSS JOIN blocker_summary LEFT JOIN limited_blockers ON TRUE`,
       values: [internals.backendPid], query_timeout: 500,
     })
     const rows = result.rows
     const waiter = rows[0]
     if (!waiter) return { available: false, scope: "exact_scout_claim_wait", reason: "waiter_not_visible" }
-    const blockers = new Map()
+    const blockerCount = waiter.blockerCount
+    const blockersTruncated = waiter.blockersTruncated
+    const expectedRows = Number.isSafeInteger(blockerCount) && blockerCount > 0 ? Math.min(blockerCount, 4) : 1
+    if (!Number.isSafeInteger(blockerCount) || blockerCount < 0 || blockerCount > 8
+      || typeof blockersTruncated !== "boolean" || blockersTruncated !== (blockerCount > 4)
+      || rows.length !== expectedRows || (blockerCount === 0 && waiter.blockerPid !== null)) {
+      return { available: false, scope: "exact_scout_claim_wait", reason: "query_unavailable" }
+    }
+    const blockers = []
     for (const row of rows) {
-      if (!Number.isSafeInteger(row.blockerPid) || row.blockerPid <= 0 || blockers.has(row.blockerPid)) continue
+      if (blockerCount === 0) continue
+      if (!Number.isSafeInteger(row.blockerPid) || row.blockerPid <= 0) {
+        return { available: false, scope: "exact_scout_claim_wait", reason: "query_unavailable" }
+      }
       const waitType = scoutBlockerWaitType(row.blockerWaitType)
-      blockers.set(row.blockerPid, {
+      blockers.push({
         state: scoutBlockerState(row.blockerState), waitType,
         waitEvent: scoutBlockerWaitEvent(row.blockerWaitEvent, waitType),
         transactionAge: scoutBlockerTransactionAge(row.blockerXactStart),
         statementClass: scoutBlockerStatementClass(row.blockerQuery),
       })
     }
-    const projectedBlockers = [...blockers.values()].sort((left, right) =>
+    const projectedBlockers = blockers.sort((left, right) =>
       JSON.stringify(left).localeCompare(JSON.stringify(right)))
     return {
       available: true, scope: "exact_scout_claim_wait",
@@ -251,8 +274,7 @@ async function scoutClaimBlockerDiagnostic(observation) {
       waiterWaitType: scoutBlockerWaitType(waiter.waiterWaitType),
       waiterWaitEvent: scoutBlockerWaitEvent(waiter.waiterWaitEvent, scoutBlockerWaitType(waiter.waiterWaitType)),
       waiterTransactionAge: scoutBlockerTransactionAge(waiter.waiterXactStart),
-      blockerCount: Math.min(blockers.size, 8), blockers: projectedBlockers.slice(0, 4),
-      blockersTruncated: blockers.size > 4,
+      blockerCount, blockers: projectedBlockers.slice(0, 4), blockersTruncated,
     }
   } catch {
     if (client && !clientReleased) { clientReleased = true; client.release(true) }
