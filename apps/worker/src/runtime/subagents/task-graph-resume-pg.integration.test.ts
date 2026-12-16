@@ -6420,6 +6420,57 @@ function boundedWorkerDiagnosticNumber(value: unknown, minimum: number, maximum:
     ? value : null
 }
 
+const SCOUT_BLOCKER_STATES = new Set(["active", "idle", "idle_in_transaction", "idle_in_transaction_aborted",
+  "fastpath_function_call", "disabled", "unknown", "other"])
+const SCOUT_BLOCKER_WAIT_TYPES = new Set(["none", "lock", "client", "io", "ipc", "activity", "extension",
+  "buffer_pin", "lwlock", "timeout", "other"])
+const SCOUT_BLOCKER_WAIT_EVENTS = new Set(["none", "transaction_id", "tuple", "relation", "virtual_xid",
+  "other_lock", "other"])
+const SCOUT_BLOCKER_AGES = new Set(["none", "unknown", "under_1s", "1_5s", "5_30s", "30_120s", "over_120s"])
+const SCOUT_BLOCKER_STATEMENT_CLASSES = new Set(["unknown", "begin", "commit", "rollback", "session_lock",
+  "turn_lock", "task_lock", "outbox", "task_update", "recovery_scan", "session_read", "other"])
+
+function scoutClaimBlockerDiagnostic(value: unknown): RecordValue {
+  const source = record(value)
+  if (!source || source.scope !== "exact_scout_claim_wait" || typeof source.available !== "boolean") return { available: false }
+  if (!source.available) {
+    const keys = ["available", "scope", "reason"]
+    const reason = diagnosticEnum(source.reason, new Set(["not_exact_wait", "backend_unavailable", "query_unavailable", "waiter_not_visible"]))
+    return Object.keys(source).length === keys.length && keys.every(key => Object.hasOwn(source, key)) && reason
+      ? { available: false, scope: "exact_scout_claim_wait", reason } : { available: false }
+  }
+  const keys = ["available", "scope", "waiterState", "waiterWaitType", "waiterWaitEvent", "waiterTransactionAge",
+    "blockerCount", "blockers", "blockersTruncated"]
+  if (Object.keys(source).length !== keys.length || !keys.every(key => Object.hasOwn(source, key))) return { available: false }
+  const waiterState = diagnosticEnum(source.waiterState, SCOUT_BLOCKER_STATES)
+  const waiterWaitType = diagnosticEnum(source.waiterWaitType, SCOUT_BLOCKER_WAIT_TYPES)
+  const waiterWaitEvent = diagnosticEnum(source.waiterWaitEvent, SCOUT_BLOCKER_WAIT_EVENTS)
+  const waiterTransactionAge = diagnosticEnum(source.waiterTransactionAge, SCOUT_BLOCKER_AGES)
+  const blockerCount = diagnosticBoundedCount(source.blockerCount)
+  const blockers = Array.isArray(source.blockers) ? source.blockers : null
+  if (!waiterState || !waiterWaitType || !waiterWaitEvent || !waiterTransactionAge || blockerCount === null
+    || blockerCount > 8 || !blockers || blockers.length > 4 || typeof source.blockersTruncated !== "boolean"
+    || source.blockersTruncated !== (blockerCount > 4)
+    || (source.blockersTruncated ? blockers.length !== 4 : blockers.length !== blockerCount)) return { available: false }
+  const projectedBlockers: RecordValue[] = []
+  for (const value of blockers) {
+    const blocker = record(value)
+    const blockerKeys = ["state", "waitType", "waitEvent", "transactionAge", "statementClass"]
+    if (!blocker || Object.keys(blocker).length !== blockerKeys.length || !blockerKeys.every(key => Object.hasOwn(blocker, key))) {
+      return { available: false }
+    }
+    const state = diagnosticEnum(blocker.state, SCOUT_BLOCKER_STATES)
+    const waitType = diagnosticEnum(blocker.waitType, SCOUT_BLOCKER_WAIT_TYPES)
+    const waitEvent = diagnosticEnum(blocker.waitEvent, SCOUT_BLOCKER_WAIT_EVENTS)
+    const transactionAge = diagnosticEnum(blocker.transactionAge, SCOUT_BLOCKER_AGES)
+    const statementClass = diagnosticEnum(blocker.statementClass, SCOUT_BLOCKER_STATEMENT_CLASSES)
+    if (!state || !waitType || !waitEvent || !transactionAge || !statementClass) return { available: false }
+    projectedBlockers.push({ state, waitType, waitEvent, transactionAge, statementClass })
+  }
+  return { available: true, scope: "exact_scout_claim_wait", waiterState, waiterWaitType, waiterWaitEvent,
+    waiterTransactionAge, blockerCount, blockers: projectedBlockers, blockersTruncated: source.blockersTruncated }
+}
+
 function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): RecordValue {
   const prefix = "P3_DISCOVERY_SCOUT_RECOVERY_TRACE "
   const lines = worker.output.filter(value => value.startsWith(prefix))
@@ -6432,10 +6483,11 @@ function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): Recor
     const operationKeys = ["scanCallCount", "lastScanEntered", "lastScanReturned", "lastScanPhase",
       "lastScanTargetRecovered", "scanHorizonComparable", "claimLookupCount",
       "claimCallCount", "lastClaimPhase", "lastClaimOutcome",
-      "executeCallCount", "lastExecutePhase", "claimObservation"]
+      "executeCallCount", "lastExecutePhase", "claimObservation", "claimBlockerDiagnostic"]
     const exactOperations = !!operations && Object.keys(operations).length === operationKeys.length
       && operationKeys.every(key => Object.hasOwn(operations, key))
     const claimObservation = scoutClaimObservationDiagnostic(operations?.claimObservation)
+    const claimBlocker = scoutClaimBlockerDiagnostic(operations?.claimBlockerDiagnostic)
     const expectedKeys = ["scanCount", "candidateNotSeenScanCount", "candidateSeenScanCount",
       "maxRecoveryPageCount", "maxFirstPageCandidateCount", "singleFullPageScanCount", "pagesTruncatedScanCount", "targetSeen",
       "firstTargetSeenRejectionStage", "waitProjectionDisposition", "waitProjectionStage", "childWaitResumable",
@@ -6491,6 +6543,7 @@ function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): Recor
         lastExecutePhase: diagnosticEnum(operations!.lastExecutePhase,
           new Set(["not_started", "entered", "returned", "rejected"])) ?? "other",
         claimObservation,
+        claimBlockerDiagnostic: claimBlocker,
       },
     }
   } catch {
@@ -9266,6 +9319,7 @@ describe("compact TaskGraph wait failure diagnostics", () => {
           unknownStatementCount: 0, lastRejectedStage: null, clientAcquired: false, clientReleased: false,
           pool: { max: 5, total: 2, idle: 1, waiting: 0 },
         },
+        claimBlockerDiagnostic: { available: false, scope: "exact_scout_claim_wait", reason: "not_exact_wait" },
       },
     }
     const worker = { output: [`P3_DISCOVERY_SCOUT_RECOVERY_TRACE ${JSON.stringify(trace)}`] } as ProcessFixtureChild
@@ -9328,6 +9382,7 @@ describe("compact TaskGraph wait failure diagnostics", () => {
           lastScanTargetRecovered: null, scanHorizonComparable: false, claimLookupCount: 0, claimCallCount: 1,
           lastClaimPhase: "store_claim_entered", lastClaimOutcome: "none", executeCallCount: 0,
           lastExecutePhase: "not_started", claimObservation,
+          claimBlockerDiagnostic: { available: false, scope: "exact_scout_claim_wait", reason: "not_exact_wait" },
         },
       }
       const line = `P3_DISCOVERY_SCOUT_RECOVERY_TRACE ${JSON.stringify(trace)}`
@@ -9374,6 +9429,34 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(claimProjection(observation(), true)).toBeNull()
     const privateValue = observation({ privateId: "private-value" })
     expect(scoutHistoryRecoveryTraceDiagnostic(workerFor(privateValue))).toEqual({ available: false })
+  })
+
+  it("projects exact claim blockers through bounded categories without backend or SQL identity", () => {
+    const raw = {
+      available: true, scope: "exact_scout_claim_wait", waiterState: "active", waiterWaitType: "lock",
+      waiterWaitEvent: "transaction_id", waiterTransactionAge: "over_120s", blockerCount: 1,
+      blockers: [{ state: "idle_in_transaction", waitType: "none", waitEvent: "none",
+        transactionAge: "over_120s", statementClass: "session_lock" }], blockersTruncated: false,
+    }
+    const projected = scoutClaimBlockerDiagnostic(raw)
+    expect(projected).toEqual(raw)
+    expect(JSON.stringify(projected)).not.toContain("SELECT")
+    expect(JSON.stringify(projected)).not.toContain("agent_sessions")
+    expect(JSON.stringify(projected)).not.toContain("12345")
+
+    const privateField = { ...raw, pid: 12345 }
+    const foreignScope = { ...raw, scope: "foreign_attempt" }
+    const unknownCategory = { ...raw, waiterWaitType: "private wait type" }
+    const overLimit = { ...raw, blockerCount: 9 }
+    const malformedBlocker = { ...raw, blockers: [{ ...raw.blockers[0], query: "SELECT secret" }] }
+    const duplicateBlocker = { ...raw, blockers: [raw.blockers[0], raw.blockers[0]], blockerCount: 1 }
+    for (const invalid of [privateField, foreignScope, unknownCategory, overLimit, malformedBlocker, duplicateBlocker]) {
+      expect(scoutClaimBlockerDiagnostic(invalid)).toEqual({ available: false })
+    }
+    expect(scoutClaimBlockerDiagnostic({ available: false, scope: "exact_scout_claim_wait", reason: "query_unavailable" }))
+      .toEqual({ available: false, scope: "exact_scout_claim_wait", reason: "query_unavailable" })
+    expect(scoutClaimBlockerDiagnostic({ available: false, scope: "exact_scout_claim_wait", reason: "private error" }))
+      .toEqual({ available: false })
   })
 
   it("classifies the Scout history waiter timeout by its fixed marker", () => {

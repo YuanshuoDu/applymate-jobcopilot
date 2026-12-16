@@ -142,6 +142,130 @@ function scoutClaimPoolState() {
     waiting: Number.isSafeInteger(pool.waitingCount) && pool.waitingCount >= 0 ? Math.min(pool.waitingCount, 10_000) : null }
 }
 function refreshScoutClaimPoolState(observation) { observation.pool = scoutClaimPoolState() }
+function scoutBlockerState(value) {
+  return value === "active" || value === "idle" || value === "idle in transaction"
+    || value === "idle in transaction (aborted)" || value === "fastpath function call"
+    || value === "disabled" ? value.replaceAll(" ", "_").replace("(aborted)", "aborted") : value == null ? "unknown" : "other"
+}
+function scoutBlockerWaitType(value) {
+  if (value == null) return "none"
+  if (value === "Lock") return "lock"
+  if (value === "Client") return "client"
+  if (value === "IO") return "io"
+  if (value === "IPC") return "ipc"
+  if (value === "Activity") return "activity"
+  if (value === "Extension") return "extension"
+  if (value === "BufferPin") return "buffer_pin"
+  if (value === "LWLock") return "lwlock"
+  if (value === "Timeout") return "timeout"
+  return "other"
+}
+function scoutBlockerWaitEvent(value, waitType) {
+  if (value == null) return "none"
+  if (waitType !== "lock") return "other"
+  if (value === "transactionid") return "transaction_id"
+  if (value === "tuple") return "tuple"
+  if (value === "relation") return "relation"
+  if (value === "virtualxid") return "virtual_xid"
+  return "other_lock"
+}
+function scoutBlockerStatementClass(value) {
+  if (typeof value !== "string") return "unknown"
+  const statement = value.replace(/\s+/g, " ").trim().toLowerCase()
+  if (statement === "begin" || statement.startsWith("begin ")) return "begin"
+  if (statement === "commit" || statement.startsWith("commit ")) return "commit"
+  if (statement === "rollback" || statement.startsWith("rollback ")) return "rollback"
+  if (statement.includes("\"agent_sessions\"") && statement.includes("for update")) return "session_lock"
+  if (statement.includes("\"agent_turns\"") && statement.includes("for update")) return "turn_lock"
+  if (statement.includes("\"agent_outbox\"")) return "outbox"
+  if (statement.startsWith("update \"sub_agent_tasks\"")) return "task_update"
+  if (statement.includes("\"sub_agent_tasks\"") && statement.includes("for update")) return "task_lock"
+  if (statement.includes("\"sub_agent_tasks\"") && statement.includes("\"leaseexpiresat\"")
+    && statement.includes("order by")) return "recovery_scan"
+  if (statement.includes("\"agent_sessions\"")) return "session_read"
+  return "other"
+}
+function scoutBlockerTransactionAge(value, now = Date.now()) {
+  if (!(value instanceof Date) && typeof value !== "string") return "none"
+  const startedAt = value instanceof Date ? value.getTime() : Date.parse(value)
+  if (!Number.isFinite(startedAt)) return "unknown"
+  const age = Math.max(0, now - startedAt)
+  return age < 1_000 ? "under_1s" : age < 5_000 ? "1_5s" : age < 30_000 ? "5_30s"
+    : age < 120_000 ? "30_120s" : "over_120s"
+}
+async function scoutClaimBlockerDiagnostic(observation) {
+  const internals = scoutClaimTraceInternals.get(observation)
+  const exactWait = observation?.scope === "exact_scout_attempt" && observation.claimOutcome === "entered"
+    && observation.stage === "session_lock" && observation.stageOutcome === "entered"
+    && observation.queryCount === 2 && observation.queryReturnedCount === 1 && observation.queryRejectedCount === 0
+    && observation.clientAcquired === true && observation.clientReleased === false
+  if (!exactWait) return { available: false, scope: "exact_scout_claim_wait", reason: "not_exact_wait" }
+  if (!Number.isSafeInteger(internals?.backendPid) || internals.backendPid <= 0) {
+    return { available: false, scope: "exact_scout_claim_wait", reason: "backend_unavailable" }
+  }
+
+  const diagnosticPool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 1,
+    connectionTimeoutMillis: 300, idleTimeoutMillis: 250, statement_timeout: 400, query_timeout: 500 })
+  let client
+  let clientReleased = false
+  const forceClose = setTimeout(() => {
+    if (client && !clientReleased) {
+      clientReleased = true
+      client.release(true)
+    }
+  }, 650)
+  forceClose.unref?.()
+  try {
+    client = await diagnosticPool.connect()
+    const result = await client.query({
+      text: `SELECT waiter."state" AS "waiterState", waiter."wait_event_type" AS "waiterWaitType",
+          waiter."wait_event" AS "waiterWaitEvent", waiter."xact_start" AS "waiterXactStart",
+          blocking.pid AS "blockerPid", blocker."state" AS "blockerState",
+          blocker."wait_event_type" AS "blockerWaitType", blocker."wait_event" AS "blockerWaitEvent",
+          blocker."xact_start" AS "blockerXactStart", blocker."query" AS "blockerQuery"
+        FROM pg_stat_activity AS waiter
+        LEFT JOIN LATERAL unnest(pg_blocking_pids(waiter.pid)) AS blocking(pid) ON TRUE
+        LEFT JOIN pg_stat_activity AS blocker ON blocker.pid = blocking.pid
+        WHERE waiter.pid = $1 AND waiter.datname = current_database()`,
+      values: [internals.backendPid], query_timeout: 500,
+    })
+    const rows = result.rows
+    const waiter = rows[0]
+    if (!waiter) return { available: false, scope: "exact_scout_claim_wait", reason: "waiter_not_visible" }
+    const blockers = new Map()
+    for (const row of rows) {
+      if (!Number.isSafeInteger(row.blockerPid) || row.blockerPid <= 0 || blockers.has(row.blockerPid)) continue
+      const waitType = scoutBlockerWaitType(row.blockerWaitType)
+      blockers.set(row.blockerPid, {
+        state: scoutBlockerState(row.blockerState), waitType,
+        waitEvent: scoutBlockerWaitEvent(row.blockerWaitEvent, waitType),
+        transactionAge: scoutBlockerTransactionAge(row.blockerXactStart),
+        statementClass: scoutBlockerStatementClass(row.blockerQuery),
+      })
+    }
+    const projectedBlockers = [...blockers.values()].sort((left, right) =>
+      JSON.stringify(left).localeCompare(JSON.stringify(right)))
+    return {
+      available: true, scope: "exact_scout_claim_wait",
+      waiterState: scoutBlockerState(waiter.waiterState),
+      waiterWaitType: scoutBlockerWaitType(waiter.waiterWaitType),
+      waiterWaitEvent: scoutBlockerWaitEvent(waiter.waiterWaitEvent, scoutBlockerWaitType(waiter.waiterWaitType)),
+      waiterTransactionAge: scoutBlockerTransactionAge(waiter.waiterXactStart),
+      blockerCount: Math.min(blockers.size, 8), blockers: projectedBlockers.slice(0, 4),
+      blockersTruncated: blockers.size > 4,
+    }
+  } catch {
+    if (client && !clientReleased) { clientReleased = true; client.release(true) }
+    return { available: false, scope: "exact_scout_claim_wait", reason: "query_unavailable" }
+  } finally {
+    clearTimeout(forceClose)
+    if (client && !clientReleased) { clientReleased = true; client.release() }
+    const closing = diagnosticPool.end().catch(() => undefined)
+    let closeTimer
+    await Promise.race([closing, new Promise(resolve => { closeTimer = setTimeout(resolve, 300) })])
+    if (closeTimer) clearTimeout(closeTimer)
+  }
+}
 function newScoutClaimObservation() {
   const observation = {
     scope: "not_started", claimOutcome: "not_started", stage: "not_started", stageOutcome: "not_started",
@@ -149,7 +273,7 @@ function newScoutClaimObservation() {
     unknownStatementCount: 0, lastRejectedStage: null, clientAcquired: false, clientReleased: false,
     pool: scoutClaimPoolState(),
   }
-  scoutClaimTraceInternals.set(observation, { querySequence: 0, activeQuerySequence: 0 })
+  scoutClaimTraceInternals.set(observation, { querySequence: 0, activeQuerySequence: 0, backendPid: null })
   return observation
 }
 function setScoutClaimStage(observation, stage, outcome) {
@@ -196,6 +320,7 @@ function observeScoutClaimClient(client, observation) {
   const queryDescriptor = Object.getOwnPropertyDescriptor(client, "query")
   const releaseDescriptor = Object.getOwnPropertyDescriptor(client, "release")
   const internals = scoutClaimTraceInternals.get(observation)
+  if (Number.isSafeInteger(client.processID) && client.processID > 0) internals.backendPid = client.processID
   const restore = () => {
     if (queryDescriptor) Object.defineProperty(client, "query", queryDescriptor)
     else delete client.query
@@ -372,10 +497,14 @@ function armSubagentRecoveryTrace() {
     } catch { subagentRecoveryTrace.malformedTrace = true }
   }
 }
-function emitSubagentRecoveryTrace() {
+async function emitSubagentRecoveryTrace() {
   if (!subagentRecoveryTrace || subagentRecoveryTraceEmitted) return
   subagentRecoveryTraceEmitted = true
-  if (subagentRecoveryTrace.scoutRestartOperations?.claimObservation) refreshScoutClaimPoolState(subagentRecoveryTrace.scoutRestartOperations.claimObservation)
+  if (subagentRecoveryTrace.scoutRestartOperations?.claimObservation) {
+    const observation = subagentRecoveryTrace.scoutRestartOperations.claimObservation
+    refreshScoutClaimPoolState(observation)
+    subagentRecoveryTrace.scoutRestartOperations.claimBlockerDiagnostic = await scoutClaimBlockerDiagnostic(observation)
+  }
   const marker = mode === "resume-discovery" ? "P3_DISCOVERY_SCOUT_RECOVERY_TRACE " : "P3_SUCCESSIVE_REPLAN_RECOVERY_TRACE "
   say(marker + JSON.stringify(subagentRecoveryTrace))
 }
