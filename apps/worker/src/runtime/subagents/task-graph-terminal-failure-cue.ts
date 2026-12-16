@@ -1,4 +1,7 @@
 import { classifyCurrentTaskGraphExecutionFailure, type TaskGraphExecutionFailureCategory } from "./task-graph-failure-category.js"
+import { canonicalTaskGraphJson } from "./task-graph-snapshot.js"
+import type { PreparedGraphTransition } from "./task-graph-pg-lifecycle.js"
+import type { LoadedGraph } from "./task-graph-pg-state.js"
 
 export const TASK_GRAPH_TERMINAL_FAILURE_CUE_SCHEMA = "agent-harness.v2.task-graph-terminal-failure-cue.v1" as const
 type Scope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string; nodeKey: string; taskId: string; attemptCount: number }>
@@ -7,7 +10,7 @@ export type TaskGraphTerminalFailureCue = Scope & Readonly<{
   category: "execution_setup_unavailable"
 }>
 const CUE_KEYS = "attemptCount,category,nodeKey,rootTaskId,schemaVersion,sessionId,taskId,turnId,userId"
-const SETUP_INPUT_KEYS = "attemptCount,failureReason,hasNative,hasRepair,nodeKey,retry,role,rootTaskId,sessionId,status,taskId,taskType,templateId,turnId,userId"
+const SETUP_INPUT_KEYS = "attemptCount,failureReason,hasNative,hasRepair,nodeKey,retry,role,rootTaskId,sessionId,status,taskId,taskType,templateId,turnEligibility,turnId,userId"
 const MAX_ID_LENGTH = 256
 const parsedCues = new WeakSet<object>()
 const projectedCues = new WeakMap<object, Readonly<{ taskId: string; attemptCount: number; category: TaskGraphExecutionFailureCategory }>>()
@@ -34,17 +37,31 @@ function exactKeys(value: Record<string, unknown>, expected: string): boolean {
 function validId(value: unknown): value is string { return typeof value === "string" && value.trim().length > 0 && value.length <= MAX_ID_LENGTH }
 function validAttempt(value: unknown): value is number { return Number.isSafeInteger(value) && Number(value) > 0 }
 
+export function isTaskGraphTerminalFailureCueCandidate(status: unknown, retry: unknown, failureReason: unknown): boolean {
+  return retry === false && classifyCurrentTaskGraphExecutionFailure({ status, failureReason },
+    { hasVerifiedReport: false, isNative: false }) === "execution_setup_unavailable"
+}
+
+export function taskGraphTerminalFailureCueReadbackMatches(current: LoadedGraph, prepared: PreparedGraphTransition,
+  taskId: string, attemptCount: number): boolean {
+  const task = current.tasks.get(taskId)
+  return current.discoveryTurnEligibility === "ordinary" && current.rootTaskId === prepared.scope.rootTaskId
+    && current.item?.id === prepared.itemId && current.item.revision === prepared.expectedRevision
+    && current.state?.revision === prepared.expectedRevision && current.snapshot !== null
+    && canonicalTaskGraphJson(current.snapshot) === canonicalTaskGraphJson(prepared.snapshot)
+    && task?.id === taskId && task.status === "running" && task.attemptCount === attemptCount
+}
+
 /** Creates only the one safe cue whose source reason would otherwise be erased by verification normalization. */
 export function createTaskGraphTerminalFailureCue(value: unknown): TaskGraphTerminalFailureCue | undefined {
   const row = ownRecord(value)
   if (!row || !exactKeys(row, SETUP_INPUT_KEYS) || row.status !== "failed" || row.retry !== false
-    || row.hasNative !== false || row.hasRepair !== false || !validAttempt(row.attemptCount)
+    || row.turnEligibility !== "ordinary" || row.hasNative !== false || row.hasRepair !== false || !validAttempt(row.attemptCount)
     || !validId(row.userId) || !validId(row.sessionId) || !validId(row.turnId) || !validId(row.rootTaskId) || !validId(row.nodeKey) || !validId(row.taskId)) return undefined
   const templateId = row.templateId
   const validTemplate = templateId === "scout" && row.role === "scout" && row.taskType === "job_discovery"
     || templateId === "analyst" && row.role === "analyst" && row.taskType === "job_analysis"
-  if (!validTemplate || classifyCurrentTaskGraphExecutionFailure({ status: row.status, failureReason: row.failureReason },
-    { hasVerifiedReport: false, isNative: false }) !== "execution_setup_unavailable") return undefined
+  if (!validTemplate || !isTaskGraphTerminalFailureCueCandidate(row.status, row.retry, row.failureReason)) return undefined
   return { schemaVersion: TASK_GRAPH_TERMINAL_FAILURE_CUE_SCHEMA, userId: row.userId, sessionId: row.sessionId,
     turnId: row.turnId, rootTaskId: row.rootTaskId, nodeKey: row.nodeKey, taskId: row.taskId, attemptCount: row.attemptCount,
     category: "execution_setup_unavailable" }

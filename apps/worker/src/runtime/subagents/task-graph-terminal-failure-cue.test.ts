@@ -11,7 +11,7 @@ const binding = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", ro
 
 function input(overrides: Record<string, unknown> = {}) {
   return { ...binding, status: "failed", retry: false, failureReason: "selected_job_context_unavailable",
-    hasNative: false, hasRepair: false, templateId: "scout", role: "scout", taskType: "job_discovery", ...overrides }
+    hasNative: false, hasRepair: false, turnEligibility: "ordinary", templateId: "scout", role: "scout", taskType: "job_discovery", ...overrides }
 }
 
 describe("TaskGraph terminal setup-failure cue", () => {
@@ -27,6 +27,7 @@ describe("TaskGraph terminal setup-failure cue", () => {
   it.each([
     { failureReason: "selected_job_context_unavailable_extra" }, { failureReason: "raw provider error" },
     { status: "queued" }, { retry: true }, { hasNative: true }, { hasRepair: true },
+    { turnEligibility: "scheduled" }, { turnEligibility: "unknown" },
     { role: "analyst" }, { taskType: "research" }, { templateId: "writer" }, { attemptCount: 0 },
     { userId: " " },
   ])("does not create setup cues for ineligible input %o", overrides => {
