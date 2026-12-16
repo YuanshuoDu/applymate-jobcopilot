@@ -8213,7 +8213,7 @@ withServices("durable child wait across PostgreSQL/Redis Worker process restart"
         await finishChildren()
         const expired = await transaction(pool, async client => {
           await client.query(`SELECT set_config('app.user_id', $1, true)`, [userId])
-          return client.query(`UPDATE "agent_wait_conditions" SET "deadlineAt" = clock_timestamp() - interval '1 second'
+          return client.query(`UPDATE "agent_wait_conditions" SET "deadlineAt" = "createdAt"
             WHERE "id" = $1 AND "parentTaskId" = $2 AND "sessionId" = $3 AND "status" = 'waiting'
               AND "suspendedAt" IS NULL AND "consumedAt" IS NULL RETURNING "id"`, [registration.waitId, parent.id, sessionId])
         })
