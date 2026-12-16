@@ -8283,7 +8283,7 @@ withServices("durable child wait across PostgreSQL/Redis Worker process restart"
         const [task, stepState, wait, item, events, outbox, counters] = await Promise.all([
           pool.query(`SELECT "status", "attemptCount", "leaseOwner", "leaseExpiresAt", "updatedAt"
             FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2`, [parent.id, sessionId]),
-          pool.query(`SELECT "status", "finishReason", "updatedAt" FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "taskId" = $3`,
+          pool.query(`SELECT "status", "finishReason", "createdAt" FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "taskId" = $3`,
             [step.id, sessionId, parent.id]),
           pool.query(`SELECT "status", "matchedTaskIds", "suspendedAt", "consumedAt", "result", "updatedAt"
             FROM "agent_wait_conditions" WHERE "id" = $1 AND "sessionId" = $2`, [registration.waitId, sessionId]),
