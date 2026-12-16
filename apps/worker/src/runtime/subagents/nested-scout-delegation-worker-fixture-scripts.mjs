@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.ts"
 import { ROLE_RESULT_SCHEMA } from "./role-results.ts"
 import { PgSubagentTaskStore } from "./pg-store.ts"
@@ -15,7 +14,7 @@ const SAFE_PARENT_RESUME_FIXTURE_ERROR_CLASSES = new Map([
 const SAFE_PARENT_RESUME_STAGES = [
   "model_stream_started", "discovery_result", "source_scope_result", "alpha_delegate_result", "step_fence_replay",
   "beta_delegate_result", "wait_input_parse", "wait_result_lookup", "wait_context_marker", "scout_results_lookup",
-  "bounded_wait_continuation", "join_report", "joined_result_validation", "parent_job_reads", "parent_role_result",
+  "final_dependency_wait", "join_report", "joined_result_validation", "parent_job_reads", "parent_role_result",
 ]
 const SAFE_PARENT_RESUME_ERROR_CLASSES = [
   "invalid_output", "model_execution_failed", "tool_execution_failed", "turn_execution_failed", "persistence_conflict",
@@ -40,7 +39,7 @@ export function isSafeParentCurrentReadsDiagnostic(value) {
   return !!match && readState.test(match[2]) && readState.test(match[3])
 }
 
-export function createNestedScoutFixtureScripts({ mode, profile, ids, pool, say, pauseSubagentClaims, reportParentJoinState }) {
+export function createNestedScoutFixtureScripts({ mode, profile, ids, pool, say, pauseSubagentClaims, reportParentJoinState, waitForFinalWaitRelease }) {
 const discoverInput = { targetRoles: ["Software Engineer"], targetLocations: ["Dublin"], source: "greenhouse", pageSize: 10 }; const deniedSourceInput = { goal: "Try to escape the discovered source", sourceSlice: ["lever"] }
 const delegateAlphaInput = { goal: "Read the Fixture Alpha role", sourceSlice: ["greenhouse"] }; const delegateBetaInput = { goal: "Read the Fixture Beta role", sourceSlice: ["greenhouse"] }
 function outputFor(request, name, input, errorCode = "p1143_fixture_tool_result_unexpected_error") {
@@ -75,13 +74,6 @@ function exactWaitUseCount(request, expectedTaskIds) {
         && taskIds.length === expected.length && new Set(taskIds).size === taskIds.length
         && expected.every(id => taskIds.includes(id))
     }).length : 0), 0)
-}
-function boundedWaitContinuation(task, waitInput, childIds) {
-  const targetTaskIds = [...childIds].sort((left, right) => left.localeCompare(right))
-  const digest = createHash("sha256").update(JSON.stringify([task.id, task.attemptCount, targetTaskIds, waitInput.idempotencyKey, "bounded-timeout-continuation"])).digest("hex")
-  return { callId: `p1143-bounded-wait:${digest}`, input: {
-    idempotencyKey: `final-dependency-wait:${digest}`, taskIds: targetTaskIds, mode: "all", timeoutMs: 30_000,
-  } }
 }
 function toolCall(callId, name, args) { return { type: "tool_call_completed", callId, name, arguments: args } }
 function completed() { return { type: "completed", finishReason: "tool_calls" } }
@@ -193,6 +185,10 @@ function childModelRuntime({ task, runtime, markerState }) {
       const sourceEvidenceId = Array.isArray(job.evidenceRefs) ? job.evidenceRefs.find(id => typeof id === "string" && id.startsWith("source:")) : null
       if (!sourceEvidenceId) throw new Error("p1143_grandchild_source_evidence_missing")
       const evidence = { id: sourceEvidenceId, kind: "job", ref: job.id, source: job.source }
+      if (mode === "resume") {
+        say("P1143_CHILD_ROLE_RESULT_HELD_FOR_FINAL_WAIT")
+        await waitForFinalWaitRelease()
+      }
       yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
         candidates: [{ jobId: job.id, source: job.source, url: job.url, evidenceIds: [sourceEvidenceId] }], evidence: [evidence], summary: "Read the assigned source-bound fixture role" }) }
       say("P1143_CHILD_ROLE_RESULT_STREAMED")
@@ -256,14 +252,13 @@ function childModelRuntime({ task, runtime, markerState }) {
       say(`P1143_PARENT_RESUME_WAIT_CONTEXT_${status.toUpperCase()}`)
     }
     if (task.depth === 1 && mode === "resume" && waitOutput?.status === "timed_out" && !terminalWaitMatch) {
-      parentResumeStage = "bounded_wait_continuation"
+      parentResumeStage = "final_dependency_wait"
       const priorWaitCount = exactWaitUseCount(request, childIds)
       if (priorWaitCount !== 1) throw new Error(priorWaitCount > 1 ? "p1143_bounded_wait_exhausted" : "p1143_bounded_wait_count_invalid")
       if (!waitInput || !request.tools.some(tool => tool.name === "wait_subagents")) throw new Error("p1143_parent_wait_failed")
-      const continuation = boundedWaitContinuation(task, waitInput, childIds)
-      say("P1143_PARENT_BOUNDED_WAIT_CONTINUATION_REQUESTED")
-      yield toolCall(continuation.callId, "wait_subagents", continuation.input)
-      yield completed(); return
+      say("P1143_PARENT_SERVER_FINAL_WAIT_REQUESTED")
+      yield { type: "text_delta", text: "The delegated Scouts have not produced terminal outcomes yet. Wait for their exact child results before writing a final summary." }
+      yield { type: "completed", finishReason: "stop" }; return
     }
     parentResumeStage = "scout_results_lookup"; const joined = outputFor(request, "scout.results", {}), issueScoutResults = terminalWaitMatch && !joined
     parentResumeStage = "join_report"; reportParentJoinState({ delegateResultCount: delegateResults.filter(Boolean).length, childIdCount: childIds.length, waitResultPresent: waitResult !== null, terminalWaitMatch, scoutResultsIssued: issueScoutResults })

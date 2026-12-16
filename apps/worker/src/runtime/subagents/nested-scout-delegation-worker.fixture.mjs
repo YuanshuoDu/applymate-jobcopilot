@@ -107,7 +107,8 @@ function waitResumeCommitter() {
     }
   }
 }
-const { rootModelRuntime, discoveryClient, childModelRuntime } = createNestedScoutFixtureScripts({ mode, profile, ids, pool, say, pauseSubagentClaims, reportParentJoinState })
+const { rootModelRuntime, discoveryClient, childModelRuntime } = createNestedScoutFixtureScripts({ mode, profile, ids, pool, say,
+  pauseSubagentClaims, reportParentJoinState, waitForFinalWaitRelease: () => command("release-resumed-child-results") })
 function command(name) {
   const index = commands.indexOf(name)
   if (index >= 0) { commands.splice(index, 1); return Promise.resolve() }
