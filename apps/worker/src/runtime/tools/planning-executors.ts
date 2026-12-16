@@ -11,6 +11,7 @@ import type { RootTaskVerificationRequirementsResolution } from "../context/root
 import type { TaskGraphCommandPort, TaskGraphScheduleReceipt, TaskGraphTaskTemplate } from "../subagents/task-graph-command-port.js"
 import { TASK_GRAPH_REPAIR_RETRY_EXHAUSTED } from "../subagents/task-graph-repair-retry-feedback.js"
 import { createRepairRepetitionTracker, type RepairRepetitionObserver } from "../subagents/task-graph-repair-repetition.js"
+import type { RepairRepetitionPrior } from "../subagents/task-graph-repair-restart.js"
 import { selectedJobBatchProposalAccepted, type SelectedJobBatchSlot } from "../subagents/selected-job-batch-plan.js"
 import { normalizeRootPlanCriteria } from "../subagents/root-plan-criteria.js"
 import { projectTaskGraphPlanningError, taskGraphPlanningErrorCode } from "./task-graph-planning-error.js"
@@ -26,6 +27,7 @@ export type PlanningExecutorOptions = ReconciliationFenceOptions & Readonly<{
   templates: Readonly<Record<string, TaskGraphTaskTemplate>>
   verificationRequirements?: RootTaskVerificationRequirementsResolution
   selectedJobBatchSlots?: readonly SelectedJobBatchSlot[]
+  repairRepetitionPrior?: RepairRepetitionPrior
 }>
 
 export type PlanningRegistrationOptions = ReconciliationFenceOptions & Readonly<{
@@ -33,6 +35,7 @@ export type PlanningRegistrationOptions = ReconciliationFenceOptions & Readonly<
   templates?: Readonly<Record<string, TaskGraphTaskTemplate>>
   verificationRequirements?: RootTaskVerificationRequirementsResolution
   selectedJobBatchSlots?: readonly SelectedJobBatchSlot[]
+  repairRepetitionPrior?: RepairRepetitionPrior
 }>
 export type TaskGraphToolRegistry = Readonly<{ register?(definition: RuntimeToolDefinition): void }>
 const MAX_PROPOSAL_BYTES = TASK_GRAPH_LIMITS.maxProposalBytes
@@ -59,7 +62,7 @@ const ReceiptSchema = Type.Object({
 }, { additionalProperties: false })
 
 export function createTaskGraphPlanningTool(options: PlanningExecutorOptions): RuntimeToolDefinition {
-  const repairRepetitionTracker = createRepairRepetitionTracker()
+  const repairRepetitionTracker = createRepairRepetitionTracker(options.repairRepetitionPrior)
   const templates = Object.entries(options.templates).sort(([left], [right]) => left.localeCompare(right))
   if (templates.length === 0) throw new Error("task_graph_templates_unavailable")
   const templateIdSchema = Type.Union(templates.map(([templateId]) => Type.Literal(templateId)))
