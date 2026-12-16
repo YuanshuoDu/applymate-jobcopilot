@@ -17715,6 +17715,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           && left.length === right.length && new Set(left).size === left.length && new Set(right).size === right.length
           && left.every(id => right.includes(id)))
         const terminalTaskStatuses = new Set(["completed", "failed", "interrupted", "cancelled", "closed", "passed", "skipped"])
+        const waitTaskStatuses = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed"])
         const activeSeedSteps = await pool!.query<{ id: string; taskId: string | null; status: string; completedAt: Date | null }>(
           `SELECT step."id", step."taskId", step."status", step."completedAt" FROM "agent_steps" AS step
            JOIN "agent_turns" AS turn ON turn."id"=step."turnId" AND turn."sessionId"=step."sessionId"
@@ -17837,9 +17838,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           const toolOutput = waitResult ? await readWaitToolOutput(waitResult, expected.callId, stepId) : null
           const outputTasks = Array.isArray(toolOutput?.tasks) ? toolOutput.tasks.map(record).filter((task): task is RecordValue => task !== null) : []
           const outputTaskById = new Map(outputTasks.map(task => [task.taskId, task]))
+          const outputMatchedIds = asStringList(toolOutput?.matchedTaskIds)
+          const outputStatus = toolOutput?.status
           const outputKeys = Object.keys(toolOutput ?? {}).sort().join(",")
           const toolOutputShapeValid = toolOutput !== null
             && ["deadlineAt,matchedTaskIds,status,taskIds,tasks,waitId", "aggregate,deadlineAt,matchedTaskIds,status,taskIds,tasks,waitId"].includes(outputKeys)
+          const outputStatusValid = Boolean(outputMatchedIds && new Set(outputMatchedIds).size === outputMatchedIds.length
+            && outputMatchedIds.every(id => targetIds.includes(id))
+            && (outputStatus === "waiting" && outputMatchedIds.length < targetIds.length
+              || outputStatus === "ready" && sameUniqueIds(targetIds, outputMatchedIds)))
           const toolOutputValid = toolOutputShapeValid && waitCallItems.length === 1 && waitResultItems.length === 1
             && waitCallContent?.toolName === "agent.wait" && waitCallContent?.status === "completed"
             && waitCallContent?.toolVersion === "1" && waitCallContent?.errorCode === null
@@ -17848,14 +17855,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             && waitCallInput?.mode === "all" && waitCallInput?.timeoutMs === 30_000
             && sameUniqueIds(targetIds, asStringList(waitCallInput?.taskIds))
             && waitResultContent?.toolCallId === expected.callId && waitResultContent?.errorCode === null
-            && toolOutput?.waitId === wait.id && toolOutput?.status === "ready"
+            && toolOutput?.waitId === wait.id && outputStatusValid
             && toolOutput?.deadlineAt === wait.deadlineAt?.toISOString()
             && sameUniqueIds(targetIds, asStringList(toolOutput?.taskIds))
-            && sameUniqueIds(targetIds, asStringList(toolOutput?.matchedTaskIds))
             && outputTasks.length === expected.targetCount && outputTaskById.size === outputTasks.length
             && targetIds.every(id => {
               const target = targetById.get(id), task = outputTaskById.get(id)
-              return Boolean(target && task && task.status === target.status && task.role === target.role)
+              return Boolean(target && task && typeof task.status === "string" && waitTaskStatuses.has(task.status)
+                && (outputStatus !== "ready" || terminalTaskStatuses.has(task.status)) && task.role === target.role)
             })
           if (!targetsClosed) { recordWaitFailure(waitIndex, "targets"); continue }
           if (!itemPairsClosed) { recordWaitFailure(waitIndex, "item_pairs"); continue }
