@@ -356,7 +356,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     applyWorker = await createReviewedFixtureQueueWorker(queue, (scope, task) =>
       multipartGate.holding && multipartGate.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId) && task.applyUrl === REVIEWED_MULTIPART_URL
         ? provisionReviewedSubmitTransport({ socketPath, ca, resumePath: task.resumeTempPath,
-          expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say }) : undefined,
+          expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say, nativeResume: "path-attested" }) : undefined,
     )
   }
   const turns = bootstrap?.turns.worker
