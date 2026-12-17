@@ -155,12 +155,12 @@ describe("settled approved Fill resume outbox", () => {
     expect(await stage()).toBe("staged")
     const record = state.outbox[0]!
     state.scopeRows[0] = { ...original, submissionAttemptId: "replacement-attempt" }
-    expect(await stage()).toBe("unavailable")
+    await expect(stage()).rejects.toThrow("settled_fill_resume_outbox_write_unconfirmed")
     state.scopeRows[0] = original
     const newer = { ...execution, executionId: "execution-2" }
     state.eventRows[1] = { ...state.eventRows[1]!, id: "evt_execution-2", data: newer }
     state.eventRows[2] = { ...state.eventRows[2]!, data: newer }
-    expect(await stage()).toBe("unavailable")
+    await expect(stage()).rejects.toThrow("settled_fill_resume_outbox_write_unconfirmed")
     expect(state.outbox).toStrictEqual([record])
     expect(parseSettledApprovedFillResumeOutboxRow({ ...record, aggregateId: "other-session" })).toBeNull()
   })
@@ -186,8 +186,19 @@ describe("settled approved Fill resume outbox", () => {
     expect(await stage()).toBe("staged")
     const record = state.outbox[0]!
     state.outbox = [{ ...record, id: "other-id" }, { ...record, idempotencyKey: "other-key" }]
-    expect(await stage()).toBe("unavailable")
+    await expect(stage()).rejects.toThrow("settled_fill_resume_outbox_write_unconfirmed")
     expect(state.outbox).toHaveLength(2)
+  })
+
+  it("leaves an incompatible immutable outbox receipt unconfirmed without overwriting it", async () => {
+    const { state, stage } = fixture()
+    expect(await stage()).toBe("staged")
+    const record = state.outbox[0]!
+    const incompatible = { ...record, payload: { ...record.payload, terminalEventId: "other-terminal-event" } }
+    state.outbox = [incompatible]
+    expect(parseSettledApprovedFillResumeOutboxRow(incompatible)).toEqual(incompatible)
+    await expect(stage()).rejects.toThrow("settled_fill_resume_outbox_write_unconfirmed")
+    expect(state.outbox).toStrictEqual([incompatible])
   })
 
   it("treats a missing insert acknowledgement as retryable instead of a definitive conflict", async () => {

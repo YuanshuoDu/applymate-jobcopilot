@@ -205,7 +205,7 @@ describe("application submit outbox publisher", () => {
     mockReconcileClaimedSubmissionUncertain.mockImplementation(async (
       _pool: unknown, _scope: unknown, _worker: unknown, validate: (client: unknown) => Promise<boolean>,
     ) => validate(fixture.client))
-    const failure = new Error("unconfirmed private insert")
+    const failure = new Error("settled_fill_resume_outbox_write_unconfirmed")
     mockStage.mockRejectedValueOnce(failure).mockResolvedValueOnce("duplicate")
 
     await expect(drainApplicationSubmitOutbox(fixture.pool, fixture.queue as never, 25, settledFillResumeAttachment)).rejects.toBe(failure)
