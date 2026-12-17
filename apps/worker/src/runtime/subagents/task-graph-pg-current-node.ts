@@ -1,21 +1,24 @@
 import { redactSensitiveText } from "@jobcopilot/shared"
 import { deriveTaskGraphReadModel, TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus,
-  type TaskGraphCurrentNode, type TaskGraphCurrentState } from "./task-graph-command-port.js"
+  type TaskGraphCurrentNode, type TaskGraphCurrentState, type TaskGraphReadScope } from "./task-graph-command-port.js"
 import { classifyTaskGraphStructuredOutputFailure } from "./task-graph-structured-failure-category.js"
 import { taskGraphNativeCurrentView } from "./task-graph-native-result.js"
 import { projectTaskGraphResult, taskGraphResultProjectionBytes, taskGraphResultProjectionItemCount,
   TASK_GRAPH_RESULT_PROJECTION_ITEMS_TOTAL, TASK_GRAPH_RESULT_PROJECTION_TOTAL_BYTE_LIMIT } from "./task-graph-result-projection.js"
-import type { LoadedGraph } from "./task-graph-pg-state.js"
+import type { GraphTaskRow, LoadedGraph } from "./task-graph-pg-state.js"
+import type { StoredTaskGraphNode } from "./task-graph-snapshot.js"
 import { projectTaskGraphDiscoveryAttemptHealth, projectTaskGraphDiscoveryAttemptQueryFootprint,
   type TaskGraphDiscoveryTurnEligibility } from "./task-graph-discovery-attempt-health.js"
+import { parseDiscoveryAttemptSidecar } from "./child-discovery-attempt.js"
 import { parseDiscoveryQueryFootprint, type DiscoveryQueryFootprint } from "./child-discovery-query-footprint.js"
 import { isOrdinaryGenericScout } from "./task-graph-discovery-recovery-page.js"
 import { SCHEDULED_AUDIT_TEMPLATE_ID } from "./scheduled-audit-contract.js"
 import { SCHEDULED_GATE_TEMPLATE_ID } from "./scheduled-gate-contract.js"
 import { isScheduledTaskGraphSpecializedEnvelope } from "./task-graph-pg-specialized-envelope.js"
+import { bindTaskGraphTerminalFailureCueProjection, parseTaskGraphTerminalFailureCue } from "./task-graph-terminal-failure-cue.js"
 
-export function currentTaskGraph(loaded: LoadedGraph): TaskGraphCurrentState {
+export function currentTaskGraph(loaded: LoadedGraph, scope?: TaskGraphReadScope): TaskGraphCurrentState {
   if (!loaded.state || !loaded.snapshot) return { revision: 0, nodes: [] }
   const read = deriveTaskGraphReadModel(loaded.state)
   const taskByKey = new Map(loaded.snapshot.nodes.map(node => [node.key, loaded.tasks.get(node.taskId)!] as const))
@@ -52,8 +55,13 @@ export function currentTaskGraph(loaded: LoadedGraph): TaskGraphCurrentState {
     const structuredOutputFailureCategory = classifyTaskGraphStructuredOutputFailure({ snapshotNode: stored, task, verificationReport, hasRepairReceipt: Boolean(repairReceipt) })
     const discoveryAttemptHealth = projectTaskGraphDiscoveryAttemptHealth(stored, task, taskResult)
     const attemptProperty = dataProperty(taskResult, "discoveryAttempt")
-    const discoveryAttemptValidated = Boolean(discoveryAttemptHealth && ordinaryGenericScout && attemptProperty.present
+    const ordinaryDiscoveryAttemptValidated = Boolean(discoveryAttemptHealth && ordinaryGenericScout && attemptProperty.present
       && validDiscoveryAttemptFootprint(attemptProperty.value))
+    const repairDiscoveryAttemptValidated = Boolean(repairOf && repairReceipt && task.status === "completed"
+      && verificationReport?.status === "passed" && isRegisteredScoutRepair(stored, task)
+      && attemptProperty.present && parseDiscoveryAttemptSidecar(attemptProperty.value, task.attemptCount ?? NaN)
+      && validDiscoveryAttemptFootprint(attemptProperty.value))
+    const discoveryAttemptValidated = ordinaryDiscoveryAttemptValidated || repairDiscoveryAttemptValidated
     let discoveryQueryFootprint: DiscoveryQueryFootprint | undefined
     try { discoveryQueryFootprint = projectTaskGraphDiscoveryAttemptQueryFootprint(stored, task, task.result, turn) } catch { discoveryQueryFootprint = undefined }
     if (discoveryQueryFootprint) hasOrdinaryQueryFootprint = true
@@ -69,7 +77,8 @@ export function currentTaskGraph(loaded: LoadedGraph): TaskGraphCurrentState {
       projectionBytes += bytes
       projectionItems += items
     }
-    return {
+    const setupCue = currentSetupFailureCue({ loaded, scope, stored, task, taskResult, verificationReport, specializedEnvelope })
+    const currentNode: TaskGraphCurrentNode = {
       key: node.key, templateId: node.templateId, goal: node.goal, successCriteria: node.successCriteria,
       dependsOn: node.dependsOn, taskId: stored.taskId,
       status: task.status, readiness: node.readiness, resultSummary: resultSummary(task.result),
@@ -79,12 +88,42 @@ export function currentTaskGraph(loaded: LoadedGraph): TaskGraphCurrentState {
       ...(verificationReport ? { verificationReport } : {}),
       ...(repairOf ? { repairOf } : {}), ...(repairReceipt ? { repairReceipt } : {}),
       ...(stored.nativeDelegation ? taskGraphNativeCurrentView(stored.nativeDelegation, task) : {}),
+      ...(setupCue ? { executionFailureCategory: setupCue.category } : {}),
       failureReason: safeText(task.failureReason, 500), ...(structuredOutputFailureCategory ? { structuredOutputFailureCategory } : {}),
     }
+    if (setupCue) bindTaskGraphTerminalFailureCueProjection(currentNode, setupCue)
+    return currentNode
   })
   const activeChildDeadlines = currentActiveChildDeadlines(loaded)
   return { revision: loaded.state.revision, nodes, ...(activeChildDeadlines ? { activeChildDeadlines } : {}), ...(hasOrdinaryQueryFootprint ? { discoveryTurnEligibility: "ordinary" } : {}) }
 }
+
+function currentSetupFailureCue(input: {
+  loaded: LoadedGraph; scope?: TaskGraphReadScope; stored: StoredTaskGraphNode; task: GraphTaskRow
+  taskResult: Record<string, unknown> | null; verificationReport: ReturnType<typeof parseTaskGraphVerificationReport>; specializedEnvelope: unknown
+}) {
+  const { loaded, scope, stored, task, taskResult, verificationReport } = input
+  const template = stored.templateId
+  if (!scope || scope.parentTaskId !== scope.rootTaskId || scope.rootTaskId !== loaded.rootTaskId
+    || loaded.discoveryTurnEligibility !== "ordinary" || input.specializedEnvelope !== null
+    || (template !== "scout" && template !== "analyst") || task.role !== template
+    || task.taskType !== (template === "scout" ? "job_discovery" : "job_analysis")
+    || task.status !== "failed" || task.failureReason !== "task_graph_verification_unverified"
+    || stored.verificationDisposition !== "typed" || stored.verification?.role !== template
+    || stored.repairOf !== undefined || stored.nativeDelegation !== undefined) return undefined
+  const ids = stored.verification.criteria.map(criterion => criterion.id), report = verificationReport
+  if (report?.status !== "unverified" || report.reasonCode !== "result_invalid" || report.evidenceDigest !== null
+    || report.resultDigest !== null || report.criteria.length !== ids.length
+    || report.criteria.some((criterion, index) => criterion.criterionId !== ids[index]
+      || criterion.status !== "unverified" || criterion.reasonCode !== "result_invalid")) return undefined
+  const marker = dataProperty(taskResult, "taskGraphTerminalFailureCue")
+  if (!marker.present || !validPositiveAttempt(task.attemptCount)) return undefined
+  return parseTaskGraphTerminalFailureCue(marker.value, {
+    userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId,
+    nodeKey: stored.key, taskId: stored.taskId, attemptCount: task.attemptCount,
+  })
+}
+function validPositiveAttempt(value: unknown): value is number { return Number.isSafeInteger(value) && Number(value) > 0 }
 
 const ACTIVE_CHILD_STATUSES = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user"])
 function strictUtcMilliseconds(value: unknown): number | null {
@@ -132,6 +171,11 @@ function taskGraphProjectionSource(
 function validDiscoveryAttemptFootprint(value: unknown): boolean {
   const sidecar = dataProperty(value, "queryFootprint")
   return !sidecar.present || Boolean(parseDiscoveryQueryFootprint(sidecar.value))
+}
+function isRegisteredScoutRepair(node: StoredTaskGraphNode, task: GraphTaskRow): boolean {
+  if (!node.repairOf) return false
+  // Reuse the canonical registered-Scout identity check; the caller separately validates repairOf/report/receipt.
+  return isOrdinaryGenericScout({ ...node, repairOf: undefined }, task)
 }
 function dataProperty(value: unknown, key: string): { present: boolean; value?: unknown } {
   try {

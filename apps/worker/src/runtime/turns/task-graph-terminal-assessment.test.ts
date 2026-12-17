@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
-import { SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "../subagents/scout-shared-output-budget-denial.js"
 import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
 import { TASK_GRAPH_REPAIR_RECEIPT_SCHEMA_VERSION } from "../subagents/task-graph-command-port.js"
 import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "../subagents/task-graph-pg-verification.js"
 import { TASK_GRAPH_SNAPSHOT_VERSION, type StoredTaskGraphNode } from "../subagents/task-graph-snapshot.js"
 import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
+import { SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "../subagents/scout-shared-output-budget-denial.js"
+import { TASK_GRAPH_DENIAL_CHECKPOINT } from "./turn-execution-types.js"
 import {
   TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA,
   buildTaskGraphDenialCheckpoint,
@@ -13,6 +14,8 @@ import {
   parseTaskGraphDenialCheckpoint,
   projectVerifiedCompletedTaskIds,
   repairReportState,
+  taskGraphDenialCheckpointFromDecision,
+  taskGraphScoutPartialProgress,
   taskGraphTerminalVerificationDigest,
 } from "./task-graph-terminal-assessment.js"
 
@@ -165,9 +168,9 @@ function repairedGraph(coveredCriterion: "criterion-a" | "criterion-b"): LoadedG
 }
 
 const budgetScoutRegistration = {
-  role: "scout",
+  role: "scout" as const,
   taskType: "job_discovery",
-  expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" },
+  expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" as const },
   allowedActions: ["jobs.discover"],
 } as const satisfies NonNullable<StoredTaskGraphNode["registeredScoutEnvelope"]>
 const budgetFailureEnvelope = {
@@ -185,12 +188,14 @@ const budgetFailureEnvelope = {
 type BudgetDeniedGraphOptions = Readonly<{
   revision?: number
   verifiedSummary?: string
-  deniedNode?: Partial<StoredTaskGraphNode>
-  deniedTask?: Partial<GraphTaskRow>
+  verifiedNode?: Pick<Partial<StoredTaskGraphNode>, "registeredScoutEnvelope">
+  verifiedTask?: Pick<Partial<GraphTaskRow>, "taskType" | "contextIsCanonicalNestedScoutProfile" | "hasPrivateSelectionContext">
+  deniedNode?: Pick<Partial<StoredTaskGraphNode>, "key" | "registeredScoutEnvelope" | "repairOf">
+  deniedTask?: Pick<Partial<GraphTaskRow>, "id" | "role" | "status" | "failureReason" | "result" | "taskType" | "attemptCount" | "contextIsCanonicalNestedScoutProfile">
 }>
 
 function budgetDeniedGraph(options: BudgetDeniedGraphOptions = {}): LoadedGraph {
-  const verified = typedNode({ key: "verified-scout", taskId: "task-verified-scout" })
+  const verified = { ...typedNode({ key: "verified-scout", taskId: "task-verified-scout", registeredScoutEnvelope: budgetScoutRegistration }), ...options.verifiedNode }
   const denied = typedNode({ key: "budget-scout", taskId: "task-budget-scout", registeredScoutEnvelope: budgetScoutRegistration })
   const siblingResult = result(options.verifiedSummary ?? "Verified search results", true)
   const structuredResult = {
@@ -205,14 +210,21 @@ function budgetDeniedGraph(options: BudgetDeniedGraphOptions = {}): LoadedGraph 
     state: null,
     tasks: new Map<string, GraphTaskRow>([
       [verified.taskId, { id: verified.taskId, status: "completed", role: "scout", taskType: "job_discovery", failureReason: null,
-        result: { structuredResult, taskGraphVerificationReport: report("passed", structuredResult) } }],
+        result: { structuredResult, taskGraphVerificationReport: report("passed", structuredResult) }, ...options.verifiedTask }],
       [denied.taskId, { id: denied.taskId, status: "failed", role: "scout", taskType: "job_discovery", attemptCount: 2,
         failureReason: SCOUT_SHARED_OUTPUT_BUDGET_DENIAL, result: budgetFailureEnvelope, ...options.deniedTask }],
     ]),
   }
 }
 
-describe("TaskGraph Scout budget denial checkpoint", () => {
+describe("TaskGraph terminal assessment checkpoint", () => {
+  it.each([
+    ["ordinary verification denial", failedGraph(), "d2b323a42b5a29a66458a65c34c029b42e0d587b8c9ba43d8ebbaef277b6d7e7"],
+    ["Scout budget denial", budgetDeniedGraph(), "770e939becfd87086e930908fec4959d734ddefd3d82d1dff39d9361ff3205ee"],
+  ] as const)("keeps the existing digest for %s", (_name, graph, digest) => {
+    expect(taskGraphTerminalVerificationDigest(graph, rootTaskId)).toBe(digest)
+  })
+
   it("keeps a stable budget denial checkpoint alongside an independently verified sibling", () => {
     const graph = budgetDeniedGraph()
     const checkpoint = buildTaskGraphDenialCheckpoint(graph, rootTaskId)
@@ -220,6 +232,20 @@ describe("TaskGraph Scout budget denial checkpoint", () => {
       schemaVersion: TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, taskId: rootTaskId, graphRevision: 7,
       verificationDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
     })
+    const decision = Object.defineProperty({ ok: false, blocker: "task_graph_verification_unverified" },
+      TASK_GRAPH_DENIAL_CHECKPOINT, { value: checkpoint })
+    const authentic = taskGraphDenialCheckpointFromDecision(decision, rootTaskId)
+    expect(taskGraphScoutPartialProgress(authentic)).toEqual({ verifiedScoutCount: 1, budgetStoppedScoutCount: 1 })
+    expect(authentic).toEqual(checkpoint)
+    expect(JSON.stringify(authentic)).toBe(JSON.stringify(checkpoint))
+
+    const restored = parseTaskGraphDenialCheckpoint(JSON.stringify(authentic), rootTaskId)
+    expect(restored).toEqual(checkpoint)
+    expect(taskGraphScoutPartialProgress(restored)).toBeUndefined()
+    expect(parseTaskGraphDenialCheckpoint({
+      ...restored, partialProgress: { verifiedScoutCount: 9, budgetStoppedScoutCount: 2 },
+    }, rootTaskId)).toBeNull()
+
     const reread = budgetDeniedGraph({ deniedTask: { result: JSON.stringify(budgetFailureEnvelope) } })
     expect(buildTaskGraphDenialCheckpoint(reread, rootTaskId)).toEqual(checkpoint)
     const reports = new Map(graph.snapshot!.nodes.map(node => {
@@ -232,12 +258,24 @@ describe("TaskGraph Scout budget denial checkpoint", () => {
   })
 
   it.each([
+    ["unregistered completed Scout", { verifiedNode: { registeredScoutEnvelope: undefined } }],
+    ["completed task of another type", { verifiedTask: { taskType: "research" } }],
+    ["completed Scout with a nested profile", { verifiedTask: { contextIsCanonicalNestedScoutProfile: true } }],
+    ["completed Scout with a private selection", { verifiedTask: { hasPrivateSelectionContext: true } }],
+    ["non-budget stop", { deniedTask: { failureReason: "task_graph_verification_unverified" } }],
+  ] satisfies [string, BudgetDeniedGraphOptions][]) ("keeps a generic checkpoint for a %s", (_name, options) => {
+    const checkpoint = buildTaskGraphDenialCheckpoint(budgetDeniedGraph(options), rootTaskId)
+    expect(checkpoint).not.toBeNull()
+    expect(taskGraphScoutPartialProgress(checkpoint)).toBeUndefined()
+  })
+
+  it.each([
     ["attempt", { deniedTask: { attemptCount: 3 } }],
     ["closed reason", { deniedTask: { failureReason: "task_graph_verification_unverified" } }],
     ["graph revision", { revision: 8 }],
     ["node key at the same revision", { deniedNode: { key: "revised-budget-scout" } }],
     ["verified sibling result", { verifiedSummary: "Different verified results" }],
-  ] satisfies [string, BudgetDeniedGraphOptions][])("invalidates the previous digest when the %s changes", (_name, options) => {
+  ] satisfies [string, BudgetDeniedGraphOptions][]) ("invalidates the previous digest when the %s changes", (_name, options) => {
     const original = buildTaskGraphDenialCheckpoint(budgetDeniedGraph(), rootTaskId)
     const latest = buildTaskGraphDenialCheckpoint(budgetDeniedGraph(options), rootTaskId)
     expect(original).not.toBeNull()
@@ -272,16 +310,21 @@ describe("TaskGraph Scout budget denial checkpoint", () => {
     ["report carrying proof digests", { deniedTask: { result: { ...budgetFailureEnvelope, taskGraphVerificationReport: {
       ...budgetFailureEnvelope.taskGraphVerificationReport, evidenceDigest, resultDigest: evidenceDigest,
     } } } }],
-  ] satisfies [string, BudgetDeniedGraphOptions][])("refuses a budget checkpoint for %s", (_name, options) => {
+  ] satisfies [string, BudgetDeniedGraphOptions][]) ("refuses a budget checkpoint for %s", (_name, options) => {
     expect(buildTaskGraphDenialCheckpoint(budgetDeniedGraph(options), rootTaskId)).toBeNull()
   })
-})
 
-describe("TaskGraph terminal assessment checkpoint", () => {
+  it("keeps a generic checkpoint when steering requires source applicability checks", () => {
+    const graph = budgetDeniedGraph()
+    const checkpoint = buildTaskGraphDenialCheckpoint({ ...graph, sourceInputCheckpointByNodeKey: new Map() }, rootTaskId)
+    expect(checkpoint).toEqual(buildTaskGraphDenialCheckpoint(graph, rootTaskId))
+    expect(taskGraphScoutPartialProgress(checkpoint)).toBeUndefined()
+  })
+
   it("changes for current graph, report and result binding state at the same revision", () => {
     const base = failedGraph()
     const baseline = taskGraphTerminalVerificationDigest(base, rootTaskId)
-    expect(baseline).toBe("d2b323a42b5a29a66458a65c34c029b42e0d587b8c9ba43d8ebbaef277b6d7e7")
+    expect(baseline).toMatch(/^[a-f0-9]{64}$/)
     expect(taskGraphTerminalVerificationDigest(failedGraph({ key: "scout-revised" }), rootTaskId)).not.toBe(baseline)
     expect(taskGraphTerminalVerificationDigest(failedGraph({ summary: "changed result", revision: 7 }), rootTaskId)).not.toBe(baseline)
 
