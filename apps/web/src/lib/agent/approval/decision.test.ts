@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import type { Prisma } from "@prisma/client"
+import type { Prisma, PrismaClient } from "@prisma/client"
+import { hashApprovalNonce } from "@jobcopilot/agent-protocol"
 
 const reviewDecision = vi.hoisted(() => ({ read: vi.fn(async (): Promise<
   | { status: "legacy" } | { status: "unavailable" } | { status: "reviewed_rejected" }
@@ -7,7 +8,7 @@ const reviewDecision = vi.hoisted(() => ({ read: vi.fn(async (): Promise<
 > => ({ status: "legacy" })) }))
 vi.mock("./reviewed-application-review-decision", () => ({ readReviewedApplicationReviewDecision: reviewDecision.read }))
 
-import { resolvePendingApprovalInTransaction } from "./decision"
+import { resolvePendingApprovalInTransaction, verifyWorkbenchSubmitReplay } from "./decision"
 
 const NOW = new Date("2026-09-01T00:00:00.000Z")
 
@@ -29,6 +30,7 @@ function makeTransaction(
     type: "submit_application",
     status,
     scopeHash: "scope_hash",
+    nonceHash: "nonce_hash",
     revision: 3,
     expiresAt: new Date("2026-09-01T01:00:00.000Z"),
   }
@@ -50,7 +52,7 @@ function makeTransaction(
     agentOutbox: { create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => data) },
     agentTurn: { findFirst: vi.fn(async () => ({ id: row.turnId, status: turnStatus })) },
   }
-  return { row, tx: tx as unknown as Prisma.TransactionClient, raw: tx, rawQuery: tx.$queryRaw, turnFindFirst: tx.agentTurn.findFirst }
+  return { row, tx: tx as unknown as Prisma.TransactionClient, raw: tx, rawQuery: tx.$queryRaw, turnFindFirst: tx.agentTurn.findFirst, approvalUpdateMany: tx.agentApproval.updateMany }
 }
 
 const input = {
@@ -74,6 +76,15 @@ describe("Web pending approval freshness", () => {
     const revisionQuery = rawCalls[1]?.[0] as { strings?: readonly string[] } | undefined
     expect(revisionQuery?.strings?.join(" ")).toContain("'goal.revision'")
     expect(revisionQuery?.strings?.join(" ")).not.toContain('revision."type" IN')
+  })
+
+  it("rejects a generic submit approval discovered by the transaction with no writes", async () => {
+    const fake = makeTransaction()
+    fake.row.type = "submit_application"
+
+    await expect(resolvePendingApprovalInTransaction(fake.tx, { ...input, rejectSubmitApproval: true }))
+      .rejects.toMatchObject({ code: "approval_scope_mismatch" })
+    expect(fake.approvalUpdateMany).not.toHaveBeenCalled()
   })
 
   it("fails closed when the durable approval request event is missing", async () => {
@@ -150,6 +161,28 @@ describe("Web pending approval freshness", () => {
     expect(fake.tx.$queryRaw).toHaveBeenCalledTimes(2)
   })
 
+  it("binds the approval decision CAS to the nonce-bearing scope", async () => {
+    const fake = makeTransaction()
+    const receiptFence = { type: "submit_application" as const, scopeHash: "scope_hash", nonceHash: "nonce_hash" }
+
+    await resolvePendingApprovalInTransaction(fake.tx, { ...input, receiptFence })
+
+    expect(fake.tx.agentApproval.updateMany).toHaveBeenCalledWith({
+      where: expect.objectContaining({ status: "pending", type: "submit_application", scopeHash: "scope_hash", nonceHash: "nonce_hash" }),
+      data: { status: "approved", decidedAt: NOW },
+    })
+  })
+
+  it("does not resolve the Turn or write events when receipt rotation wins the decision CAS", async () => {
+    const fake = makeTransaction()
+    fake.approvalUpdateMany.mockResolvedValueOnce({ count: 0 })
+
+    await expect(resolvePendingApprovalInTransaction(fake.tx, {
+      ...input, receiptFence: { type: "submit_application", scopeHash: "scope_hash", nonceHash: "nonce_hash" },
+    })).rejects.toMatchObject({ code: "approval_not_approved" })
+    expect(fake.approvalUpdateMany).toHaveBeenCalledOnce()
+  })
+
   it("preserves consumed receipt replay semantics without a freshness read", async () => {
     const fake = makeTransaction("consumed", { hasRequest: true, hasGoalRevision: true })
 
@@ -163,5 +196,58 @@ describe("Web pending approval freshness", () => {
 
     await expect(resolvePendingApprovalInTransaction(fake.tx, input)).rejects.toMatchObject({ code: "approval_not_found" })
     expect(fake.tx.agentApproval.updateMany).not.toHaveBeenCalled()
+  })
+})
+
+describe("Workbench submit queue replay proof", () => {
+  async function replayFixture(overrides: { eventRevision?: number; itemBody?: string; itemAction?: string; nonceHash?: string; status?: string } = {}) {
+    const expiresAt = new Date("2026-09-01T01:00:00.000Z")
+    const approval = {
+      id: "approval_workbench", userId: "user_1", sessionId: "session_1", taskId: "task_1", turnId: "turn_1", toolCallId: "call_1",
+      jobId: "job_1", type: "submit_application", status: overrides.status ?? "approved", title: "Submit application", body: "Ready to submit?",
+      payload: { applicationTaskId: "task_1", jobId: "job_1" }, scopeHash: "scope_hash", nonceHash: overrides.nonceHash ?? await hashApprovalNonce("nonce_workbench"), revision: 6, expiresAt,
+    }
+    const db = {
+      agentApproval: { findFirst: vi.fn(async () => approval) },
+      agentItem: { findFirst: vi.fn(async () => ({ content: {
+        waitKind: "approval", approvalId: approval.id, toolCallId: approval.toolCallId, action: overrides.itemAction ?? approval.type,
+        title: approval.title, body: overrides.itemBody ?? approval.body, scopeHash: approval.scopeHash, receiptRevision: approval.revision,
+        expiresAt: expiresAt.toISOString(), decision: "approved", responseAvailable: true,
+      } })) },
+      agentEvent: { findFirst: vi.fn(async () => ({ payload: {
+        waitKind: "approval", waitId: approval.id, itemId: "agent-wait:approval:approval_workbench", turnId: approval.turnId,
+        toolCallId: approval.toolCallId, status: "approved", answerAvailable: false, nextTurnRevision: overrides.eventRevision ?? 8,
+      } })) },
+    }
+    return { db, approval, ...db, expiresAt }
+  }
+
+  const replayInput = { approvalId: "approval_workbench", userId: "user_1", sessionId: "session_1", turnId: "turn_1", expectedRevision: 7, nonce: "nonce_workbench" }
+
+  it("requires the exact owner-scoped resolved item, command, nonce and Turn revision", async () => {
+    const fake = await replayFixture()
+    await expect(verifyWorkbenchSubmitReplay(fake.db as unknown as PrismaClient, replayInput)).resolves.toBe(true)
+    expect(fake.agentApproval.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: {
+      id: replayInput.approvalId, userId: replayInput.userId, sessionId: replayInput.sessionId, turnId: replayInput.turnId,
+      type: "submit_application", status: { in: ["approved", "consumed"] },
+    } }))
+    expect(fake.agentItem.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: {
+      id: "agent-wait:approval:approval_workbench", sessionId: "session_1", turnId: "turn_1", type: "approval_request", status: "completed", revision: 1,
+    } }))
+    expect(fake.agentEvent.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({
+      type: "approval.resolved", actor: "user", correlationId: replayInput.approvalId, causationId: "agent-wait:approval:approval_workbench",
+      idempotencyKey: "agent-wait-command:legacy-approval:approval_workbench:approved",
+    }) }))
+  })
+
+  it.each([
+    { eventRevision: 7 },
+    { itemBody: "changed body" },
+    { itemAction: "review_application" },
+    { nonceHash: "wrong_nonce_hash" },
+    { status: "pending" },
+  ])("rejects replay when its durable receipt proof changes", async override => {
+    const fake = await replayFixture(override)
+    await expect(verifyWorkbenchSubmitReplay(fake.db as unknown as PrismaClient, replayInput)).resolves.toBe(false)
   })
 })

@@ -27,6 +27,9 @@ export async function GET(_request: NextRequest, context: RouteContext) {
   try {
     return noStore(ok(await reissueApprovalNonce(db, { approvalId, sessionId, userId: auth.userId })))
   } catch (error: unknown) {
+    if (error instanceof ApprovalStoreError && error.code === "approval_not_approved") {
+      return noStore(Response.json({ error: { code: "approval_no_longer_pending", message: "Approval is no longer pending", details: {} } }, { status: 409 }))
+    }
     const response = error instanceof ApprovalStoreError && error.code === "approval_expired"
       ? err(error.message, 410)
       : error instanceof ApprovalStoreError && error.code === "approval_not_found"
@@ -45,14 +48,20 @@ export async function POST(request: NextRequest, context: RouteContext) {
   const command = parseApprovalDecision(body, request)
   if (command instanceof Response) return command
   try {
+    if (command.decision === "approved") {
+      const approval = await db.agentApproval.findFirst({
+        where: { id: approvalId, sessionId, userId: auth.userId }, select: { type: true },
+      })
+      if (approval?.type === "submit_application") return noStore(err("Submission approval must use the application action route", 409))
+    }
     const result = await decideApproval(db, {
       sessionId,
       userId: auth.userId,
       waitId: approvalId,
       ...command,
-    })
-    return ok(result, 202)
+    }, command.decision === "approved" ? { rejectSubmitApproval: true } : undefined)
+    return noStore(ok(result, 202))
   } catch (error: unknown) {
-    return waitErrorResponse(error)
+    return noStore(waitErrorResponse(error))
   }
 }

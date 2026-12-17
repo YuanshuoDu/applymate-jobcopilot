@@ -53,6 +53,11 @@ function approvalRecord(overrides: Record<string, unknown> = {}) {
     jobId: "job_1",
     revision: 0,
     expiresAt: new Date(Date.now() + 60_000),
+    scopeHash: null,
+    nonceHash: null,
+    resourceHash: null,
+    materialHash: null,
+    answersHash: null,
     ...overrides,
   }
 }
@@ -121,6 +126,25 @@ describe("resolveLegacyApproval same-Turn fence", () => {
       select: { payload: true },
     })
     expect(mocks.decideApproval).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ expectedRevision: 5 }))
+  })
+
+
+  it("passes the Workbench Turn revision and validated nonce fence to the same decision CAS", async () => {
+    const { resolveWorkbenchApprovalAtRevision } = await import("./legacy-receipt")
+    const db = fakeDb()
+    const approval = approvalRecord({ type: "submit_application", scopeHash: "scope_hash", nonceHash: await hashApprovalNonce("nonce_1"),
+      resourceHash: "resource_hash", materialHash: "material_hash", answersHash: "answers_hash" })
+
+    await resolveWorkbenchApprovalAtRevision(db, {
+      approval, userId: "user_1", sessionId: "session_1", expectedTurnId: "turn_1", expectedRevision: 7,
+      decision: "approved", nonce: "nonce_1",
+    })
+
+    expect(mocks.validatePendingApprovalReceipt).toHaveBeenCalledWith(db, "approval_1", expect.objectContaining({ action: "submit_application", nonce: "nonce_1" }))
+    expect(mocks.decideApproval).toHaveBeenCalledWith(db, {
+      waitId: "approval_1", sessionId: "session_1", userId: "user_1", clientMessageId: "legacy-approval:approval_1:approved",
+      expectedTurnId: "turn_1", expectedRevision: 7, decision: "approved",
+    }, { receiptFence: { type: "submit_application", scopeHash: "scope_hash", nonceHash: approval.nonceHash } })
   })
 
   it("fails closed for another active approval Item in the same Turn", async () => {
@@ -200,6 +224,7 @@ describe("issueLegacyReceipt transaction preparation", () => {
     expect(prepared.scope).toMatchObject({ sessionId: "session_1", turnId: "turn_1", jobId: "job_1", action: "review_application" })
   })
 })
+
 
 describe("Gate receipt replay identity", () => {
   it("keeps the internal Gate identity marker out of client receipt payloads", async () => {
