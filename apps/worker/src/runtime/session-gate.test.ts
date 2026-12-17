@@ -12,6 +12,7 @@ describe("Worker session gates", () => {
   it("keeps admission separate and fences only an unresumed pause request", () => {
     expect(SESSION_WORK_ADMISSION).toContain(OPEN_SESSION)
     expect(SESSION_WORK_ADMISSION).toContain(`session."status" = 'running'`)
+    expect(SESSION_WORK_ADMISSION).not.toContain("'completed'")
     expect(SESSION_WORK_ADMISSION).toContain(`pause_request."type" = 'session.pause_requested'`)
     expect(SESSION_WORK_ADMISSION).toContain(`pause_request."turnId" = $3`)
     expect(SESSION_WORK_ADMISSION).toContain(`resumed."type" = 'session.resume_requested'`)

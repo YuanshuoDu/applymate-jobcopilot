@@ -12,7 +12,7 @@ import { STEERING_RECONCILIATION_BLOCKER, STEERING_RECONCILIATION_FEEDBACK } fro
 import { assertTerminalPlanningRootHasNoUnresolvedSteering } from "../subagents/pg-store-create.js"
 import { updateRootObjectiveHistoryProjection } from "../context/objective-history-projection.js"
 import { STEERING_MARKER_EVENT_TYPE, parseSteeringMarkerPayload, type SteeringMarkerPayload } from "../context/steering-marker.js"
-import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
+import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness, type RootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
 import { appendTerminalEvent, conflict, sameTerminalJson as sameJson, withTurnTerminalTransaction } from "./turn-engine-terminal-transaction.js"
 import type { ApprovedFillResumeTerminalStepDescriptor } from "./approved-fill-resume-terminal-step.js"
 import type { SettledApprovedFillTerminalAdmission } from "./settled-approved-fill-terminal-admission.js"
@@ -23,6 +23,8 @@ type Pool = Pick<pg.Pool, "connect">
 type Client = pg.PoolClient
 type Row = Record<string, unknown>
 type TerminalInput = AtomicTurnCompletionInput & { readonly owner: TurnExecutionOwnerFence; readonly response: string; readonly now: Date }
+type TerminalOptions = Readonly<{ reviewedFillSourceFence?: true; approvedFillResumeStep?: ApprovedFillResumeTerminalStepDescriptor; settledApprovedFillAdmission?: SettledApprovedFillTerminalAdmission }>
+type OwnedTerminalTransaction = Readonly<{ client: Client; chronologyLock: RootTaskHistoryChronologyLock }>
 export type TurnEngineTerminalGuard = (client: pg.PoolClient, input: TerminalInput, admission?: SessionTerminalAdmission) => Promise<TurnEngineCompletionGateResult>
 const json = (value: unknown) => JSON.stringify(value)
 function markerIdentity(value: SteeringMarkerPayload): string { return JSON.stringify({ schemaVersion: value.schemaVersion, kind: value.kind, status: value.status, sessionId: value.sessionId, turnId: value.turnId, taskId: value.taskId, inputId: value.inputId, idempotencyKey: value.idempotencyKey, obligationId: value.obligationId, goalRevision: value.goalRevision, planRevision: value.planRevision, acceptedSequence: value.acceptedSequence }) }
@@ -94,8 +96,21 @@ function events(input: TerminalInput, startedBy: string): TurnEngineEventInput[]
   }))
 }
 export async function commitTurnTerminal(
-  pool: Pool, input: TerminalInput, finalizationGuard?: TurnEngineTerminalGuard,
-  options?: Readonly<{ reviewedFillSourceFence?: true; approvedFillResumeStep?: ApprovedFillResumeTerminalStepDescriptor; settledApprovedFillAdmission?: SettledApprovedFillTerminalAdmission }>,
+  pool: Pool, input: TerminalInput, finalizationGuard?: TurnEngineTerminalGuard, options?: TerminalOptions,
+): Promise<AtomicTurnCompletionResult> {
+  return writeTurnTerminal(pool, input, finalizationGuard, options)
+}
+
+/** Reuses the terminal writer inside the private settled Fill's original transaction. */
+export async function commitSettledApprovedFillTerminalInTransaction(
+  transaction: OwnedTerminalTransaction, input: TerminalInput, descriptor: SettledApprovedFillTerminalAdmission,
+): Promise<AtomicTurnCompletionResult> {
+  if (!descriptor) throw conflict("missing settled Fill terminal descriptor")
+  return writeTurnTerminal(transaction, input, undefined, { settledApprovedFillAdmission: descriptor })
+}
+
+async function writeTurnTerminal(
+  target: Pool | OwnedTerminalTransaction, input: TerminalInput, finalizationGuard?: TurnEngineTerminalGuard, options?: TerminalOptions,
 ): Promise<AtomicTurnCompletionResult> {
   if (input.owner.kind !== "turn") throw conflict(`child final response ${input.owner.taskId}`)
   const owner = input.owner
@@ -107,15 +122,12 @@ export async function commitTurnTerminal(
   const settledAdmission = settled === undefined ? undefined : await import("./settled-approved-fill-terminal-admission.js")
   if (settled && (finalizationGuard || !settledAdmission!.settledApprovedFillTerminalInputMatches(settled, input, input.response))) throw conflict("settled Fill terminal descriptor")
   const approvedStep = descriptor === undefined ? undefined : await import("./approved-fill-resume-terminal-step.js")
-  const settledStep = settled === undefined ? undefined : settledAdmission!.settledApprovedFillTerminalAdmissionData(settled)
   if (descriptor !== undefined) {
     const step = approvedStep?.approvedFillResumeTerminalStepData(descriptor)
     if (!step || step.stepId !== input.stepId) throw conflict("approved Fill terminal Step")
   }
-  if (settled !== undefined && (!settledStep || settledStep.stepId !== input.stepId)) throw conflict("settled Fill terminal Step")
   const leaseGuard = Boolean(finalizationGuard || settled)
-  return withTurnTerminalTransaction(pool, owner.userId, { guarded: leaseGuard, reviewedFillSourceFence }, async client => {
-    const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, owner.userId)
+  const write = async (client: Client, chronologyLock: RootTaskHistoryChronologyLock): Promise<AtomicTurnCompletionResult> => {
     const session = await client.query<Row>(`SELECT "id" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2 AND "status" NOT IN ('aborted', 'archived') FOR UPDATE`, [owner.sessionId, owner.userId])
     if (!session.rows[0]) throw conflict(`session ${owner.sessionId}`)
     const turn = await client.query<Row>(`SELECT turn."id", turn."status", turn."finalResponse", turn."source", turn."executionMode", turn."input" FROM "agent_turns" AS turn
@@ -231,5 +243,8 @@ export async function commitTurnTerminal(
       if (privateReplay && !witness) throw conflict(`terminal chronology ${owner.turnId}`)
     } else await appendRootTaskHistoryChronologyWitness(client, chronologyInput, chronologyLock)
     return { status: "completed", finalItemId: input.finalItemId, events: saved }
-  })
+  }
+  if ("client" in target) return write(target.client, target.chronologyLock)
+  return withTurnTerminalTransaction(target, owner.userId, { guarded: leaseGuard, reviewedFillSourceFence }, async client =>
+    write(client, await acquireRootTaskHistoryChronologyLock(client, owner.userId)))
 }

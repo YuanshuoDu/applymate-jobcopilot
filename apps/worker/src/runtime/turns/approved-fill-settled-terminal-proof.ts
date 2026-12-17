@@ -4,7 +4,7 @@ import { matchesApplyTaskSubmitPayload, parseReviewedApplicationFillBrowserStart
 import type { PoolClient } from "pg"
 import { acquireSourceMaterialFence } from "../../db/source-material-fence.js"
 import { readReviewedApplicationSubmitMaterial, readReviewedApplicationSubmitSelection } from "../../db/reviewed-application-submit-material.js"
-import { ApplicationSubmitFenceError, isValidApplicationSubmitTerminalObservation, lockApplicationSubmitFence,
+import { ApplicationSubmitFenceError, lockApplicationSubmitFence,
   matchesExactApplicationSubmitTerminalProof, type ApplicationSubmitIdentity } from "../../queue/application-submit-fence.js"
 import { ApprovalStoreError } from "../approval/types.js"
 import type { TurnLease } from "./lease.js"
@@ -25,9 +25,10 @@ export type ApprovedFillSettledTerminalProof = Readonly<{
 type Input = Readonly<{ lease: TurnLease; rootTaskId: string; applicationTaskId: string; approvalId: string; approvals: ApprovalInspector }>
 const HEX = /^[a-f0-9]{64}$/
 const EVENT_TYPES = ["submission_queued", "submission_execution_started", "submission_execution_settled", "submission_terminal_observed", "reviewed_application_fill_browser_started"]
-/** Reads an exact, durable success proof; it never consumes or changes submission state. */
+export const parkedSettledFillProof = Symbol("parkedSettledFillProof")
+/** The private parked read only nominates. Terminal admission must reread the running Root. */
 export async function readApprovedFillSettledTerminalProof(
-  client: PoolClient, input: Input,
+  client: PoolClient, input: Input, parked?: typeof parkedSettledFillProof,
 ): Promise<ApprovedFillSettledTerminalProof | null> {
   const { lease, rootTaskId, applicationTaskId, approvalId } = input
   if (![lease.userId, lease.sessionId, lease.turnId, lease.ownerId, rootTaskId, applicationTaskId, approvalId].every(validId)
@@ -49,7 +50,7 @@ export async function readApprovedFillSettledTerminalProof(
   const identity: ApplicationSubmitIdentity = { ...identityBase, constraintHash }
   try { if (await lockApplicationSubmitFence(client, identity) !== "current") return null }
   catch (error: unknown) { if (error instanceof ApplicationSubmitFenceError) return null; throw error }
-  const scope = await readLockedScope(client, input, identity)
+  const scope = await readLockedScope(client, input, identity, parked === parkedSettledFillProof)
   if (!scope) return null
   const selection = await readReviewedApplicationSubmitSelection(client, identity)
   if (selection.kind !== "selected") return null
@@ -87,8 +88,7 @@ export async function readApprovedFillSettledTerminalProof(
   if (!outbox || !matchesEventTimeline(events, outbox, scope.checkedAt)) return null
   const start = events.started.data as Row
   const terminal = events.terminal.data as Row
-  const sourceProof = events.browser?.proof
-  if (!sourceProof) return null
+  const sourceProof = events.browser.proof
   return Object.freeze({
     schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1",
     userId: lease.userId, sessionId: lease.sessionId, fillTurnId: lease.turnId, rootTaskId, applicationTaskId, jobId: identity.jobId,
@@ -106,7 +106,7 @@ export async function readApprovedFillSettledTerminalProof(
   })
 }
 type Scope = Readonly<{ checkedAt: Date; rootAttemptCount: number; fillerTaskId: string; fillerAttemptCount: number; task: Row; job: Row }>
-async function readLockedScope(client: PoolClient, input: Input, identity: ApplicationSubmitIdentity): Promise<Scope | null> {
+async function readLockedScope(client: PoolClient, input: Input, identity: ApplicationSubmitIdentity, parked: boolean): Promise<Scope | null> {
   const { lease, rootTaskId } = input
   const turns = await client.query<Row>(`WITH wall_clock AS MATERIALIZED (SELECT clock_timestamp() AS "at")
     SELECT turn."id", turn."source", turn."executionMode", turn."status", turn."rootTaskId", turn."leaseOwnerId", turn."leaseVersion",
@@ -132,9 +132,10 @@ async function readLockedScope(client: PoolClient, input: Input, identity: Appli
       AND turn."userId"=$4 AND root."role"='orchestrator' AND root."taskType"='root' AND root."depth"=0 FOR SHARE OF root`,
   [rootTaskId, lease.sessionId, lease.turnId, lease.userId])
   const root = roots.rows[0]
-  if (roots.rows.length !== 1 || !root || root.id !== rootTaskId || root.status !== "running" || root.leaseOwner !== lease.ownerId
-    || Number(root.attemptCount) !== 1 || !sameDate(root.leaseExpiresAt, lease.leaseExpiresAt) || !future(root.leaseExpiresAt, checkedAt)
+  if (roots.rows.length !== 1 || !root || root.id !== rootTaskId || Number(root.attemptCount) !== 1
     || root.interruptRequestedAt != null || root.completedAt != null || root.closedAt != null || root.nextAttemptAt != null || root.failureReason != null) return null
+  if (parked ? root.status !== "waiting_for_user" || root.leaseOwner !== null || root.leaseExpiresAt !== null
+    : root.status !== "running" || root.leaseOwner !== lease.ownerId || !sameDate(root.leaseExpiresAt, lease.leaseExpiresAt)) return null
   const fillers = await client.query<Row>(`SELECT "id", "attemptCount" FROM "sub_agent_tasks"
     WHERE "sessionId"=$1 AND "turnId"=$2 AND "rootTaskId"=$3 AND "parentTaskId"=$3 AND "role"='application_filler'
       AND "taskType"='application_fill_for_review' AND "status"='completed' AND "leaseOwner" IS NULL
@@ -161,7 +162,7 @@ async function readLockedScope(client: PoolClient, input: Input, identity: Appli
   return { checkedAt, rootAttemptCount: 1, fillerTaskId: filler.id, fillerAttemptCount: Number(filler.attemptCount), task: row, job: row }
 }
 type Event = Readonly<{ id: string; actor: unknown; body: unknown; data: unknown; createdAt: Date; parsed: Row }>
-type EventSet = Readonly<{ fillerTaskId: string; fillerAttemptCount: number; queued: Event; started: Event; settled: Event; terminal: Event; browser: ReturnType<typeof parseReviewedApplicationFillBrowserStartEvent> }>
+type EventSet = Readonly<{ fillerTaskId: string; fillerAttemptCount: number; queued: Event; started: Event; settled: Event; terminal: Event; browser: NonNullable<ReturnType<typeof parseReviewedApplicationFillBrowserStartEvent>> }>
 function exactEventSet(rows: Row[], scope: Scope, identity: ApplicationSubmitIdentity, sourceTurnId: string): EventSet | null {
   if (rows.length !== EVENT_TYPES.length) return null
   const events = new Map<string, Event>()
@@ -195,9 +196,8 @@ function exactEventSet(rows: Row[], scope: Scope, identity: ApplicationSubmitIde
     || !start || !finish || !sameIdentity(start, executionIdentity) || !sameIdentity(finish, executionIdentity)
     || !validId(start.executionId) || finish.executionId !== start.executionId) return null
   const terminalData = exact(terminal.parsed, "applicationTaskId,approvalId,attempts,attemptsMade,constraintHash,fillTurnId,jobId,receiptId,sessionId,terminalState,userId,workerTaskId")
-  const terminalExpected = { ...intent, terminalState: "completed" }
   if (terminal.actor !== "worker" || terminal.body !== "Worker observed a final terminal submit delivery" || !terminalData
-    || !sameIdentity(terminalData, terminalExpected) || !isValidApplicationSubmitTerminalObservation(terminalData)
+    || !sameIdentity(terminalData, { ...intent, terminalState: "completed" })
     || !matchesExactApplicationSubmitTerminalProof(terminalData, { ...identity, workerTaskId: String(start.workerTaskId), receiptId: identity.approvalId })
     || terminalData.terminalState !== "completed" || browser.fillerTaskId !== scope.fillerTaskId || browser.attemptCount !== scope.fillerAttemptCount) return null
   return { fillerTaskId: scope.fillerTaskId, fillerAttemptCount: scope.fillerAttemptCount, queued, started, settled, terminal, browser }
