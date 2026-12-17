@@ -1,8 +1,33 @@
 import { createInterface } from "node:readline"
 import { Pool } from "pg"
+import {
+  awaitOwnerBuildSourceRead, createOwnerBuildProbeIdentityBinding, createOwnerBuildReplaySourceReadBarrier,
+} from "./root-task-history-owner-build-replay-source-barrier.fixture.mjs"
 
 export function isNativeV3Witness(input) {
-  return input.mode === "native-v3-a" || input.mode === "native-v3-b"
+  return ["native-v3-a", "native-v3-b", "native-v3-c"].includes(input.mode)
+}
+
+function reportedCounts(turn) {
+  if (!Array.isArray(turn?.nodes)) return ""
+  return turn.nodes.map(node => {
+    const report = node?.reportedOutput, key = report?.role === "scout" ? "candidateCount" : "findingCount"
+    return node?.status === "completed" && report && report.role === node.taskKind && report.resultStatus === "completed"
+      && Object.keys(report).sort().join(",") === [key, "resultStatus", "role"].sort().join(",")
+      && Number.isSafeInteger(report[key]) && report[key] >= 0 ? report.role + ":" + report[key] : "invalid"
+  }).sort().join(",")
+}
+
+export function ownerBuildCountHistory(frames, afterExit) {
+  const frame = frames[0], turns = frame?.turns
+  if (frames.length !== 1 || frame?.kind !== "root_task_history" || frame.historical !== true
+    || frame.informationalOnly !== true || frame.advisoryOnly !== true || frame.notCurrentEvidence !== true
+    || !Array.isArray(turns) || turns.length !== (afterExit ? 1 : 2)
+    || !turns.some(turn => reportedCounts(turn) === "analyst:6,scout:0,scout:5")) throw new Error("owner_build_counts_unproved")
+  if (afterExit) return
+  const original = turns.find(turn => reportedCounts(turn) === "analyst:1")
+  if (!original) throw new Error("owner_build_removable_count_unproved")
+  return { ...frame, turns: [original] }
 }
 
 export function ownerBuildProbePlan(history) {
@@ -33,26 +58,36 @@ export function ownerBuildProbePlanAccepted(value) {
   return value?.status === "accepted" && value.revision === 1
     && node?.key === "history-guided-analyst" && typeof node.taskId === "string" && node.taskId.length > 0
 }
-
 export function ownerBuildFixtureInput(input) {
-  if (!input || !["a", "b", "dispatch", "native-v3-a", "native-v3-b"].includes(input.mode)) {
+  if (!input || !["a", "b", "dispatch", "native-v3-a", "native-v3-b", "native-v3-c"].includes(input.mode)) {
     throw new Error("owner_build_fixture_input_invalid")
   }
+  const probe = ["native-v3-b", "native-v3-c"].includes(input.mode)
   const expected = ["mode", "ownerId", "probeGoal", "sourceSessionId"]
   if (input.mode === "native-v3-a") expected.push("historyJobId")
-  if (input.mode === "native-v3-b") expected.push("probeSessionId", "probeJobId", "coldSessionId")
-  if (Object.keys(input).sort().join(",") !== expected.sort().join(",")
-    || !expected.every(key => {
-      const value = input[key]
-      return typeof value === "string" && value.length > 0 && value.length <= 160 && value.trim() === value
-    })
+  if (input.mode === "native-v3-a" && Object.hasOwn(input, "retainedSessionId")) expected.push("retainedSessionId")
+  if (probe) expected.push("probeSessionId", "probeJobId", "coldSessionId")
+  if (input.mode === "native-v3-c") expected.push("probeTurnId", "probeRootTaskId", "probeTaskId", "probeWaitId")
+  const scope = probe && input.historyScope
+  const fields = scope ? [...expected, "historyScope"] : expected
+  if (Object.keys(input).sort().join(",") !== fields.sort().join(",") || !expected.every(key => witnessText(input[key]))
+    || (input.mode === "native-v3-c" && !scope) || input.retainedSessionId === input.sourceSessionId
     || (input.mode === "native-v3-a" && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(input.historyJobId))
-    || (input.mode === "native-v3-b"
+    || (probe
       && (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(input.probeJobId)
-        || new Set([input.sourceSessionId, input.probeSessionId, input.coldSessionId]).size !== 3))) {
+        || new Set([input.sourceSessionId, input.probeSessionId, input.coldSessionId]).size !== 3
+        || (scope && !validHistoryScope(input, scope))))) {
     throw new Error("owner_build_fixture_input_invalid")
   }
   return input
+}
+function witnessText(value) { return typeof value === "string" && value.length > 0 && value.length <= 160 && value.trim() === value }
+function validHistoryScope(input, scope) {
+  if (Object.keys(scope).sort().join(",") !== "removed,retained" || scope.removed?.sessionId !== input.sourceSessionId
+    || [input.sourceSessionId, input.probeSessionId, input.coldSessionId].includes(scope.retained?.sessionId)) return false
+  return [scope.removed, scope.retained].every(source => source && Object.keys(source).sort().join(",") === "rootTaskId,sessionId,turnId"
+    && Object.values(source).every(witnessText)) && scope.removed.turnId !== scope.retained.turnId
+    && scope.removed.rootTaskId !== scope.retained.rootTaskId
 }
 
 export function restrictedOwnerBuildNominationPool(pgUrl, marker, nativeV3 = false, beforeScan) {
@@ -85,8 +120,12 @@ export function restrictedOwnerBuildNominationPool(pgUrl, marker, nativeV3 = fal
   }
 }
 
-export function ownerBuildFixtureControls(marker, holdNomination = false, allowCold = false, holdPlanReplay = false) {
+export function ownerBuildFixtureControls(marker, holdNomination = false, allowCold = false, holdPlanReplay = false, restarted = false, input) {
   let phase = "idle", release, releaseNomination, releasePlanReplay, waitingPlanReplay = false
+  const probeIdentity = createOwnerBuildProbeIdentityBinding(marker)
+  const replaySourceRead = createOwnerBuildReplaySourceReadBarrier(marker, {
+    ownerId: input?.ownerId, probeSessionId: input?.probeSessionId, historyScope: input?.historyScope,
+  })
   let waiting = holdNomination
   const proceed = new Promise(resolve => { release = resolve })
   const nomination = new Promise(resolve => { releaseNomination = resolve })
@@ -96,11 +135,12 @@ export function ownerBuildFixtureControls(marker, holdNomination = false, allowC
     release(false)
     releaseNomination(false)
     releasePlanReplay(false)
+    replaySourceRead.close()
     resolve()
   }))
   commands.on("line", line => {
     if (line === "arm-probe" && phase === "idle") {
-      phase = "capture"
+      phase = restarted ? "replay" : "capture"
       marker("OWNER_BUILD_PROBE_ARMED")
     } else if (line === "resume-probe" && phase === "capture") {
       phase = "replay"
@@ -108,6 +148,12 @@ export function ownerBuildFixtureControls(marker, holdNomination = false, allowC
     } else if (line === "arm-cold" && allowCold && phase === "replay") {
       phase = "cold"
       marker("OWNER_BUILD_COLD_ARMED")
+    } else if (line === "hold-replay-source-read" && phase === "capture" && holdPlanReplay) {
+      if (!replaySourceRead.arm(probeIdentity.read())) { process.exitCode = 1; commands.close() }
+    } else if (line === "release-replay-source-read") {
+      if (!replaySourceRead.release()) { process.exitCode = 1; commands.close() }
+    } else if (line.startsWith("bind-probe-identity ")) {
+      if (!holdPlanReplay || !probeIdentity.bind(line, phase)) { process.exitCode = 1; commands.close() }
     } else if (line === "release-nomination" && waiting) {
       waiting = false
       releaseNomination(true)
@@ -126,6 +172,9 @@ export function ownerBuildFixtureControls(marker, holdNomination = false, allowC
   } : undefined
   return { stopped, proceed, beforeScan, phase: () => phase,
     awaitPlanReplay: () => { waitingPlanReplay = holdPlanReplay; return holdPlanReplay ? planReplay : Promise.resolve(false) },
+    waitAtReplaySourceRead: replaySourceRead.waitAtReplaySourceRead,
+    recordReplaySourceRead: replaySourceRead.record, consumeReplaySourceReadProof: replaySourceRead.consume,
+    probeIdentity: probeIdentity.read,
     close: () => commands.close() }
 }
 
@@ -141,10 +190,11 @@ export function observeNativeV3ProbeModel(input, marker) {
   }
 }
 
-export function observeOwnerBuildQueries(pool, input, phase) {
-  const { sourceSessionId, ownerId, probeSessionId } = input
+export function observeOwnerBuildQueries(pool, input, phase, control) {
+  const { sourceSessionId, ownerId, probeSessionId, historyScope } = input
   const nativeV3 = isNativeV3Witness(input)
-  const calls = { coverage: false, source: false, replay: false, coldSource: false, deletedSourceRechecked: false }
+  const calls = { coverage: false, source: false, replay: false, coldSource: false, removedSourceRechecked: false, retainedSourceRechecked: false }
+  const sources = historyScope ? [historyScope.removed, historyScope.retained] : []
   const connect = pool.connect.bind(pool), wrapped = new WeakSet()
   function instrument(client) {
     if (wrapped.has(client)) return client
@@ -154,23 +204,40 @@ export function observeOwnerBuildQueries(pool, input, phase) {
       const sql = typeof statement === "string" ? statement : statement?.text
       const values = Array.isArray(args[0]) ? args[0] : statement?.values
       if (typeof sql === "string" && phase() !== "idle") {
+        const sourceLock = nativeV3 && input.mode === "native-v3-b" && phase() === "replay"
+          && sql.includes('FROM "agent_turns" AS turn') && sql.includes('JOIN "sub_agent_tasks" AS root')
+          && sql.includes('WHERE turn."sessionId" = $1 AND turn."userId" = $2 AND turn."id" = $3 AND turn."rootTaskId" = $4')
+          && sql.includes("FOR UPDATE OF turn, root")
+        if (sourceLock) {
+          return awaitOwnerBuildSourceRead(query, statement, args, calls, control)
+        }
         const retainedLookup = sql.includes('AS "retainedSourceSessionId"')
-        if (input.mode === "native-v3-b" && phase() === "replay" && retainedLookup && values?.length === 6
+        if (nativeV3 && phase() === "replay" && retainedLookup && values?.length === 6
           && values[2] === ownerId && values[3] === probeSessionId) {
+          const locator = sources.find(source => values[0] === source.turnId && values[1] === source.rootTaskId)
           return query(statement, ...args).then(result => {
-            if (result?.command === "SELECT" && result.rowCount === 0 && result.rows.length === 0) calls.deletedSourceRechecked = true
+            const expectAbsent = !historyScope || (input.mode === "native-v3-c" && locator === historyScope.removed)
+            if (result?.command !== "SELECT" || (historyScope && !locator)) calls.replay = true
+            else if (expectAbsent && result.rowCount === 0 && result.rows.length === 0) calls.removedSourceRechecked = true
+            else if (!expectAbsent && result.rowCount === 1 && result.rows[0]?.retainedSourceSessionId === locator?.sessionId) {
+              if (locator === historyScope.retained) calls.retainedSourceRechecked = true
+              else calls.removedSourceRechecked = true
+            }
             else calls.replay = true
             return result
           })
         }
         const coverage = sql.includes('"agent_root_history_eligible_') || sql.includes('"agent_root_history_session_runs"')
         const source = retainedLookup || sql.includes('AS "boundTerminalEventId"') || sql.includes('event."sessionId" <> $1')
-          || Boolean(values?.includes(sourceSessionId))
+          || Boolean(values?.includes(sourceSessionId)) || sources.some(scope => values?.includes(scope.sessionId))
         if (phase() === "capture") {
           calls.coverage ||= sql.includes('"agent_root_history_eligible_coverage_certificates"') && (!nativeV3 || values?.includes(3))
           calls.source ||= source
         } else if (phase() === "cold") calls.coldSource ||= source
-        else if (coverage || source) calls.replay = true
+        else if (coverage || (source && !sources.some(scope => values?.includes(scope.sessionId)
+          && (values?.includes(scope.turnId) || (values?.length === 2 && values[1] === ownerId))
+          && !(input.mode === "native-v3-c" && scope === historyScope.removed)
+          && !sql.includes(' AND item."type" = \'task_graph\'')))) calls.replay = true
       }
       return query(statement, ...args)
     }

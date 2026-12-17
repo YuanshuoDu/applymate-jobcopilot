@@ -22,6 +22,7 @@ import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWi
 import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
 import { prepareSuccessfulRootTerminalMaintenance, type TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 import { ProviderResultUnknownTerminalError } from "./turn-provider-result-unknown-terminal.js"
+import { cancelNoProgressFollowUps } from "./turn-engine-no-progress-follow-up-cancellation.js"
 
 export { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
 
@@ -120,6 +121,7 @@ export async function commitTurnNoProgress(
       idempotencyKey: `${prefix}${entry.suffix}`, payload: toRepositoryJson(entry.payload) }))
     const saved = await appendEvents(pool, inputs, client)
     if (saved.length !== entries.length) throw conflict(`no-progress terminal events ${owner.turnId}`)
+    const cancellationEvents = await cancelNoProgressFollowUps({ pool, client, owner, now, appendEvents })
 
     const turn = await client.query(`UPDATE "agent_turns" SET "status"='failed',"leaseOwnerId"=NULL,"leaseExpiresAt"=NULL,
       "leaseStartedAt"=NULL,"completedAt"=$7,"finalResponse"=$8,"error"='no_progress',"revision"="revision"+1,"updatedAt"=$7
@@ -136,10 +138,6 @@ export async function commitTurnNoProgress(
     [owner.taskId, owner.sessionId, owner.turnId, owner.ownerId, owner.userId, json(result), now])
     if (root.rowCount !== 1) throw conflict(`no-progress root task ${owner.taskId}`)
 
-    await client.query(`UPDATE "agent_inputs" SET "status"='cancelled',"cancelledAt"=$4
-      WHERE "sessionId"=$1 AND "userId"=$2 AND "targetTurnId"=$3 AND "delivery"='follow_up'
-        AND "status" IN ('accepted','queued','consumed') AND "cancelledAt" IS NULL`,
-    [owner.sessionId, owner.userId, owner.turnId, now])
     await cleanupFailedRootTaskGraph(client, { id: owner.taskId, userId: owner.userId, sessionId: owner.sessionId,
       turnId: owner.turnId, rootTaskId: owner.taskId, parentTaskId: null, taskType: "root" }, { kind: "terminal-failed-turn-recovery" }, now)
     const terminalEvent = saved[entries.length - 1]
@@ -151,10 +149,10 @@ export async function commitTurnNoProgress(
     await appendRootTaskHistoryChronologyWitness(client, witnessInput, chronologyLock, locator)
     if (locatorOptions?.persistEligibleCandidate === true && (await insertRootTaskHistoryEligibleCandidate(client, owner, chronologyLock)).status === "incompatible") throw conflict(`no-progress eligible candidate ${owner.turnId}`)
     else if (maintenance?.status === "prepared") await maintenance.maintain()
-    return { status: "no_progress", finalItemId: denial.finalItemId, events: entries.map((entry, index) => ({
+    return { status: "no_progress", finalItemId: denial.finalItemId, events: [...entries.map((entry, index) => ({
       id: saved[index]!.id, type: entry.type, itemId: entry.itemId, correlationId: entry.correlationId,
       causationId: index ? saved[index - 1]!.id : String(start.rows[0]!.id), payload: toRepositoryJson(entry.payload),
-    })) }
+    })), ...cancellationEvents] }
   })
 }
 

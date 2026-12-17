@@ -55,7 +55,8 @@ const eligibleCandidateOptIn = { persistTerminalLocator: true, persistEligibleCa
 const maintenanceOptIn = { persistTerminalLocator: true, maintainEligibleDirectory: true } as const
 const graphId = taskGraphItemId(owner.rootTaskId)
 
-function fixture(input: { pending?: boolean; staleStepFence?: boolean; differentConsumedInputs?: boolean
+function fixture(input: { pending?: boolean; followUps?: boolean; legacyFollowUps?: boolean; failCancellationAppend?: boolean
+  staleStepFence?: boolean; differentConsumedInputs?: boolean
   linkedGraph?: boolean; locatorColumns?: boolean; failLocatorWrite?: boolean
   readCheckpoint?: (client?: TurnEngineQueryClient) => Promise<TaskGraphDenialCheckpoint | null> } = {}) {
   const calls: Array<{ sql: string; values?: readonly unknown[] }> = []
@@ -87,7 +88,13 @@ function fixture(input: { pending?: boolean; staleStepFence?: boolean; different
     if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ id: owner.taskId, status: "running", leaseOwner: owner.ownerId, attemptCount: 1, interruptRequestedAt: null }], rowCount: 1 }
     if (sql.includes('FROM "agent_steps"')) return { rows: [{ status: "streaming", inputThroughSequence: input.staleStepFence ? "7" : "8",
       consumedInputIds: input.differentConsumedInputs ? ["different-input"] : ["input-8"] }], rowCount: 1 }
-    if (sql.includes('FROM "agent_inputs"')) return input.pending ? { rows: [{ id: "accepted-9" }], rowCount: 1 } : { rows: [], rowCount: 0 }
+    if (sql.startsWith('UPDATE "agent_inputs"')) return input.followUps || input.legacyFollowUps
+      ? { rows: [{ id: "followup-input-1" }], rowCount: 1 } : { rows: [], rowCount: 0 }
+    // Legacy dual-write has a wrapper acceptance payload and a different item shape, so the exact V2 proof join returns no row.
+    if (sql.includes('FROM "agent_inputs" AS input')) return input.followUps
+      ? { rows: [{ inputId: "followup-input-1", acceptedEventId: "accepted-followup-1", acceptedItemId: "message-followup-1" }], rowCount: 1 }
+      : { rows: [], rowCount: 0 }
+    if (sql.includes('FROM "agent_inputs" WHERE')) return input.pending ? { rows: [{ id: "accepted-9" }], rowCount: 1 } : { rows: [], rowCount: 0 }
     if (sql.includes('FROM "agent_events"')) {
       if (sql.includes('WHERE "id"=$1 AND "sessionId"=$2')) {
         const row = [...events.values()].find(event => event.id === values?.[0] && event.sessionId === values?.[1]
@@ -118,19 +125,27 @@ function fixture(input: { pending?: boolean; staleStepFence?: boolean; different
     return { rows: [], rowCount: 1 }
   }), release: vi.fn() }
   const pool = { connect: vi.fn(async () => client) } as unknown as TurnEnginePool
-  const appendEvents = vi.fn(async (_pool: TurnEnginePool, inputs: readonly TurnEngineEventInput[], _client: TurnEngineQueryClient) => inputs.map((event, index) => {
-    const id = `event-${index + 1}`
+  let savedEventCount = 0
+  const appendEvents = vi.fn(async (_pool: TurnEnginePool, inputs: readonly TurnEngineEventInput[], _client: TurnEngineQueryClient) => {
+    if (input.failCancellationAppend && inputs.some(event => event.type === "input.cancelled")) {
+      throw new Error("cancellation receipt unavailable")
+    }
+    return inputs.map(event => {
+    savedEventCount += 1
+    const id = `event-${savedEventCount}`
+    const sequence = String(8 + savedEventCount)
     const row = { id, sessionId: event.owner.sessionId, turnId: event.owner.turnId, taskId: event.owner.taskId, itemId: event.itemId,
-      sequence: String(9 + index), type: event.type, actor: "orchestrator", correlationId: event.correlationId,
+      sequence, type: event.type, actor: "orchestrator", correlationId: event.correlationId,
       causationId: event.causationId, idempotencyKey: event.idempotencyKey, payload: event.payload }
     events.set(event.idempotencyKey, row)
     const key = `agent-event:${id}`
     outboxes.set(key, { id: `agent-outbox-${id}`, topic: "agent.events", aggregateId: event.owner.sessionId, idempotencyKey: key,
       payload: { eventId: id, sessionId: event.owner.sessionId, turnId: event.owner.turnId, taskId: event.owner.taskId, itemId: event.itemId,
-        sequence: String(9 + index), type: event.type, actor: "orchestrator", correlationId: event.correlationId,
+        sequence, type: event.type, actor: "orchestrator", correlationId: event.correlationId,
         causationId: event.causationId, idempotencyKey: event.idempotencyKey, payload: event.payload } })
     return { id }
-  }))
+    })
+  })
   const readCheckpoint = vi.fn(input.readCheckpoint ?? (async () => checkpoint))
   return { pool, client, calls, events, outboxes, appendEvents, readCheckpoint }
 }
@@ -399,6 +414,44 @@ describe("atomic no-progress terminalization", () => {
     expect(eligibleCandidateMock).not.toHaveBeenCalled()
     expect(prepareTerminalMock).not.toHaveBeenCalled()
     expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("appends an exact cancellation receipt before closing the failed Turn", async () => {
+    const fake = fixture({ followUps: true })
+    const terminal = await commitTurnNoProgress(fake.pool, owner, response, now, withCheckpoint(fake.readCheckpoint), fake.appendEvents)
+    if (terminal.status !== "no_progress") throw new Error("Expected a no-progress receipt")
+
+    expect(terminal.events.at(-1)).toMatchObject({ type: "input.cancelled", itemId: null, correlationId: owner.turnId,
+      causationId: "accepted-followup-1", payload: { delivery: "follow_up", reasonCode: "no_progress" } })
+    const cancellationWrite = fake.appendEvents.mock.calls.find(call => call[1][0]?.type === "input.cancelled")
+    expect(cancellationWrite?.[1]).toHaveLength(1)
+    const cancellationIndex = fake.calls.findIndex(({ sql }) => sql.startsWith('UPDATE "agent_inputs"'))
+    const turnFailureIndex = fake.calls.findIndex(({ sql }) => sql.includes('UPDATE "agent_turns"') && sql.includes("SET \"status\"='failed'"))
+    expect(cancellationIndex).toBeGreaterThan(-1)
+    expect(cancellationIndex).toBeLessThan(turnFailureIndex)
+    expect(fake.calls.some(({ sql }) => sql.includes('FROM "agent_inputs" AS input'))).toBe(true)
+    expect(JSON.stringify(terminal.events.at(-1))).not.toContain("message-followup-1")
+  })
+
+  it("keeps no-progress terminalization when legacy dual-write follow-up provenance is not canonical", async () => {
+    const fake = fixture({ legacyFollowUps: true })
+    const terminal = await commitTurnNoProgress(fake.pool, owner, response, now, withCheckpoint(fake.readCheckpoint), fake.appendEvents)
+    if (terminal.status !== "no_progress") throw new Error("Expected a no-progress receipt")
+
+    expect(terminal.events.some(event => event.type === "input.cancelled")).toBe(false)
+    expect(fake.calls.some(({ sql }) => sql.startsWith('UPDATE "agent_inputs"') && sql.includes("SET \"status\"='cancelled'"))).toBe(true)
+    expect(fake.calls.find(({ sql }) => sql.includes('UPDATE "agent_turns"') && sql.includes("SET \"status\"='failed'"))).toBeDefined()
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("rolls back terminalization when a proven cancellation receipt cannot be appended", async () => {
+    const fake = fixture({ followUps: true, failCancellationAppend: true })
+    await expect(commitTurnNoProgress(fake.pool, owner, response, now, withCheckpoint(fake.readCheckpoint), fake.appendEvents))
+      .rejects.toThrow("cancellation receipt unavailable")
+
+    expect(fake.appendEvents.mock.calls.some(call => call[1].some(event => event.type === "input.cancelled"))).toBe(true)
+    expect(fake.calls.some(({ sql }) => sql.includes('UPDATE "agent_turns"') && sql.includes("SET \"status\"='failed'"))).toBe(false)
+    expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
   })
 
   it("persists one partial-progress final from the in-transaction reread and publishes the same content", async () => {
