@@ -17748,11 +17748,28 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             AND event."type" IN ('step.started','step.completed','tool_call.started','tool_call.completed','item.started','item.completed')
             AND (event."correlationId"=ANY($5::text[]) OR event."itemId"=ANY($6::text[]))`,
         [owner.userId, owner.sessionId, owner.turnId, seedRootTaskId, [...waitStepIds, ...itemCallIds], seedToolItems.rows.map(item => item.id)])
-        const readWaitToolOutput = async (item: typeof seedToolItems.rows[number], callId: string, stepId: string): Promise<RecordValue | null> => {
+        type WaitToolOutputReferenceChecks = Readonly<{
+          referenceUsed: boolean
+          descriptorValid: boolean | null
+          exactReferenceRow: boolean | null
+          canonicalJsonValid: boolean | null
+          digestMatches: boolean | null
+          declaredSizeMatches: boolean | null
+          byteLengthMatches: boolean | null
+          structuredValue: boolean | null
+        }>
+        type WaitToolOutputRead = Readonly<{ output: RecordValue | null; referenceChecks: WaitToolOutputReferenceChecks }>
+        const noReferenceChecks: WaitToolOutputReferenceChecks = {
+          referenceUsed: false, descriptorValid: null, exactReferenceRow: null, canonicalJsonValid: null,
+          digestMatches: null, declaredSizeMatches: null, byteLengthMatches: null, structuredValue: null,
+        }
+        const readWaitToolOutput = async (item: typeof seedToolItems.rows[number], callId: string, stepId: string): Promise<WaitToolOutputRead> => {
           const output = record(record(item.content)?.output)
-          if (!output || typeof output.$ref !== "string") return output
+          if (!output || typeof output.$ref !== "string") return { output, referenceChecks: noReferenceChecks }
           const exactKeys = Object.keys(output).sort().join(",") === "$ref,sha256,sizeBytes"
-          if (!exactKeys || typeof output.sha256 !== "string" || typeof output.sizeBytes !== "number") return null
+          if (!exactKeys || typeof output.sha256 !== "string" || typeof output.sizeBytes !== "number") return {
+            output: null, referenceChecks: { ...noReferenceChecks, referenceUsed: true, descriptorValid: false },
+          }
           const reference = await pool!.query<{
             id: string; userId: string; sessionId: string; turnId: string; stepId: string; taskId: string
             toolCallId: string; sanitizedJson: unknown; sha256: string; byteCount: number
@@ -17760,16 +17777,34 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             FROM "agent_tool_result_references" WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3
               AND "turnId"=$4 AND "stepId"=$5 AND "taskId"=$6 AND "toolCallId"=$7`,
           [output.$ref, owner.userId, owner.sessionId, owner.turnId, stepId, seedRootTaskId, callId])
-          if (reference.rows.length !== 1) return null
+          if (reference.rows.length !== 1) return {
+            output: null, referenceChecks: { ...noReferenceChecks, referenceUsed: true, descriptorValid: true, exactReferenceRow: false },
+          }
           const row = reference.rows[0]!
           let encoded: string
-          try { encoded = canonicalJson(row.sanitizedJson as RepositoryJsonValue) } catch { return null }
+          try { encoded = canonicalJson(row.sanitizedJson as RepositoryJsonValue) } catch { return {
+            output: null, referenceChecks: { ...noReferenceChecks, referenceUsed: true, descriptorValid: true,
+              exactReferenceRow: true, canonicalJsonValid: false },
+          } }
           const digest = createHash("sha256").update(encoded, "utf8").digest("hex")
-          return row.sha256 === output.sha256 && row.sha256 === digest && row.byteCount === output.sizeBytes
-            && Buffer.byteLength(encoded, "utf8") === row.byteCount ? record(row.sanitizedJson) : null
+          const digestMatches = row.sha256 === output.sha256 && row.sha256 === digest
+          const declaredSizeMatches = row.byteCount === output.sizeBytes
+          const byteLengthMatches = Buffer.byteLength(encoded, "utf8") === row.byteCount
+          const structuredValue = record(row.sanitizedJson) !== null
+          return {
+            output: digestMatches && declaredSizeMatches && byteLengthMatches && structuredValue ? record(row.sanitizedJson) : null,
+            referenceChecks: { referenceUsed: true, descriptorValid: true, exactReferenceRow: true,
+              canonicalJsonValid: true, digestMatches, declaredSizeMatches, byteLengthMatches, structuredValue },
+          }
         }
         const closedWaitResults: boolean[] = []
         const failedWaitProofStages: string[] = []
+        const failedWaitProofDiagnostics: Array<Readonly<{
+          waitIndex: number
+          counts: Readonly<{ callItems: number; resultItems: number; outputTasks: number; targetTasks: number }>
+          failedFields: readonly string[]
+          referenceChecks: WaitToolOutputReferenceChecks
+        }>> = []
         const recordWaitFailure = (index: number, stage: string) => {
           closedWaitResults.push(false)
           failedWaitProofStages.push(`${index}:${stage}`)
@@ -17835,7 +17870,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           const waitCall = waitCallItems[0], waitResult = waitResultItems[0]
           const waitCallContent = record(waitCall?.content), waitCallInput = record(waitCallContent?.input)
           const waitResultContent = record(waitResult?.content)
-          const toolOutput = waitResult ? await readWaitToolOutput(waitResult, expected.callId, stepId) : null
+          const toolOutputRead = waitResult ? await readWaitToolOutput(waitResult, expected.callId, stepId)
+            : { output: null, referenceChecks: noReferenceChecks }
+          const toolOutput = toolOutputRead.output
           const outputTasks = Array.isArray(toolOutput?.tasks) ? toolOutput.tasks.map(record).filter((task): task is RecordValue => task !== null) : []
           const outputTaskById = new Map(outputTasks.map(task => [task.taskId, task]))
           const outputMatchedIds = asStringList(toolOutput?.matchedTaskIds)
@@ -17843,10 +17880,26 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           const outputKeys = Object.keys(toolOutput ?? {}).sort().join(",")
           const toolOutputShapeValid = toolOutput !== null
             && ["deadlineAt,matchedTaskIds,status,taskIds,tasks,waitId", "aggregate,deadlineAt,matchedTaskIds,status,taskIds,tasks,waitId"].includes(outputKeys)
+          const outputMatchedIdsUnique = Boolean(outputMatchedIds && new Set(outputMatchedIds).size === outputMatchedIds.length)
+          const outputMatchedIdsInTargets = Boolean(outputMatchedIds && outputMatchedIds.every(id => targetIds.includes(id)))
+          const outputWaitingStateValid = outputStatus === "waiting" && Boolean(outputMatchedIds && outputMatchedIds.length < targetIds.length)
+          const outputReadyStateValid = outputStatus === "ready" && sameUniqueIds(targetIds, outputMatchedIds)
           const outputStatusValid = Boolean(outputMatchedIds && new Set(outputMatchedIds).size === outputMatchedIds.length
             && outputMatchedIds.every(id => targetIds.includes(id))
             && (outputStatus === "waiting" && outputMatchedIds.length < targetIds.length
               || outputStatus === "ready" && sameUniqueIds(targetIds, outputMatchedIds)))
+          const outputTaskCountValid = outputTasks.length === expected.targetCount
+          const outputTaskIdsUnique = outputTaskById.size === outputTasks.length
+          const outputTaskTargetsPresent = targetIds.every(id => targetById.has(id) && outputTaskById.has(id))
+          const outputTaskStatusesValid = targetIds.every(id => {
+            const task = outputTaskById.get(id)
+            return Boolean(task && typeof task.status === "string" && waitTaskStatuses.has(task.status)
+              && (outputStatus !== "ready" || terminalTaskStatuses.has(task.status)))
+          })
+          const outputTaskRolesMatch = targetIds.every(id => {
+            const target = targetById.get(id), task = outputTaskById.get(id)
+            return Boolean(target && task && task.role === target.role)
+          })
           const toolOutputValid = toolOutputShapeValid && waitCallItems.length === 1 && waitResultItems.length === 1
             && waitCallContent?.toolName === "agent.wait" && waitCallContent?.status === "completed"
             && waitCallContent?.toolVersion === "1" && waitCallContent?.errorCode === null
@@ -17866,7 +17919,45 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             })
           if (!targetsClosed) { recordWaitFailure(waitIndex, "targets"); continue }
           if (!itemPairsClosed) { recordWaitFailure(waitIndex, "item_pairs"); continue }
-          if (!toolOutputValid) { recordWaitFailure(waitIndex, "tool_output"); continue }
+          if (!toolOutputValid) {
+            const toolOutputChecks: Readonly<Record<string, boolean>> = {
+              outputPresent: toolOutput !== null,
+              outputShapeClosed: toolOutputShapeValid,
+              oneWaitCall: waitCallItems.length === 1,
+              oneWaitResult: waitResultItems.length === 1,
+              callNameMatches: waitCallContent?.toolName === "agent.wait",
+              callCompleted: waitCallContent?.status === "completed",
+              callVersionSupported: waitCallContent?.toolVersion === "1",
+              callHasNoError: waitCallContent?.errorCode === null,
+              inputShapeClosed: Object.keys(waitCallInput ?? {}).sort().join(",") === "idempotencyKey,mode,taskIds,timeoutMs",
+              inputKeyMatches: waitCallInput?.idempotencyKey === expected.idempotencyKey,
+              inputModeMatches: waitCallInput?.mode === "all",
+              inputTimeoutMatches: waitCallInput?.timeoutMs === 30_000,
+              inputTargetsMatch: sameUniqueIds(targetIds, asStringList(waitCallInput?.taskIds)),
+              resultCallMatches: waitResultContent?.toolCallId === expected.callId,
+              resultHasNoError: waitResultContent?.errorCode === null,
+              waitReferenceMatches: toolOutput?.waitId === wait.id,
+              outputMatchedIdsUnique,
+              outputMatchedIdsWithinTargets: outputMatchedIdsInTargets,
+              outputStatusConsistent: outputStatusValid,
+              deadlineMatches: toolOutput?.deadlineAt === wait.deadlineAt?.toISOString(),
+              outputTargetsMatch: sameUniqueIds(targetIds, asStringList(toolOutput?.taskIds)),
+              outputTaskCountMatches: outputTaskCountValid,
+              outputTaskIdsUnique,
+              outputTaskTargetsPresent,
+              outputTaskStatusesValid,
+              outputTaskRolesMatch,
+            }
+            failedWaitProofDiagnostics.push({
+              waitIndex,
+              counts: { callItems: Math.min(callItems.length, 3), resultItems: Math.min(resultItems.length, 3),
+                outputTasks: Math.min(outputTasks.length, 3), targetTasks: Math.min(targetIds.length, 3) },
+              failedFields: Object.entries(toolOutputChecks).filter(([, valid]) => !valid).map(([field]) => field),
+              referenceChecks: toolOutputRead.referenceChecks,
+            })
+            recordWaitFailure(waitIndex, "tool_output")
+            continue
+          }
           const callIdsForStep = callItems.map(item => String(record(item.content)?.toolCallId))
           const allItemIds = stepItems.map(item => item.id)
           const stepEvents = seedEvents.rows.filter(event => event.correlationId === stepId)
@@ -17948,9 +18039,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         // and step.completed closure; all other unfinished work still fails closed.
         expect({ waitRowCount: waitRows.rows.length, scopedWaitCount: seedWaitCount.rows[0]?.count,
           distinctWaitSteps, activeStepsMatchWaits, closedWaitStepCount: closedWaitResults.filter(Boolean).length, failedWaitProofStages,
+          failedWaitProofDiagnostics,
           activeStepCount: initialSharedSeed.activeStepCount, activeStatusCounts }).toEqual({
           waitRowCount: 2, scopedWaitCount: 2, distinctWaitSteps: true, activeStepsMatchWaits: true,
           closedWaitStepCount: 2, failedWaitProofStages: [], activeStepCount: 2, activeStatusCounts: { waiting_for_tool: 2 },
+          failedWaitProofDiagnostics: [],
         })
       } else {
         throw new Error("Shared TaskGraph seed Turn is neither untouched, safely parked, nor terminal")
