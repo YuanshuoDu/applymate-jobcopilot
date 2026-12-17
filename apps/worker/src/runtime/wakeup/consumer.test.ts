@@ -1,7 +1,28 @@
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 
+const holdControl = vi.hoisted(() => ({ holdIds: [] as string[], errorIds: [] as string[] }))
+vi.mock("./settled-fill-wake-transaction.js", async () => {
+  const actual = await vi.importActual<typeof import("./settled-fill-wake-transaction.js")>("./settled-fill-wake-transaction.js")
+  return {
+    ...actual,
+    runSettledFillWakeHold: vi.fn(async (
+      client: { query: (sql: string, params?: unknown[]) => Promise<unknown> },
+      row: { id: string; aggregateId: string }, userId: string,
+    ) => {
+      if (holdControl.errorIds.includes(row.id)) throw new Error("transient hold failure")
+      if (!holdControl.holdIds.includes(row.id)) return "not_candidate" as const
+      await client.query(`UPDATE "agent_outbox" AS wake SET "publishedAt"=CURRENT_TIMESTAMP,
+        "attemptCount"=wake."attemptCount"+1,"lastError"=$4 WHERE wake."id"=$1 AND wake."topic"=$2
+          AND wake."aggregateId"=$3 AND wake."publishedAt" IS NULL`,
+      [row.id, "agent.turn.wakeup", row.aggregateId, "settled_fill_approval_held", userId])
+      return "acknowledged" as const
+    }),
+  }
+})
+
 import { drainAgentWakeups, resumeAgentTurn } from "./consumer.js"
+import { createSettledFillWakeupOptions } from "./settled-fill-hold.js"
 import type { AgentTurnWakeupPayload } from "./types.js"
 
 const wakeup: AgentTurnWakeupPayload = {
@@ -13,11 +34,12 @@ const approvalWakeup: AgentTurnWakeupPayload = {
   waitKind: "approval", waitId: "a1", toolCallId: "call_approval", status: "approved", nextTurnRevision: 6,
 }
 
-type FakeOutboxRow = { id: string; aggregateId: string; payload: unknown; publishedAt?: Date | null }
+type FakeOutboxRow = { id: string; aggregateId: string; payload: unknown; createdAt?: Date | string; publishedAt?: Date | null }
 type FakeDispatchRow = { id: string; aggregateId: string; idempotencyKey: string; payload: unknown; publishedAt: Date | null; attemptCount?: number; topic?: string }
 type FakeOptions = {
   payload?: AgentTurnWakeupPayload
   rows?: FakeOutboxRow[]
+  currentPayload?: unknown
   dispatchRows?: FakeDispatchRow[]
   sessionStatus?: string
   sessionSequenceRows?: Array<string | bigint | null>
@@ -42,6 +64,16 @@ function wakeupEnvelope(payload = wakeup) {
       waitKind: payload.waitKind, waitId: payload.waitId, itemId: payload.itemId, turnId: payload.turnId,
       toolCallId: payload.toolCallId, status: payload.status, nextTurnRevision: payload.nextTurnRevision,
     },
+  }
+}
+
+function settledSubmitEnvelope(turnId = "fill_turn") {
+  const waitId = `application-fill:application_1:${turnId}`
+  const itemId = `agent-wait:approval:${waitId}`
+  return {
+    eventId: "settled_submit_wakeup", sessionId: "session_1", turnId, itemId, type: "turn.wakeup",
+    payload: { waitKind: "approval", waitId, itemId, turnId, toolCallId: "application-submit:application_1",
+      status: "approved", nextTurnRevision: 9, answerAvailable: "[REDACTED]" },
   }
 }
 
@@ -78,7 +110,8 @@ function fakePool(options: FakeOptions = {}) {
     taskId: null, type: "turn.wakeup", actor: "user", correlationId: currentWakeup.turnId,
     causationId: "event-approved", payload: reviewedPayload,
   } : null
-  const rows = new Map((options.rows ?? [{ id: "outbox_1", aggregateId: currentWakeup.sessionId, payload: wakeupEnvelope(currentWakeup) }]).map((row) => [row.id, { ...row, publishedAt: row.publishedAt ?? null }]))
+  const rows = new Map((options.rows ?? [{ id: "outbox_1", aggregateId: currentWakeup.sessionId, payload: wakeupEnvelope(currentWakeup) }])
+    .map((row, index) => [row.id, { ...row, createdAt: row.createdAt ?? new Date(Date.UTC(2026, 0, index + 1)), publishedAt: row.publishedAt ?? null }]))
   const outboxUpdates: Array<{ id: string; lastError: unknown }> = []
   let turn = options.turn === undefined ? {
     userId: "user_1", status: currentWakeup.waitKind === "approval" ? "waiting_for_approval" : "waiting_for_user",
@@ -125,6 +158,16 @@ function fakePool(options: FakeOptions = {}) {
         }
         transactionSnapshot = null
         return { rows: [], rowCount: 0 }
+      }
+      if (sql.includes('FROM "agent_outbox" AS wake') && sql.includes('JOIN "agent_sessions" AS session')) {
+        const pending = [...rows.values()].filter(row => row.publishedAt === null)
+          .map(row => ({ ...row, nominatedOwnerUserId: "user_1" }))
+        return { rows: pending, rowCount: pending.length }
+      }
+      if (sql.includes('FROM "agent_outbox" AS wake') && sql.includes("FOR UPDATE OF wake")) {
+        const row = rows.get(String(params?.[0]))
+        const scoped = row && row.aggregateId === params?.[2] && params?.[3] === "user_1"
+        return { rows: scoped ? [{ ...row, payload: options.currentPayload ?? row.payload }] : [], rowCount: scoped ? 1 : 0 }
       }
       if (sql.includes('SELECT "id", "aggregateId", "payload"') && sql.includes('"publishedAt" IS NULL')) {
         const pending = [...rows.values()].filter((row) => row.publishedAt === null).map(({ publishedAt: _publishedAt, ...row }) => row)
@@ -203,7 +246,7 @@ function fakePool(options: FakeOptions = {}) {
         const id = String(params?.[0])
         const row = rows.get(id)
         if (row && sql.includes('SET "publishedAt"')) row.publishedAt = new Date(0)
-        outboxUpdates.push({ id, lastError: params?.[2] })
+        outboxUpdates.push({ id, lastError: sql.includes("AS wake") ? params?.[3] : params?.[2] })
         return { rows: [], rowCount: row ? 1 : 0 }
       }
       return { rows: [], rowCount: 1 }
@@ -226,6 +269,8 @@ function hasWrite(calls: Array<[string, unknown[] | undefined]>): boolean {
 }
 
 describe("Agent wakeup consumer", () => {
+  beforeEach(() => { holdControl.holdIds = []; holdControl.errorIds = [] })
+
   it("resumes the same Turn and preserves the original toolCallId", async () => {
     const fake = fakePool()
     const result = await resumeAgentTurn(fake.pool, wakeup)
@@ -394,8 +439,9 @@ describe("Agent wakeup consumer", () => {
           sourceTurnId: "source-turn", jobId: "job-1" } }, rootTaskId: "root_1", hasLiveLease: true,
         leaseOwnerId: "worker-1", leaseVersion: 3, leaseExpiresAt: new Date("2099-09-07T00:01:00.000Z") },
     })
+    const privateOptions = createSettledFillWakeupOptions(fake.pool, ["user_1"])
 
-    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(0)
+    await expect(drainAgentWakeups(fake.pool, 1, privateOptions)).resolves.toBe(0)
     expect(fake.outboxUpdates).toEqual([])
     expect(fake.rows.get("outbox_1")?.publishedAt).toBeNull()
     expect(fake.turn).toMatchObject({ status: "waiting_for_approval", revision: 8 })
@@ -404,13 +450,13 @@ describe("Agent wakeup consumer", () => {
     expect(rootLock?.[1]).toEqual(["user_1", "session_1", "turn_1", "root_1", "worker-1", 3])
 
     rootWait.rootSettled = true
-    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(0)
+    await expect(drainAgentWakeups(fake.pool, 1, privateOptions)).resolves.toBe(0)
     expect(fake.outboxUpdates).toEqual([])
     expect(fake.rows.get("outbox_1")?.publishedAt).toBeNull()
     expect(fake.dispatchRows()).toHaveLength(0)
 
     fake.setLiveLease(false)
-    await expect(drainAgentWakeups(fake.pool, 1)).resolves.toBe(1)
+    await expect(drainAgentWakeups(fake.pool, 1, privateOptions)).resolves.toBe(1)
     expect(fake.outboxUpdates).toEqual([{ id: "outbox_1", lastError: null }])
     expect(fake.turn).toMatchObject({ status: "queued", revision: 9 })
     expect(fake.dispatchRows()).toHaveLength(1)
@@ -602,5 +648,71 @@ describe("Agent wakeup consumer", () => {
       { id: "outbox_1", lastError: "processing_error" },
       { id: "outbox_1", lastError: null },
     ])
+  })
+
+  it("holds only the nominated settled Fill wake and continues to an ordinary question", async () => {
+    const fake = fakePool({ rows: [
+      { id: "settled_fill", aggregateId: "session_1", payload: settledSubmitEnvelope() },
+      { id: "ordinary_question", aggregateId: "session_1", payload: wakeupEnvelope() },
+    ] })
+    holdControl.holdIds = ["settled_fill"]
+    const options = createSettledFillWakeupOptions(fake.pool, ["user_1"])
+
+    await expect(drainAgentWakeups(fake.pool, 2, options)).resolves.toBe(2)
+    expect(fake.outboxUpdates).toEqual([
+      { id: "settled_fill", lastError: "settled_fill_approval_held" },
+      { id: "ordinary_question", lastError: null },
+    ])
+    expect(fake.turn).toMatchObject({ status: "queued" })
+    expect(fake.dispatchRows()).toHaveLength(1)
+  })
+
+  it("continues later rows after a protected hint has a transient proof failure", async () => {
+    const fake = fakePool({ rows: [
+      { id: "settled_fill", aggregateId: "session_1", payload: settledSubmitEnvelope() },
+      { id: "ordinary_question", aggregateId: "session_1", payload: wakeupEnvelope() },
+    ] })
+    holdControl.errorIds = ["settled_fill"]
+    const options = createSettledFillWakeupOptions(fake.pool, ["user_1"])
+
+    await expect(drainAgentWakeups(fake.pool, 2, options)).resolves.toBe(1)
+    expect(fake.outboxUpdates).toEqual([
+      { id: "settled_fill", lastError: "processing_error" },
+      { id: "ordinary_question", lastError: null },
+    ])
+    expect(fake.rows.get("settled_fill")?.publishedAt).toBeNull()
+    expect(fake.dispatchRows()).toHaveLength(1)
+  })
+
+  it("does not generic-resume a hint that became a protected submit wake before row lock", async () => {
+    const fake = fakePool({ rows: [
+      { id: "changed_wake", aggregateId: "session_1", payload: wakeupEnvelope() },
+    ], currentPayload: settledSubmitEnvelope() })
+    const options = createSettledFillWakeupOptions(fake.pool, ["user_1"])
+
+    await expect(drainAgentWakeups(fake.pool, 1, options)).resolves.toBe(0)
+    expect(fake.outboxUpdates).toEqual([{ id: "changed_wake", lastError: "processing_error" }])
+    expect(fake.rows.get("changed_wake")?.publishedAt).toBeNull()
+    expect(fake.turn).toMatchObject({ status: "waiting_for_user" })
+    expect(fake.dispatchRows()).toHaveLength(0)
+    expect(fake.calls.some(([sql]) => sql.includes('UPDATE "agent_turns"'))).toBe(false)
+  })
+
+  it("keeps rejected submit approvals on the ordinary wake path in private mode", async () => {
+    const rejected: AgentTurnWakeupPayload = {
+      ...approvalWakeup, itemId: "agent-wait:approval:application-fill:application_1:turn_1",
+      waitId: "application-fill:application_1:turn_1", toolCallId: "application-submit:application_1", status: "rejected",
+    }
+    const fake = fakePool({ payload: rejected, rows: [
+      { id: "rejected_submit", aggregateId: "session_1", payload: wakeupEnvelope(rejected) },
+    ], item: { status: "completed", taskId: null, content: {
+      waitKind: "approval", approvalId: rejected.waitId, toolCallId: rejected.toolCallId,
+    } } })
+    const options = createSettledFillWakeupOptions(fake.pool, ["user_1"])
+
+    await expect(drainAgentWakeups(fake.pool, 1, options)).resolves.toBe(1)
+    expect(fake.outboxUpdates).toEqual([{ id: "rejected_submit", lastError: null }])
+    expect(fake.turn).toMatchObject({ status: "queued" })
+    expect(fake.dispatchRows()).toHaveLength(1)
   })
 })

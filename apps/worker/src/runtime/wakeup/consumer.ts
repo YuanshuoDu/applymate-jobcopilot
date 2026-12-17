@@ -1,11 +1,14 @@
 import type pg from "pg"
 import { getPool } from "../../db/apply-results.js"
 import { persistWakeupTurnDispatchInTransaction } from "../turns/recovery-scanner.js"
-import { AGENT_TURN_WAKEUP_TOPIC, parseWakeup, type AgentTurnWakeupPayload, type WakeupResult } from "./types.js"
+import { AGENT_TURN_WAKEUP_TOPIC, isPotentialReviewedSubmitWake, parseWakeup, SETTLED_FILL_WAKE_HOLD_MODE,
+  type AgentTurnWakeupPayload, type WakeupConsumerOptions, type WakeupResult } from "./types.js"
+import { markWakeupPublished, recordWakeupFailure, runSettledFillWakeHold, selectPendingWakeups } from "./settled-fill-wake-transaction.js"
+import { selectSettledFillWakeHints, type SettledFillWakeHint } from "./settled-fill-hold.js"
 import { appendWakeupResumeEvent, assertWakeupEvent, isScheduledContinuationQuestion, lockReviewedRootLease, reviewedWaitReference, TerminalWakeupError, validateWakeupPayload, verifyReviewedWait } from "../wait-settlement.js"
 type Client = pg.PoolClient
 type PoolLike = Pick<pg.Pool, "connect">
-interface OutboxRow { id: string; aggregateId: string; payload: unknown; publishedAt?: Date | string | null }
+type OutboxRow = SettledFillWakeHint
 const DEFAULT_BATCH_SIZE = 10
 const DEFAULT_POLL_MS = 1_000
 const CLOSED_SESSION_STATUSES = new Set(["aborted", "archived"])
@@ -124,42 +127,33 @@ export async function resumeAgentTurn(pool: PoolLike, payload: AgentTurnWakeupPa
     client.release()
   }
 }
-async function withTransaction<T>(pool: PoolLike, work: (client: Client) => Promise<T>): Promise<T> {
-  const client = await pool.connect()
-  try {
-    await client.query("BEGIN")
-    const result = await work(client)
-    await client.query("COMMIT")
-    return result
-  } catch (error) {
-    await client.query("ROLLBACK").catch(() => undefined)
-    throw error
-  } finally {
-    client.release()
-  }
-}
-async function selectPendingWakeups(pool: PoolLike, batchSize: number): Promise<OutboxRow[]> {
-  return withTransaction(pool, async (client) => (await client.query<OutboxRow>(`SELECT "id", "aggregateId", "payload" FROM "agent_outbox" WHERE "topic" = $1 AND "publishedAt" IS NULL ORDER BY "createdAt" ASC, "id" ASC LIMIT $2 FOR UPDATE SKIP LOCKED`, [AGENT_TURN_WAKEUP_TOPIC, batchSize])).rows)
-}
-async function markWakeupPublished(client: Client, rowId: string, lastError: string | null): Promise<void> {
-  await client.query(`UPDATE "agent_outbox" SET "publishedAt" = CURRENT_TIMESTAMP, "attemptCount" = "attemptCount" + 1, "lastError" = $3 WHERE "id" = $1 AND "topic" = $2 AND "publishedAt" IS NULL`, [rowId, AGENT_TURN_WAKEUP_TOPIC, lastError])
-}
-async function markWakeupAttemptFailed(client: Client, rowId: string): Promise<void> {
-  await client.query(`UPDATE "agent_outbox" SET "attemptCount" = "attemptCount" + 1, "lastError" = $3 WHERE "id" = $1 AND "topic" = $2 AND "publishedAt" IS NULL`, [rowId, AGENT_TURN_WAKEUP_TOPIC, "processing_error"])
-}
 type RowOutcome = "published" | "deferred" | "retry" | "skipped"
-async function processWakeupRow(pool: PoolLike, row: OutboxRow): Promise<RowOutcome> {
+async function processWakeupRow(pool: PoolLike, row: OutboxRow, options: WakeupConsumerOptions): Promise<RowOutcome> {
   const client = await pool.connect()
+  const privateMode = options.settledFillWakeHold === SETTLED_FILL_WAKE_HOLD_MODE
+  const nominatedOwner = privateMode ? row.nominatedOwnerUserId : undefined
   let transactionOpen = false
   try {
     await client.query("BEGIN")
     transactionOpen = true
+    if (privateMode) {
+      if (!nominatedOwner) throw new Error("settled_fill_wakeup_owner_scope_missing")
+      await client.query("SELECT set_config($1,$2,true)", ["app.user_id", nominatedOwner])
+      const held = await runSettledFillWakeHold(client, row, nominatedOwner)
+      if (held !== "not_candidate") {
+        await client.query("COMMIT")
+        transactionOpen = false
+        return held === "acknowledged" ? "published" : "skipped"
+      }
+    }
     const currentResult = await client.query<OutboxRow>(
-      `SELECT "id", "aggregateId", "payload", "publishedAt"
-       FROM "agent_outbox"
-       WHERE "id" = $1 AND "topic" = $2
-       FOR UPDATE`,
-      [row.id, AGENT_TURN_WAKEUP_TOPIC],
+      privateMode
+        ? `SELECT wake."id",wake."aggregateId",wake."payload",wake."publishedAt" FROM "agent_outbox" AS wake
+           WHERE wake."id"=$1 AND wake."topic"=$2 AND wake."aggregateId"=$3 AND EXISTS
+             (SELECT 1 FROM "agent_sessions" AS session WHERE session."id"=$3 AND session."userId"=$4) FOR UPDATE OF wake`
+        : `SELECT "id", "aggregateId", "payload", "publishedAt" FROM "agent_outbox"
+           WHERE "id" = $1 AND "topic" = $2 FOR UPDATE`,
+      privateMode ? [row.id, AGENT_TURN_WAKEUP_TOPIC, row.aggregateId, nominatedOwner] : [row.id, AGENT_TURN_WAKEUP_TOPIC],
     )
     const current = currentResult.rows[0]
     if (!current || current.publishedAt !== null) {
@@ -167,21 +161,25 @@ async function processWakeupRow(pool: PoolLike, row: OutboxRow): Promise<RowOutc
       transactionOpen = false
       return "skipped"
     }
-
     const payload = parseWakeup(current.payload)
+    if (privateMode && isPotentialReviewedSubmitWake(current.payload)) {
+      await client.query("ROLLBACK")
+      transactionOpen = false
+      await recordWakeupFailure(client, row, true, nominatedOwner)
+      return "retry"
+    }
     if (!payload) {
-      await markWakeupPublished(client, current.id, "schema_invalid_payload")
+      await markWakeupPublished(client, current, row, privateMode, nominatedOwner, "schema_invalid_payload")
       await client.query("COMMIT")
       transactionOpen = false
       return "published"
     }
     if (current.aggregateId !== payload.sessionId) {
-      await markWakeupPublished(client, current.id, "outbox_scope_mismatch")
+      await markWakeupPublished(client, current, row, privateMode, nominatedOwner, "outbox_scope_mismatch")
       await client.query("COMMIT")
       transactionOpen = false
       return "published"
     }
-
     try {
       const result = await resumeInTransaction(client, payload)
       if (result.status === "deferred") {
@@ -189,39 +187,41 @@ async function processWakeupRow(pool: PoolLike, row: OutboxRow): Promise<RowOutc
         transactionOpen = false
         return "deferred"
       }
-      await markWakeupPublished(client, current.id, null)
+      await markWakeupPublished(client, current, row, privateMode, nominatedOwner, null)
       await client.query("COMMIT")
       transactionOpen = false
       return "published"
     } catch (error) {
       if (error instanceof TerminalWakeupError) {
-        await markWakeupPublished(client, current.id, error.code)
+        await markWakeupPublished(client, current, row, privateMode, nominatedOwner, error.code)
         await client.query("COMMIT")
         transactionOpen = false
         return "published"
       }
       await client.query("ROLLBACK").catch(() => undefined)
       transactionOpen = false
-      await markWakeupAttemptFailed(client, current.id).catch(() => undefined)
+      await recordWakeupFailure(client, row, privateMode, nominatedOwner)
       return "retry"
     }
   } catch (error) {
     if (transactionOpen) await client.query("ROLLBACK").catch(() => undefined)
-    await markWakeupAttemptFailed(client, row.id).catch(() => undefined)
+    await recordWakeupFailure(client, row, privateMode, nominatedOwner)
     return "retry"
   } finally {
     client.release()
   }
 }
-export async function drainAgentWakeups(pool: PoolLike, batchSize = DEFAULT_BATCH_SIZE): Promise<number> {
+export async function drainAgentWakeups(pool: PoolLike, batchSize = DEFAULT_BATCH_SIZE, options: WakeupConsumerOptions = {}): Promise<number> {
   if (!Number.isInteger(batchSize) || batchSize < 1) throw new RangeError("Wakeup batch size must be positive")
   let processed = 0
   for (;;) {
-    const rows = await selectPendingWakeups(pool, batchSize)
+    const rows = options.settledFillWakeHold === SETTLED_FILL_WAKE_HOLD_MODE
+      ? await selectSettledFillWakeHints(pool, options, batchSize)
+      : await selectPendingWakeups(pool, batchSize)
     if (rows.length === 0) return processed
     let retryPending = false
     for (const row of rows) {
-      const outcome = await processWakeupRow(pool, row)
+      const outcome = await processWakeupRow(pool, row, options)
       if (outcome === "published") processed += 1
       if (outcome === "deferred") return processed
       if (outcome === "retry") retryPending = true
@@ -230,13 +230,13 @@ export async function drainAgentWakeups(pool: PoolLike, batchSize = DEFAULT_BATC
   }
 }
 
-export function startAgentWakeupConsumer(pool: PoolLike = getPool()) {
+export function startAgentWakeupConsumer(pool: PoolLike = getPool(), options: WakeupConsumerOptions = {}) {
   const pollMs = Number(process.env.AGENT_WAKEUP_POLL_MS ?? DEFAULT_POLL_MS)
   let closed = false
   let inFlight: Promise<void> | null = null
   const run = () => {
     if (closed || inFlight) return
-    const current: Promise<void> = drainAgentWakeups(pool).then(() => undefined).catch((error) => console.error("[agent-wakeup] drain failed:", error)).finally(() => {
+    const current: Promise<void> = drainAgentWakeups(pool, DEFAULT_BATCH_SIZE, options).then(() => undefined).catch((error) => console.error("[agent-wakeup] drain failed:", error)).finally(() => {
       if (inFlight === current) inFlight = null
     })
     inFlight = current
