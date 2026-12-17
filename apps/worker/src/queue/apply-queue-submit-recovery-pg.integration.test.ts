@@ -213,6 +213,17 @@ async function prepareOutboxedSubmit(label: string) {
   return { identity, submitPayload, outboxId: outbox.id }
 }
 
+async function persistSuccessfulSubmitOutcome(identity: Scenario): Promise<void> {
+  await pool.query(`UPDATE "agent_approvals" SET "status" = 'consumed', "resourceHash" = $2, "consumedAt" = NOW()
+    WHERE "id" = $1 AND "status" = 'approved'`, [identity.approvalId, "a".repeat(64)])
+  await pool.query(`UPDATE "submission_attempt" SET "state" = 'submitted', "responseRef" = $2, "errorCode" = NULL, "updatedAt" = NOW()
+    WHERE "receiptId" = $1 AND "state" = 'reserved'`, [identity.approvalId, `application:${identity.applicationTaskId}`])
+  await pool.query(`UPDATE "Job" SET "status" = 'applied', "workflowState" = 'submitted', "appliedAt" = NOW()
+    WHERE "id" = $1 AND "userId" = $2`, [identity.jobId, identity.userId])
+  await pool.query(`UPDATE "application_tasks" SET "status" = 'submitted', "checkpoint" = 'submission_verified'
+    WHERE "id" = $1 AND "workerTaskId" = $2`, [identity.applicationTaskId, identity.workerTaskId])
+}
+
 async function effectCount(identity: ApplicationSubmitIdentity): Promise<number> {
   const result = await pool.query<{ count: number }>(
     `SELECT count(*)::int AS count FROM "${schema}"."submit_effects" WHERE "applicationTaskId" = $1`, [identity.applicationTaskId],
@@ -283,7 +294,8 @@ describeWithPostgres("application submit recovery fence commit orders on disposa
       await client.query(`CREATE TABLE "agent_approvals" (
         "id" text PRIMARY KEY, "userId" text NOT NULL, "sessionId" text NOT NULL, "turnId" text NOT NULL,
         "taskId" text NOT NULL, "jobId" text NOT NULL, "type" text NOT NULL, "toolCallId" text NOT NULL,
-        "status" text NOT NULL, "scopeHash" text NOT NULL, "expiresAt" timestamptz NOT NULL, "payload" jsonb NOT NULL
+        "status" text NOT NULL, "scopeHash" text NOT NULL, "resourceHash" text, "consumedAt" timestamptz,
+        "expiresAt" timestamptz NOT NULL, "payload" jsonb NOT NULL
       )`)
       await client.query(`CREATE FUNCTION "${schema}"."pause_submit_claim"() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN PERFORM pg_advisory_xact_lock(845, 84510); RETURN NEW; END $$`)
@@ -466,6 +478,80 @@ describeWithPostgres("application submit recovery fence commit orders on disposa
     await expect(recordSubmissionExecutionSettled(pool, identity)).resolves.toBe(true)
     expect(await executionEvidenceSafe(identity)).toBe(true)
   }, 15_000)
+
+  it.skipIf(!redisUrl)("persists an exact completed callback receipt only after the submitted outcome is durable", async () => {
+    const { identity, submitPayload } = await prepareOutboxedSubmit("completed-success-terminal-observation")
+    const queueName = `submit-terminal-${appPrefix}`
+    const queueRedis = testRedis!.duplicate()
+    const workerRedis = testRedis!.duplicate()
+    const callbackDone = deferred()
+    const testQueue = new Queue<ApplyTaskSubmitPayload>(queueName, { connection: queueRedis })
+    let worker: Worker<ApplyTaskSubmitPayload, void> | undefined
+    let callbackError: unknown
+    let callbackAttemptsMade: number | undefined
+    let callbackJobId: string | undefined
+    let retainedJobId: string | undefined
+    let retainedAttemptsMade: number | undefined
+    let retainedState: string | undefined
+    try {
+      await testQueue.waitUntilReady()
+      expect(await drainApplicationSubmitOutbox(pool, testQueue as unknown as SubmitOutboxQueue)).toBe(1)
+      await expect(claimUnattendedSubmission(pool, identity, identity.workerTaskId)).resolves.toBe("claimed")
+      await persistSuccessfulSubmitOutcome(identity)
+      worker = new Worker<ApplyTaskSubmitPayload, void>(queueName, async job => {
+        if (job.id !== identity.workerTaskId) throw new Error("terminal observation fixture received a foreign job")
+      }, { connection: workerRedis, concurrency: 1 })
+      worker.on("completed", job => {
+        callbackJobId = job.id
+        callbackAttemptsMade = job.attemptsMade
+        void (async () => {
+          const retained = await testQueue.getJob(identity.workerTaskId)
+          retainedJobId = retained?.id
+          retainedAttemptsMade = retained?.attemptsMade
+          retainedState = await retained?.getState()
+          await reconcileTerminalSubmitJob(pool, testQueue as unknown as SubmitOutboxQueue, job, "completed")
+        })()
+          .then(() => callbackDone.resolve())
+          .catch(error => { callbackError = error; callbackDone.resolve() })
+      })
+      await worker.waitUntilReady()
+      await waitForSignal(callbackDone.promise, "Completed callback did not persist its terminal observation")
+      if (callbackError) throw callbackError
+      expect(callbackJobId).toBe(identity.workerTaskId)
+      expect(retainedJobId).toBe(identity.workerTaskId)
+      expect(callbackAttemptsMade).toBe(1)
+      expect(retainedAttemptsMade).toBe(callbackAttemptsMade)
+      expect(retainedState).toBe("completed")
+      const observed = await pool.query<{ data: Record<string, unknown> }>(`SELECT "data" FROM "${schema}"."application_task_events"
+        WHERE "taskId" = $1 AND "type" = 'submission_terminal_observed'`, [identity.applicationTaskId])
+      expect(observed.rows).toHaveLength(1)
+      expect(await testQueue.getJob(identity.workerTaskId)).toBeUndefined()
+      expect(observed.rows[0]?.data).toEqual({ applicationTaskId: identity.applicationTaskId, userId: identity.userId,
+        jobId: identity.jobId, sessionId: identity.sessionId, fillTurnId: identity.fillTurnId,
+        workerTaskId: identity.workerTaskId, approvalId: identity.approvalId, receiptId: identity.approvalId,
+        constraintHash: identity.constraintHash, terminalState: "completed", attemptsMade: 1, attempts: 3 })
+      expect(await effectCount(identity)).toBe(0)
+      const replayQueue: SubmitOutboxQueue = {
+        add: testQueue.add.bind(testQueue), isPaused: () => testQueue.isPaused(),
+        getJob: async () => undefined, client: testQueue.client, toKey: testQueue.toKey.bind(testQueue),
+      }
+      await reconcileTerminalSubmitJob(pool, replayQueue,
+        { id: identity.workerTaskId, data: submitPayload, attemptsMade: 1, opts: { attempts: 3 } }, "completed")
+      const afterReplay = await pool.query(`SELECT 1 FROM "${schema}"."application_task_events" WHERE "taskId"=$1 AND "type"='submission_terminal_observed'`, [identity.applicationTaskId])
+      expect(afterReplay.rowCount).toBe(1)
+      await reconcileTerminalSubmitJob(pool, replayQueue,
+        { id: identity.workerTaskId, data: submitPayload, attemptsMade: 0, opts: { attempts: 3 } }, "completed")
+      const afterMismatch = await pool.query(`SELECT 1 FROM "${schema}"."application_task_events" WHERE "taskId"=$1 AND "type"='submission_terminal_observed'`, [identity.applicationTaskId])
+      expect(afterMismatch.rowCount).toBe(1)
+    } finally {
+      if (worker) await worker.close().catch(() => undefined)
+      const remaining = await testQueue.getJob(identity.workerTaskId).catch(() => undefined)
+      if (remaining && await remaining.getState().catch(() => "unknown") !== "active") await remaining.remove().catch(() => undefined)
+      await testQueue.close().catch(() => undefined)
+      await workerRedis.quit().catch(() => workerRedis.disconnect())
+      await queueRedis.quit().catch(() => queueRedis.disconnect())
+    }
+  }, 20_000)
 
   it("atomically claims one exact submit delivery before browser setup and leaves its Job submitting", async () => {
     const identity = await seedScenario("concurrent-submit-claim")

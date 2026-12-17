@@ -1,7 +1,9 @@
 import type { Pool, PoolClient } from "pg"
 import { markSubmissionRequestStarted, type ApplicationSubmissionStartScope } from "../../db/application-task-state.js"
 import {
-  inspectApplicationSubmitRequestFence, readApplicationSubmissionStoppedWithClient, type SubmissionRequestProof,
+  inspectApplicationSubmitRequestFence, readApplicationSubmissionStoppedWithClient,
+  type ApplicationSubmitFenceDiagnostic, type ApplicationSubmitFenceDiagnosticCapture,
+  type ApplicationSubmitFenceDiagnosticObserver, type SubmissionRequestProof,
 } from "../../db/reviewed-application-submit-request-fence.js"
 import { appendFencedSubmitAudit } from "../../queue/application-submit-fence.js"
 
@@ -38,6 +40,7 @@ async function acquireSubmissionFencePermit(): Promise<() => void> {
 export async function acquireApplicationSubmissionStartFence(
   pool: Pool,
   scope: ApplicationSubmissionStartScope,
+  observer?: ApplicationSubmitFenceDiagnosticObserver,
 ): Promise<ApplicationSubmissionStartFence> {
   const releasePermit = await acquireSubmissionFencePermit()
   let permitReleased = false
@@ -68,19 +71,29 @@ export async function acquireApplicationSubmissionStartFence(
     await markerConnection.query("BEGIN")
     open = true
     await markerConnection.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    const markerAttempt = await inspectApplicationSubmitRequestFence(pool, markerConnection, scope, { kind: "marker" })
+    const markerDiagnostic: ApplicationSubmitFenceDiagnosticCapture = {}
+    const markerAttempt = await inspectApplicationSubmitRequestFence(pool, markerConnection, scope, { kind: "marker" }, markerDiagnostic)
     if (markerAttempt.kind === "superseded") {
       await appendFencedSubmitAudit(markerConnection, scope, "submission_start_marker")
       await markerConnection.query("COMMIT")
       open = false
       releaseReservedMarkerClient()
+      observeFenceDiagnostic(observer, markerDiagnostic.value)
       return declined("inactive", releasePermitOnce)
     }
-    if (markerAttempt.kind !== "current" || await markSubmissionRequestStarted(markerConnection, scope) !== "started") {
+    if (markerAttempt.kind !== "current") {
       await markerConnection.query("ROLLBACK")
       open = false
       releaseReservedMarkerClient()
+      observeFenceDiagnostic(observer, markerDiagnostic.value)
       return declined(markerAttempt.kind === "stopped" ? "stopped" : "inactive", releasePermitOnce)
+    }
+    if (await markSubmissionRequestStarted(markerConnection, scope) !== "started") {
+      await markerConnection.query("ROLLBACK")
+      open = false
+      releaseReservedMarkerClient()
+      observeFenceDiagnostic(observer, { phase: "marker", rejection: "marker_cas_miss" })
+      return declined("inactive", releasePermitOnce)
     }
     try {
       await markerConnection.query("COMMIT")
@@ -105,14 +118,16 @@ export async function acquireApplicationSubmissionStartFence(
     await boundary.query("BEGIN")
     open = true
     await boundary.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
+    const boundaryDiagnostic: ApplicationSubmitFenceDiagnosticCapture = {}
     const boundaryAttempt = await inspectApplicationSubmitRequestFence(pool, boundary, scope, {
       kind: "boundary", marker: committedMarker,
-    })
+    }, boundaryDiagnostic)
     if (boundaryAttempt.kind === "superseded") {
       await appendFencedSubmitAudit(boundary, scope, "submission_request_boundary")
       await boundary.query("COMMIT")
       open = false
       releaseBoundaryClient()
+      observeFenceDiagnostic(observer, boundaryDiagnostic.value)
       return declined("inactive", releasePermitOnce)
     }
     if (boundaryAttempt.kind === "stopped_before_release") {
@@ -125,6 +140,7 @@ export async function acquireApplicationSubmissionStartFence(
       await boundary.query("ROLLBACK")
       open = false
       releaseBoundaryClient()
+      observeFenceDiagnostic(observer, boundaryDiagnostic.value)
       return declined(boundaryAttempt.kind === "stopped" ? "stopped" : "uncertain", releasePermitOnce)
     }
 
@@ -159,6 +175,14 @@ export async function acquireApplicationSubmissionStartFence(
 async function declined(state: "stopped" | "inactive" | "uncertain", releasePermit: () => void): Promise<ApplicationSubmissionStartFence> {
   releasePermit()
   return { state, release: async () => undefined }
+}
+
+function observeFenceDiagnostic(
+  observer: ApplicationSubmitFenceDiagnosticObserver | undefined,
+  diagnostic: ApplicationSubmitFenceDiagnostic | undefined,
+): void {
+  if (!observer || !diagnostic) return
+  try { void Promise.resolve(observer(diagnostic)).catch(() => undefined) } catch { /* Fixture observation cannot affect the fence. */ }
 }
 
 export async function isApplicationSubmissionStopped(pool: Pool, scope: ApplicationSubmissionStartScope): Promise<boolean> {

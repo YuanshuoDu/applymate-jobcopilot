@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest"
 import type { Request, Route } from "playwright-core"
+import type { ApplicationSubmitFenceDiagnostic } from "../db/reviewed-application-submit-request-fence.js"
 import {
-  abortObservedCompletedFillRoute, handleStartedCompletedFillRoute, isCompletedFillNativeNavigation,
-  observeCompletedFillRouteBoundary,
+  abortObservedCompletedFillRoute, createActiveReviewedFenceObserver, handleStartedCompletedFillRoute,
+  isCompletedFillNativeNavigation, observeCompletedFillRouteBoundary,
 } from "./application-submission-route-candidate.js"
 
 const intent = { url: "https://boards.greenhouse.io/example/apply", method: "POST" }
@@ -41,5 +42,48 @@ describe("completed Fill route observation", () => {
     expect(fallback).toHaveBeenCalledOnce()
     await handleStartedCompletedFillRoute(route, observe, true, true)
     expect(abort).toHaveBeenCalledTimes(2)
+  })
+
+  it("forwards fixed marker and boundary rejection classes without waiting on the fixture", async () => {
+    const diagnostics: ApplicationSubmitFenceDiagnostic[] = [
+      { phase: "marker", rejection: "lineage_superseded" },
+      { phase: "marker", rejection: "scope_mismatch" },
+      { phase: "marker", rejection: "selection_mismatch" },
+      { phase: "marker", rejection: "task_state_mismatch" },
+      { phase: "marker", rejection: "attempt_mismatch" },
+      { phase: "marker", rejection: "attempt_missing" },
+      { phase: "marker", rejection: "attempt_ambiguous" },
+      { phase: "marker", rejection: "attempt_identity_mismatch" },
+      { phase: "marker", rejection: "attempt_constraint_mismatch" },
+      { phase: "marker", rejection: "attempt_state_mismatch" },
+      { phase: "marker", rejection: "attempt_artifact_mismatch" },
+      { phase: "marker", rejection: "approval_mismatch" },
+      { phase: "marker", rejection: "start_marker_mismatch" },
+      { phase: "marker", rejection: "material_proof_mismatch" },
+      { phase: "marker", rejection: "marker_cas_miss" },
+      { phase: "boundary", rejection: "lineage_superseded" },
+      { phase: "boundary", rejection: "scope_mismatch" },
+      { phase: "boundary", rejection: "selection_mismatch" },
+      { phase: "boundary", rejection: "task_state_mismatch" },
+      { phase: "boundary", rejection: "attempt_mismatch" },
+      { phase: "boundary", rejection: "attempt_missing" },
+      { phase: "boundary", rejection: "attempt_ambiguous" },
+      { phase: "boundary", rejection: "attempt_identity_mismatch" },
+      { phase: "boundary", rejection: "attempt_constraint_mismatch" },
+      { phase: "boundary", rejection: "attempt_state_mismatch" },
+      { phase: "boundary", rejection: "attempt_artifact_mismatch" },
+      { phase: "boundary", rejection: "approval_mismatch" },
+      { phase: "boundary", rejection: "start_marker_mismatch" },
+      { phase: "boundary", rejection: "material_proof_mismatch" },
+    ]
+    const phases: string[] = []
+    const observe = createActiveReviewedFenceObserver(phase => {
+      phases.push(phase)
+      return Promise.reject(new Error("private observation failure"))
+    })
+    for (const diagnostic of diagnostics) observe?.(diagnostic)
+    const expected = diagnostics.map(({ phase, rejection }) => phase === "marker" && rejection === "marker_cas_miss"
+      ? "fence_marker_cas_miss" : `fence_${phase}_${rejection}`)
+    await vi.waitFor(() => expect(phases).toEqual(expected))
   })
 })
