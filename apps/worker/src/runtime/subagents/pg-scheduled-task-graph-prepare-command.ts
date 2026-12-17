@@ -13,6 +13,7 @@ import type { Queryable } from "./pg-store-persistence.js"
 import { parseScheduledAutomationSnapshot } from "./scheduled-automation-snapshot.js"
 import { TaskGraphCommandError, parseScheduledPrepareProposal, type TaskGraphScheduleInput, type TaskGraphScheduledPrepareReceipt, type TaskGraphScheduledPrepareInput } from "./task-graph-command-port.js"
 import type { SubagentTaskRecord } from "./types.js"
+import { closePendingRootTaskGraphPlanBudget } from "../turns/root-task-graph-pending-plan-budget.js"
 import { createScheduledTaskGraphContinuationContract, readScheduledPrepareReceipt, scheduledAnalyzeGraphMatches,
   scheduledPrepareReplayReceipt, scheduledSnapshotMatches, scheduledTaskGraphClaimMatches,
   scheduledTaskGraphContinuationReceiptMatches, SCHEDULED_TASKGRAPH_CONTINUATION_RECEIPT_EVENT } from "./scheduled-taskgraph-continuation-receipt.js"
@@ -75,28 +76,31 @@ export async function appendScheduledPrepare(client: Queryable, input: TaskGraph
   const scheduleInput: TaskGraphScheduleInput = { scope: input.scope, proposal, templates: { prepare: TASK_GRAPH_TEMPLATES.prepare } }
   const created = await createGraphTasks(client, scheduleInput, parent, loaded.state,
     new Map(loaded.snapshot.nodes.map(node => [node.key, node.taskId])), loaded)
-  if (created.state.revision !== contract.binding.prepareScheduleRevision || created.created.length !== 1 || created.created[0]?.key !== "prepare") throw new TaskGraphCommandError(
-    "scheduled_prepare_schedule_mismatch", "Scheduled Prepare schedule is invalid")
-  if (scheduleSnapshot.requireApproval) await suppressScheduledPrepareDispatch(client, input.scope.sessionId, created.created[0].taskId)
-  const snapshot = loaded.snapshot.rootSuccessCriteria
-    ? parseTaskGraphSnapshot({ ...created.snapshot, rootSuccessCriteria: loaded.snapshot.rootSuccessCriteria }) : created.snapshot
-  const scheduleReceipt = { status: "accepted" as const, revision: created.state.revision, nodes: created.created, readyTaskIds: created.readyTaskIds }
-  await writePlanReceipt(client, { scope: input.scope, state: created.state, snapshot,
-    expectedRevision: contract.binding.analyzeGraphRevision, now: new Date(),
-    idempotencyKey: taskGraphProposalKey(input.scope.parentTaskId, contract.binding.analyzeGraphRevision),
-    fingerprint: contract.proposalFingerprint, receipt: scheduleReceipt })
-  await appendTaskGraphReceipt(client, { scope: input.scope, itemId: null, taskId: null,
-    type: SCHEDULED_TASKGRAPH_CONTINUATION_RECEIPT_EVENT, idempotencyKey: key, payload: contract.receipt, actor: "system", outbox: false })
-  if (!scheduleSnapshot.requireApproval) return { ...scheduleReceipt, choice: { required: false } }
-  const choice = inspectedChoice?.choice
-  if (choice?.status === "answered" && created.readyTaskIds.includes(created.created[0].taskId)) {
-    await enqueueReadyPrepareTask(client, input.scope.sessionId, input.scope.rootTaskId, created.created[0].taskId)
-  }
-  if (scheduleSnapshot.requireApproval && choice?.status !== "answered") throw new TaskGraphCommandError(
-    "scheduled_prepare_choice_invalid", "Scheduled Prepare has no exact persisted answer")
-  return scheduleSnapshot.requireApproval
-    ? { ...scheduleReceipt, choice: { required: true, status: "answered", waitId: choice!.waitId } }
-    : { ...scheduleReceipt, choice: { required: false } }
+  try {
+    if (created.state.revision !== contract.binding.prepareScheduleRevision || created.created.length !== 1 || created.created[0]?.key !== "prepare") throw new TaskGraphCommandError(
+      "scheduled_prepare_schedule_mismatch", "Scheduled Prepare schedule is invalid")
+    if (scheduleSnapshot.requireApproval) await suppressScheduledPrepareDispatch(client, input.scope.sessionId, created.created[0].taskId)
+    const snapshot = loaded.snapshot.rootSuccessCriteria
+      ? parseTaskGraphSnapshot({ ...created.snapshot, rootSuccessCriteria: loaded.snapshot.rootSuccessCriteria }) : created.snapshot
+    const scheduleReceipt = { status: "accepted" as const, revision: created.state.revision, nodes: created.created, readyTaskIds: created.readyTaskIds }
+    await writePlanReceipt(client, { scope: input.scope, state: created.state, snapshot,
+      expectedRevision: contract.binding.analyzeGraphRevision, now: new Date(),
+      idempotencyKey: taskGraphProposalKey(input.scope.parentTaskId, contract.binding.analyzeGraphRevision),
+      fingerprint: contract.proposalFingerprint, receipt: scheduleReceipt,
+      pendingPlanBudgetAuthority: created.pendingPlanBudgetAuthority })
+    await appendTaskGraphReceipt(client, { scope: input.scope, itemId: null, taskId: null,
+      type: SCHEDULED_TASKGRAPH_CONTINUATION_RECEIPT_EVENT, idempotencyKey: key, payload: contract.receipt, actor: "system", outbox: false })
+    if (!scheduleSnapshot.requireApproval) return { ...scheduleReceipt, choice: { required: false } }
+    const choice = inspectedChoice?.choice
+    if (choice?.status === "answered" && created.readyTaskIds.includes(created.created[0].taskId)) {
+      await enqueueReadyPrepareTask(client, input.scope.sessionId, input.scope.rootTaskId, created.created[0].taskId)
+    }
+    if (scheduleSnapshot.requireApproval && choice?.status !== "answered") throw new TaskGraphCommandError(
+      "scheduled_prepare_choice_invalid", "Scheduled Prepare has no exact persisted answer")
+    return scheduleSnapshot.requireApproval
+      ? { ...scheduleReceipt, choice: { required: true, status: "answered", waitId: choice!.waitId } }
+      : { ...scheduleReceipt, choice: { required: false } }
+  } finally { closePendingRootTaskGraphPlanBudget(client, created.pendingPlanBudgetAuthority) }
 }
 
 async function lockScheduledPrepareScope(client: Queryable, input: TaskGraphScheduledPrepareInput, receipt: unknown) {

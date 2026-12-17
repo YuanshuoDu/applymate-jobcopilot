@@ -4,12 +4,38 @@ import { spawnScoutAnalystAndWait } from "./root-orchestration.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import type { AgentTreeManager } from "./manager.js"
 import type { SubagentTaskRecord } from "./types.js"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "../turns/turn-engine-root-step-reservations.js"
 
 function task(id: string, role: string): SubagentTaskRecord {
   return { id, userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1", path: `/root-1/${id}`, depth: 1, role, taskType: `${role}.read`, status: "queued", goal: role, constraints: [], successCriteria: [], allowedActions: [], context: {}, expectedOutputSchema: {}, result: null, failureReason: null, attemptCount: 0, maxAttempts: 3, leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null, budgetSnapshot: {}, toolPolicySnapshot: {} }
 }
 
 describe("Scout/Analyst root orchestration", () => {
+  it("fails closed before legacy root orchestration side effects under the strict budget flag", async () => {
+    const previousFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+    process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
+    try {
+      const spawn = vi.fn()
+      const dispatch = vi.fn()
+      const wait = vi.fn()
+      const manager = { supportsAtomicSpawn: vi.fn(() => true), spawn, spawnAtomic: vi.fn(), interruptSubtree: vi.fn() } as unknown as AgentTreeManager
+
+      await expect(spawnScoutAnalystAndWait(manager, { wait }, {
+        userId: "user-1", sessionId: "session-1", turnId: "turn-1", parentTaskId: "root-1",
+        scoutGoal: "find jobs", analystGoal: "score jobs",
+      }, dispatch, { stepId: "step-1", timeoutMs: 10_000, idempotencyKey: "strict-root" }))
+        .rejects.toThrow("root_step_budget_task_graph_authority_required")
+      expect(manager.supportsAtomicSpawn).not.toHaveBeenCalled()
+      expect(spawn).not.toHaveBeenCalled()
+      expect(manager.spawnAtomic).not.toHaveBeenCalled()
+      expect(wait).not.toHaveBeenCalled()
+      expect(dispatch).not.toHaveBeenCalled()
+    } finally {
+      if (previousFlag === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+      else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previousFlag
+    }
+  })
+
   it("spawns and dispatches both roles concurrently, then uses durable wait", async () => {
     const tasks = [task("task-scout", "scout"), task("task-analyst", "analyst")] as const
     const spawn = vi.fn().mockResolvedValueOnce(tasks[0]).mockResolvedValueOnce(tasks[1])

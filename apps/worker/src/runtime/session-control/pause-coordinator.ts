@@ -3,25 +3,20 @@ import type pg from "pg"
 
 import { persistTurnDispatchInTransaction } from "../turns/recovery-scanner-storage.js"
 import { recoverExpired as recoverExpiredTasks } from "../subagents/pg-store-expiry-recovery.js"
+import { resumeRootBudgetWaitSession } from "./root-budget-wait-session-resume.js"
 
-type Pool = Pick<pg.Pool, "connect">
-type Client = Pick<pg.PoolClient, "query" | "release">
-type Row = Record<string, unknown>
+type Pool = Pick<pg.Pool, "connect">; type Client = pg.PoolClient; type Row = Record<string, unknown>
 type Input = { readonly userId: string; readonly sessionId: string; readonly turnId: string; readonly recoveryClaimToken: string; readonly now?: Date }
 type Locked = { status: string; turnStatus: string; turnRevision: number; rootTaskId: string | null; leaseOwnerId: string | null; leaseExpiresAt: unknown }
-type ControlEvent = { id: string; sequence: number; idempotencyKey: string; payload: Record<string, unknown> }
-type OutboxPayload = { eventId: string; sessionId: string; turnId: string; taskId: string | null; itemId: null; sequence: string; type: string; actor: string; correlationId: string; causationId: string | null; idempotencyKey: string; payload: unknown }
+type ControlEvent = { id: string; sequence: number; idempotencyKey: string; payload: Record<string, unknown> }; type OutboxPayload = { eventId: string; sessionId: string; turnId: string; taskId: string | null; itemId: null; sequence: string; type: string; actor: string; correlationId: string; causationId: string | null; idempotencyKey: string; payload: unknown }
 const TERMINAL_TURN_STATUSES = ["completed", "failed", "interrupted", "cancelled", "aborted", "archived"] as const
-type TerminalTurnStatus = typeof TERMINAL_TURN_STATUSES[number]
-type ResumeWaitStatus = "waiting_for_dependency" | "waiting_for_approval" | "waiting_for_user"
+type TerminalTurnStatus = typeof TERMINAL_TURN_STATUSES[number]; type ResumeWaitStatus = "waiting_for_dependency" | "waiting_for_approval" | "waiting_for_user"
 type ResumeResult =
-  | { readonly status: "queued"; readonly sessionStatus: "running"; readonly dispatched: true }
+  | { readonly status: "queued"; readonly sessionStatus: "running"; readonly dispatched: true } | { readonly status: "waiting_for_dependency"; readonly sessionStatus: "running"; readonly dispatched: false }
   | { readonly status: ResumeWaitStatus; readonly sessionStatus: "resuming"; readonly dispatched: false }
   | { readonly status: TerminalTurnStatus; readonly sessionStatus: "completed" | "failed" | "paused"; readonly dispatched: false }
-const TERMINAL = new Set<string>(TERMINAL_TURN_STATUSES)
-const QUIET_TASKS = new Set(["queued", "retrying", "waiting", "waiting_for_user", ...TERMINAL])
-const QUIET_TURNS = new Set(["queued", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user", ...TERMINAL])
-const PAUSE_RECOVERY_LEASE_BATCH = 50
+const TERMINAL = new Set<string>(TERMINAL_TURN_STATUSES), QUIET_TASKS = new Set(["queued", "retrying", "waiting", "waiting_for_user", ...TERMINAL])
+const QUIET_TURNS = new Set(["queued", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user", ...TERMINAL]), PAUSE_RECOVERY_LEASE_BATCH = 50
 const json = (value: unknown) => JSON.stringify(value)
 function required(value: string, name: string): string { if (!value.trim() || Buffer.byteLength(value, "utf8") > 256) throw new TypeError(`${name}_invalid`); return value }
 function eventId(key: string): string { return `session-control-${createHash("sha256").update(key).digest("hex").slice(0, 32)}` }
@@ -130,7 +125,6 @@ function expired(value: unknown, now: Date): boolean | null {
   const parsed = value instanceof Date ? value : new Date(String(value))
   return Number.isFinite(parsed.getTime()) ? parsed <= now : null
 }
-
 function isTerminalTurnStatus(value: string): value is TerminalTurnStatus { return TERMINAL.has(value) }
 function terminalSessionStatus(value: TerminalTurnStatus): "completed" | "failed" | "paused" {
   return value === "completed" || value === "failed" ? value : "paused"
@@ -152,7 +146,7 @@ export async function reconcileSessionPause(pool: Pool, raw: Input): Promise<{ r
         AND NOT EXISTS (SELECT 1 FROM "agent_events" AS finished WHERE finished."sessionId" = started."sessionId" AND finished."turnId" = started."turnId"
           AND finished."taskId" IS NOT DISTINCT FROM started."taskId" AND finished."correlationId" = started."correlationId"
           AND ((started."type" = 'tool_call.started' AND finished."type" IN ('tool_call.completed', 'tool_call.failed', 'tool_call.interrupted'))
-            OR (started."type" = 'model.started' AND finished."type" IN ('model.completed', 'model.failed')))`, [input.sessionId, input.turnId])
+            OR (started."type" = 'model.started' AND finished."type" IN ('model.completed', 'model.failed'))))`, [input.sessionId, input.turnId])
     const tasks = await client.query<Row>(`SELECT "id", "status", "leaseOwner", "leaseExpiresAt", "interruptRequestedAt" FROM "sub_agent_tasks"
       WHERE "sessionId" = $1 AND "turnId" = $2 AND "status" NOT IN ('completed', 'failed', 'interrupted', 'cancelled', 'closed') ORDER BY "id" FOR UPDATE`, [input.sessionId, input.turnId])
     const now = input.now ?? new Date(), blockers: string[] = []; let recovered = recoveredTasks.length
@@ -200,10 +194,6 @@ export async function resumeSession(pool: Pool, raw: Input): Promise<ResumeResul
     const state = await lockControl(client, input)
     await renewRecoveryClaim(client, input)
     if (state.status !== "resuming") throw new Error("session_control_not_resuming")
-    const waits = await client.query<Row>(`SELECT "id", "status" FROM "agent_wait_conditions" WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "consumedAt" IS NULL ORDER BY "createdAt" ASC, "id" ASC FOR UPDATE`, [input.userId, input.sessionId, input.turnId])
-    const approvals = await client.query<Row>(`SELECT "id" FROM "agent_approvals" WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "status" = 'pending' ORDER BY "id" FOR UPDATE`, [input.userId, input.sessionId, input.turnId])
-    const questions = await client.query<Row>(`SELECT item."id" FROM "agent_items" AS item WHERE item."sessionId" = $1 AND item."turnId" = $2
-      AND item."type" = 'question' AND item."status" = 'started' AND item."content"->>'waitKind' = 'question' ORDER BY item."id" FOR UPDATE`, [input.sessionId, input.turnId])
     const requests = await readResume(client, input, state.turnRevision)
     if (isTerminalTurnStatus(state.turnStatus)) {
       const sessionStatus = terminalSessionStatus(state.turnStatus), now = input.now ?? new Date()
@@ -213,6 +203,18 @@ export async function resumeSession(pool: Pool, raw: Input): Promise<ResumeResul
       if (settled.rowCount !== 1) throw new Error("session_control_terminal_resume_conflict")
       return { status: state.turnStatus, sessionStatus, dispatched: false }
     }
+    const rootWait = await resumeRootBudgetWaitSession(client, { userId: input.userId, sessionId: input.sessionId, turnId: input.turnId,
+      rootTaskId: state.rootTaskId, now: input.now ?? new Date() })
+    if (rootWait !== "none") {
+      await appendWorkerEvent(client, input, state.rootTaskId, requests.event, "session.resumed", { resumeRequestEventId: requests.event.id, turnId: input.turnId }, "resumed")
+      return rootWait === "waiting"
+        ? { status: "waiting_for_dependency", sessionStatus: "running", dispatched: false }
+        : { status: "queued", sessionStatus: "running", dispatched: true }
+    }
+    const waits = await client.query<Row>(`SELECT "id", "status" FROM "agent_wait_conditions" WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "consumedAt" IS NULL ORDER BY "createdAt" ASC, "id" ASC FOR UPDATE`, [input.userId, input.sessionId, input.turnId])
+    const approvals = await client.query<Row>(`SELECT "id" FROM "agent_approvals" WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "status" = 'pending' ORDER BY "id" FOR UPDATE`, [input.userId, input.sessionId, input.turnId])
+    const questions = await client.query<Row>(`SELECT item."id" FROM "agent_items" AS item WHERE item."sessionId" = $1 AND item."turnId" = $2
+      AND item."type" = 'question' AND item."status" = 'started' AND item."content"->>'waitKind' = 'question' ORDER BY item."id" FOR UPDATE`, [input.sessionId, input.turnId])
     const unresolvedDependency = waits.rows.some(row => String(row.status) === "waiting")
     const resolvedDependency = waits.rows.some(row => ["ready", "timed_out"].includes(String(row.status)))
     const approvalPending = approvals.rows.length > 0, questionPending = questions.rows.length > 0

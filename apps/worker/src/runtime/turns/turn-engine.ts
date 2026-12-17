@@ -40,11 +40,17 @@ function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEng
       if (proof && input.proof === proof && receipt?.stepId === proof.stepId && receipt.agendaEventId === proof.committedAgenda.eventId) admissionState = "admitted"
       return result
     } } : {}),
-    startStep: async (input) => {
+    startStep: async input => {
       const step = await store.startStep({ ...withoutIdentity(input), owner: input.identity })
       if (retiredProof && input.retiredAgendaStep === retiredProof) { retiredStepId = step.id; retiredAdmissionState = "admitted" }
       return step
     },
+    ...(store.startRootStepOrWait ? { startRootStepOrWait: input => store.startRootStepOrWait!({ ...withoutIdentity(input), owner: rootTurnOwner(input.identity) }) } : {}),
+    ...(store.startRootBudgetWakeCandidate ? { startRootBudgetWakeCandidate: input => store.startRootBudgetWakeCandidate!({ ...withoutIdentity(input), owner: rootTurnOwner(input.identity) }) } : {}),
+    ...(store.bindRootBudgetWakeCandidate ? { bindRootBudgetWakeCandidate: input => store.bindRootBudgetWakeCandidate!({ ...withoutIdentity(input), owner: rootTurnOwner(input.identity) }) } : {}),
+    ...(store.startRootTerminalEvaluation ? { startRootTerminalEvaluation: input => store.startRootTerminalEvaluation!({ ...withoutIdentity(input), owner: rootTurnOwner(input.identity) }) } : {}),
+    ...(store.bindRootTerminalEvaluation ? { bindRootTerminalEvaluation: input => store.bindRootTerminalEvaluation!({ ...withoutIdentity(input), owner: rootTurnOwner(input.identity) }) } : {}),
+    ...(store.appendRootTerminalEvaluationModelStarted ? { appendRootTerminalEvaluationModelStarted: input => store.appendRootTerminalEvaluationModelStarted!({ ...withoutIdentity(input), owner: rootTurnOwner(input.identity) }) } : {}),
     updateStep: (input) => store.updateStep({ ...withoutIdentity(input), owner: input.identity }),
     completeNativeSemanticRejectionStep: store.completeNativeSemanticRejectionStep ? input => {
       const { executionIdentity, ...receipt } = input
@@ -121,6 +127,11 @@ function bindStore(store: TurnEngineOptions["store"], proof: NonNullable<TurnEng
   return bound
 }
 
+function rootTurnOwner(identity: TurnExecutionIdentity): Extract<TurnExecutionIdentity, { kind: "turn" }> {
+  if (identity.kind !== "turn" || identity.taskId !== identity.rootTaskId) throw new TurnLeaseError("lease_lost", "Root budget waits are Root-only")
+  return identity
+}
+
 type BoundContextBuilder = TurnExecutionOptions["contextBuilder"] & {
   readonly objectiveProgressGoalRevision?: () => string | undefined
 }
@@ -128,7 +139,7 @@ type BoundContextBuilder = TurnExecutionOptions["contextBuilder"] & {
 function bindContextBuilder(options: TurnEngineOptions, identity: TurnExecutionIdentity): BoundContextBuilder {
   const objectiveProgressGoalRevision = options.contextBuilder.objectiveProgressGoalRevision
   return {
-    build: ({ scope, stepId, snapshot, rootInputId, rootContextInputId, taskId, now, steeringMarkerContext, steeringMarkerState }) => options.contextBuilder.build({
+    build: ({ scope, stepId, snapshot, rootInputId, rootContextInputId, taskId, now, steeringMarkerContext, steeringMarkerState, rootBudgetWait, rootTerminalResults }) => options.contextBuilder.build({
       scope,
       sessionId: identity.sessionId,
       turnId: identity.turnId,
@@ -142,6 +153,8 @@ function bindContextBuilder(options: TurnEngineOptions, identity: TurnExecutionI
       now,
       steeringMarkerContext,
       steeringMarkerState,
+      rootBudgetWait,
+      rootTerminalResults,
     }),
     ...(objectiveProgressGoalRevision ? {
       objectiveProgressGoalRevision: () => objectiveProgressGoalRevision.call(options.contextBuilder),

@@ -2,6 +2,11 @@ import { randomUUID } from "node:crypto"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
 import { assertCurrentItemLineage, assertCurrentStepLineage, lockTurnEngineOpenSession as lockOpenSession, lockTurnEngineOwnedTurn as lockOwnedTurn, ownerFenceSql, turnEngineTenantTransaction as tenantTransaction, type TurnEnginePool, type TurnEngineQueryClient as QueryClient, type TurnEngineRow as Row } from "./turn-engine-owner-sql.js"
 import { enforceRootStepAndUsageBudgets, enforceRootToolCallBudget } from "./turn-engine-root-budget.js"
+import { readRootStepReservations, rootChildSharedStepBudgetEnabled } from "./turn-engine-root-step-reservations.js"
+import { startRootStepOrWait } from "./root-budget-wait-step-store.js"
+import { startRootBudgetWakeCandidate } from "./root-budget-wait-wake-store.js"
+import { bindRootBudgetWakeCandidate } from "./root-budget-wait-binding-store.js"
+import { appendRootTerminalEvaluationModelStarted, bindRootTerminalEvaluation, startRootTerminalEvaluation } from "./root-budget-terminal-result-store.js"
 import { toRepositoryJson, type TurnEngineItem, type TurnEngineStore, type TurnEngineStep } from "./turn-engine-types.js"
 import { commitTurnTerminal, conflict, type TurnEngineTerminalGuard } from "./turn-engine-terminal-commit.js"
 import { assertSessionWorkAdmission } from "../session-gate.js"
@@ -30,8 +35,7 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
   const buildIntent = options.objectiveHistoryBuildIntent, locator = options.terminalLocatorOptions
   const objectiveHistoryBuildIntent = buildIntent === true && locator?.persistTerminalLocator === true
     && locator.maintainEligibleDirectory === true && locator.maintainExplicitObjectiveDirectory !== true ? buildIntent
-    : buildIntent === "explicit-v3" && locator?.persistTerminalLocator === true
-      && locator.maintainEligibleDirectory === true && locator.maintainExplicitObjectiveDirectory === true ? buildIntent : undefined
+    : buildIntent === "explicit-v3" && locator?.persistTerminalLocator === true && locator.maintainEligibleDirectory === true && locator.maintainExplicitObjectiveDirectory === true ? buildIntent : undefined
   return attachTurnQuestionStore({
     retirePreAgendaStep: ({ owner, proof }: Parameters<NonNullable<TurnEngineStore["retirePreAgendaStep"]>>[0]) => commitAgendaRetirement(pool, owner, proof,
       async (client, input) => (await appendTurnEngineEventBatch(pool, [input], client))[0]!),
@@ -78,15 +82,16 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           if (input.retiredAgendaStep && !input.retiredAgendaStep.successor) throw conflict(`step ${input.stepId} unexpected existing retired successor`)
           if (row.taskId !== input.owner.taskId || Number(row.attempt) !== input.attempt || (reuse && Number(row.ordinal) !== reuse.ordinal) || (input.retiredAgendaStep && Number(row.ordinal) !== input.retiredAgendaStep.successor?.ordinal) || String(row.inputThroughSequence) !== input.inputThroughSequence.toString()
             || !sameJson(row.consumedInputIds, input.consumedInputIds) || !sameJson(row.modelProfileSnapshot, input.modelProfileSnapshot)) throw conflict(`step ${input.stepId} identity`)
-          commitAttempted = true; const result = await client.query("COMMIT")
-          if (retiredAdmission && result.command === "ROLLBACK") { knownRollback = true; retiredAdmission.afterRollback(); throw new Error("retired_agenda_commit_rolled_back") }
-          if (retiredAdmission && result.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
-          if (reuse && result.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
+          const sharedRemaining = rootChildSharedStepBudgetEnabled() && (input.owner.kind === "turn" || input.owner.taskId === input.owner.rootTaskId)
+            ? (await readRootStepReservations(client, input.owner)).rootRemaining : undefined
+          commitAttempted = true; const resultCommit = await client.query("COMMIT")
+          if (retiredAdmission && resultCommit.command === "ROLLBACK") { knownRollback = true; retiredAdmission.afterRollback(); throw new Error("retired_agenda_commit_rolled_back") }
+          if (retiredAdmission && resultCommit.command !== "COMMIT" || reuse && resultCommit.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
           committed = true; if (admission) admission.afterCommit(); if (retiredAdmission) retiredAdmission.afterCommit(input.retiredAgendaStep?.successor?.startEventId ?? "")
-          return { id: String(row.id), ordinal: Number(row.ordinal) }
+          return Object.assign({ id: String(row.id), ordinal: Number(row.ordinal) }, sharedRemaining === undefined ? {} : { remainingTurnSteps: sharedRemaining })
         }
         if (reuse) throw conflict("pre-agenda Step missing")
-        await enforceRootStepAndUsageBudgets(client, input.owner)
+        const sharedRemaining = await enforceRootStepAndUsageBudgets(client, input.owner)
         const ordinalResult = await client.query<{ ordinal: number | string }>(`SELECT COALESCE(MAX("ordinal"), -1) + 1 AS "ordinal" FROM "agent_steps" WHERE "turnId" = $1 AND "sessionId" = $2`, [input.owner.turnId, input.owner.sessionId])
         const ordinal = Number(ordinalResult.rows[0]?.ordinal ?? 0)
         if (input.retiredAgendaStep && ordinal !== input.retiredAgendaStep.nextOrdinal) throw conflict("retired agenda ordinal")
@@ -96,29 +101,26 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
         if (!result.rows[0]) throw conflict(`step ${input.stepId}`)
         const started = input.retiredAgendaStep ? await appendTurnEngineEventBatch(pool, [{ owner: input.owner, id: randomUUID(), itemId: null,
           type: "step.started", correlationId: input.stepId, causationId: input.retiredAgendaStep.closeId,
-          idempotencyKey: `turn:${input.owner.turnId}:event:step-started:${input.stepId}`,
-          payload: { stepId: input.stepId, ordinal, taskId: input.owner.taskId } }], client) : undefined
+          idempotencyKey: "turn:" + input.owner.turnId + ":event:step-started:" + input.stepId, payload: { stepId: input.stepId, ordinal, taskId: input.owner.taskId } }], client) : undefined
         commitAttempted = true; const resultCommit = await client.query("COMMIT")
         if (retiredAdmission && resultCommit.command === "ROLLBACK") { knownRollback = true; retiredAdmission.afterRollback(); throw new Error("retired_agenda_commit_rolled_back") }
-        if (retiredAdmission && resultCommit.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
-        if (input.retiredAgendaStep && resultCommit.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
-        committed = true
-        if (retiredAdmission) retiredAdmission.afterCommit(started?.[0]?.id ?? "")
-        return { id: result.rows[0].id, ordinal }
+        if (retiredAdmission && resultCommit.command !== "COMMIT" || input.retiredAgendaStep && resultCommit.command !== "COMMIT") throw new Error("pre_agenda_commit_unconfirmed")
+        committed = true; if (admission) admission.afterCommit(); if (retiredAdmission) retiredAdmission.afterCommit(started?.[0]?.id ?? "")
+        return Object.assign({ id: result.rows[0].id, ordinal }, sharedRemaining === undefined ? {} : { remainingTurnSteps: sharedRemaining })
       } catch (error: unknown) {
-        let rolledBack = false
-        if (!committed) { try { rolledBack = (await client.query("ROLLBACK")).command === "ROLLBACK" } catch { rolledBack = false } }
+        let rolledBack = false; if (!committed) { try { rolledBack = (await client.query("ROLLBACK")).command === "ROLLBACK" } catch { rolledBack = false } }
         if (retiredAdmission && !knownRollback && !committed) { if (commitAttempted || !rolledBack) retiredAdmission.uncertain(); else retiredAdmission.afterRollback() }
-        if (input.retiredAgendaStep && !retiredAdmission && !committed) {
-          const uncertain = commitAttempted || !rolledBack
-          settleRetiredAgendaProof(input.retiredAgendaStep, uncertain)
-          if (uncertain) discard = new Error("pre_agenda_commit_unconfirmed")
-        }
+        if (input.retiredAgendaStep && !retiredAdmission && !committed) { const uncertain = commitAttempted || !rolledBack; settleRetiredAgendaProof(input.retiredAgendaStep, uncertain); if (uncertain) discard = new Error("pre_agenda_commit_unconfirmed") }
         if ((input.preAgendaStep || input.retiredAgendaStep) && commitAttempted && !committed && !knownRollback) { discard = new Error("pre_agenda_commit_unconfirmed"); throw discard }
         throw error
-      }
-      finally { client.release(discard) }
+      } finally { client.release(discard) }
     },
+    startRootStepOrWait: input => startRootStepOrWait(pool, input),
+    startRootBudgetWakeCandidate: input => startRootBudgetWakeCandidate(pool, input),
+    bindRootBudgetWakeCandidate: input => bindRootBudgetWakeCandidate(pool, input),
+    startRootTerminalEvaluation: input => startRootTerminalEvaluation(pool, input),
+    bindRootTerminalEvaluation: input => bindRootTerminalEvaluation(pool, input),
+    appendRootTerminalEvaluationModelStarted: input => appendRootTerminalEvaluationModelStarted(pool, input),
     async updateStep(input): Promise<void> {
       return tenantTransaction(pool, input.owner.userId, async client => {
         if (!await lockOpenSession(client, input.owner)) throw conflict(`step ${input.stepId}`)

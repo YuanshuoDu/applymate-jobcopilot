@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto"
+import { enforceRootChildStepCreationBudget } from "../turns/turn-engine-root-budget.js"
+import { readRootStepReservations, rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
+import { authorizePendingRootTaskGraphPlanChild, recordPendingRootTaskGraphPlanChild,
+  type PendingRootTaskGraphPlanBudgetAuthority } from "../turns/root-task-graph-pending-plan-budget.js"
 
 import { isTerminalSubagentStatus, SubagentLimitError, type SubagentPolicy, type SubagentTaskRecord, type SubagentTaskSpec } from "./types.js"
 import { actionList, asObject, INSERT_TASK, json, rowToTask, SELECT_TASK, type Queryable } from "./pg-store-persistence.js"
@@ -64,7 +68,9 @@ export async function createSubagentTask(
   input: SubagentTaskSpec & { policy: SubagentPolicy },
   sessionLocked = false,
   options: { preserveEmptyAllowedActions?: boolean; taskGraphChildDeadline?: boolean; nestedScoutAuthority?: NestedScoutCreationAuthority;
-    objectiveTaskGraphChildAuthority?: GraphScope } = {},
+    objectiveTaskGraphChildAuthority?: GraphScope; nativeRootWaitWakeReservation?: boolean;
+    pendingPlanBudgetAuthority?: PendingRootTaskGraphPlanBudgetAuthority; pendingPlanNodeKey?: string;
+    pendingPlanNodeStatus?: "queued" | "waiting" } = {},
 ): Promise<SubagentTaskRecord> {
   if (options.nestedScoutAuthority !== undefined && options.nestedScoutAuthority !== "parent_template" && options.nestedScoutAuthority !== "child_execution") {
     throw new Error("nested_scout_creation_authority_invalid")
@@ -110,6 +116,31 @@ export async function createSubagentTask(
   }
   const id = `subagent-${randomUUID()}`
   const rootTaskId = parentRow ? String(parentRow.rootTaskId ?? input.parentTaskId) : id
+  if (options.nativeRootWaitWakeReservation === true && (!parentRow || parentRow.id !== rootTaskId
+    || input.parentTaskId !== rootTaskId || parentRow.parentTaskId != null
+    || parentRow.role !== "orchestrator" || parentRow.taskType !== "root")) {
+    throw new Error("root_step_budget_native_scope_invalid")
+  }
+  const rootOwner = { kind: "turn" as const, userId: input.userId, sessionId: input.sessionId, turnId: input.turnId!,
+    taskId: rootTaskId, rootTaskId }
+  if (options.pendingPlanBudgetAuthority) {
+    if (!parentRow || parentRow.id !== rootTaskId || !options.pendingPlanNodeKey || !options.pendingPlanNodeStatus) {
+      throw new Error("root_step_budget_pending_plan_scope_invalid")
+    }
+    await authorizePendingRootTaskGraphPlanChild(client, options.pendingPlanBudgetAuthority, {
+      ...rootOwner, key: options.pendingPlanNodeKey, role: input.role, taskType: input.taskType, goal: input.goal,
+      status: options.pendingPlanNodeStatus,
+    })
+  } else if (parentRow?.id === rootTaskId && rootChildSharedStepBudgetEnabled()
+    && options.nativeRootWaitWakeReservation !== true) {
+    const reservations = await readRootStepReservations(client, rootOwner)
+    if (!reservations.continuationAnchor) throw new Error("root_step_budget_task_graph_anchor_required")
+  }
+  if (parentRow && input.turnId) await enforceRootChildStepCreationBudget(client, {
+    kind: "turn", userId: input.userId, sessionId: input.sessionId, turnId: input.turnId,
+    taskId: rootTaskId, rootTaskId,
+  }, options.nativeRootWaitWakeReservation === true ? 2 : 0, parentRow.id === rootTaskId ? 1 : 0,
+  options.pendingPlanBudgetAuthority)
   const path = parentRow ? `${String(parentRow.path).replace(/\/$/, "")}/${id}` : `/${id}`
   // Tree step limits are shared through AgentTreeBudgetReservation; copying
   // the parent snapshot here would create a second spendable allowance.
@@ -157,7 +188,10 @@ export async function createSubagentTask(
     options.taskGraphChildDeadline === true,
   ])
   if (!result.rows[0]?.id) throw new Error("Subagent task insert failed")
-  return readSubagentTask(client, String(result.rows[0].id), input.sessionId)
+  const created = await readSubagentTask(client, String(result.rows[0].id), input.sessionId)
+  if (options.pendingPlanBudgetAuthority) await recordPendingRootTaskGraphPlanChild(client,
+    options.pendingPlanBudgetAuthority, options.pendingPlanNodeKey!, created.id)
+  return created
 }
 
 /** Called only by fallback store dispatch wrappers after their Session and Turn locks. */

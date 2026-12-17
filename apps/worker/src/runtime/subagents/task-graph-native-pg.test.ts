@@ -240,7 +240,14 @@ describe("durable native TaskGraph replay", () => {
 
     expect(nativeAppendMocks.createChild).toHaveBeenCalledWith(client, expect.objectContaining({
       role: kind === "spawn" ? "scout" : "auditor",
-    }), true, { preserveEmptyAllowedActions: kind === "followup", taskGraphChildDeadline: true })
+    }), true, { preserveEmptyAllowedActions: kind === "followup", taskGraphChildDeadline: true,
+      nativeRootWaitWakeReservation: true })
+    expect(nativeAppendMocks.appendReceipt.mock.calls[0]?.[1]).toMatchObject({
+      scope, itemId: taskGraphItemId(scope.rootTaskId), taskId: scope.rootTaskId, causationId: scope.stepId,
+      payload: { kind: "native_command", receipt: { status: "accepted", operationId: command.operationId,
+        child: { taskId: child.id, rootTaskId: scope.rootTaskId, parentTaskId: scope.rootTaskId } } },
+    })
+    expect(nativeAppendMocks.createChild.mock.invocationCallOrder[0]).toBeLessThan(nativeAppendMocks.writeSnapshot.mock.invocationCallOrder[0]!)
     const written = nativeAppendMocks.writeSnapshot.mock.calls[0]?.[2] as TaskGraphSnapshot | undefined
     expect(written?.rootSuccessCriteria).toEqual(pinned)
     expect(nativeAppendMocks.appendReceipt.mock.calls[0]?.[1]).toMatchObject({

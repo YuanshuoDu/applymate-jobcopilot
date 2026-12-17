@@ -7,6 +7,7 @@ import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
 import { hasNestedScoutPrivateContext, hasNestedScoutProtectedActions } from "../subagents/nested-scout-creation-authority.js"
 import { appendNativeCoordination, nativeCoordinationKey, nativeCoordinationOutput, plannerEnabledRoot } from "./task-graph-coordination-bridge.js"
 import { buildScoutAnalystAggregate } from "./coordination-result-aggregate.js"
+import { rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
 import {
   activity,
   assertSpawnReplay,
@@ -61,7 +62,16 @@ function managerKey(value: string | undefined): string {
   if (!value) throw new CoordinationError("coordination_idempotency_key_required", "Coordination idempotency key is required")
   return value
 }
+function assertStrictRootUsesTaskGraph(context: ToolExecutionContext, options: CoordinationExecutorOptions): void {
+  if (!rootChildSharedStepBudgetEnabled()) return
+  const isRoot = context.actorRole === "orchestrator"
+    || (typeof context.taskId === "string" && !!context.taskId.trim() && context.taskId === context.rootTaskId)
+  if (isRoot && !plannerEnabledRoot(context, options.nativeCoordination?.enabled === true)) {
+    throw new CoordinationError("root_step_budget_task_graph_authority_required", "Root child creation requires validated TaskGraph coordination")
+  }
+}
 export async function executeSpawn(context: ToolExecutionContext, input: SpawnSubagentInput, options: CoordinationExecutorOptions) {
+  assertStrictRootUsesTaskGraph(context, options)
   if (hasNestedScoutPrivateContext(input.context) || hasNestedScoutProtectedActions(input.allowedActions)) {
     throw new CoordinationError("coordination_invalid_input", "Nested Scout authority is server-controlled")
   }
@@ -152,6 +162,7 @@ export async function executeSendMessage(context: ToolExecutionContext, input: S
   return { messageId: result.message.id, taskId: target.id, status: result.duplicate ? "duplicate" as const : "queued" as const }
 }
 export async function executeFollowup(context: ToolExecutionContext, input: FollowupInput, options: CoordinationExecutorOptions) {
+  assertStrictRootUsesTaskGraph(context, options)
   await assertPostGateChildCreationAllowed(context, options)
   assertRootChildCreationUsesCoveragePlan(context, options.verificationRequirements)
   if (!("mode" in input) && !plannerEnabledRoot(context, options.nativeCoordination?.enabled === true)) {

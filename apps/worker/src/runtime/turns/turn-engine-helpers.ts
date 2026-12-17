@@ -9,6 +9,7 @@ import type { ModelStepResult } from "./turn-engine-model.js"
 import type { TurnEngineToolExecutor, TurnResumeState } from "./turn-engine-types.js"
 import { executionId, type TurnExecutionOptions, type TurnExecutionStore } from "./turn-execution-types.js"
 import type { TurnBudgetLimits, TurnUsage } from "../budget.js"
+import { rootChildSharedStepBudgetEnabled } from "./turn-engine-root-step-reservations.js"
 import type { StepContext } from "../context/step-context-builder.js"
 import type { PreAgendaStepResume } from "./turn-committed-agenda-resume.js"
 import { toRepositoryJson, TurnEngineError } from "./turn-engine-output.js"
@@ -25,7 +26,6 @@ export function turnErrorCode(error: unknown): string {
   if (error && typeof error === "object" && "code" in error && typeof error.code === "string") return error.code
   return "turn_execution_failed"
 }
-
 export function makeStepUpdate(lease: TurnLease, stepId: string, output: ModelStepResult | null, status: "completed" | "failed" | "interrupted" | "waiting_for_tool" | "waiting_for_approval" | "waiting_for_user", now: Date, errorCode: string | null = null) {
   return {
     lease, stepId, status, finishReason: output?.finishReason ?? null, errorCode,
@@ -33,7 +33,6 @@ export function makeStepUpdate(lease: TurnLease, stepId: string, output: ModelSt
     estimatedCostUsd: output?.usage?.estimatedCostUsd ?? 0, now,
   }
 }
-
 export function createToolRouterExecutor(router: {
   execute(context: ToolRouterContext, request: ToolCallRequest): Promise<ToolExecutionResult>
 }): TurnEngineToolExecutor {
@@ -44,17 +43,25 @@ export function createToolRouterExecutor(router: {
     remainingTurnSteps: input.remainingTurnSteps,
   }, input.call)
 }
-
-export function withRemainingTurnStepBudget(options: TurnExecutionOptions, budget: ReturnType<typeof createTurnBudgetLedger>): TurnExecutionOptions {
+export function withRemainingTurnStepBudget(options: TurnExecutionOptions, budget: ReturnType<typeof createTurnBudgetLedger>,
+  sharedRemaining: () => number | undefined = () => undefined): TurnExecutionOptions {
   return {
     ...options,
-    executeTool: input => options.executeTool({
-      ...input,
-      remainingTurnSteps: options.identity.kind === "turn" ? remainingTurnSteps(budget) : undefined,
-    }),
+    executeTool: input => {
+      const shared = options.identity.kind === "turn" ? sharedRemaining() : undefined
+      if (rootChildSharedStepBudgetEnabled() && options.identity.kind === "turn" && shared === undefined) {
+        throw new TurnEngineError("persistence_conflict", "Shared Root and child Step budget is unavailable")
+      }
+      return options.executeTool({ ...input,
+        remainingTurnSteps: options.identity.kind === "turn" ? boundedRemaining(remainingTurnSteps(budget), shared) : undefined })
+    },
   }
 }
-
+function boundedRemaining(local: number | undefined, shared: number | undefined): number | undefined {
+  if (local === undefined) return shared
+  if (shared === undefined) return local
+  return Math.min(local, shared)
+}
 function remainingTurnSteps(budget: ReturnType<typeof createTurnBudgetLedger>): number | undefined {
   const snapshot = budget.snapshot()
   const limit = snapshot.limits.maxSteps
@@ -82,23 +89,19 @@ export function totalTurnUsage(previous: TurnUsage | undefined, current: TurnUsa
     estimatedCostUsd: (previous?.estimatedCostUsd ?? 0) + current.estimatedCostUsd,
   }
 }
-
 export function isTurnLeaseLoss(error: unknown, signal: AbortSignal): boolean {
   return error instanceof TurnLeaseError || signal.aborted
 }
-
 export function makeExecutionId(options: TurnExecutionOptions, prefix: string): string {
   const scoped = executionId(options.identity, prefix)
   return options.idFactory?.(scoped) ?? `${scoped}:${randomUUID()}`
 }
-
 export function assertExecutionAlive(options: TurnExecutionOptions, signal: AbortSignal): void {
   if (signalWasInterrupted(signal)) {
     throw signal.reason instanceof Error ? signal.reason : new Error("Execution was interrupted")
   }
   if (signal.aborted) throw options.signalError?.() ?? new Error("execution_lost")
 }
-
 export function canPersistFinalResponse(options: TurnExecutionOptions): boolean {
   return options.identity.kind === "turn" && options.lifecycle?.persistFinalResponse !== false
 }

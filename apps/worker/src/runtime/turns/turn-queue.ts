@@ -36,24 +36,21 @@ import { assertCanonicalAutomationMode, releaseCommittedQuestionSteeringRefresh 
 import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 
 export { TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
-
 export const TURN_QUEUE_NAME = "agent-turns"
-
 export type TurnExecutionResult = {
   status: LeaseReleaseStatus
   summary?: string
   /** Durable dependency waits must carry their receipt to the lease handoff. */
   waitId?: string
+  /** Server-owned Root budget waits use their own resolver and handoff protocol. */
+  waitKind?: "root_budget"
 }
-
 export type TurnExecutor = (input: { lease: TurnLease; signal: AbortSignal }) => Promise<TurnExecutionResult>
 export type TurnWaitHandoff = (input: { lease: TurnLease; waitId: string; now: Date }) => Promise<unknown>
-
 export type ActiveTurnExecution = {
   lease: TurnLease
   abort: () => Promise<void>
 }
-
 export class TurnExecutionRegistry {
   private readonly active = new Map<string, ActiveTurnExecution>()
 
@@ -62,11 +59,9 @@ export class TurnExecutionRegistry {
   values(): ActiveTurnExecution[] { return [...this.active.values()] }
   get size(): number { return this.active.size }
 }
-
 export interface TurnQueueLike extends TurnDispatchQueue {
   close(): Promise<void>
 }
-
 export interface RunTurnJobOptions {
   pool: LeasePool
   execute: TurnExecutor
@@ -80,6 +75,8 @@ export interface RunTurnJobOptions {
   now?: () => Date
   /** Atomically suspends or requeues a dependency wait before ordinary release. */
   waitHandoff?: TurnWaitHandoff
+  /** Handoff for the server-owned Root budget wait protocol. */
+  rootBudgetWaitHandoff?: TurnWaitHandoff
   /** Server-owned probe for a durable Stop that fenced the active lease. */
   isInterrupted?: (lease: TurnLease) => Promise<boolean>
   /** Bounded cross-process Stop probe interval; omitted means no probe. */
@@ -160,9 +157,13 @@ export async function runTurnJob(
       options.execute({ lease, signal: linked.signal }),
       heartbeat.lost.then((error) => { throw error }),
     ])
-    if (result.status === "waiting_for_dependency" && result.waitId && options.waitHandoff) {
-      await options.waitHandoff({ lease: heartbeat.currentLease, waitId: result.waitId, now: options.now?.() ?? new Date() })
-      return result
+    if (result.status === "waiting_for_dependency" && result.waitId) {
+      const handoff = result.waitKind === "root_budget" ? options.rootBudgetWaitHandoff : options.waitHandoff
+      if (result.waitKind === "root_budget" && !handoff) throw new Error("root_budget_wait_handoff_unavailable")
+      if (handoff) {
+        await handoff({ lease: heartbeat.currentLease, waitId: result.waitId, now: options.now?.() ?? new Date() })
+        return result
+      }
     }
     const released = await releaseTurnLease(options.pool, heartbeat.currentLease, result.status, options.now?.() ?? new Date(), result.status === "failed" || result.status === "interrupted" ? options.terminalLocatorOptions : undefined)
     if (!released && (root?.stopped || await safePersistedInterrupt(options.pool, heartbeat.currentLease, options.isInterrupted))) {
@@ -218,11 +219,9 @@ export async function enqueueTurn(
   await persistTurnDispatch(pool, payload)
   await queue.add("turn", payload, { jobId: turnJobId(payload.turnId), attempts: TURN_MAX_ATTEMPTS })
 }
-
 type TurnQueueOptions = Omit<RunTurnJobOptions, "active" | "now" | "requireCanonicalAutomationMode"> & {
   queue?: TurnQueueLike
 }
-
 export function createTurnQueue(options: TurnQueueOptions): { queue: TurnQueueLike; worker: Worker<TurnJobPayload>; active: TurnExecutionRegistry; close: () => Promise<void> } {
   const queue = attachTurnDispatchStateProbe(options.queue ?? new Queue<TurnJobPayload>(TURN_QUEUE_NAME, { connection: redisConnection, skipVersionCheck: true }))
   const active = new TurnExecutionRegistry()
@@ -233,6 +232,7 @@ export function createTurnQueue(options: TurnQueueOptions): { queue: TurnQueueLi
       execute: options.execute,
       requireCanonicalAutomationMode: true,
       waitHandoff: options.waitHandoff,
+      rootBudgetWaitHandoff: options.rootBudgetWaitHandoff,
       active,
       interrupts: options.interrupts,
       leaseMs: options.leaseMs,

@@ -87,7 +87,8 @@ export async function appendNativeGraphCommand(
     parentTaskId: input.scope.parentTaskId, role, taskType, goal: operation.goal,
     constraints: operation.constraints, successCriteria: operation.successCriteria,
     allowedActions, context, expectedOutputSchema, policy,
-  }, true, { preserveEmptyAllowedActions: Boolean(source), taskGraphChildDeadline: true })
+  }, true, { preserveEmptyAllowedActions: Boolean(source), taskGraphChildDeadline: true,
+    ...(input.scope.parentTaskId === input.scope.rootTaskId ? { nativeRootWaitWakeReservation: true } : {}) })
   if (child.status === "queued") await enqueueGraphTask(client, input.scope.sessionId, child)
   const graphState: TaskGraphState = loaded.state ?? { revision: 0, nodes: [], appliedEvents: [] }
   const dependencyKeys = enriched.verifiedNodeKey ? [enriched.verifiedNodeKey] : []

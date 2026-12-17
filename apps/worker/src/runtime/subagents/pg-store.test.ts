@@ -16,6 +16,7 @@ import type { GraphTaskRow } from "./task-graph-pg-state.js"
 import { loadScopedTaskGraphDependencyContext } from "./task-graph-pg-dependency-context-loader.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import { parseSubagentDispatchJobId, subagentDispatchJobId } from "./dispatch-identity.js"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "../turns/turn-engine-root-step-reservations.js"
 
 const { verifyEvidenceMock, resultDigestMock } = vi.hoisted(() => ({ verifyEvidenceMock: vi.fn(), resultDigestMock: vi.fn(() => "d".repeat(64)) }))
 const { assertNoUnresolvedSteeringMock } = vi.hoisted(() => ({ assertNoUnresolvedSteeringMock: vi.fn() }))
@@ -645,6 +646,103 @@ describe("PgSubagentTaskStore", () => {
     expect(taskInsert).toContain('"absoluteDeadlineAt", "leaseSegmentStartedAt")')
     expect(taskInsert).toContain("$19, CURRENT_TIMESTAMP,")
     expect(fake.calls.map(([sql]) => sql)).toContain("COMMIT")
+  })
+
+  it("rejects generic in-Turn Root creation under strict mode before replay lookup or writes", async () => {
+    const previousFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+    process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
+    try {
+      for (const mode of ["create", "createWithSpawn"] as const) {
+        for (const parentTaskId of ["root-1", undefined] as const) {
+          const fake = fakePool(sql => {
+            if (sql.startsWith('SELECT "id", "rootTaskId", "parentTaskId", "turnId" FROM "sub_agent_tasks"')) {
+              return { rows: [{ id: "root-1", rootTaskId: "root-1", parentTaskId: null, turnId: "turn-1" }], rowCount: 1 }
+            }
+            if (sql.includes('FROM "agent_outbox"')) return { rows: [{ payload: { taskId: "existing-spawn" } }], rowCount: 1 }
+            return {}
+          }, { taskBindings: { "root-1": { turnId: "turn-1", rootTaskId: "root-1" } } })
+          const store = new PgSubagentTaskStore(fake.pool)
+          const spec = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", role: "scout" as const, taskType: "test", goal: "inspect", policy,
+            ...(parentTaskId ? { parentTaskId } : {}) }
+          const action = mode === "create" ? store.create(spec) : store.createWithSpawn({ ...spec, spawnIdempotencyKey: "strict-root" })
+
+          await expect(action).rejects.toThrow("root_step_budget_task_graph_authority_required")
+          expect(fake.calls.some(([sql]) => sql.includes('FROM "agent_outbox"'))).toBe(false)
+          expect(fake.calls.some(([sql]) => sql.startsWith('INSERT INTO "sub_agent_tasks"'))).toBe(false)
+          expect(fake.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+          expect(fake.calls.map(([sql]) => sql)).toContain("ROLLBACK")
+        }
+      }
+    } finally {
+      if (previousFlag === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+      else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previousFlag
+    }
+  })
+
+  it("rejects a null-parent row that points at another same-Turn Root before replay lookup or writes", async () => {
+    const previousFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+    process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
+    try {
+      for (const mode of ["create", "createWithSpawn"] as const) {
+        const fake = fakePool(sql => {
+          if (sql.startsWith('SELECT "id", "rootTaskId", "parentTaskId", "turnId" FROM "sub_agent_tasks"')) {
+            return { rows: [{ id: "legacy-parent", rootTaskId: "other-root", parentTaskId: null, turnId: "turn-1" }], rowCount: 1 }
+          }
+          if (sql.includes('FROM "agent_outbox"')) return { rows: [{ payload: { taskId: "existing-spawn" } }], rowCount: 1 }
+          return {}
+        }, { taskBindings: {
+          "legacy-parent": { turnId: "turn-1", rootTaskId: "other-root" },
+          "other-root": { turnId: "turn-1", rootTaskId: "other-root" },
+        } })
+        const store = new PgSubagentTaskStore(fake.pool)
+        const spec = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", parentTaskId: "legacy-parent",
+          role: "scout" as const, taskType: "test", goal: "inspect", policy }
+        const action = mode === "create" ? store.create(spec) : store.createWithSpawn({ ...spec, spawnIdempotencyKey: "bad-root-lineage" })
+
+        await expect(action).rejects.toThrow("root_step_budget_parent_lineage_invalid")
+        const parentRead = fake.calls.find(([sql]) => sql.startsWith('SELECT "id", "rootTaskId", "parentTaskId", "turnId" FROM "sub_agent_tasks"'))
+        expect(parentRead?.[0]).toContain('"turnId" = $3')
+        expect(parentRead?.[1]).toEqual(["legacy-parent", "session-1", "turn-1"])
+        expect(fake.calls.some(([sql]) => sql.includes('FROM "agent_outbox"'))).toBe(false)
+        expect(fake.calls.some(([sql]) => sql.startsWith('INSERT INTO "sub_agent_tasks"'))).toBe(false)
+        expect(fake.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+        expect(fake.calls.map(([sql]) => sql)).toContain("ROLLBACK")
+      }
+    } finally {
+      if (previousFlag === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+      else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previousFlag
+    }
+  })
+
+  it("allows a consistent nested parent row under the strict budget flag", async () => {
+    const previousFlag = process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+    process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = "true"
+    try {
+      const fake = fakePool(sql => {
+        if (sql.startsWith('SELECT "id", "rootTaskId", "parentTaskId", "turnId" FROM "sub_agent_tasks"')) {
+          return { rows: [{ id: "parent-1", rootTaskId: "root-1", parentTaskId: "root-1", turnId: "turn-1" }], rowCount: 1 }
+        }
+        if (sql.includes('FROM "agent_outbox"')) return { rows: [{ payload: { taskId: "child-1" } }], rowCount: 1 }
+        if (sql.startsWith('SELECT task.*, session."userId" AS "userId"')) {
+          return { rows: [taskRow({ id: "child-1", rootTaskId: "root-1", parentTaskId: "parent-1", turnId: "turn-1" })], rowCount: 1 }
+        }
+        return {}
+      }, { taskBindings: {
+        "parent-1": { turnId: "turn-1", rootTaskId: "root-1" },
+        "root-1": { turnId: "turn-1", rootTaskId: "root-1" },
+      } })
+      const store = new PgSubagentTaskStore(fake.pool)
+
+      await expect(store.createWithSpawn({ userId: "user-1", sessionId: "session-1", turnId: "turn-1", parentTaskId: "parent-1",
+        role: "scout", taskType: "test", goal: "inspect", policy, spawnIdempotencyKey: "nested-replay" }))
+        .resolves.toMatchObject({ duplicate: true, task: { id: "child-1", parentTaskId: "parent-1", rootTaskId: "root-1" } })
+      expect(fake.calls.some(([sql]) => sql.startsWith('INSERT INTO "sub_agent_tasks"'))).toBe(false)
+      expect(fake.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+      expect(fake.calls.map(([sql]) => sql)).toContain("COMMIT")
+    } finally {
+      if (previousFlag === undefined) delete process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]
+      else process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] = previousFlag
+    }
   })
 
   it("blocks fallback Root create and atomic spawn before task or outbox writes when steering is unresolved", async () => {

@@ -126,6 +126,8 @@ model User {
   broadcastDeliveries         AdminBroadcastDelivery[]
   aiUsageEvents               AiUsageEvent[]               @relation("AiUsageUser")
   agentRootUsageReservations  AgentRootUsageReservation[]
+  agentRootBudgetWaits        AgentRootBudgetWait[]
+  agentRootBudgetWaitBindings AgentRootBudgetWaitBinding[]
   harnessMetricEvents         HarnessMetricEvent[]         @relation("HarnessMetricEventUser")
   usageEvents                 UsageEvent[]                 @relation("UsageEventUser")
   jobApiUsageEvents           JobApiUsageEvent[]           @relation("JobApiUsageUser")
@@ -1967,6 +1969,8 @@ model AgentSession {
   waitConditions     AgentWaitCondition[]
   treeBudgetReservations AgentTreeBudgetReservation[]
   rootUsageReservations AgentRootUsageReservation[]
+  rootBudgetWaits       AgentRootBudgetWait[]
+  rootBudgetWaitBindings AgentRootBudgetWaitBinding[]
   nativeSemanticRejections AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionSession")
   mailboxHydrationCheckpoints AgentMailboxHydrationCheckpoint[]
   execution          AgentExecution?
@@ -2036,6 +2040,8 @@ model AgentTurn {
   waitConditions AgentWaitCondition[] @relation("AgentWaitConditionTurn")
   treeBudgetReservations AgentTreeBudgetReservation[] @relation("AgentTreeBudgetReservationTurn")
   rootUsageReservations AgentRootUsageReservation[] @relation("AgentRootUsageReservationTurn")
+  rootBudgetWaits AgentRootBudgetWait[] @relation("AgentRootBudgetWaitTurn")
+  rootBudgetWaitBindings AgentRootBudgetWaitBinding[] @relation("AgentRootBudgetWaitBindingTurn")
   mailboxHydrationCheckpoints AgentMailboxHydrationCheckpoint[]
   nativeSemanticRejections AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionTurn")
 
@@ -2096,6 +2102,9 @@ model AgentStep {
   waitConditions AgentWaitCondition[] @relation("AgentWaitConditionStep")
   treeBudgetReservations AgentTreeBudgetReservation[]
   rootUsageReservations AgentRootUsageReservation[]
+  rootBudgetWaits AgentRootBudgetWait[] @relation("AgentRootBudgetWaitStep")
+  rootBudgetWaitAnchors AgentRootBudgetWait[] @relation("AgentRootBudgetWaitAnchorStep")
+  rootBudgetWaitBindings AgentRootBudgetWaitBinding[] @relation("AgentRootBudgetWaitBindingStep")
   mailboxHydrationCheckpoints AgentMailboxHydrationCheckpoint[]
   nativeSemanticRejections AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionStep")
 
@@ -2313,6 +2322,8 @@ model SubAgentTask {
   treeBudgetReservationsAsTask AgentTreeBudgetReservation[] @relation("AgentTreeBudgetReservationTask")
   rootUsageReservationsAsRoot AgentRootUsageReservation[] @relation("AgentRootUsageReservationRootTask")
   rootUsageReservationsAsTask AgentRootUsageReservation[] @relation("AgentRootUsageReservationTask")
+  rootBudgetWaitsAsRoot AgentRootBudgetWait[] @relation("AgentRootBudgetWaitRootTask")
+  rootBudgetWaitBindingsAsRoot AgentRootBudgetWaitBinding[] @relation("AgentRootBudgetWaitBindingRootTask")
   nativeSemanticRejectionsAsRoot AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionRootTask")
   nativeSemanticRejectionsAsControl AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionControlTask")
 
@@ -2324,6 +2335,7 @@ model SubAgentTask {
   @@index([sessionId, rootTaskId, path])
   @@index([sessionId, parentTaskId, createdAt])
   @@unique([id, sessionId])
+  @@unique([id, sessionId, turnId], map: "sub_agent_tasks_id_sessionId_turnId_key")
   @@map("sub_agent_tasks")
 }
 
@@ -2399,6 +2411,79 @@ model AgentRootUsageReservation {
   @@index([userId, sessionId, turnId, rootTaskId, status])
   @@index([rootTaskId, status, createdAt])
   @@map("agent_root_usage_reservations")
+}
+
+// Immutable Root wait manifest plus a bounded mutable outcome. It is separate
+// from model-issued AgentWaitCondition rows so the Worker never fabricates a
+// tool call or attestation to preserve Root budget.
+model AgentRootBudgetWait {
+  id                    String    @id
+  userId                String
+  sessionId             String
+  turnId                String
+  rootTaskId            String
+  stepId                String
+  idempotencyKey        String
+  protocolVersion       Int       @default(1)
+  anchorKind            String
+  anchorReceiptEventId  String
+  anchorStepId          String
+  anchorStepOrdinal     Int
+  anchorRevision        Int?
+  targetTaskIds         Json
+  matchedTaskIds        Json      @default("[]")
+  status                String    @default("waiting")
+  errorCode             String?
+  deadlineAt            DateTime  @db.Timestamp(3)
+  result                Json?
+  createdAt             DateTime  @default(now()) @db.Timestamp(3)
+  updatedAt             DateTime  @updatedAt @db.Timestamp(3)
+  resolvedAt            DateTime? @db.Timestamp(3)
+  suspendedAt           DateTime? @db.Timestamp(3)
+  consumedAt            DateTime? @db.Timestamp(3)
+
+  user       User         @relation(fields: [userId], references: [id], onDelete: Cascade, map: "agent_root_budget_waits_user_fkey")
+  session    AgentSession @relation(fields: [sessionId, userId], references: [id, userId], onDelete: Cascade, map: "agent_root_budget_waits_session_user_fkey")
+  turn       AgentTurn    @relation("AgentRootBudgetWaitTurn", fields: [turnId, sessionId, userId], references: [id, sessionId, userId], onDelete: Cascade, map: "agent_root_budget_waits_turn_session_user_fkey")
+  rootTask   SubAgentTask @relation("AgentRootBudgetWaitRootTask", fields: [rootTaskId, sessionId, turnId], references: [id, sessionId, turnId], onDelete: Cascade, map: "agent_root_budget_waits_root_task_turn_session_fkey")
+  step       AgentStep    @relation("AgentRootBudgetWaitStep", fields: [stepId, turnId, sessionId], references: [id, turnId, sessionId], onDelete: Cascade, map: "agent_root_budget_waits_step_fkey")
+  anchorStep AgentStep    @relation("AgentRootBudgetWaitAnchorStep", fields: [anchorStepId, turnId, sessionId], references: [id, turnId, sessionId], onDelete: Cascade, map: "agent_root_budget_waits_anchor_step_fkey")
+  binding    AgentRootBudgetWaitBinding?
+
+  @@unique([id, turnId, sessionId, rootTaskId], map: "agent_root_budget_waits_binding_ref_key")
+  @@unique([rootTaskId, idempotencyKey], map: "agent_root_budget_waits_root_idempotency_key")
+  @@unique([stepId], map: "agent_root_budget_waits_step_key")
+  @@index([userId, sessionId, turnId, rootTaskId, status], map: "agent_root_budget_waits_scope_status_idx")
+  @@index([status, deadlineAt], map: "agent_root_budget_waits_status_deadline_idx")
+  @@map("agent_root_budget_waits")
+}
+
+// Append-only proof that a validated server-wait outcome was injected into one
+// exact post-wake Step input before the model request was admitted.
+model AgentRootBudgetWaitBinding {
+  waitId               String   @id
+  userId               String
+  sessionId            String
+  turnId               String
+  rootTaskId           String
+  stepId               String
+  inputThroughSequence BigInt
+  consumedInputIds     Json
+  outcomeDigest        String   @db.VarChar(64)
+  contextDigest        String   @db.VarChar(64)
+  createdAt            DateTime @default(now()) @db.Timestamp(3)
+
+  user     User         @relation(fields: [userId], references: [id], onDelete: Cascade, map: "agent_root_budget_wait_bindings_user_fkey")
+  session  AgentSession @relation(fields: [sessionId, userId], references: [id, userId], onDelete: Cascade, map: "agent_root_budget_wait_bindings_session_user_fkey")
+  turn     AgentTurn    @relation("AgentRootBudgetWaitBindingTurn", fields: [turnId, sessionId, userId], references: [id, sessionId, userId], onDelete: Cascade, map: "agent_root_budget_wait_bindings_turn_session_user_fkey")
+  rootTask SubAgentTask @relation("AgentRootBudgetWaitBindingRootTask", fields: [rootTaskId, sessionId, turnId], references: [id, sessionId, turnId], onDelete: Cascade, map: "agent_root_budget_wait_bindings_root_task_turn_session_fkey")
+  wait     AgentRootBudgetWait @relation(fields: [waitId, turnId, sessionId, rootTaskId], references: [id, turnId, sessionId, rootTaskId], onDelete: Cascade, map: "agent_root_budget_wait_bindings_wait_fkey")
+  step     AgentStep    @relation("AgentRootBudgetWaitBindingStep", fields: [stepId, turnId, sessionId], references: [id, turnId, sessionId], onDelete: Cascade, map: "agent_root_budget_wait_bindings_step_fkey")
+
+  @@unique([waitId, turnId, sessionId, rootTaskId], map: "agent_root_budget_wait_bindings_wait_scope_key")
+  @@unique([stepId], map: "agent_root_budget_wait_bindings_step_key")
+  @@index([userId, sessionId, turnId, rootTaskId], map: "agent_root_budget_wait_bindings_scope_idx")
+  @@map("agent_root_budget_wait_bindings")
 }
 
 // Private immutable record of a strict native Root semantic rejection.

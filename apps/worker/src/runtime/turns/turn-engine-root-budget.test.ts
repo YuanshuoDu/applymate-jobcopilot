@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest"
 
-import { enforceRootStepAndUsageBudgets, enforceRootStepBudget, enforceRootToolCallBudget, enforceRootUsageBudget, readCurrentRootBudget } from "./turn-engine-root-budget.js"
+import { AGENT_STREAM_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
+import { enforceRootChildStepCreationBudget, enforceRootReservedStepAndUsageBudgets, enforceRootStepAndUsageBudgets, enforceRootStepBudget, enforceRootToolCallBudget, enforceRootUsageBudget, readCurrentRootBudget } from "./turn-engine-root-budget.js"
+import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
+import { taskGraphItemId } from "../subagents/task-graph-receipt-keys.js"
 
 const owner = {
   kind: "task" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "child-1",
@@ -15,7 +18,93 @@ function client(results: unknown[]) {
   }) }
 }
 
+function sharedStepClient(input: { maxSteps: number; usedSteps: number; childReservations: number; existingPair?: boolean; waitableTargetRoots?: number }) {
+  const rootTaskId = "root-1", sessionId = "session-1", turnId = "turn-1", userId = "user-1"
+  const itemId = taskGraphItemId(rootTaskId)
+  const snapshot = { schemaVersion: "agent-harness.v2.task-graph", nodes: [] }
+  const item = { schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: itemId, sessionId, turnId, stepId: "root-step-1",
+    taskId: rootTaskId, type: "task_graph", revision: 1, content: snapshot }
+  const event = { id: "plan-event", sequence: "1", itemId, taskId: rootTaskId, type: "item.started", actor: "orchestrator",
+    causationId: "root-step-1", idempotencyKey: `${itemId}:proposal:1`, anchorStepId: "root-step-1",
+    anchorTaskId: rootTaskId, anchorAttempt: 1, anchorOrdinal: 0,
+    payload: { kind: "proposal", fingerprint: "a".repeat(64), revision: 1,
+      receipt: { status: "accepted", revision: 1, nodes: [], readyTaskIds: [] }, item } }
+  const query = vi.fn(async (sql: string, values?: readonly unknown[]) => {
+    if (sql.includes("current_setting('transaction_isolation')")) return { rows: [{ isolation: "read committed" }] }
+    if (sql.includes('SELECT root_task."budgetSnapshot"')) return { rows: [{ budgetSnapshot: { limits: { maxSteps: input.maxSteps } } }] }
+    if (sql.includes('root."budgetSnapshot"')) return { rows: [{ id: rootTaskId, rootTaskId, parentTaskId: null,
+      turnRootTaskId: rootTaskId, rootBudgetSnapshot: { limits: { maxSteps: input.maxSteps } },
+      turnBudgetSnapshot: { limits: { maxSteps: input.maxSteps } } }] }
+    if (sql.includes('AS "invalidRows"')) return { rows: [{ invalidRows: "0" }] }
+    if (sql.includes('AS "usedSteps"')) return { rows: [{ usedSteps: String(input.usedSteps) }] }
+    if (sql.includes('AS "reservations"')) return { rows: [{ reservations: String(input.childReservations), currentTaskRows: "0",
+      currentReservation: "0", invalidStatusRows: "0", invalidAttemptRows: "0", invalidParentRows: "0",
+      invalidPausedRows: "0", invalidTerminalFenceRows: "0", activeTaskRows: input.existingPair ? "1" : "0",
+      totalTaskRows: input.existingPair ? "1" : "0" }] }
+    if (sql.includes('WITH RECURSIVE "waitableTree"')) return { rows: [{ waitableTargetRoots: String(input.waitableTargetRoots ?? 0) }] }
+    if (sql.includes('FROM "agent_items" AS item')) return { rows: input.existingPair ? [item] : [] }
+    if (sql.includes('FROM "agent_events" AS event')) return { rows: input.existingPair ? [event] : [] }
+    if (sql.includes('FROM "agent_root_budget_waits" AS wait')) return { rows: [] }
+    if (sql.includes('FROM "agent_steps"') && String(values?.[0]).startsWith("root-budget-evaluate:")) return { rows: [] }
+    if (sql.includes('FROM "agent_steps"') && String(values?.[0]).startsWith("root-budget-wake:")) return { rows: [] }
+    if (sql.includes('AS "stepsAfterPlan"')) return { rows: [{ stepsAfterPlan: "0" }] }
+    throw new Error(`unexpected SQL: ${sql}`)
+  })
+  return { query }
+}
+
 describe("root budget persistence guards", () => {
+  it("keeps Root remaining inclusive of its pair while child admission sees zero slack", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const rootOwner = { kind: "turn" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1",
+      taskId: "root-1", rootTaskId: "root-1", ownerId: "root-worker", leaseVersion: 1,
+      leaseExpiresAt: new Date("2026-01-01T00:00:00Z") }
+    try {
+      const current = sharedStepClient({ maxSteps: 4, usedSteps: 1, childReservations: 1, existingPair: true })
+      await expect(enforceRootStepAndUsageBudgets(current as never, rootOwner)).rejects.toMatchObject({
+        code: "budget_exhausted", metric: "steps", limit: 4, used: 1, attempted: 5,
+      })
+      await expect(enforceRootReservedStepAndUsageBudgets(current as never, rootOwner, { kind: "wait" })).resolves.toBe(1)
+
+      const secondSpawn = sharedStepClient({ maxSteps: 4, usedSteps: 1, childReservations: 1, existingPair: true })
+      await expect(enforceRootChildStepCreationBudget(secondSpawn as never, rootOwner, 2)).rejects.toMatchObject({
+        code: "budget_exhausted", metric: "steps", limit: 4, used: 1, attempted: 5,
+      })
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it("spends only unreserved slack on a new native child and its shared Root wait/wake pair", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const rootOwner = { kind: "turn" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1",
+      taskId: "root-1", rootTaskId: "root-1", ownerId: "root-worker", leaseVersion: 1,
+      leaseExpiresAt: new Date("2026-01-01T00:00:00Z") }
+    try {
+      const firstSpawn = sharedStepClient({ maxSteps: 4, usedSteps: 1, childReservations: 0 })
+      await expect(enforceRootChildStepCreationBudget(firstSpawn as never, rootOwner, 2)).resolves.toBeUndefined()
+
+      const occupied = sharedStepClient({ maxSteps: 4, usedSteps: 1, childReservations: 1, existingPair: true })
+      await expect(enforceRootChildStepCreationBudget(occupied as never, rootOwner, 2)).rejects.toMatchObject({
+        code: "budget_exhausted", metric: "steps", limit: 4, used: 1, attempted: 5,
+      })
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it("rejects the 65th direct wait target before child creation while allowing target-neutral nested work", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const rootOwner = { kind: "turn" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1",
+      taskId: "root-1", rootTaskId: "root-1", ownerId: "root-worker", leaseVersion: 1,
+      leaseExpiresAt: new Date("2026-01-01T00:00:00Z") }
+    try {
+      const lastSlot = sharedStepClient({ maxSteps: 100, usedSteps: 1, childReservations: 0, waitableTargetRoots: 63 })
+      await expect(enforceRootChildStepCreationBudget(lastSlot as never, rootOwner, 0, 1)).resolves.toBeUndefined()
+      const overflow = sharedStepClient({ maxSteps: 100, usedSteps: 1, childReservations: 0, waitableTargetRoots: 64 })
+      await expect(enforceRootChildStepCreationBudget(overflow as never, rootOwner, 0, 1))
+        .rejects.toThrow("root_budget_wait_target_limit")
+      const nested = sharedStepClient({ maxSteps: 100, usedSteps: 1, childReservations: 0, waitableTargetRoots: 64 })
+      await expect(enforceRootChildStepCreationBudget(nested as never, rootOwner, 0, 0)).resolves.toBeUndefined()
+    } finally { vi.unstubAllEnvs() }
+  })
+
   it("caps new steps against root and child steps under the tenant fence", async () => {
     const db = client([
       { rows: [{ budgetSnapshot: { limits: { maxSteps: 2 } } }] },
