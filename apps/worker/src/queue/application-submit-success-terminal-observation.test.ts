@@ -4,6 +4,7 @@ import {
   hasExactSubmitTerminalObservation,
   persistSubmitTerminalObservation,
   persistSuccessfulSubmitTerminalObservation,
+  readExactSuccessfulSubmitTerminalObservationId,
   type SubmitTerminalProofIdentity,
 } from "./application-submit-success-terminal-observation.js"
 
@@ -28,6 +29,7 @@ function client(options: {
   task?: Record<string, unknown> | null; job?: Record<string, unknown> | null
   attempt?: Record<string, unknown> | null; approval?: Record<string, unknown> | null
   events?: unknown[]
+  eventIds?: unknown[]
 } = {}) {
   const events = [...(options.events ?? [])]
   const calls: string[] = []
@@ -37,7 +39,10 @@ function client(options: {
     if (sql.includes("FROM \"Job\"")) return { rows: options.job === null ? [] : [options.job ?? job], rowCount: options.job === null ? 0 : 1 }
     if (sql.includes("FROM \"submission_attempt\"")) return { rows: options.attempt === null ? [] : [options.attempt ?? attempt], rowCount: options.attempt === null ? 0 : 1 }
     if (sql.includes("FROM \"agent_approvals\"")) return { rows: options.approval === null ? [] : [options.approval ?? approval], rowCount: options.approval === null ? 0 : 1 }
-    if (sql.includes("FROM \"application_task_events\"")) return { rows: events.map(data => ({ data })), rowCount: events.length }
+    if (sql.includes("FROM \"application_task_events\"")) return {
+      rows: events.map((data, index) => ({ data, id: options.eventIds ? options.eventIds[index] : `observation-${index + 1}` })),
+      rowCount: events.length,
+    }
     if (sql.includes("INSERT INTO \"application_task_events\"")) {
       events.push(JSON.parse(String(values?.[1])) as unknown)
       return { rows: [], rowCount: 1 }
@@ -86,6 +91,26 @@ describe("successful submit terminal observation", () => {
     await expect(persistSuccessfulSubmitTerminalObservation(extraField.client, identity)).resolves.toBe(false)
     await expect(persistSuccessfulSubmitTerminalObservation(duplicate.client, identity)).resolves.toBe(false)
     expect(await hasExactSubmitTerminalObservation(exact.client, identity)).toBe(true)
+  })
+
+  it("reads only the one verified completed observation ID for a matching replay", async () => {
+    const exact = client({ events: [proof] })
+    expect(await readExactSuccessfulSubmitTerminalObservationId(exact.client, identity, observation)).toBe("observation-1")
+    expect(await readExactSuccessfulSubmitTerminalObservationId(exact.client, identity)).toBe("observation-1")
+    expect(await readExactSuccessfulSubmitTerminalObservationId(exact.client, identity, { ...observation, attemptsMade: 1 })).toBeNull()
+    expect(exact.calls).toHaveLength(3)
+    expect(exact.calls.every(sql => sql.includes('SELECT "data", "id"') && sql.includes("LIMIT 2 FOR SHARE"))).toBe(true)
+  })
+
+  it.each([
+    { events: [proof, proof] },
+    { events: [{ ...proof, approvalId: "other-approval" }] },
+    { events: [{ ...proof, extra: true }] },
+    { events: [{ ...proof, terminalState: "failed", attemptsMade: 3 }] },
+    { events: [proof], eventIds: [] },
+    { events: [proof], eventIds: [" invalid "] },
+  ])("returns no observation ID for an ambiguous or incompatible receipt", async options => {
+    expect(await readExactSuccessfulSubmitTerminalObservationId(client(options).client, identity)).toBeNull()
   })
 
   it.each([

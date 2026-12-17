@@ -9,10 +9,13 @@ import {
   resetExpiredSubmitAuthorization,
 } from "./application-submit-outbox-terminal-recovery.js"
 import type { SubmitOutboxIntent, SubmitOutboxQueue } from "./application-submit-outbox-terminal-recovery.js"
+import { settledFillResumeAttachment } from "./application-submit-settled-resume-attachment.js"
 
 const mockReconcile = vi.hoisted(() => vi.fn().mockResolvedValue(true))
 const mockProofQuery = vi.hoisted(() => vi.fn())
+const mockStage = vi.hoisted(() => vi.fn())
 vi.mock("../db/submission-guard.js", () => ({ reconcileClaimedSubmissionUncertain: mockReconcile }))
+vi.mock("./settled-approved-fill-resume-outbox.js", () => ({ stageSettledApprovedFillResumeInTransaction: mockStage }))
 
 const identity = {
   applicationTaskId: "task-1", userId: "user-1", jobId: "job-1", sessionId: "session-1",
@@ -22,7 +25,8 @@ const intent: SubmitOutboxIntent = {
   ...identity, workerTaskId: "bull-submit-1",
   submitPayload: { ...identity, operation: "submit", applyUrl: "https://jobs.example/apply", personaId: "server", resumePath: "" },
 }
-let terminalProofRows: Array<{ data: unknown }> = []
+const terminalEventId = "terminal-observed-1"
+let terminalProofRows: Array<{ data: unknown; id?: string }> = []
 let failTerminalProofInsert = false
 let taskState = { status: "filling", checkpoint: "browser_active" as string | null }
 let successState = false
@@ -60,6 +64,7 @@ beforeEach(() => {
   failTerminalProofInsert = false
   taskState = { status: "filling", checkpoint: "browser_active" }
   successState = false
+  mockStage.mockReset().mockResolvedValue("staged")
   mockProofQuery.mockReset().mockImplementation(async (sql: unknown, values?: unknown[]) => {
     const query = String(sql)
     if (query.includes('FROM "application_tasks"')) return { rows: [{ id: intent.applicationTaskId, workerTaskId: intent.workerTaskId, ...taskState }], rowCount: 1 }
@@ -74,7 +79,7 @@ beforeEach(() => {
     if (query.includes('FROM "application_task_events"')) return { rows: terminalProofRows, rowCount: terminalProofRows.length }
     if (query.includes('INSERT INTO "application_task_events"') && query.includes("submission_terminal_observed")) {
       if (failTerminalProofInsert) { failTerminalProofInsert = false; throw new Error("injected terminal proof write failure") }
-      terminalProofRows.push({ data: JSON.parse(String(values?.[1])) as unknown })
+      terminalProofRows.push({ id: terminalEventId, data: JSON.parse(String(values?.[1])) as unknown })
       return { rows: [], rowCount: 1 }
     }
     return { rows: [], rowCount: 0 }
@@ -199,6 +204,77 @@ describe("claimed submit terminal recovery", () => {
     expect(terminalProofRows[0]?.data).toMatchObject({ ...identity, workerTaskId: intent.workerTaskId,
       terminalState: "completed", attemptsMade: 3, attempts: 3 })
     expect(queue.add).not.toHaveBeenCalled()
+    expect(mockStage).not.toHaveBeenCalled()
+    expect(mockProofQuery.mock.calls.some(([sql]) => String(sql).includes('SELECT "data", "id"'))).toBe(false)
+  })
+
+  it("attaches the closed callback intent on the same fenced client and reuses the event on replay", async () => {
+    taskState = { status: "submitted", checkpoint: "submission_verified" }
+    successState = true
+    const job = makeJob("completed")
+    const { queue, prune } = makeQueue({ job })
+    const owned = { query: mockProofQuery }
+    const order: string[] = []
+    mockReconcile.mockImplementation(async (
+      _pool: unknown, _scope: unknown, _worker: unknown, write: (client: unknown) => Promise<boolean>,
+    ) => {
+      const observed = await write(owned)
+      order.push("committed")
+      return observed
+    })
+    mockStage.mockImplementationOnce(async () => { order.push("staged"); return "staged" }).mockResolvedValueOnce("duplicate")
+    job.remove.mockImplementation(async () => { order.push("removed") })
+
+    await reconcileTerminalSubmitJob({} as Pool, queue, job as never, "completed", settledFillResumeAttachment)
+    expect(order).toEqual(["staged", "committed", "removed"])
+    expect(mockStage).toHaveBeenCalledExactlyOnceWith(owned, intent, terminalEventId)
+    expect(terminalProofRows).toHaveLength(1)
+
+    prune()
+    await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent, settledFillResumeAttachment)).resolves.toBe("reconciled")
+    expect(mockStage).toHaveBeenNthCalledWith(2, owned, intent, terminalEventId)
+    expect(terminalProofRows).toHaveLength(1)
+    expect(queue.add).not.toHaveBeenCalled()
+    expect(job.remove).toHaveBeenCalledOnce()
+  })
+
+  it.each(["staging write", "commit acknowledgement"])("keeps the successful delivery when the %s fails", async failurePoint => {
+    taskState = { status: "submitted", checkpoint: "submission_verified" }
+    successState = true
+    const job = makeJob("completed")
+    const { queue } = makeQueue({ job })
+    const failure = new Error("unconfirmed transaction")
+    if (failurePoint === "staging write") mockStage.mockRejectedValueOnce(failure)
+    mockReconcile.mockImplementationOnce(async (
+      _pool: unknown, _scope: unknown, _worker: unknown, write: (client: unknown) => Promise<boolean>,
+    ) => {
+      try {
+        await write({ query: mockProofQuery })
+      } catch (error: unknown) {
+        terminalProofRows = []
+        throw error
+      }
+      throw failure
+    })
+
+    await expect(reconcileTerminalSubmitJob({} as Pool, queue, job as never, "completed", settledFillResumeAttachment)).rejects.toBe(failure)
+    expect(job.remove).not.toHaveBeenCalled()
+    expect(await queue.getJob(intent.workerTaskId)).toBe(job)
+    await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent, settledFillResumeAttachment)).resolves.toBe("reconciled")
+    expect(mockStage).toHaveBeenCalledTimes(2)
+    expect(terminalProofRows).toHaveLength(1)
+    expect(job.remove).toHaveBeenCalledOnce()
+  })
+
+  it("does not stage a completed BullMQ delivery for an uncertain application outcome", async () => {
+    taskState = { status: "waiting_for_user", checkpoint: "submission_uncertain" }
+    const job = makeJob("completed")
+    const { queue } = makeQueue({ job })
+
+    await reconcileTerminalSubmitJob({} as Pool, queue, job as never, "completed", settledFillResumeAttachment)
+    expect(terminalProofRows).toHaveLength(1)
+    expect(job.remove).toHaveBeenCalledOnce()
+    expect(mockStage).not.toHaveBeenCalled()
   })
 
   it("does not clean a completed job when the submitted outcome is not fully bound", async () => {

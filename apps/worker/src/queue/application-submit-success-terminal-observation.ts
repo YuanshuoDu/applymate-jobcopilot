@@ -13,7 +13,7 @@ export type SubmitTerminalProofIdentity = Readonly<{
 export type SubmitTerminalObservationIntent = Omit<SubmitTerminalProofIdentity, "approvalId"> & Readonly<{ receiptId: string }>
 type IdentityInput = SubmitTerminalProofIdentity | SubmitTerminalObservationIntent
 
-type ProofRow = Readonly<{ data: unknown }>
+type ProofRow = Readonly<{ data: unknown; id?: unknown }>
 const PROOF_KEYS = ["applicationTaskId", "userId", "jobId", "sessionId", "fillTurnId", "workerTaskId",
   "approvalId", "receiptId", "constraintHash", "terminalState", "attemptsMade", "attempts"].sort()
 
@@ -45,13 +45,13 @@ function exactProof(value: unknown, identity: SubmitTerminalProofIdentity): valu
   })
 }
 
-async function readProof(client: PoolClient, identity: SubmitTerminalProofIdentity): Promise<{ present: boolean; proof: ApplicationSubmitTerminalObservation | null }> {
-  const rows = await client.query<ProofRow>(`SELECT "data" FROM "application_task_events"
+async function readProof(client: PoolClient, identity: SubmitTerminalProofIdentity, withId = false):
+  Promise<{ present: boolean; proof: ApplicationSubmitTerminalObservation | null; eventId?: unknown }> {
+  const rows = await client.query<ProofRow>(`SELECT "data"${withId ? ', "id"' : ""} FROM "application_task_events"
     WHERE "taskId" = $1 AND "type" = 'submission_terminal_observed' AND "actor" = 'worker'
-      AND "data"->>'fillTurnId' = $2 FOR SHARE`, [identity.applicationTaskId, identity.fillTurnId])
-  if (rows.rows.length === 0) return { present: false, proof: null }
-  const data = rows.rows[0]?.data
-  return { present: true, proof: rows.rows.length === 1 && exactProof(data, identity) ? data : null }
+      AND "data"->>'fillTurnId' = $2${withId ? " LIMIT 2" : ""} FOR SHARE`, [identity.applicationTaskId, identity.fillTurnId])
+  const { data, id: eventId } = rows.rows[0] ?? {}
+  return { present: rows.rows.length > 0, proof: rows.rows.length === 1 && exactProof(data, identity) ? data : null, eventId }
 }
 
 async function writeProof(
@@ -85,6 +85,15 @@ export async function readExactSubmitTerminalObservation(
   client: PoolClient, intent: IdentityInput,
 ): Promise<ApplicationSubmitTerminalObservation | null> {
   return (await readProof(client, proofIdentity(intent))).proof
+}
+
+export async function readExactSuccessfulSubmitTerminalObservationId(
+  client: PoolClient, intent: IdentityInput, expected?: ApplicationSubmitTerminalObservation,
+): Promise<string | null> {
+  const { proof, eventId } = await readProof(client, proofIdentity(intent), true)
+  if (proof?.terminalState !== "completed" || (expected && !sameObservation(proof, expected))) return null
+  return typeof eventId === "string" && eventId.length > 0 && eventId.length <= 256
+    && eventId.trim() === eventId && !/[\u0000-\u001f\u007f]/.test(eventId) ? eventId : null
 }
 
 export async function terminalAttemptDisposition(client: PoolClient, intent: SubmitOutboxIntent): Promise<"claimed" | "uncertain" | "submitted" | "final" | "stale"> {

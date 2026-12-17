@@ -7,9 +7,9 @@ import {
   type ApplicationSubmitIdentity,
   type ApplicationSubmitTerminalObservation,
 } from "./application-submit-fence.js"
+import { persistSuccessfulSubmitWithResumeAttachment, type SettledFillResumeAttachment } from "./application-submit-settled-resume-attachment.js"
 import {
   persistSubmitTerminalObservation,
-  persistSuccessfulSubmitTerminalObservation,
   readExactSubmitTerminalObservation,
   sameSubmitTerminalObservation,
   terminalAttemptDisposition,
@@ -157,11 +157,14 @@ async function removeTerminalJobAfterProof(
   return "removed"
 }
 
-export function reconcileClaimedTerminalSubmit(pool: Pool, queue: SubmitOutboxQueue, intent: SubmitOutboxIntent) {
-  return reconcileClaimedTerminalSubmitWithObservation(pool, queue, intent)
+export function reconcileClaimedTerminalSubmit(
+  pool: Pool, queue: SubmitOutboxQueue, intent: SubmitOutboxIntent, attachment?: SettledFillResumeAttachment,
+) {
+  return reconcileClaimedTerminalSubmitWithObservation(pool, queue, intent, undefined, attachment)
 }
 async function reconcileClaimedTerminalSubmitWithObservation(
   pool: Pool, queue: SubmitOutboxQueue, intent: SubmitOutboxIntent, observed?: SubmitTerminalObservation,
+  attachment?: SettledFillResumeAttachment,
 ): Promise<SubmitDeliveryState | "reconciled" | "unchanged"> {
   // A missing queue record is not terminal evidence by itself; the attempt fence must find proof.
   const delivery = await inspectSubmitDelivery(queue, intent, true)
@@ -185,7 +188,7 @@ async function reconcileClaimedTerminalSubmitWithObservation(
       if (current && observed && !sameSubmitTerminalObservation(current, observed)) return false
       const observation = current ?? observed
       if (observation && observation.terminalState !== "completed") return false
-      terminalOutcomeDurable = await persistSuccessfulSubmitTerminalObservation(client, intent, observation)
+      terminalOutcomeDurable = await persistSuccessfulSubmitWithResumeAttachment(client, intent, observation, attachment)
       provedObservation = observation ?? (terminalOutcomeDurable ? await readExactSubmitTerminalObservation(client, intent) ?? undefined : undefined)
       return terminalOutcomeDurable
     }
@@ -229,6 +232,7 @@ export async function reconcileTerminalSubmitJob(
   queue: SubmitOutboxQueue,
   job: { id?: string; data: ApplyTaskPayload; attemptsMade?: number; opts?: { attempts?: number } } | undefined,
   terminalState?: "completed" | "failed",
+  attachment?: SettledFillResumeAttachment,
 ): Promise<void> {
   if (!job || typeof job.id !== "string" || !job.id || job.data.operation !== "submit") return
   const submitPayload = job.data
@@ -241,5 +245,5 @@ export async function reconcileTerminalSubmitJob(
     ...submitPayload,
     workerTaskId: job.id,
     submitPayload,
-  }, observed)
+  }, observed, attachment)
 }
