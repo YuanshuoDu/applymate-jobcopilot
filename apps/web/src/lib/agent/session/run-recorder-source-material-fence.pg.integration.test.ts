@@ -64,24 +64,47 @@ async function withTimeout<T>(promise: Promise<T>, description: string, timeoutM
   }
 }
 
-async function waitForAdvisoryLockWait(writerSettled: () => boolean): Promise<void> {
+async function waitForAdvisoryLockWait(
+  readerBackendPid: number,
+  writerBackendPid: number,
+  writerSettled: () => boolean,
+): Promise<void> {
   const client = prisma!
   const deadline = Date.now() + WAIT_TIMEOUT_MS
   while (Date.now() < deadline) {
     if (writerSettled()) throw new Error("Same-user status writer completed before the source fence was released")
     const rows = await client.$queryRaw<Array<{ waiting: boolean }>>`
       SELECT EXISTS (
-        SELECT 1 FROM pg_stat_activity
-        WHERE datname = current_database()
-          AND pid <> pg_backend_pid()
-          AND wait_event_type = 'Lock'
-          AND query ILIKE '%pg_advisory_xact_lock%'
+        SELECT 1 FROM pg_stat_activity waiter
+        WHERE waiter.datname = current_database()
+          AND waiter.pid = ${writerBackendPid}
+          AND waiter.wait_event_type = 'Lock'
+          AND ${readerBackendPid} = ANY(pg_blocking_pids(waiter.pid))
+          AND waiter.query ILIKE '%pg_advisory_xact_lock(hashtextextended%'
       ) AS waiting
     `
     if (rows[0]?.waiting) return
     await new Promise(resolve => setTimeout(resolve, 20))
   }
   throw new Error("Timed out waiting for the same-user source fence")
+}
+
+function observeWriterBackend(client: PrismaClient, onBackendPid: (pid: number) => void): PrismaClient {
+  return new Proxy(client, {
+    get(target, property, receiver) {
+      if (property === "$transaction") {
+        return (work: (tx: Prisma.TransactionClient) => Promise<unknown>) => client.$transaction(async tx => {
+          const rows = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid()::integer AS pid`
+          const pid = rows[0]?.pid
+          if (!Number.isInteger(pid)) throw new Error("Status writer transaction PID is unavailable")
+          onBackendPid(pid)
+          return work(tx)
+        })
+      }
+      const value = Reflect.get(target, property, receiver) as unknown
+      return typeof value === "function" ? value.bind(target) : value
+    },
+  })
 }
 
 async function createOwner(client: PrismaClient): Promise<OwnerFixture> {
@@ -112,8 +135,8 @@ async function createOwner(client: PrismaClient): Promise<OwnerFixture> {
   return fixture
 }
 
-function writePendingStatus(fixture: OwnerFixture) {
-  return withRunRecorderWriteOwnership(prisma as never, {
+function writePendingStatus(fixture: OwnerFixture, db: PrismaClient = prisma!) {
+  return withRunRecorderWriteOwnership(db as never, {
     sessionId: fixture.sessionId,
     userId: fixture.userId,
     requireSourceMaterialFence: true,
@@ -148,7 +171,12 @@ describeWithPostgres("Prepare pending Job.status source-fence transaction", () =
     const otherOwner = await createOwner(client)
     const finalMaterialRead = deferred<string>()
     const releaseCommit = deferred<void>()
+    const readerBackendPid = deferred<number>()
     const terminalizer = client.$transaction(async tx => {
+      const rows = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid()::integer AS pid`
+      const pid = rows[0]?.pid
+      if (!Number.isInteger(pid)) throw new Error("Material reader transaction PID is unavailable")
+      readerBackendPid.resolve(pid)
       await acquireSourceMaterialFence(tx, [owner.userId])
       const job = await tx.job.findUnique({ where: { id: owner.jobId }, select: { status: true } })
       if (!job) throw new Error("Prepare source fixture is missing")
@@ -163,12 +191,17 @@ describeWithPostgres("Prepare pending Job.status source-fence transaction", () =
     await expect(withTimeout(finalMaterialRead.promise, "Final material read was not reached")).resolves.toBe("applied")
 
     let sameUserWriterSettled = false
-    const sameUserWriter = writePendingStatus(owner).then(
+    const writerBackendPid = deferred<number>()
+    const sameUserWriter = writePendingStatus(owner, observeWriterBackend(client, writerBackendPid.resolve)).then(
       value => { sameUserWriterSettled = true; return { ok: true as const, value } },
       error => { sameUserWriterSettled = true; return { ok: false as const, error } },
     )
     try {
-      await waitForAdvisoryLockWait(() => sameUserWriterSettled)
+      await waitForAdvisoryLockWait(
+        await withTimeout(readerBackendPid.promise, "Material reader PID was not captured"),
+        await withTimeout(writerBackendPid.promise, "Status writer PID was not captured"),
+        () => sameUserWriterSettled,
+      )
       await expect(withTimeout(writePendingStatus(otherOwner), "Different-user status write was blocked")).resolves.toMatchObject({ owned: true })
       releaseCommit.resolve(undefined)
       await expect(withTimeout(terminalizerOutcome, "Material transaction did not commit")).resolves.toMatchObject({ kind: "committed", value: "applied" })
@@ -186,7 +219,12 @@ describeWithPostgres("Prepare pending Job.status source-fence transaction", () =
     const owner = await createOwner(client)
     const finalMaterialRead = deferred<string>()
     const releaseRollback = deferred<void>()
+    const readerBackendPid = deferred<number>()
     const terminalizer = client.$transaction(async tx => {
+      const rows = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid()::integer AS pid`
+      const pid = rows[0]?.pid
+      if (!Number.isInteger(pid)) throw new Error("Material reader transaction PID is unavailable")
+      readerBackendPid.resolve(pid)
       await acquireSourceMaterialFence(tx, [owner.userId])
       const job = await tx.job.findUnique({ where: { id: owner.jobId }, select: { status: true } })
       if (!job) throw new Error("Prepare source fixture is missing")
@@ -201,12 +239,17 @@ describeWithPostgres("Prepare pending Job.status source-fence transaction", () =
     await expect(withTimeout(finalMaterialRead.promise, "Final material read was not reached")).resolves.toBe("applied")
 
     let writerSettled = false
-    const writer = writePendingStatus(owner).then(
+    const writerBackendPid = deferred<number>()
+    const writer = writePendingStatus(owner, observeWriterBackend(client, writerBackendPid.resolve)).then(
       value => { writerSettled = true; return { ok: true as const, value } },
       error => { writerSettled = true; return { ok: false as const, error } },
     )
     try {
-      await waitForAdvisoryLockWait(() => writerSettled)
+      await waitForAdvisoryLockWait(
+        await withTimeout(readerBackendPid.promise, "Material reader PID was not captured"),
+        await withTimeout(writerBackendPid.promise, "Status writer PID was not captured"),
+        () => writerSettled,
+      )
       releaseRollback.resolve(undefined)
       await expect(withTimeout(terminalizerOutcome, "Material transaction did not roll back")).resolves.toMatchObject({ kind: "rolled_back" })
       const writerOutcome = await withTimeout(writer, "Status writer did not resume after rollback")
