@@ -17919,7 +17919,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             && waitCallContent?.toolVersion === "1" && waitCallContent?.errorCode === null
             && Object.keys(waitCallInput ?? {}).sort().join(",") === "idempotencyKey,mode,taskIds,timeoutMs"
             && waitCallInput?.idempotencyKey === expected.idempotencyKey
-            && waitCallInput?.mode === "all" && waitCallInput?.timeoutMs === 30_000
+            && waitCallInput?.mode === "all" && waitCallInput?.timeoutMs === 20_000
             && sameUniqueIds(targetIds, asStringList(waitCallInput?.taskIds))
             && waitResultContent?.toolCallId === expected.callId && waitResultContent?.errorCode === null
             && toolOutput?.waitId === wait.id && outputStatusValid
@@ -17946,7 +17946,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               inputShapeClosed: Object.keys(waitCallInput ?? {}).sort().join(",") === "idempotencyKey,mode,taskIds,timeoutMs",
               inputKeyMatches: waitCallInput?.idempotencyKey === expected.idempotencyKey,
               inputModeMatches: waitCallInput?.mode === "all",
-              inputTimeoutMatches: waitCallInput?.timeoutMs === 30_000,
+              inputTimeoutMatches: waitCallInput?.timeoutMs === 20_000,
               inputTargetsMatch: sameUniqueIds(targetIds, asStringList(waitCallInput?.taskIds)),
               resultCallMatches: waitResultContent?.toolCallId === expected.callId,
               resultHasNoError: waitResultContent?.errorCode === null,
