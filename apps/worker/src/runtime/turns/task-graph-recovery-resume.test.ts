@@ -14,8 +14,16 @@ describe("TaskGraph recovery resume proof", () => {
       feedback: lead + " issue=repair_receipt " + detail })).toBeTypeOf("function")
   })
 
+  it("carries an exact two-criterion candidate privately for current-graph revalidation", () => {
+    expect(createTaskGraphRecoveryResume({ scope, progress, deniedOrdinal: 0,
+      feedback: lead + " issue=repair_receipt " + detail + " " + detail.replace("criterionOrdinal=1", "criterionOrdinal=2") })).toBeTypeOf("function")
+  })
+
   it.each([
-    detail + " " + detail.replace("criterionOrdinal=1", "criterionOrdinal=2"),
+    detail + " " + detail.replace("nodeOrdinal=1", "nodeOrdinal=2"),
+    detail + " " + detail,
+    detail + " " + detail.replace("criterionOrdinal=1", "criterionOrdinal=2").replace("repair=missing", "repair=pending"),
+    detail + " " + detail.replace("criterionOrdinal=1", "criterionOrdinal=2") + " " + detail.replace("criterionOrdinal=1", "criterionOrdinal=3"),
     detail + " (1 feedback items omitted; inspect TaskGraph before retrying.)",
     detail.replace("repair=missing", "repair=invalid_receipt"),
     detail.replace("repair=missing", "repair=invalid_report"),

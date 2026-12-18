@@ -42,6 +42,7 @@ export interface TimelineEvent {
   taskId: string | null
   type: string
   actor: string
+  correlationId?: string | null
   sequence: string | null
   payload: unknown
   causationId?: string | null
@@ -66,6 +67,8 @@ export interface TimelineState {
   itemIdsByTaskId: Record<string, string[]>
   processedEventIds: Record<string, true>
   lastSequence: string | null
+  staleFollowUpAcceptances: ReadonlyMap<string, TimelineEvent | null>
+  staleNoProgressFailures: ReadonlyMap<string, TimelineEvent | null>
   lifecycleRevision: number
   cognitiveAgenda: TimelineCognitiveAgendaState
   approvalLedger: ApprovalLedgerState
@@ -92,7 +95,7 @@ export function createTimelineState(sessionId: string): TimelineState {
     sessionId, events: [], byId: new Map(), byTurnId: new Map(), byToolCallId: new Map(), lastEventId: null,
     transientItems: new Map(), fallbackItems: [],
     itemIds: [], itemsById: {}, itemIdsByTurnId: {}, itemIdsByTaskId: {},
-    processedEventIds: {}, lastSequence: null, lifecycleRevision: 0, cognitiveAgenda: createCognitiveAgendaState(sessionId), approvalLedger: createApprovalLedgerState(sessionId), steeringMarkers: emptyTimelineSteeringMarkerState(), steeringMarkerEvents: [], connection: 'idle', snapshotRequired: false,
+    processedEventIds: {}, lastSequence: null, staleFollowUpAcceptances: new Map(), staleNoProgressFailures: new Map(), lifecycleRevision: 0, cognitiveAgenda: createCognitiveAgendaState(sessionId), approvalLedger: createApprovalLedgerState(sessionId), steeringMarkers: emptyTimelineSteeringMarkerState(), steeringMarkerEvents: [], connection: 'idle', snapshotRequired: false,
   }
 }
 

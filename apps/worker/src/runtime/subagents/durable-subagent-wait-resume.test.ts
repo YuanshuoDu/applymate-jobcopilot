@@ -10,34 +10,37 @@ const lease = {
   id: "parent-1", userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1",
   ownerId: "worker-1", attemptCount: 3, leaseExpiresAt: new Date(now.getTime() + 60_000),
 }
-function fixture(options: { consumed?: boolean; nextStep?: boolean; laterOrdinals?: number[]; sourceOrdinal?: number; ownerId?: string; receiptWaitId?: string; missingResult?: boolean; callStatus?: string; resultStatus?: string; callToolCallId?: string; callIdempotencyKey?: string; lateTerminal?: boolean; waitStatus?: "ready" | "timed_out"; mode?: string; requestMode?: string; targetId?: string; taskResultNote?: string; waitTargetTaskIds?: unknown; requestTaskIds?: unknown; inputTaskIds?: unknown; outcomeTaskIds?: unknown; outcomeTaskId?: unknown; receiptTaskIds?: unknown; receiptTaskId?: unknown; receiptDeadlineAt?: string; misboundTarget?: boolean; waitMatchedTaskIds?: string[] } = {}) {
+function fixture(options: { consumed?: boolean; nextStep?: boolean; laterOrdinals?: number[]; sourceOrdinal?: number; ownerId?: string; waitId?: string; receiptWaitId?: string; missingResult?: boolean; callStatus?: string; resultStatus?: string; callToolCallId?: string; callIdempotencyKey?: string; lateTerminal?: boolean; waitStatus?: "ready" | "timed_out"; mode?: string; requestMode?: string; targetId?: string; taskRole?: string; taskType?: string; sponsorshipObservations?: unknown; taskResultNote?: string; waitTargetTaskIds?: unknown; requestTaskIds?: unknown; inputTaskIds?: unknown; outcomeTaskIds?: unknown; outcomeTaskId?: unknown; receiptTaskIds?: unknown; receiptTaskId?: unknown; receiptDeadlineAt?: string; misboundTarget?: boolean; waitMatchedTaskIds?: string[] } = {}) {
   const calls: { sql: string; params: unknown[] }[] = []
   const state = { consumedAt: options.consumed ? now : null, acknowledgements: 0 }
   const waitStatus = options.waitStatus ?? "ready"
   const mode = options.mode ?? "any"
   const targetId = options.targetId ?? "child-1"
+  const waitId = options.waitId ?? "wait-1", taskRole = options.taskRole ?? "writer", taskType = options.taskType ?? "research"
   const targetTaskIds: unknown = options.waitTargetTaskIds ?? (options.lateTerminal ? [targetId, "child-2"] : [targetId])
   const deadlineAt = new Date(now.getTime() + (waitStatus === "timed_out" ? -5_000 : 5_000))
   const matchedTaskIds = [targetId], waitMatchedTaskIds = options.waitMatchedTaskIds ?? matchedTaskIds
-  const taskResult = options.taskResultNote ? { answer: 42, note: options.taskResultNote } : { answer: 42 }
+  const taskResult = options.sponsorshipObservations === undefined
+    ? options.taskResultNote ? { answer: 42, note: options.taskResultNote } : { answer: 42 }
+    : { answer: 42, sponsorshipObservations: options.sponsorshipObservations }
   const snapshotTasks = [
-    { taskId: options.outcomeTaskId ?? targetId, status: "completed", role: "writer", result: taskResult, failureReason: null },
+    { taskId: options.outcomeTaskId ?? targetId, status: "completed", role: taskRole, result: taskResult, failureReason: null },
     ...(options.lateTerminal ? [{ taskId: "child-2", status: "running", role: "analyst", result: null, failureReason: null }] : []),
   ]
-  const outcome = { waitId: "wait-1", status: waitStatus, taskIds: options.outcomeTaskIds ?? targetTaskIds, deadlineAt: deadlineAt.toISOString(), matchedTaskIds,
+  const outcome = { waitId, status: waitStatus, taskIds: options.outcomeTaskIds ?? targetTaskIds, deadlineAt: deadlineAt.toISOString(), matchedTaskIds,
     tasks: snapshotTasks }
-  const wait = { id: "wait-1", userId: "user-1", sessionId: "session-1", turnId: "turn-1", parentTaskId: "parent-1", stepId: "step-1",
+  const wait = { id: waitId, userId: "user-1", sessionId: "session-1", turnId: "turn-1", parentTaskId: "parent-1", stepId: "step-1",
     idempotencyKey: "wait-key", targetTaskIds, mode: "any", status: waitStatus, deadlineAt, resolvedAt: now, matchedTaskIds: waitMatchedTaskIds,
     result: { request: { targetTaskIds: options.requestTaskIds ?? targetTaskIds, mode: options.requestMode ?? mode, timeoutMs: 5_000 }, outcome }, suspendedAt: now, consumedAt: state.consumedAt }
   wait.mode = mode
   const currentTargets = [
-    { id: targetId, parentTaskId: options.misboundTarget ? "other-parent" : "parent-1", rootTaskId: "root-1", turnId: "turn-1", sessionId: "session-1", status: "completed", role: "writer", result: taskResult, failureReason: null },
+    { id: targetId, parentTaskId: options.misboundTarget ? "other-parent" : "parent-1", rootTaskId: "root-1", turnId: "turn-1", sessionId: "session-1", status: "completed", role: taskRole, taskType, result: taskResult, failureReason: null },
     ...(options.lateTerminal ? [{ id: "child-2", parentTaskId: "parent-1", rootTaskId: "root-1", turnId: "turn-1", sessionId: "session-1", status: "completed", role: "analyst", result: { answer: 7 }, failureReason: null }] : []),
   ]
   const callContent = { toolCallId: options.callToolCallId ?? "call-1", toolName: "wait_subagents", input: { idempotencyKey: options.callIdempotencyKey ?? "wait-key", taskIds: options.inputTaskIds ?? targetTaskIds, mode, timeoutMs: 5_000 } }
   const resultContent = { toolCallId: "call-1", output: { ...outcome, deadlineAt: options.receiptDeadlineAt ?? outcome.deadlineAt, taskIds: options.receiptTaskIds ?? outcome.taskIds,
     tasks: options.receiptTaskId === undefined ? outcome.tasks : [{ ...snapshotTasks[0], taskId: options.receiptTaskId }],
-    status: "waiting", waitId: options.receiptWaitId ?? "wait-1", matchedTaskIds: [] }, errorCode: null }
+    status: "waiting", waitId: options.receiptWaitId ?? waitId, matchedTaskIds: [] }, errorCode: null }
   const client = {
     async query(sql: string, params: unknown[] = []) {
       calls.push({ sql, params })
@@ -85,6 +88,22 @@ describe("durable child wait resume", () => {
     expect(waitRead?.sql).toContain('"resolvedAt"')
     expect(fake.state.consumedAt).toBeNull()
     expect(fake.calls.some(call => call.sql.includes('UPDATE "agent_wait_conditions"'))).toBe(false)
+  })
+
+  it("rehydrates only the exact completed Scout job-discovery status through resume sanitization", async () => {
+    const targetId = "subagent-00000000-0000-4000-8000-000000000001", waitId = "00000000-0000-4000-8000-000000000000"
+    const frame = { jobId: "00000000-0000-4000-8000-000000000002", sourceRef: "saved_job_listing",
+      observation: { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "unavailable", reason: "source_missing" },
+      guidance: "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source." }
+    const options = { targetId, waitId, taskRole: "scout", taskType: "job_discovery", sponsorshipObservations: [frame] }
+    const resumed = await loadDurableSubagentWaitResume(fixture(options).pool as never, lease, now)
+    expect((resumed?.output.tasks[0]?.result as Record<string, unknown>).sponsorshipObservations).toEqual([frame])
+    expect(JSON.stringify(resumed?.output)).not.toContain("privateProof")
+
+    const wrongTaskType = await loadDurableSubagentWaitResume(fixture({ ...options, taskType: "research" }).pool as never, lease, now)
+    expect(wrongTaskType?.output.tasks[0]?.result).not.toHaveProperty("sponsorshipObservations")
+    const malformed = await loadDurableSubagentWaitResume(fixture({ ...options, sponsorshipObservations: [{ ...frame, jobId: "forged" }] }).pool as never, lease, now)
+    expect(malformed?.output.tasks[0]?.result).not.toHaveProperty("sponsorshipObservations")
   })
 
   it("preserves the validated phone-shaped target through unconsumed and consumed acknowledgements", async () => {
