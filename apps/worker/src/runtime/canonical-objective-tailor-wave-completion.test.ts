@@ -9,10 +9,11 @@ import { bindObjectiveTailorCorrectionProof, objectiveTailorCorrectionNodeKeys, 
 import { readObjectiveTailorCorrectionCompletion } from "./subagents/objective-tailor-correction-completion.js"
 import { bindObjectiveTailorWaveCandidateWitness, makeObjectiveTailorWaveCandidateSelection } from "./subagents/objective-tailor-wave-witness.js"
 
-const mocks = vi.hoisted(() => ({ inventory: vi.fn(), head: vi.fn(), receipt: vi.fn(), source: vi.fn(), material: vi.fn(), gate: vi.fn(), project: vi.fn() }))
+const mocks = vi.hoisted(() => ({ inventory: vi.fn(), head: vi.fn(), receipt: vi.fn(), source: vi.fn(), analystProof: vi.fn(), material: vi.fn(), gate: vi.fn(), project: vi.fn() }))
 vi.mock("./subagents/objective-tailor-wave-inventory.js", () => ({ readObjectiveTailorWaveInventory: mocks.inventory }))
 vi.mock("../db/agent-artifact-repo.js", () => ({ findCurrentDraftHeadWithClient: mocks.head, findReviewReceiptWithClient: mocks.receipt }))
 vi.mock("./subagents/selected-job-artifact-context.js", () => ({ readSelectedJobSourceDigestWithClient: mocks.source }))
+vi.mock("./subagents/objective-tailor-analyst-material.js", () => ({ readObjectiveTailorAnalystMaterialProofByNode: mocks.analystProof }))
 vi.mock("./subagents/scheduled-draft-job-material.js", () => ({ readCurrentScheduledDraftJobMaterialDigest: mocks.material }))
 vi.mock("./selected-job-completion-gate.js", () => ({ selectedJobArtifactCompletionGateWithWitness: mocks.gate }))
 vi.mock("./subagents/task-graph-result-projection.js", () => ({ projectTaskGraphResult: mocks.project }))
@@ -74,6 +75,7 @@ function makeFixture(entries: { index: number; writerStatus?: string; reviewerSt
       : { schemaVersion: "agent-harness.v2.task-graph.result-projection", trust: "untrusted", availability: "available", role, status: "completed", artifactRef: ref, reviewStatus, reviewHash: HASH }
   })
   mocks.source.mockImplementation(async (_client: unknown, _userId: string, selectedJobId: string) => byJob.get(selectedJobId)?.source ?? HASH)
+  mocks.analystProof.mockResolvedValue({ materialDigest: "d".repeat(64), analystProofDigest: "c".repeat(64) })
   mocks.material.mockImplementation(async (_client: unknown, _userId: string, selectedJobId: string) => byJob.get(selectedJobId)?.material ?? HASH)
   mocks.head.mockImplementation(async (_client: unknown, scope: { artifactId: string }) => ({ artifactId: scope.artifactId, version: 1, contentHash: HASH, sourceDigest: HASH }))
   mocks.receipt.mockImplementation(async (_client: unknown, scope: Record<string, unknown>) => reviewReceipt(scope))
@@ -153,6 +155,10 @@ describe("canonical Objective Tailor V2 terminal evidence", () => {
     ])
     expect(result.outcomes[2]?.artifactVersion?.previousHash).toBeNull()
     expect(result.outcomes[2]?.reviewReceipt?.toolCallId).toBe("review-call")
+    expect(fixture.slots[0]?.witness.candidate.materialDigest).toBe(HASH)
+    await expect(mocks.analystProof.mock.results[0]?.value as Promise<unknown>).resolves.toEqual({
+      materialDigest: "d".repeat(64), analystProofDigest: "c".repeat(64),
+    })
     expect(mocks.inventory).toHaveBeenCalledWith(args.client, expect.objectContaining({ userId: user, rootTaskId: rootId }), fixture.loaded)
   })
 
@@ -197,6 +203,23 @@ describe("canonical Objective Tailor V2 terminal evidence", () => {
     expect(final.status).toBe("blocked")
     if (final.status !== "blocked") return
     expect(final.outcomes[1]?.status).toBe("stale")
+  })
+
+  it.each(["unavailable", "changed"] as const)("marks a redaction-colliding raw Job %s stale under the locked Analyst proof read", async failure => {
+    const fixture = makeFixture([{ index: 1 }]), args = input(fixture)
+    const accepted = await verifyCanonicalObjectiveTailorWaveCompletion(args)
+    expect(accepted.status).toBe("ready")
+    if (accepted.status !== "ready") return
+    // The selected-source and redacted material digests still match; only the raw Analyst proof detects this edit.
+    mocks.analystProof.mockResolvedValueOnce(failure === "unavailable" ? undefined
+      : { materialDigest: "e".repeat(64), analystProofDigest: "f".repeat(64) })
+    const result = await verifyCanonicalObjectiveTailorWaveCompletion({ ...args, acceptedWitness: accepted.witness })
+    expect(result).toMatchObject({ status: "blocked", outcomes: [{ status: "stale" }] })
+    expect(mocks.analystProof).toHaveBeenCalledWith(args.client, expect.objectContaining({ userId: user, sessionId: session }),
+      fixture.inventory.sourceSnapshot, fixture.loaded.tasks, "analyst-1", jobIdForIndex(1), true)
+    await expect(mocks.material.mock.results[0]?.value as Promise<string>).resolves.toBe(HASH)
+    expect(mocks.source.mock.invocationCallOrder.at(-1)).toBeLessThan(mocks.analystProof.mock.invocationCallOrder.at(-1)!)
+    expect(mocks.gate).toHaveBeenCalledTimes(1)
   })
 
   it("keeps a stale receipt stale even when the live source digest returns to its earlier value", async () => {
