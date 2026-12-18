@@ -20,6 +20,7 @@ import type { TurnLease } from "../turns/lease.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const SOURCE_SEQUENCE_STRIDE = 6
+const ROOT_HISTORY_FIXTURE_SEED_BATCH_SIZE = 2
 const CURRENT_START_SEQUENCE = 10_000
 const FIXTURE_EVENT_SEQUENCE = 20_000
 const SCHEDULED_FIXTURE_EVENT_SEQUENCE = 30_000
@@ -589,23 +590,51 @@ type EventReceipt = Readonly<{
   itemId: string | null; type: string; correlationId: string; causationId: string | null; idempotencyKey: string; payload: unknown
 }>
 
-async function insertEventOutbox(client: PoolClient, event: EventReceipt): Promise<void> {
+const BOUNDARY_EVENT_INSERT = `INSERT INTO "agent_events" ("id","sessionId","turnId","itemId","taskId","sequence","type","actor",
+  "correlationId","causationId","idempotencyKey","payload","createdAt")`
+const EVENT_OUTBOX_INSERT = `INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")`
+
+function eventOutboxValues(event: EventReceipt) {
   const payload = { eventId: event.id, sessionId: event.sessionId, turnId: event.turnId, taskId: event.taskId,
     itemId: event.itemId, sequence: String(event.sequence), type: event.type, actor: "orchestrator",
     correlationId: event.correlationId, causationId: event.causationId, idempotencyKey: event.idempotencyKey, payload: event.payload }
-  await client.query(`INSERT INTO "agent_outbox" ("id","topic","aggregateId","idempotencyKey","payload")
-    VALUES ($1,'agent.events',$2,$3,$4::jsonb)`,
-  [`agent-outbox-${event.id}`, event.sessionId, `agent-event:${event.id}`, JSON.stringify(payload)])
+  return [`agent-outbox-${event.id}`, event.sessionId, `agent-event:${event.id}`, JSON.stringify(payload)]
+}
+
+async function insertEventOutbox(client: PoolClient, event: EventReceipt): Promise<void> {
+  await client.query(`${EVENT_OUTBOX_INSERT} VALUES ($1,'agent.events',$2,$3,$4::jsonb)`, eventOutboxValues(event))
+}
+
+function boundaryEventValues(event: EventReceipt, createdAt: Date) {
+  return [event.id, event.sessionId, event.turnId, event.itemId, event.taskId, event.sequence, event.type, event.correlationId,
+    event.causationId, event.idempotencyKey, JSON.stringify(event.payload), createdAt]
 }
 
 async function insertBoundaryEvent(client: PoolClient, event: EventReceipt, createdAt: Date): Promise<void> {
-  await client.query(`INSERT INTO "agent_events" ("id","sessionId","turnId","itemId","taskId","sequence","type","actor",
-    "correlationId","causationId","idempotencyKey","payload","createdAt")
-    VALUES ($1,$2,$3,$4,$5,$6,$7,'orchestrator',$8,$9,$10,$11::jsonb,$12)`,
-  [event.id, event.sessionId, event.turnId, event.itemId, event.taskId, event.sequence, event.type, event.correlationId,
-    event.causationId, event.idempotencyKey, JSON.stringify(event.payload), createdAt])
+  await client.query(`${BOUNDARY_EVENT_INSERT} VALUES ($1,$2,$3,$4,$5,$6,$7,'orchestrator',$8,$9,$10,$11::jsonb,$12)`,
+    boundaryEventValues(event, createdAt))
   await insertEventOutbox(client, event)
   capturedFixtureEventIds?.push(event.id)
+}
+
+async function insertBoundaryEventBatch(
+  client: PoolClient, events: readonly Readonly<{ event: EventReceipt; createdAt: Date }>[],
+): Promise<void> {
+  const eventValues = events.map(({ event, createdAt }) => boundaryEventValues(event, createdAt))
+  const eventRows = eventValues.map((values, index) => {
+    const offset = values.length * index
+    return `($${offset + 1},$${offset + 2},$${offset + 3},$${offset + 4},$${offset + 5},$${offset + 6},$${offset + 7},'orchestrator',
+      $${offset + 8},$${offset + 9},$${offset + 10},$${offset + 11}::jsonb,$${offset + 12})`
+  })
+  const inserted = await client.query(`${BOUNDARY_EVENT_INSERT} VALUES ${eventRows.join(",\n")}`, eventValues.flat())
+  const outboxValues = events.map(({ event }) => eventOutboxValues(event))
+  const outboxRows = outboxValues.map((values, index) => {
+    const offset = values.length * index
+    return `($${offset + 1},'agent.events',$${offset + 2},$${offset + 3},$${offset + 4}::jsonb)`
+  })
+  const enqueued = await client.query(`${EVENT_OUTBOX_INSERT} VALUES ${outboxRows.join(",\n")}`, outboxValues.flat())
+  if (inserted.rowCount !== events.length || enqueued.rowCount !== events.length) throw new Error("Root history fixture boundary batch was incomplete")
+  capturedFixtureEventIds?.push(...events.map(({ event }) => event.id))
 }
 
 async function insertCurrentStartBoundary(input: Readonly<{
@@ -688,6 +717,7 @@ async function insertSourceBoundaryEvents(input: Readonly<{
   terminalCausationId: string | null; stepReceipts: readonly EventReceipt[]; completedReceipts: readonly EventReceipt[]
   writeTerminalWitness: boolean
   startCreatedAt: Date; terminalCreatedAt: Date
+  batchBoundaryEvents?: true
 }>): Promise<void> {
   const { source } = input, client = await pool!.connect()
   try {
@@ -703,10 +733,14 @@ async function insertSourceBoundaryEvents(input: Readonly<{
       turnId: source.turnId, taskId: source.rootTaskId, sequence: input.terminalSequence, itemId: input.terminalItemId,
       type: input.terminalType, correlationId: input.correlationId, causationId: input.terminalCausationId,
       idempotencyKey: input.terminalKey, payload: input.terminalPayload }
-    await insertBoundaryEvent(client, start, input.startCreatedAt)
-    for (const receipt of input.stepReceipts) await insertBoundaryEvent(client, receipt, input.startCreatedAt)
-    for (const receipt of input.completedReceipts) await insertBoundaryEvent(client, receipt, input.terminalCreatedAt)
-    await insertBoundaryEvent(client, terminal, input.terminalCreatedAt)
+    const events = [
+      { event: start, createdAt: input.startCreatedAt },
+      ...input.stepReceipts.map(event => ({ event, createdAt: input.startCreatedAt })),
+      ...input.completedReceipts.map(event => ({ event, createdAt: input.terminalCreatedAt })),
+      { event: terminal, createdAt: input.terminalCreatedAt },
+    ]
+    if (input.batchBoundaryEvents) await insertBoundaryEventBatch(client, events)
+    else for (const { event, createdAt } of events) await insertBoundaryEvent(client, event, createdAt)
     const startWitness = await appendRootTaskHistoryChronologyWitness(client, { userId: source.userId, sessionId: source.sessionId,
       turnId: source.turnId, rootTaskId: source.rootTaskId, boundary: "turn_start", boundaryEventId: start.id }, lock)
     capturedFixtureEventIds?.push(startWitness.eventId)
@@ -723,7 +757,7 @@ async function insertSourceBoundaryEvents(input: Readonly<{
   } finally { client.release() }
 }
 
-async function insertSource(source: Source): Promise<void> {
+async function insertSource(source: Source, options: Readonly<{ batchBoundaryEvents?: true }> = {}): Promise<void> {
   const status = source.status ?? "completed"
   const rootStatus = source.rootStatus ?? status
   const terminalCreatedAt = source.terminalCreatedAt ?? new Date("2026-01-01T00:00:00.000Z")
@@ -841,7 +875,19 @@ async function insertSource(source: Source): Promise<void> {
       && (source.correlationTargetId === undefined || source.correlationTargetId === sourceStepId))
   await insertSourceBoundaryEvents({ source, startSequence, terminalSequence, terminalItemId,
     terminalType, correlationId, terminalKey, terminalPayload, terminalCausationId, stepReceipts, completedReceipts, writeTerminalWitness,
-    startCreatedAt, terminalCreatedAt })
+    startCreatedAt, terminalCreatedAt, ...options })
+}
+
+async function insertSourcesInBoundedBatches(
+  sources: readonly Source[], options: Readonly<{ batchBoundaryEvents?: true }> = {},
+): Promise<void> {
+  for (let offset = 0; offset < sources.length; offset += ROOT_HISTORY_FIXTURE_SEED_BATCH_SIZE) {
+    const batch = sources.slice(offset, offset + ROOT_HISTORY_FIXTURE_SEED_BATCH_SIZE)
+    const settled = await Promise.allSettled(batch.map(source => insertSource(source, options)))
+    for (const result of settled) {
+      if (result.status === "rejected") throw result.reason
+    }
+  }
 }
 
 async function projectSources(sources: readonly Source[]): Promise<void> {
@@ -1595,9 +1641,10 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     const sources = [exactOld, ...changed, exactRecent]
     const originalInput = { goal: objective, successCriteria: criteria }
 
+    expect(sources).toHaveLength(67)
     await updateCurrentTurn("user", currentInput)
     try {
-      for (const source of sources) await insertSource(source)
+      await insertSourcesInBoundedBatches(sources, { batchBoundaryEvents: true })
       await projectSources(sources)
       const input: DirectRootTaskHistoryLoadInput = { lease, rootTaskId: currentRootTaskId,
         rootAttemptCount: 2, stepId: currentStepId, now: new Date(), objectiveHistoryIndexEnabled: true }
@@ -1612,7 +1659,7 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
       try { await updateCurrentTurn("user", originalInput) }
       finally { await deleteSourceFixtures(sources) }
     }
-  })
+  }, 30_000)
 
   it("holds readiness through indexed candidate selection while an explicit reset is attempted", async () => {
     await withObjectiveHistoryIndexReady(async () => {
@@ -1667,7 +1714,7 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
         if (reader) await reader.catch(() => undefined)
       }
     })
-  })
+  }, 30_000)
 
   it("filters more than 64 newer cross-session wrong-origin rows before loading graphs", async () => {
     await withObjectiveHistoryIndexReady(async () => {
@@ -1690,7 +1737,7 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
       expect(graphLoads.filter(turnId => fillerTurnIds.has(turnId))).toEqual([])
       expect(history.some(item => [crossWrongOrigin.turnId, future.turnId].includes(item.sourceTurnId))).toBe(false)
     })
-  })
+  }, 30_000)
 
   it("keeps matching scheduled history behind malformed and mismatched rows in indexed and legacy windows", async () => {
     const targetRoles = ["Platform Engineer"]
@@ -1752,9 +1799,10 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     const mismatchedCriteria = [...mismatchedRoles, ...mismatchedLocations, ...mismatchedMinScores]
     const sources = [...malformedSameSession, ...mismatchedCriteria, hugeExponentMalformed,
       matchingSameSession, numericBoundaryMatch, matchingCrossSession]
+    expect(sources).toHaveLength(264)
     await insertSession(scheduledSessionId, userId, SCHEDULED_FIXTURE_EVENT_SEQUENCE)
     await pool!.query(`UPDATE "agent_sessions" SET "eventSequence" = $2 WHERE "id" = $1`, [otherSessionId, SCHEDULED_FIXTURE_EVENT_SEQUENCE])
-    for (const source of sources) await insertSource(source)
+    await insertSourcesInBoundedBatches(sources)
     const hugeExponentInput = JSON.stringify(hugeExponentMalformed.input).replace('"minScore":70', '"minScore":1e10000')
     const preciseBoundaryInput = JSON.stringify(numericBoundaryMatch.input)
       .replace('"minScore":100', '"minScore":100.00000000000000000000000001')
