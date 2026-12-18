@@ -54,7 +54,6 @@ describe("loadTaskGraphVerificationReceipts", () => {
     expect(fake.query.mock.calls[0]?.[1]).toEqual([rootScope.taskId, rootScope.sessionId, rootScope.turnId,
       rootScope.rootTaskId, rootScope.parentTaskId, rootScope.userId, rootScope.attemptCount])
   })
-
   it("accepts an archived jobs.get receipt only in the sponsorship lane and never projects it as generic evidence", async () => {
     const jobId = `c${"a".repeat(24)}`
     const archivedRows = rows.map((row, index) => index === 0

@@ -16,7 +16,9 @@ import {
   rootTaskHistoryEligibleScopeKey, sameRootTaskHistoryEligibleCoverageProof,
 } from "./root-task-history-eligible-window.js"
 import { text } from "./root-task-history-eligible-window-scope.js"
+import { withBoundCertifiedSourceLock } from "./root-task-history-certified-read-transaction.js"
 import { readRootTaskHistoryEligibleSource } from "./root-task-history-eligible-window-source.js"
+import { terminalHistorySourcePreservesLocationScope } from "./root-task-history-terminal-location-evidence.js"
 import { readRootTaskHistoryFence, validateRootTaskHistoryFenceInput,
   type RootTaskHistoryFence, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import { readRootTaskHistorySourceCandidateRow } from "./root-task-history-source-candidate-projection.js"
@@ -61,7 +63,7 @@ async function readCrossSession(client: pg.PoolClient, input: RootTaskHistoryFen
     || !isRootTaskHistoryEligibleSourceGeneration(certificate.sourceGeneration)
     || window.rawRowCount !== window.rows.length || window.rawRowCount > ROOT_TASK_HISTORY_ELIGIBLE_RAW_LANE_BUDGET) return undefined
 
-  const accepted = new Map<string, Candidate>()
+  const accepted = new Set<string>(), candidates: Candidate[] = []
   let previous: RootTaskHistoryEligibleCursor | undefined
   for (const tuple of window.rows) {
     const order = rootTaskHistoryEligibleCursorOf(tuple)
@@ -71,9 +73,10 @@ async function readCrossSession(client: pg.PoolClient, input: RootTaskHistoryFen
       || (previous && compareRootTaskHistoryEligibleCursors(order, previous) >= 0)) return undefined
     previous = order
 
-    const proof = await readRootTaskHistoryEligibleSource(client,
-      { userId, sessionId: tuple.sessionId, turnId: tuple.turnId, rootTaskId: tuple.rootTaskId }, lock, semanticsVersion)
-    if (proof.status !== "proved") return undefined
+    const sourceRead = await withBoundCertifiedSourceLock(client, () => readRootTaskHistoryEligibleSource(client,
+      { userId, sessionId: tuple.sessionId, turnId: tuple.turnId, rootTaskId: tuple.rootTaskId }, lock, semanticsVersion))
+    if (sourceRead.status === "lock_timeout" || sourceRead.value.status !== "proved") return undefined
+    const proof = sourceRead.value
     const source = proof.source
     if (source.userId !== userId || source.sessionId !== tuple.sessionId || source.turnId !== tuple.turnId
       || source.rootTaskId !== tuple.rootTaskId || source.terminalEventId !== tuple.terminalEventId
@@ -82,15 +85,19 @@ async function readCrossSession(client: pg.PoolClient, input: RootTaskHistoryFen
 
     const row = await readRootTaskHistorySourceCandidateRow(client, source, currentTurnId)
     const candidate = row && validateRootTaskHistoryCandidate(row, input, fence)
-    if (!candidate) {
+    if (!row || !candidate) {
       if (explicitConsentVersion !== undefined) return
       continue
     }
     const key = JSON.stringify([candidate.turnId, candidate.rootTaskId])
-    if (!accepted.has(key)) accepted.set(key, candidate)
-    if (accepted.size === ACCEPTED_LIMIT) break
+    if (accepted.has(key)) continue
+    // Keep counting verified directory rows even when their source scope makes them unusable.
+    accepted.add(key)
+    if (explicitConsentVersion === undefined
+      || await terminalHistorySourcePreservesLocationScope(client, source, candidate.terminalSequence, row.input)) candidates.push(candidate)
+    if (candidates.length === ACCEPTED_LIMIT) break
   }
-  const cross = { certificate, candidates: [...accepted.values()] }
+  const cross = { certificate, candidates }
   if (explicitConsentVersion !== undefined) return window.cursor && accepted.size < ACCEPTED_LIMIT ? undefined : cross
   const after = await readRootTaskHistoryBoundWindowCertificate(client, { userId, semanticsVersion }, lock)
   return after && sameRootTaskHistoryEligibleCoverageProof(certificate, after) ? cross : undefined

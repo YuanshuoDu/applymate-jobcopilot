@@ -29,6 +29,7 @@ import { appendCanonicalRootTaskHistory, buildCanonicalRootTaskHistoryContext, w
 import { rootTaskHistoryObjectiveDigest } from "./context/root-task-history-fence.js"
 import { loadOrCreateDiscoveryPersonaSnapshot } from "./context/discovery-persona-facts-pg.js"
 import { discoveryPersonaContextBlocks } from "./context/discovery-persona-context-blocks.js"
+import { appendCanonicalPersonaContextBlocks, objectivePlanningPersonaBlocksForStep, preflightObjectivePlanningPersonaReplay } from "./canonical-turn-objective-persona-memory.js"
 import { TurnEngineError } from "./turns/turn-engine-output.js"
 import { TurnLeaseError } from "./turns/lease.js"
 import { readPrivateSponsorshipContext } from "./subagents/sponsorship-private-context-reader.js"
@@ -57,6 +58,7 @@ type Input = Readonly<{
   objectiveTaskGraphMode?: boolean
   readObjectiveTailorCatalog?: (scope: TaskGraphReadScope) => Promise<ObjectiveTailorCandidateCatalog | undefined>
   discoveryPersonaMemoryEnabled?: boolean
+  objectivePlanningPersonaMemoryEnabled?: boolean
   selectedJobMemories?: readonly SelectedJobMemoryRecord[]
   selectedJobId?: string
   selectedJobDirectHistoryReader?: DirectSelectedJobHistoryReader
@@ -92,6 +94,8 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
     && hasObjectiveTaskGraphIntent(input.turnInput) ? input.readObjectiveTailorCatalog : undefined
   const reconciliationScope = canonicalSteeringHydrationScope(input)
   const discoveryMemoryEnabled = input.discoveryPersonaMemoryEnabled === true && input.planningEnabled && !input.selectedJobMode
+  const objectiveMemoryEnabled = input.objectivePlanningPersonaMemoryEnabled === true && input.planningEnabled
+    && input.objectiveTaskGraphMode === true && !input.selectedJobMode
   const loadDiscoveryPersonaMemory = async (stepId: string) => {
     let memory: Awaited<ReturnType<typeof loadOrCreateDiscoveryPersonaSnapshot>>
     try {
@@ -207,11 +211,13 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
             now: request.now ?? new Date(), crossSessionRootTaskHistoryEnabled: false } })
         built = await base.build({ ...request, snapshot, taskId: input.rootTaskId })
       }
+      let composed = built
+      if (objectiveMemoryEnabled) composed = appendCanonicalPersonaContextBlocks(composed,
+        await objectivePlanningPersonaBlocksForStep({ ...input, stepId: request.stepId }),
+        "Objective-planning Persona memory could not be verified; start a new Turn.", "before_pending_input")
       const extraBlocks: ContextBlock[] = []
-      if (discoveryMemoryEnabled) {
-        const memory = await loadDiscoveryPersonaMemory(request.stepId)
-        extraBlocks.push(...discoveryPersonaContextBlocks(memory.projection))
-      }
+      if (discoveryMemoryEnabled) extraBlocks.push(...discoveryPersonaContextBlocks(
+        (await loadDiscoveryPersonaMemory(request.stepId)).projection))
       if (input.planningEnabled && !input.selectedJobMode && hasSponsorshipWaitHint(snapshot)) {
         try {
           const entries = await readPrivateSponsorshipContext(input.pool, {
@@ -220,20 +226,17 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
             turnLeaseOwner: input.lease.ownerId, turnLeaseVersion: input.lease.leaseVersion, stepId: request.stepId,
           }, snapshot.toolObservations.filter(observation => observation.id.startsWith("wait-result:")))
           extraBlocks.push(...withPrivateSponsorshipContext([], entries))
-        } catch {
-          // Optional source enrichment must never stop the Root's ordinary planning step.
-        }
+        } catch { /* Optional source enrichment must never stop the Root's ordinary planning step. */ }
       }
-      if (extraBlocks.length === 0) return built
-      const blocks = [...built.blocks, ...extraBlocks].sort((left, right) => {
-        const layerOrder = ["system", "profile", "goal", "steer_history", "business", "tool_observation", "pending_input"]
-        return layerOrder.indexOf(left.layer) - layerOrder.indexOf(right.layer)
-      })
-      return canonicalizeStepContextWithPrivateFallback(built, blocks)
+      if (extraBlocks.length === 0) return composed
+      const layerOrder = ["system", "profile", "goal", "steer_history", "business", "tool_observation", "pending_input"]
+      const blocks = [...composed.blocks, ...extraBlocks].sort((left, right) => layerOrder.indexOf(left.layer) - layerOrder.indexOf(right.layer))
+      return canonicalizeStepContextWithPrivateFallback(composed, blocks)
     },
-    ...(discoveryMemoryEnabled ? {
+    ...(discoveryMemoryEnabled || objectiveMemoryEnabled ? {
       preflightDiscoveryPersonaMemory: async (stepIds: readonly string[]) => {
-        for (const stepId of new Set(stepIds)) await loadDiscoveryPersonaMemory(stepId)
+        if (discoveryMemoryEnabled) for (const stepId of new Set(stepIds)) await loadDiscoveryPersonaMemory(stepId)
+        if (objectiveMemoryEnabled) await preflightObjectivePlanningPersonaReplay(input, stepIds)
       },
     } : {}),
   }

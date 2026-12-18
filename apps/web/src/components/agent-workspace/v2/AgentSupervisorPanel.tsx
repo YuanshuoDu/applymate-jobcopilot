@@ -8,14 +8,14 @@ import { useI18n } from '@/lib/i18n'
 import { TaskTreePanel } from './TaskTreePanel'
 import { CognitiveAgendaCard, type CognitiveAgendaTaskLabel } from './cognitive-agenda-card'
 import { AgentApprovalLedgerCard } from './AgentApprovalLedgerCard'
+import { AgentRootBudgetWaitStatusCard } from './AgentRootBudgetWaitStatusCard'
 import { AgentQuestionInputCard } from './AgentQuestionInputCard'
 import type { SupervisorTurnSummary } from './task-tree-projection'
 import { AgentSupervisorPlanView, supervisorPlanSelectionControls } from './AgentSupervisorPlanView'
-import { buildTaskGraphTaskLookupUrl, selectedJobIdForTurn, selectedJobPreparationTurnId, selectedTaskGraphIdentity } from './task-graph-plan-query'
+import { selectCurrentTaskGraph } from './task-graph-current-plan-selection'
+import { readTaskGraphLookup, selectedJobIdForTurn, selectedJobPreparationTurnId } from './task-graph-plan-query'
 import type { AgentTimelineSnapshot } from './use-agent-timeline'
 import { SelectedJobPreparationCard } from './SelectedJobPreparationCard'
-import { SelectedJobDraftArtifact } from './SelectedJobDraftArtifact'
-import { latestWriterArtifact } from './draft-artifact-projection'
 import { startSelectedJobBatch } from './selected-job-batch-command'
 import type { ChildWorkerTask } from './ChildWorkerAttachView'
 import { includeCurrentApprovalTurn, includeCurrentQuestionTurn } from './question-turn-lookup'
@@ -31,7 +31,7 @@ export { EvidenceSummary, projectSelectedEvidence, type SelectedEvidenceProjecti
 
 interface PageInfo { hasMore?: boolean; nextCursor?: string | null }
 interface TurnsResponse { turns?: SupervisorTurnSummary[]; page?: PageInfo; projection?: unknown }
-interface TasksResponse { tasks?: ChildWorkerTask[]; planLedger?: unknown; discoveryShortlist?: unknown; page?: PageInfo }
+interface TasksResponse { tasks?: ChildWorkerTask[]; page?: PageInfo; planLedger?: unknown; discoveryShortlist?: unknown }
 
 export interface AgentSupervisorPanelProps {
   readonly sessionId: string | null
@@ -47,35 +47,35 @@ export function AgentSupervisorPanel(props: AgentSupervisorPanelProps) {
 }
 
 function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSupervisorPanelProps & { readonly sessionId: string }) {
-  const { t } = useI18n()
+  const { lang, t } = useI18n()
   const [selectedNodeState, setSelectedNodeState] = useState<{ sessionId: string; id: string } | null>(null)
   const selectionControls = supervisorPlanSelectionControls(selectedNodeState, sessionId, setSelectedNodeState)
   const [acceptedPreparation, setAcceptedPreparation] = useState<{ sessionId: string; turnId: string; sequence: string } | null>(null)
-  const encodedSessionId = sessionId ? encodeURIComponent(sessionId) : ''
-  const turnsQuery = useApi<TurnsResponse>(
-    sessionId ? `/api/agent/sessions/${encodedSessionId}/turns?limit=100` : '',
-    { enabled: Boolean(sessionId), cache: false },
+  const [graphRefresh, setGraphRefresh] = useState(0)
+  const encodedSessionId = encodeURIComponent(sessionId)
+  const turnsQuery = useApi<TurnsResponse>(`/api/agent/sessions/${encodedSessionId}/turns?limit=100`, { enabled: true, cache: false })
+  const tasksQuery = useApi<TasksResponse>(`/api/agent/sessions/${encodedSessionId}/tasks?limit=100`, { enabled: true, cache: false, latestOnly: true })
+  const rootBudgetWaitStatusQuery = useApi<{ rootBudgetWaitStatus?: unknown }>(
+    `/api/agent/sessions/${encodedSessionId}/root-budget-wait`, { enabled: true, cache: false, latestOnly: true },
   )
-  const tasksQuery = useApi<TasksResponse>(
-    sessionId ? `/api/agent/sessions/${encodedSessionId}/tasks?limit=100` : '',
-    { enabled: Boolean(sessionId), cache: false, latestOnly: true },
-  )
-  const selectedPreparationTurnId = useMemo(() => sessionId ? selectedJobPreparationTurnId(timeline.items, sessionId, acceptedPreparation?.sessionId === sessionId ? acceptedPreparation : null) : null, [acceptedPreparation, sessionId, timeline.items])
+  const selectedPreparationTurnId = useMemo(() => selectedJobPreparationTurnId(timeline.items, sessionId,
+    acceptedPreparation?.sessionId === sessionId ? acceptedPreparation : null), [acceptedPreparation, sessionId, timeline.items])
   const previousLifecycleKey = useRef<string | null>(null)
 
-  const pageTurns = useMemo(() => sessionId ? (turnsQuery.data?.turns ?? []).filter(turn => turn.sessionId === sessionId) : [], [sessionId, turnsQuery.data])
-  const pageTasks = useMemo(() => sessionId ? (tasksQuery.data?.tasks ?? []).filter(task => task.sessionId === sessionId) : [], [sessionId, tasksQuery.data])
+  const pageTurns = useMemo(() => (turnsQuery.data?.turns ?? []).filter(turn => turn.sessionId === sessionId), [sessionId, turnsQuery.data])
+  const pageTasks = useMemo(() => (tasksQuery.data?.tasks ?? []).filter(task => task.sessionId === sessionId), [sessionId, tasksQuery.data])
   const turnHistory = useSupervisorHistoryPagination(sessionId, 'turns', pageTurns, turnsQuery.data?.page)
   const taskHistory = useSupervisorHistoryPagination(sessionId, 'tasks', pageTasks, tasksQuery.data?.page)
   const { rows: turns } = turnHistory
   const { rows: tasks } = taskHistory
   const questionTurns = useMemo(() => includeCurrentQuestionTurn(turns, sessionId, turnsQuery.data?.projection), [sessionId, turns, turnsQuery.data?.projection])
   const approvalTurns = useMemo(() => includeCurrentApprovalTurn(turns, sessionId, turnsQuery.data?.projection), [sessionId, turns, turnsQuery.data?.projection])
-  const restoredSelectedJobId = sessionId ? selectedJobIdForTurn(turns, sessionId, selectedPreparationTurnId) : null
+  const restoredSelectedJobId = selectedJobIdForTurn(turns, sessionId, selectedPreparationTurnId)
   const lifecycleKey = String(timeline.lifecycleRevision)
 
   const { data: turnsData, refetch: refetchTurns } = turnsQuery
   const { data: tasksData, refetch: refetchTasks } = tasksQuery
+  const { data: rootBudgetWaitStatusData, refetch: refetchRootBudgetWaitStatus } = rootBudgetWaitStatusQuery
   const hasMore = turnHistory.hasMore || taskHistory.hasMore
   const loadingMore = turnHistory.loading || taskHistory.loading
   const loadMoreFailed = turnHistory.failed || taskHistory.failed
@@ -87,28 +87,17 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
     lifecycleRevision: timeline.lifecycleRevision, enabled: canRestoreRootWait })
   const supervisorTurns = currentRootTarget.turns
   const supervisorTasks = currentRootTarget.tasks
-  const planTurnId = currentRootTarget.paused?.turn.id ?? selectedPreparationTurnId
-  const graphTasksUrl = useMemo(() => buildTaskGraphTaskLookupUrl(sessionId, currentRootTarget.planItems, planTurnId), [sessionId, currentRootTarget.planItems, planTurnId])
-  const graphTasksQuery = useApi<TasksResponse>(graphTasksUrl ?? '', { enabled: Boolean(graphTasksUrl) })
-  const { data: graphTasksData, refetch: refetchGraphTasks } = graphTasksQuery
-  useEffect(() => {
-    if (!sessionId) return
-    if (previousLifecycleKey.current === null) {
-      previousLifecycleKey.current = lifecycleKey
-      return
+  const currentPlan = useMemo(() => {
+    const paused = currentRootTarget.paused
+    if (paused) {
+      const exactGraphs = currentRootTarget.planItems.filter(item => item.type === 'task_graph'
+        && item.sessionId === sessionId && item.turnId === paused.turn.id && item.taskId === paused.rootTaskId)
+      return { turnId: paused.turn.id, lookup: exactGraphs.length === 1 ? readTaskGraphLookup(exactGraphs[0]) : null }
     }
-    if (previousLifecycleKey.current === lifecycleKey) return
-    previousLifecycleKey.current = lifecycleKey
-    if (turnsData || tasksData || graphTasksData) {
-      refetchTurns()
-      refetchTasks()
-      refetchGraphTasks()
-    }
-  }, [lifecycleKey, sessionId, tasksData, turnsData, graphTasksData, refetchGraphTasks, refetchTasks, refetchTurns])
-  const agendaTaskLabels = useMemo(() => new Map<string, CognitiveAgendaTaskLabel>(tasks.map(task => [task.id, {
-    label: safeAgendaTaskLabel(task.role) || safeAgendaTaskLabel(task.taskType),
-    root: !task.parentTaskId,
-  }])), [tasks])
+    return selectCurrentTaskGraph({ sessionId, items: currentRootTarget.planItems, turns: supervisorTurns,
+      activeTurnProjection: turnsData?.projection,
+      acceptedPreparation: acceptedPreparation?.sessionId === sessionId ? acceptedPreparation : null })
+  }, [acceptedPreparation, currentRootTarget.paused, currentRootTarget.planItems, sessionId, supervisorTurns, turnsData?.projection])
   const restoredRootWaitSelection = canRestoreRootWait ? currentRootTarget.selection : null
   const waitNavigation = useAgentWaitTargetNavigation({ sessionId, lifecycleRevision: timeline.lifecycleRevision,
     selectedTaskId: selectionControls.selectedId, rootSelection: restoredRootWaitSelection,
@@ -117,19 +106,37 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
     onSelectNode: selectionControls.onSelect, onReturnToCurrent: selectionControls.onReturnToCurrent })
   const nodes = waitNavigation.nodes
   const selection = waitNavigation.selection
-  const loading = Boolean(sessionId && (timeline.restoring || turnsQuery.loading || tasksQuery.loading || graphTasksQuery.loading))
-  const error = timeline.error ?? turnsQuery.error ?? tasksQuery.error ?? graphTasksQuery.error
+  const loading = Boolean(timeline.restoring || turnsQuery.loading || tasksQuery.loading)
+  const error = timeline.error ?? turnsQuery.error ?? tasksQuery.error
+
+  useEffect(() => {
+    if (previousLifecycleKey.current === null) {
+      previousLifecycleKey.current = lifecycleKey
+      return
+    }
+    if (previousLifecycleKey.current === lifecycleKey) return
+    previousLifecycleKey.current = lifecycleKey
+    if (turnsData || tasksData || rootBudgetWaitStatusData) {
+      refetchTurns()
+      refetchTasks()
+      refetchRootBudgetWaitStatus()
+    }
+  }, [lifecycleKey, sessionId, tasksData, turnsData, rootBudgetWaitStatusData,
+    refetchRootBudgetWaitStatus, refetchTasks, refetchTurns])
+
+  const agendaTaskLabels = useMemo(() => new Map<string, CognitiveAgendaTaskLabel>(tasks.map(task => [task.id, {
+    label: safeAgendaTaskLabel(task.role) || safeAgendaTaskLabel(task.taskType), root: !task.parentTaskId,
+  }])), [tasks])
   const refetchSupervisorRecords = useCallback(() => {
     refetchTurns()
     refetchTasks()
-    refetchGraphTasks()
-  }, [refetchGraphTasks, refetchTasks, refetchTurns])
-  const draftArtifactRef = useMemo(() => {
-    if (!sessionId) return null
-    const identity = selectedTaskGraphIdentity(timeline.items, sessionId, selectedPreparationTurnId)
-    return latestWriterArtifact(sessionId, graphTasksQuery.data?.tasks ?? [], identity)
-  }, [graphTasksQuery.data, selectedPreparationTurnId, sessionId, timeline.items])
-  const handlePreparationAccepted = useCallback((turnId: string, sequence: string) => { if (sessionId) setAcceptedPreparation({ sessionId, turnId, sequence }); refetchSupervisorRecords() }, [refetchSupervisorRecords, sessionId])
+    setGraphRefresh(value => value + 1)
+    refetchRootBudgetWaitStatus()
+  }, [refetchRootBudgetWaitStatus, refetchTasks, refetchTurns])
+  const handlePreparationAccepted = useCallback((turnId: string, sequence: string) => {
+    setAcceptedPreparation({ sessionId, turnId, sequence })
+    refetchSupervisorRecords()
+  }, [refetchSupervisorRecords, sessionId])
 
   return (
     <aside className="agent-supervisor-panel" aria-label={t('agent.tasks')} data-agent-supervisor-panel="true">
@@ -168,19 +175,18 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
       </div>
       {loading && <p aria-live="polite" style={messageStyle}>{t('agent.loadingTasks')}</p>}
       {error && <p role="alert" style={{ ...messageStyle, color: 'var(--c-danger)' }}>{t('agent.supervisorUnavailable')}</p>}
+      <AgentRootBudgetWaitStatusCard projection={rootBudgetWaitStatusData?.rootBudgetWaitStatus} lang={lang} />
       <AgentApprovalLedgerCard ledger={timeline.approvalLedger} sessionId={sessionId} turns={approvalTurns} onAccepted={refetchSupervisorRecords} selectionKey={selection.manualSelectedId ?? ''} />
       <AgentQuestionInputCard sessionId={sessionId} items={timeline.items} turns={questionTurns} onAccepted={refetchSupervisorRecords} selectionKey={selection.manualSelectedId ?? ''} />
       <SelectedJobPreparationCard sessionId={sessionId} restoredJobId={restoredSelectedJobId} onAccepted={handlePreparationAccepted} />
       <AgentSupervisorPlanView
         sessionId={sessionId} items={timeline.items} turns={supervisorTurns} tasks={supervisorTasks} selectedNodeId={selection.manualSelectedId} selectedNode={selection.manualSelectedNode}
-        currentGraphTasks={graphTasksQuery.data?.tasks ?? []} currentLedger={graphTasksQuery.data?.planLedger} currentDiscoveryShortlist={graphTasksQuery.data?.discoveryShortlist}
-        currentPreparationTurnId={currentRootTarget.turnId ?? selectedPreparationTurnId} activeTurnProjection={turnsQuery.data?.projection} lifecycleRevision={timeline.lifecycleRevision}
+        currentPlan={currentPlan} activeTurnProjection={turnsQuery.data?.projection} lifecycleRevision={timeline.lifecycleRevision} graphRefresh={graphRefresh}
         onPrepareBatch={request => startSelectedJobBatch(sessionId, request).then(result => {
           refetchSupervisorRecords()
           return result
         })}
         onReturnToCurrent={waitNavigation.returnToCurrent} />
-      <SelectedJobDraftArtifact sessionId={sessionId} artifactRef={draftArtifactRef} />
       {timeline.cognitiveAgenda && <CognitiveAgendaCard agenda={timeline.cognitiveAgenda} agendas={timeline.cognitiveAgendas} taskLabels={agendaTaskLabels} />}
       {!loading && !nodes.length && !error && <p style={messageStyle}>{t('agent.noTaskRecords')}</p>}
       {!!nodes.length && <TaskTreePanel nodes={nodes} selectedId={selection.displaySelectedId} showHeading={false} onSelect={waitNavigation.selectNode} />}
