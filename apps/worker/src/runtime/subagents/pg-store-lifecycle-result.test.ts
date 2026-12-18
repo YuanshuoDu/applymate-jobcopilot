@@ -27,7 +27,7 @@ describe("TaskGraph lifecycle result transformations", () => {
     const cycle: Record<string, unknown> = { answer: 1, taskGraphVerificationReport: { secret: true } }
     cycle.self = cycle
     expect(stripTaskGraphMetadata(cycle)).toEqual({ answer: 1, self: null })
-    expect(stripTaskGraphMetadata({ nested: [{ taskGraphRepairReceipt: {}, keep: "yes" }] }))
+    expect(stripTaskGraphMetadata({ nested: [{ taskGraphRepairReceipt: {}, taskGraphTerminalFailureCue: { forged: true }, keep: "yes" }] }))
       .toEqual({ nested: [{ keep: "yes" }] })
   })
 
