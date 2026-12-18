@@ -177,7 +177,7 @@ describePg('personal usage and activity handlers with disposable PostgreSQL', ()
     expect(b.daily).toHaveLength(30)
   })
 
-  it('projects partial, JSON-null, and fractional-cost observations through the authenticated owner RLS route', async () => {
+  it('projects partial and JSON-null observations through the authenticated owner RLS route', async () => {
     const observedAt = new Date(Date.now() - 60_000)
     const observationVersion = 'agent-harness.v2.model-usage-observation.v1'
     const partialObservation = JSON.stringify({ schemaVersion: observationVersion,
