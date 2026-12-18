@@ -1,4 +1,4 @@
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const withExactAttemptFence = vi.hoisted(() => vi.fn());
@@ -12,6 +12,7 @@ vi.mock("./source-material-fence.js", () => ({ acquireSourceMaterialFence }));
 
 import {
   claimUnattendedSubmission,
+  claimUnattendedSubmissionWithClient,
   reconcileClaimedSubmissionUncertain,
   releaseUncertainSubmission,
   UNCONFIRMED_SUBMISSION_MESSAGE,
@@ -122,6 +123,29 @@ describe("submission guard", () => {
     expect(query.mock.calls[4]?.[0]).toContain('"workflowState" = \'queued\'');
     expect(query.mock.calls[4]?.[1]).toEqual(["job-1", "user-1"]);
     expect(release).toHaveBeenCalledOnce();
+  });
+
+  it("runs the same canonical claim against an already-fenced client owned by the caller", async () => {
+    const ordinary = poolWith({ rowCount: 1 }, { rowCount: 1 }, { rowCount: 1 });
+    const staged = poolWith({ rowCount: 1 }, { rowCount: 1 }, { rowCount: 1 });
+
+    await expect(claimUnattendedSubmission(ordinary.pool, identity, "bull-1")).resolves.toBe("claimed");
+    await expect(claimUnattendedSubmissionWithClient(staged.client as unknown as PoolClient, identity, "bull-1"))
+      .resolves.toBe("claimed");
+
+    expect(staged.query.mock.calls).toEqual(ordinary.query.mock.calls.slice(2, -1));
+    expect(withExactAttemptFence).toHaveBeenCalledOnce();
+    expect(staged.pool.connect).not.toHaveBeenCalled();
+    expect(staged.release).not.toHaveBeenCalled();
+  });
+
+  it("keeps the ordinary superseded disposition and audit outside the claim body", async () => {
+    const test = poolWith();
+    withExactAttemptFence.mockResolvedValueOnce({ kind: "superseded" });
+
+    await expect(claimUnattendedSubmission(test.pool, identity, "bull-1")).resolves.toBe("superseded");
+    expect(appendFencedSubmitAudit).toHaveBeenCalledExactlyOnceWith(test.client, identity, "claim_unattended_submission");
+    expect(test.query.mock.calls.map(([sql]) => sql)).toEqual(["BEGIN", "SELECT set_config($1, $2, true)", "COMMIT"]);
   });
 
   it("rejects a child-task-bound approval before mutating the application task or Job", async () => {

@@ -1,15 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { matchesApplyTaskSubmitPayload, type ApplyTaskPayload } from "@jobcopilot/shared";
+import type { ApplyTaskPayload } from "@jobcopilot/shared";
 import type { Job } from "bullmq";
 import { getPool } from "../db/apply-results.js";
 import { loadTaskContext, type TaskContext } from "../db/load-task-context.js";
 import { hasReviewedSubmissionEvidence, readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js";
-import {
-  claimApplicationTask,
-  finishApplicationTask,
-  isUserActive,
-  type ApplicationSubmissionStartScope,
-} from "../db/application-task-state.js";
+import { claimApplicationTask, finishApplicationTask, isUserActive, type ApplicationSubmissionStartScope } from "../db/application-task-state.js";
 import { checkRateLimit } from "../rate-limit.js";
 import { evaluateUnattendedApplyControl } from "./unattended-apply-control.js";
 import { claimUnattendedSubmission } from "../db/submission-guard.js";
@@ -26,8 +21,10 @@ import type { HarnessResult } from "../harness/agent-harness.js";
 import { APPLY_TIMEOUT_MS, createApplyJobFinalization, finalizeApplyJob, handleApplyJobFailure, persistStoppedSubmission } from "./apply-job-finalization.js";
 import { runApplyBrowserSession, type ProtectReviewedSubmitTransport } from "./apply-browser-session.js";
 import { loadApprovedTurnScope } from "./application-submission-route-gate.js";
+import { createCompletedFillJobProcessor, type CompletedFillAdmission } from "./application-completed-fill-admission.js";
 import { handOffUnavailableUnattendedTask } from "./apply-job-outcomes.js";
 import { turnEngineTenantTransaction } from "../runtime/turns/turn-engine-owner-sql.js";
+import { createApplyJobRunContext } from "./apply-job-run-context.js";
 
 export type ApplyJobRunState = {
   resultWritten: boolean;
@@ -88,64 +85,20 @@ export type ApplyJobRunContext = {
   state: ApplyJobRunState;
 };
 export function createApplyJobProcessor(
-  dependencies: { isQueuePaused(): Promise<boolean> },
+  dependencies: { isQueuePaused(): Promise<boolean>; completedFillAdmission?: CompletedFillAdmission },
   reviewedTransport?: (scope: ApplicationSubmitIdentity, task: TaskContext) => ProtectReviewedSubmitTransport | undefined,
 ) {
+  if (dependencies.completedFillAdmission !== undefined) {
+    return createCompletedFillJobProcessor(dependencies.completedFillAdmission, dependencies.isQueuePaused);
+  }
   return async (job: Job<ApplyTaskPayload>): Promise<void> => {
     const payload = job.data;
-    const workerTaskId = typeof job.id === "string" ? job.id : "";
-    const executionId = randomUUID();
-    const { applicationTaskId, operation, userId, jobId, applyUrl, constraintHash } = payload;
-    const submissionIdentity: ApplicationSubmitIdentity | null = operation === "submit"
-      ? {
-          applicationTaskId, userId, jobId, sessionId: payload.sessionId, fillTurnId: payload.fillTurnId,
-          approvalId: payload.receiptId, constraintHash,
-        }
-      : null;
-    const validSubmitPayload = operation !== "submit" ||
-      (workerTaskId.length > 0 && matchesApplyTaskSubmitPayload(payload, payload) && /^[a-f0-9]{64}$/.test(constraintHash));
-    let domain: string | null = null;
-    try { domain = new URL(applyUrl).hostname.replace(/^www[.]/, ""); } catch { /* invalid URL — skip domain check */ }
-    const state: ApplyJobRunState = {
-      resultWritten: false,
-      resultWriteStarted: false,
-      browserAttemptStarted: false,
-      submissionClaimed: false,
-      approvedTurnScope: null,
-      turnStopped: false,
-      submissionRequestStarted: false,
-      submissionAcknowledgementUncertain: false,
-      submissionExecutionStartAttempted: false,
-      submissionContextCloseConfirmed: false,
-      submissionPageCloseConfirmed: false,
-      submissionFenceUnavailable: false,
-      submissionTaskInactive: false,
-      pendingSubmissionFence: null,
-      submissionFenceTimer: null,
-      activePageCloseRef: { current: null },
-      submissionFenceRelease: null,
-      submissionRouteState: { work: null, cleanup: null },
-      submissionCandidateSeen: false,
-      armedSubmissionIntent: null,
-      activeBrowserExecution: null,
-      activeSubmissionContextClose: null,
-      activeSubmissionContextClosePromise: null,
-      applicationTaskFinalized: false,
-      submissionUncertainWrite: null,
-      queueCatchStarted: false,
-      stopController: new AbortController(),
-      stopProbe: null,
-      submissionSuperseded: false,
-      challengeBoundary: null,
-      flow: null,
-      usedFlow: null,
-      harnessResult: null,
-    };
-    const context: ApplyJobRunContext = {
-      job, payload, workerTaskId, executionId, submissionIdentity, validSubmitPayload, domain,
-      startedAt: Date.now(), taskContext: null, lifecycle: null,
-      isQueuePaused: dependencies.isQueuePaused, state,
-    };
+    const context = createApplyJobRunContext({
+      job, payload, workerTaskId: typeof job.id === "string" ? job.id : "", executionId: randomUUID(),
+      isQueuePaused: dependencies.isQueuePaused,
+    });
+    const { workerTaskId, executionId, submissionIdentity, validSubmitPayload, domain, state } = context;
+    const { applicationTaskId, operation, userId, jobId, applyUrl } = payload;
     context.lifecycle = createApplyJobFinalization(context);
 
     try {

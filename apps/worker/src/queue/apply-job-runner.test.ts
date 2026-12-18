@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol";
-import { REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA } from "@jobcopilot/shared";
+import { REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskPayload } from "@jobcopilot/shared";
+import { DelayedError, type Job } from "bullmq";
+import { createCompletedFillAdmission } from "./application-completed-fill-admission.js";
 import { createApplyJobProcessor } from "./apply-job-runner.js";
 
 const mocks = vi.hoisted(() => {
@@ -9,6 +11,7 @@ const mocks = vi.hoisted(() => {
     query, release, pool: { connect: vi.fn(async () => ({ query, release })) },
     isUserActive: vi.fn(), loadApprovedTurnScope: vi.fn(), loadTaskContext: vi.fn(), runBrowser: vi.fn(), claim: vi.fn(),
     stopCheck: vi.fn(), stopProbe: vi.fn(), finalize: vi.fn(), failure: vi.fn(), closePage: vi.fn(),
+    inspectQueuedReadiness: vi.fn(), persistStopped: vi.fn(), finishTask: vi.fn(), createFinalization: vi.fn(),
   };
 });
 
@@ -17,15 +20,16 @@ vi.mock("../rate-limit.js", () => ({ checkRateLimit: vi.fn(async () => ({ allowe
 vi.mock("./unattended-apply-control.js", () => ({ evaluateUnattendedApplyControl: vi.fn(async () => ({ allowed: true, flow: "greenhouse" })) }));
 vi.mock("./application-submission-route-gate.js", () => ({ loadApprovedTurnScope: mocks.loadApprovedTurnScope }));
 vi.mock("../db/load-task-context.js", () => ({ loadTaskContext: mocks.loadTaskContext }));
-vi.mock("../db/application-task-state.js", () => ({ isUserActive: mocks.isUserActive }));
+vi.mock("../db/application-task-state.js", () => ({ isUserActive: mocks.isUserActive, finishApplicationTask: mocks.finishTask }));
+vi.mock("../db/reviewed-application-submit-pre-arm.js", () => ({ inspectQueuedReviewedSubmissionReadiness: mocks.inspectQueuedReadiness }));
 vi.mock("../db/submission-guard.js", () => ({ claimUnattendedSubmission: mocks.claim }));
 vi.mock("../runtime/interrupt/application-submission-probe.js", () => ({
   isApplicationSubmissionStopped: mocks.stopCheck, startApplicationSubmissionStopProbe: mocks.stopProbe,
 }));
 vi.mock("./apply-job-finalization.js", () => ({
   APPLY_TIMEOUT_MS: 300_000,
-  createApplyJobFinalization: () => ({ closeActivePage: mocks.closePage }),
-  finalizeApplyJob: mocks.finalize, handleApplyJobFailure: mocks.failure,
+  createApplyJobFinalization: mocks.createFinalization.mockReturnValue({ closeActivePage: mocks.closePage }),
+  finalizeApplyJob: mocks.finalize, handleApplyJobFailure: mocks.failure, persistStoppedSubmission: mocks.persistStopped,
 }));
 vi.mock("./apply-browser-session.js", () => ({ runApplyBrowserSession: mocks.runBrowser }));
 
@@ -118,6 +122,17 @@ describe("submit context admission before the browser and legacy materials", () 
     expect(mocks.runBrowser).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ submissionIdentity: identity }), undefined);
   });
 
+  it("keeps the ordinary Stop and claim path when only the payload names a staged admission", async () => {
+    const { approvalId, ...owner } = identity;
+    const submitPayload = { ...owner, receiptId: approvalId, operation: "submit" as const, applyUrl, personaId: "server-side", resumePath: "" };
+    const forged = { id: workerTaskId, data: { ...submitPayload, completedFillAdmission: true } } as never;
+
+    await expect(process(forged)).resolves.toBeUndefined();
+    expect(mocks.stopCheck).toHaveBeenCalledOnce();
+    expect(mocks.claim).toHaveBeenCalledOnce();
+    expect(mocks.inspectQueuedReadiness).not.toHaveBeenCalled();
+  });
+
   it("injects a reviewed transport only after the claimed, server-owned attempt is loaded", async () => {
     const protect = vi.fn(async () => null);
     const createTransport = vi.fn(() => protect);
@@ -170,5 +185,85 @@ describe("submit context admission before the browser and legacy materials", () 
     expect(mocks.claim).not.toHaveBeenCalled();
     expect(mocks.runBrowser).not.toHaveBeenCalled();
     expect(mocks.finalize).toHaveBeenCalledOnce();
+  });
+});
+
+describe("explicit completed Fill handoff", () => {
+  const bullToken = "fixture-worker-token";
+  const { approvalId, ...owner } = identity;
+  const target = { ...owner, receiptId: approvalId, workerTaskId, submitPayload: {
+    ...owner, receiptId: approvalId, operation: "submit" as const, applyUrl, personaId: "server-side", resumePath: "",
+  } };
+  const makeJob = (overrides = {}) => ({
+    id: workerTaskId, data: target.submitPayload, token: bullToken, attemptsMade: 0, attemptsStarted: 1,
+    opts: { attempts: 3, backoff: 500 }, moveToDelayed: vi.fn().mockResolvedValue(undefined), ...overrides,
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.isUserActive.mockResolvedValue(true);
+    mocks.inspectQueuedReadiness.mockResolvedValue({ kind: "ready" });
+    mocks.query.mockImplementation(async (sql: string) => ({
+      rows: sql.includes('outbox."payload"') ? [{ exact: true }] : [],
+    }));
+    mocks.stopCheck.mockResolvedValue(true);
+  });
+
+  function expectNoOrdinaryLifecycle() {
+    for (const call of [mocks.stopCheck, mocks.stopProbe, mocks.persistStopped, mocks.failure, mocks.finalize,
+      mocks.createFinalization, mocks.finishTask, mocks.claim, mocks.runBrowser, mocks.loadTaskContext, mocks.loadApprovedTurnScope]) {
+      expect(call).not.toHaveBeenCalled();
+    }
+  }
+
+  it("uses the bound readiness handoff even where the ordinary Stop check would report stopped", async () => {
+    const onReady = vi.fn().mockResolvedValue(undefined);
+    const ordinaryTransport = vi.fn();
+    const processJob = createApplyJobProcessor({
+      isQueuePaused: async () => false,
+      completedFillAdmission: createCompletedFillAdmission({ target, onReady }),
+    }, ordinaryTransport);
+
+    await expect(processJob(makeJob() as unknown as Job<ApplyTaskPayload>, bullToken)).resolves.toBeUndefined();
+    expect(onReady).toHaveBeenCalledExactlyOnceWith({
+      ...identity, turnId: identity.fillTurnId, workerTaskId, executionId: expect.any(String),
+    });
+    expect(mocks.inspectQueuedReadiness.mock.calls[0]?.[2]).toBe(onReady.mock.calls[0]?.[0]);
+    expect(ordinaryTransport).not.toHaveBeenCalled();
+    expectNoOrdinaryLifecycle();
+  });
+
+  it.each(["wrong worker job", "readiness unavailable", "handoff absent", "handoff exception"] as const)(
+    "fails closed outside the ordinary lifecycle for %s", async fault => {
+      const onReady = vi.fn().mockResolvedValue(undefined);
+      const selected = fault === "handoff absent" ? undefined as never : onReady;
+      const admission = createCompletedFillAdmission({ target, onReady: selected });
+      const processJob = createApplyJobProcessor({ isQueuePaused: async () => false, completedFillAdmission: admission });
+      if (fault === "readiness unavailable") mocks.inspectQueuedReadiness.mockResolvedValueOnce({ kind: "unavailable" });
+      if (fault === "handoff exception") onReady.mockRejectedValueOnce(new Error("synthetic staged failure"));
+      const delivery = makeJob(fault === "wrong worker job" ? { id: "another-job" } : {});
+
+      await expect(processJob(delivery as unknown as Job<ApplyTaskPayload>, bullToken)).rejects.toMatchObject({
+        name: "UnrecoverableError",
+        message: fault === "handoff exception" ? "completed_fill_handoff_failed" : "completed_fill_admission_unavailable",
+      });
+      expect(delivery.moveToDelayed).not.toHaveBeenCalled();
+      expect(onReady).toHaveBeenCalledTimes(fault === "handoff exception" ? 1 : 0);
+      expectNoOrdinaryLifecycle();
+    },
+  );
+
+  it("lets a lock-checked delay reach BullMQ without the ordinary catch or finally", async () => {
+    const onReady = vi.fn();
+    const processJob = createApplyJobProcessor({ isQueuePaused: async () => false,
+      completedFillAdmission: createCompletedFillAdmission({ target, onReady }),
+    });
+    const delivery = makeJob();
+    mocks.inspectQueuedReadiness.mockResolvedValueOnce({ kind: "not_ready" });
+    await expect(processJob(delivery as unknown as Job<ApplyTaskPayload>, bullToken)).rejects.toBeInstanceOf(DelayedError);
+
+    expect(delivery.moveToDelayed).toHaveBeenCalledExactlyOnceWith(expect.any(Number), bullToken);
+    expect(onReady).not.toHaveBeenCalled();
+    expectNoOrdinaryLifecycle();
   });
 });

@@ -1,11 +1,13 @@
 import type pg from "pg"
 import type { TurnLease } from "./turns/lease.js"
+import { APPLICATION_FILL_RESUME_ONLY, readApplicationFillResumeAdmission } from "./application-fill-resume-admission.js"
 
-/** A positive marker carries no ApplicationTask identity into model-visible context. */
-export type ApplicationFillPreparation = Readonly<{ available: true }>
+/** Preparation markers carry no ApplicationTask identity into model-visible context. */
+export type ApplicationFillPreparation = Readonly<{ available: true }> | typeof APPLICATION_FILL_RESUME_ONLY
 
 type BoundApplicationTask = {
   id: string
+  rootTaskId: string | null
   userId: string
   sessionId: string | null
   fillTurnSessionId: string | null
@@ -24,11 +26,12 @@ export async function loadApplicationFillPreparation(
     || !Number.isSafeInteger(lease.leaseVersion) || lease.leaseVersion < 1 || !(now instanceof Date) || !Number.isFinite(now.getTime())) return undefined
   const client = await pool.connect()
   let committed = false
+  let released = false
   try {
     await client.query("BEGIN")
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", lease.userId])
     const bound = await client.query<BoundApplicationTask>(
-      `SELECT app."id", app."userId", app."sessionId", app."fillTurnSessionId", app."fillTurnUserId", app."status", app."checkpoint"
+      `SELECT app."id", turn."rootTaskId" AS "rootTaskId", app."userId", app."sessionId", app."fillTurnSessionId", app."fillTurnUserId", app."status", app."checkpoint"
        FROM "agent_turns" AS turn
        INNER JOIN "application_tasks" AS app ON app."fillTurnId" = turn."id"
        WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3
@@ -45,6 +48,15 @@ export async function loadApplicationFillPreparation(
     }
     if (task.status === "filling" && task.checkpoint === "browser_active") {
       return await commitUnavailable(client, () => { committed = true })
+    }
+    if (task.status === "filling" && task.checkpoint === "submission_authorized") {
+      if (!task.rootTaskId) throw new Error("application_fill_resume_proof_unavailable")
+      await client.query("COMMIT")
+      committed = true
+      client.release(); released = true
+      const admission = await readApplicationFillResumeAdmission({ pool, lease, rootTaskId: task.rootTaskId, now })
+      if (!admission) throw new Error("application_fill_resume_proof_unavailable")
+      return admission
     }
     if (task.status !== "filling" || task.checkpoint !== "taskgraph_fill_queued") {
       throw new Error("application_fill_state_invalid")
@@ -72,7 +84,7 @@ export async function loadApplicationFillPreparation(
     if (!committed) await client.query("ROLLBACK").catch(() => undefined)
     throw error
   } finally {
-    client.release()
+    if (!released) client.release()
   }
 }
 

@@ -1,11 +1,17 @@
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 import type { TurnLease } from "./turns/lease.js"
+const resumeAdmission = vi.hoisted(() => ({ read: vi.fn() }))
+vi.mock("./application-fill-resume-admission.js", () => ({
+  APPLICATION_FILL_RESUME_ONLY: Object.freeze({ resumeOnly: true }),
+  readApplicationFillResumeAdmission: resumeAdmission.read,
+}))
+import { APPLICATION_FILL_RESUME_ONLY } from "./application-fill-resume-admission.js"
 import { loadApplicationFillPreparation } from "./application-fill-preparation.js"
 
-type BoundRow = { id: string; userId: string; sessionId: string; fillTurnSessionId: string; fillTurnUserId: string; status: string; checkpoint: string }
+type BoundRow = { id: string; rootTaskId: string | null; userId: string; sessionId: string; fillTurnSessionId: string; fillTurnUserId: string; status: string; checkpoint: string }
 const boundTask: BoundRow = {
-  id: "application-a", userId: "user-a", sessionId: "session-a", fillTurnSessionId: "session-a", fillTurnUserId: "user-a",
+  id: "application-a", rootTaskId: "root-a", userId: "user-a", sessionId: "session-a", fillTurnSessionId: "session-a", fillTurnUserId: "user-a",
   status: "filling", checkpoint: "taskgraph_fill_queued",
 }
 
@@ -31,6 +37,8 @@ function fixture(boundRows: BoundRow[] = [boundTask], materialRows: Array<{ id: 
 }
 
 describe("application-fill preparation", () => {
+  beforeEach(() => resumeAdmission.read.mockReset().mockResolvedValue(null))
+
   it("confirms the live Turn lease and exact DB-bound queued ApplicationTask without exposing its identity", async () => {
     const test = fixture()
     const now = new Date("2026-10-15T12:00:00.000Z")
@@ -42,6 +50,7 @@ describe("application-fill preparation", () => {
     expect(read?.sql).toContain('turn."leaseOwnerId" = $4 AND turn."leaseVersion" = $5')
     expect(read?.sql).toContain('turn."leaseExpiresAt" > $6 AND turn."status" = \'in_progress\'')
     expect(read?.sql).toContain('app."fillTurnId" = turn."id"')
+    expect(read?.sql).toContain('turn."rootTaskId" AS "rootTaskId"')
     expect(read?.values).toEqual(["turn-a", "session-a", "user-a", "worker-a", 7, now])
     const materials = test.calls.find(call => call.sql.includes('FROM "application_tasks"'))
     expect(materials?.sql).toContain('job."userId" = app."userId"')
@@ -90,6 +99,41 @@ describe("application-fill preparation", () => {
     expect(test.calls.some(call => call.sql === "ROLLBACK")).toBe(true)
     expect(test.calls.some(call => call.sql === "COMMIT")).toBe(false)
     expect(test.client.release).toHaveBeenCalledOnce()
+  })
+
+  it("admits a submission-authorized Fill only through exact resume proof and skips preparation reads", async () => {
+    const test = fixture([{ ...boundTask, status: "filling", checkpoint: "submission_authorized" }], [])
+    const now = new Date("2026-10-15T12:00:00.000Z")
+    resumeAdmission.read.mockResolvedValue(APPLICATION_FILL_RESUME_ONLY)
+
+    await expect(loadApplicationFillPreparation(test.pool, test.lease, now)).resolves.toBe(APPLICATION_FILL_RESUME_ONLY)
+
+    expect(resumeAdmission.read).toHaveBeenCalledWith({ pool: test.pool, lease: test.lease, rootTaskId: "root-a", now })
+    expect(test.client.release).toHaveBeenCalledOnce()
+    expect(test.calls.some(call => call.sql.includes('FROM "application_tasks"'))).toBe(false)
+    expect(test.calls.map(call => call.sql)).toContain("COMMIT")
+    expect(test.calls.map(call => call.sql)).not.toContain("ROLLBACK")
+  })
+
+  it("fails closed after releasing its initial read transaction when exact authorized proof is unavailable", async () => {
+    const test = fixture([{ ...boundTask, status: "filling", checkpoint: "submission_authorized" }])
+
+    await expect(loadApplicationFillPreparation(test.pool, test.lease)).rejects.toThrow("application_fill_resume_proof_unavailable")
+
+    expect(resumeAdmission.read).toHaveBeenCalledOnce()
+    expect(test.calls.map(call => call.sql)).toContain("COMMIT")
+    expect(test.calls.map(call => call.sql)).not.toContain("ROLLBACK")
+    expect(test.client.release).toHaveBeenCalledOnce()
+    expect(test.calls.some(call => call.sql.includes('FROM "application_tasks"'))).toBe(false)
+  })
+
+  it("does not use a resume proof when the leased Turn has no Root binding", async () => {
+    const test = fixture([{ ...boundTask, rootTaskId: null, status: "filling", checkpoint: "submission_authorized" }])
+
+    await expect(loadApplicationFillPreparation(test.pool, test.lease)).rejects.toThrow("application_fill_resume_proof_unavailable")
+
+    expect(resumeAdmission.read).not.toHaveBeenCalled()
+    expect(test.calls.map(call => call.sql)).toContain("ROLLBACK")
   })
 
   it("rejects a bound fill with missing or mismatched persisted material", async () => {

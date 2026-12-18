@@ -35,7 +35,7 @@ function exactScope(value, expectedUserId) {
 
 /** Test-only observation. Every wrapper delegates to the original function and preserves its outcome. */
 export function createMultipartRuntimeObservation({ expectedUserId, emit }) {
-  let target, reported = false
+  let target, reported = false, loadedRoot, admittedRoot
   const arm = scope => {
     if (target || typeof expectedUserId !== "string" || !expectedUserId || !exactScope(scope, expectedUserId)) return false
     target = Object.freeze(Object.fromEntries(SCOPE_FIELDS.map(key => [key, scope[key]])))
@@ -48,18 +48,87 @@ export function createMultipartRuntimeObservation({ expectedUserId, emit }) {
   }
   const matches = lease => target && lease?.userId === target.userId && lease?.sessionId === target.sessionId
     && lease?.turnId === target.fillTurnId
+  const reportCategory = (lease, phase, outcome, category) => {
+    try {
+      if (!matches(lease) || reported) return
+      reported = true
+      emit(`${OBSERVATION_PREFIX}${JSON.stringify({ phase, outcome, category })}`)
+    } catch { /* Diagnostics cannot change the runtime result. */ }
+  }
   const report = (lease, phase, outcome, value) => {
-    if (!matches(lease) || reported) return
-    reported = true
-    try { emit(`${OBSERVATION_PREFIX}${JSON.stringify({ phase, outcome, category: categoryOf(value) })}`) } catch { /* Diagnostics cannot change the runtime result. */ }
+    let category = "unknown"
+    try { category = categoryOf(value) } catch { /* Diagnostics cannot change the runtime result. */ }
+    reportCategory(lease, phase, outcome, category)
+  }
+  const leaseIdentity = lease => {
+    try {
+      return matches(lease) && typeof lease.ownerId === "string" && lease.ownerId.trim()
+        && Number.isSafeInteger(lease.leaseVersion) && lease.leaseVersion > 0
+        ? Object.freeze({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId,
+          ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, rootTaskId: target.rootTaskId }) : undefined
+    } catch { return undefined }
+  }
+  const sameLease = (left, right) => left && right && left.userId === right.userId && left.sessionId === right.sessionId
+    && left.turnId === right.turnId && left.ownerId === right.ownerId && left.leaseVersion === right.leaseVersion
+    && left.rootTaskId === right.rootTaskId
+  const observeModelTool = (identity, request, event) => {
+    try {
+      if (event?.type !== "tool_call_completed" || (event.name !== "agent.plan" && event.name !== "agent.wait")) return
+      const advertised = Array.isArray(request?.tools) && request.tools.some(tool => tool && typeof tool === "object"
+        && !Array.isArray(tool) && tool.name === event.name)
+      const family = event.name === "agent.plan" ? "plan" : "wait"
+      reportCategory(identity, "model_step", "tool_call", `${family}_${advertised ? "advertised" : "unadvertised"}`)
+    } catch { /* A diagnostic cannot change the model stream. */ }
+  }
+  const matchesResumeModel = input => {
+    try {
+      return admittedRoot && input?.userId === target.userId && input.state?.scope?.userId === target.userId
+        && input.state?.rootTaskId === target.rootTaskId
+    } catch { return false }
+  }
+  const resumeMarker = value => {
+    try { return value && typeof value === "object" && !Array.isArray(value)
+      && Object.keys(value).join(",") === "resumeOnly" && value.resumeOnly === true }
+    catch { return false }
   }
   const observeLoader = (loader, phase) => async (pool, lease, ...args) => {
-    try { return await loader(pool, lease, ...args) }
+    const identity = leaseIdentity(lease)
+    try { if (phase === "state_loader" && matches(lease)) { loadedRoot = undefined; admittedRoot = undefined } }
+    catch { /* Continue without diagnostic state. */ }
+    try {
+      const value = await loader(pool, lease, ...args)
+      try {
+        if (phase === "state_loader" && identity && value?.scope?.userId === target.userId
+          && value?.rootTaskId === target.rootTaskId) loadedRoot = identity
+        if (phase === "fill_preparation_loader" && matches(lease)) {
+          admittedRoot = identity && sameLease(loadedRoot, identity) && resumeMarker(value) ? loadedRoot : undefined
+          loadedRoot = undefined
+        }
+      } catch { /* Continue without diagnostic state. */ }
+      return value
+    }
     catch (error) { report(lease, phase, "threw", error); throw error }
   }
   const wrapRuntimeFactory = (createRuntime, loadState, loadFillPreparation) => async (pool, options) => {
+    const modelFactory = options?.modelRuntimeFactory
+    const modelRuntimeFactory = typeof modelFactory !== "function" ? modelFactory : async input => {
+      const runtime = await modelFactory.call(options, input)
+      if (!matchesResumeModel(input)) return runtime
+      const identity = admittedRoot
+      admittedRoot = undefined
+      let adapter
+      try { adapter = runtime?.adapter } catch { return runtime }
+      if (!identity || !adapter || typeof adapter.stream !== "function") return runtime
+      return { ...runtime, adapter: { ...adapter, async *stream(request) {
+        for await (const event of adapter.stream(request)) {
+          observeModelTool(identity, request, event)
+          yield event
+        }
+      } } }
+    }
     const runtime = await createRuntime(pool, { ...options, stateLoader: observeLoader(loadState, "state_loader"),
-      applicationFillPreparationLoader: observeLoader(loadFillPreparation, "fill_preparation_loader") })
+      applicationFillPreparationLoader: observeLoader(loadFillPreparation, "fill_preparation_loader"),
+      ...(typeof modelFactory === "function" ? { modelRuntimeFactory } : {}) })
     return { ...runtime, execute: async input => {
       try {
         const result = await runtime.execute(input)

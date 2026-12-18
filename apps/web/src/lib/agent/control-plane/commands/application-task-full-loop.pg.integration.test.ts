@@ -13,13 +13,18 @@ import { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope, isApprovalHash } from "@jobcopilot/agent-protocol"
 import { bindReviewedApplicationSubmissionMaterial, canonicalJson, hashApplicationSubmissionMaterial, hashReviewedApplicationMaterialProof, isApplicationSubmissionManifest,
   matchesApplyTaskSubmitPayload, parseReviewedApplicationFillBrowserStartEvent, REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskSubmitIdentity } from "@jobcopilot/shared"
+import { APPLICATION_SUBMISSION_STOP_PROTOCOL_SCHEMA, applicationSubmissionStopEventId, matchesExactApplicationSubmissionStopAttempt,
+  parseApplicationSubmissionStopRecord } from "@jobcopilot/shared/application-submission-stop-protocol"
 import { SignJWT } from "jose"
 import { NextRequest } from "next/server"
 import { afterAll, beforeAll, describe, expect, it, onTestFailed, vi } from "vitest"
 
 import { EXTENSION_TOKEN_AUDIENCE, EXTENSION_TOKEN_ISSUER, getAuthJwtSecret } from "@/lib/auth-secret"
 import { protocolScope, type ApprovalScopeInput } from "@/lib/agent/approval/types"
+import { acquireSourceMaterialFence } from "@/lib/agent/source-material-fence"
 import type { ApplicationPackage, PipelineCtx } from "@/lib/agent/types"
+import { prepareCompletedFillStopWitness } from "./application-task-full-loop.completed-fill-stop-witness"
+import { requireCompletedFillStopSettlement } from "./application-task-full-loop.completed-fill-stop-settlement"
 
 vi.mock("@/lib/safe-auth", () => ({ safeAuth: async () => null }))
 
@@ -47,6 +52,17 @@ const ids = {
 const multipartCandidate = { userId: `${ids.user}-multipart`, resumeId: `${ids.resume}-multipart`, email: `m${candidateEmail}` }
 const preIntentCandidate = { userId: `${ids.user}-pre-intent`, resumeId: `${ids.resume}-pre-intent`, email: `p${candidateEmail}` }
 const postIntentCandidate = { userId: `${ids.user}-post-intent`, resumeId: `${ids.resume}-post-intent`, email: `q${candidateEmail}` }
+const completedFillOrders = ["stop-first", "grant-first"] as const
+type CompletedFillOrder = typeof completedFillOrders[number]
+type ReviewedSourceLabel = "positive" | "denied" | "multipart" | "pre-intent" | "post-intent" | CompletedFillOrder
+const completedFillCandidates = {
+  "stop-first": { userId: `${ids.user}-stop-first`, resumeId: `${ids.resume}-stop-first`, email: `s${candidateEmail}` },
+  "grant-first": { userId: `${ids.user}-grant-first`, resumeId: `${ids.resume}-grant-first`, email: `g${candidateEmail}` },
+}
+const webApplicationName = `full-loop-web.${runId}`
+const observerApplicationName = `full-loop-observer.${runId}`
+const workerApplicationName = (order: CompletedFillOrder) => `full-loop-worker.${runId}.${order}`
+const taggedWebUrl = `${DATABASE_URL}?application_name=${webApplicationName}`
 const SAFE_DIAGNOSTIC_ERROR_CODES = new Set([
   "turn_execution_failed",
   "no_progress",
@@ -98,6 +114,15 @@ function diagnosticMachineErrorCode(value: unknown): string | null {
   if (value === null || value === undefined) return null
   return typeof value === "string" && SAFE_DIAGNOSTIC_ERROR_CODES.has(value) ? value : "present"
 }
+
+const SAFE_MODEL_FAILURE_CODES = new Set([
+  "application_fill_fixture_model_validation_failed", "application_fill_tool_transcript_invalid", "application_fill_tool_use_id_invalid",
+  "application_fill_plan_receipt_missing_ready_task", "application_fill_plan_receipt_invalid", "application_fill_wait_limit_exceeded",
+  "application_fill_wait_output_missing", "application_fill_wait_output_invalid", "application_fill_wait_scope_or_status_invalid",
+  "application_fill_wait_terminal_interrupted", "application_fill_wait_terminal_closed", "application_fill_child_terminal_status_invalid",
+  "model_execution_failed", "final_unverified", "step_limit", "model_incomplete", "persistence_conflict", "invalid_output",
+  "budget_exhausted", "no_progress", "evidence_missing", "evidence_conflict", "business_precondition_failed", "discovery_memory_overflow",
+])
 
 const SAFE_SUBMIT_OUTBOX_ERROR_CATEGORIES = [
   "queue_delivery_or_ack_failed",
@@ -196,6 +221,7 @@ type Child = ChildProcess & {
   readonly lines: string[]
   readonly errors: string[]
   readonly runtimeObservationLines: string[]
+  readonly completedFillMarkers: CompletedFillMarkers
 }
 
 function captureMultipartRuntimeObservationLine(target: string[], line: string): void {
@@ -246,7 +272,7 @@ const testDb = new PrismaClient({ datasources: { db: { url: databaseUrl ?? DATAB
 const workerRequire = createRequire(new URL("../../../../../../worker/package.json", import.meta.url))
 const { Queue } = workerRequire("bullmq") as { Queue: new (name: string, options: { connection: { host: string; port: number; db: number } }) => {
   getJobs(states: readonly string[], start: number, end: number): Promise<Array<{ id?: string; data: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> }>>
-  getJob(id: string): Promise<{ id?: string; name: string; data: unknown; failedReason?: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> } | undefined>
+  getJob(id: string): Promise<{ id?: string; name: string; data: unknown; failedReason?: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; opts?: { attempts?: number }; getState(): Promise<string>; remove(): Promise<void> } | undefined>
   add(name: string, data: unknown, options: { jobId: string }): Promise<{ id?: string; getState(): Promise<string> }>
   pause(): Promise<void>
   resume(): Promise<void>
@@ -266,6 +292,8 @@ let priorApplicationFillTaskGraph: string | undefined
 let priorWorkerSecret: string | undefined
 let reviewedBridge: Server | undefined
 let reviewedRouteDb: PrismaClient | undefined
+let completedFillObserver: PrismaClient | undefined
+let priorWebDatabaseUrl: string | undefined
 const reviewedScopes: Array<{ userId: string; sessionId: string; jobId: string }> = []
 const reviewedBridgeAttempts: Array<{ outboxId: string; status: string | null; lost: boolean }> = []
 
@@ -278,6 +306,749 @@ function checkTlsAndIsolation(): void {
   }
   if (process.platform !== "linux") throw new Error("ApplicationTask full-loop browser fixture requires the isolated Linux CI runner")
   for (const name of tlsPaths) if (!process.env[name]) throw new Error(`${name} is required for browser certificate verification`)
+}
+
+// The non-service intent identity test also imports the module that creates the Web DB singleton.
+beforeAll(() => {
+  if (!enabled) return
+  checkTlsAndIsolation()
+  if (databaseUrl !== DATABASE_URL || process.env.DATABASE_URL !== databaseUrl) throw new Error("reviewed_web_datasource_unavailable")
+  priorWebDatabaseUrl = process.env.DATABASE_URL
+  process.env.DATABASE_URL = taggedWebUrl
+})
+
+afterAll(() => {
+  if (priorWebDatabaseUrl !== undefined) process.env.DATABASE_URL = priorWebDatabaseUrl
+})
+
+async function requireTaggedConnection(client: Pick<Prisma.TransactionClient, "$queryRaw">, applicationName: string): Promise<void> {
+  const rows = await client.$queryRaw<Array<{ guarded: boolean }>>`
+    SELECT current_database() = 'applymate_agent_brain_ci' AND inet_server_port() = 5432
+      AND current_setting('application_name') = ${applicationName} AS guarded
+  `
+  if (rows.length !== 1 || rows[0]?.guarded !== true) throw new Error("reviewed_tagged_pg_connection_unavailable")
+}
+
+function assertCompletedFillIntegrationGuard(): void {
+  checkTlsAndIsolation()
+  if (!enabled || databaseUrl !== DATABASE_URL || redisUrl !== REDIS_URL || process.env.DATABASE_URL !== taggedWebUrl
+    || process.env.CLOAKBROWSER_AUTO_UPDATE !== "false") throw new Error("completed_fill_fixture_guard_unavailable")
+}
+
+const liveApplyStates = ["waiting", "paused", "active", "delayed", "prioritized", "waiting-children"] as const
+const stopFirstArmed = "COMPLETED_FILL_STOP_FIRST_ARMED"
+const grantFirstArmed = "COMPLETED_FILL_GRANT_FIRST_ARMED"
+const grantFirstAckHeld = "COMPLETED_FILL_GRANT_FIRST_ACK_HELD"
+const completedFillPhases = [stopFirstArmed, grantFirstArmed, grantFirstAckHeld] as const
+type CompletedFillPhase = typeof completedFillPhases[number]
+const completedFillStageMarkers = [
+  "FIXTURE_READY", "WORKER_READY", "COMPLETED_FILL_CONTROLLER_READY", "REVIEWED_BROWSER_WRITES_SEALED",
+  "REVIEWED_MULTIPART_RECEIVER_ARMED", "REVIEWED_MULTIPART_RECEIVER_ACCEPTED", "REVIEWED_MULTIPART_RECEIPT_RELEASED",
+  "REVIEWED_MULTIPART_RECEIPT_OBSERVING", ...completedFillPhases,
+] as const
+type CompletedFillStageMarker = typeof completedFillStageMarkers[number]
+
+const completedFillWorkerMilestonePrefix = "COMPLETED_FILL_WORKER_MILESTONE"
+const completedFillWorkerMilestones = ["claim_confirmed", "binding_and_queue_checked", "materials_loaded", "policy_allowed",
+  "context_ready", "browser_entered", "transport_ready", "reservation_confirmed", "arm_committed"] as const
+const completedFillRequestObservationPrefix = "COMPLETED_FILL_REQUEST_OBSERVATION"
+const completedFillRequestObservations = ["no_matching_request", "request_seen_without_arm", "arm_attempted"] as const
+const completedFillAttachmentCapturePrefix = "REVIEWED_MULTIPART_CAPTURE"
+const completedFillAttachmentCaptures = ["bound", "attachment_unavailable", "headers_unavailable",
+  "attachment_mismatch", "first_name_mismatch", "length_mismatch"] as const
+const completedFillAttachmentDiagnosticPrefix = "REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC"
+const completedFillAttachmentDiagnostics = ["request_body_unavailable", "multipart_attachment_rejected", "capture_observation_failed",
+  "multipart_parse_rejected", "multipart_structure_rejected", "cover_letter_rejected", "first_name_rejected",
+  "resume_part_rejected", "resume_mime_rejected", "resume_size_rejected", "resume_read_rejected", "resume_signature_rejected"] as const
+const reviewedMultipartReleaseEntryMarker = "REVIEWED_MULTIPART_RELEASE_ENTERED"
+const reviewedMultipartContentLengthPrefix = "REVIEWED_MULTIPART_CONTENT_LENGTH_RELATION"
+const reviewedMultipartContentLengthRelations = ["absent", "matches", "mismatch", "invalid", "unavailable"] as const
+const reviewedMultipartGatePhasePrefix = "REVIEWED_MULTIPART_GATE_PHASE"
+const reviewedMultipartGatePhases = ["route_entry", "candidate_admitted", "candidate_rejected", "verification_rejected", "verification_accepted",
+  "fence_stopped", "fence_inactive", "fence_uncertain", "fence_ready", "release_invoked",
+  "fence_marker_lineage_superseded", "fence_marker_scope_mismatch", "fence_marker_selection_mismatch",
+  "fence_marker_task_state_mismatch", "fence_marker_attempt_mismatch", "fence_marker_approval_mismatch",
+  "fence_marker_attempt_missing", "fence_marker_attempt_ambiguous", "fence_marker_attempt_identity_mismatch",
+  "fence_marker_attempt_constraint_mismatch", "fence_marker_attempt_state_mismatch", "fence_marker_attempt_artifact_mismatch",
+  "fence_marker_start_marker_mismatch", "fence_marker_material_proof_mismatch", "fence_marker_cas_miss",
+  "fence_boundary_lineage_superseded", "fence_boundary_scope_mismatch", "fence_boundary_selection_mismatch",
+  "fence_boundary_task_state_mismatch", "fence_boundary_attempt_mismatch", "fence_boundary_approval_mismatch",
+  "fence_boundary_attempt_missing", "fence_boundary_attempt_ambiguous", "fence_boundary_attempt_identity_mismatch",
+  "fence_boundary_attempt_constraint_mismatch", "fence_boundary_attempt_state_mismatch", "fence_boundary_attempt_artifact_mismatch",
+  "fence_boundary_start_marker_mismatch", "fence_boundary_material_proof_mismatch"] as const
+const completedFillRouteBoundaryPrefix = "COMPLETED_FILL_ROUTE_BOUNDARY"
+const completedFillRouteBoundaries = ["route_install_registered", "route_install_unconfirmed", "route_arm_accepted", "route_arm_rejected",
+  "route_entry_same_page_main_frame", "route_entry_other_page", "route_entry_other_frame", "route_entry_relation_unknown",
+  "candidate_rejected_lifecycle", "candidate_rejected_started", "candidate_rejected_not_armed",
+  "candidate_rejected_armed_intent", "candidate_rejected_duplicate", "candidate_admitted"] as const
+const completedFillSettlementPrefix = "COMPLETED_FILL_STOP_SETTLED"
+const completedFillStopped = "COMPLETED_FILL_STOP_SETTLED stopped"
+const completedFillSubmitted = "COMPLETED_FILL_STOP_SETTLED submitted"
+const completedFillSettlements = ["stopped", "submitted", "submission_uncertain", "pre_claim_unavailable",
+  "stale_scope", "commit_uncertain", "unchanged", "unavailable"] as const
+type CompletedFillSettlement = typeof completedFillSettlements[number] | "invalid"
+type ExpectedCompletedFillMarker = CompletedFillStageMarker | typeof completedFillStopped | typeof completedFillSubmitted
+type CompletedFillMarkers = {
+  stages: Partial<Record<CompletedFillStageMarker, 1 | 2>>
+  settlement: { state: CompletedFillSettlement; count: 1 | 2 } | null
+  controllerAborted: boolean
+  runtimeError: boolean
+  ackBeforeArm: boolean
+  workerMilestoneCount: number
+  workerMilestoneInvalid: boolean
+  requestObservation: typeof completedFillRequestObservations[number] | "unknown" | null
+  attachmentCapture: typeof completedFillAttachmentCaptures[number] | "unknown" | null
+  routeBoundaries: Array<typeof completedFillRouteBoundaries[number]>
+  routeBoundaryInvalid: boolean
+}
+
+function createCompletedFillMarkers(): CompletedFillMarkers {
+  return { stages: {}, settlement: null, controllerAborted: false, runtimeError: false, ackBeforeArm: false,
+    workerMilestoneCount: 0, workerMilestoneInvalid: false, requestObservation: null, attachmentCapture: null,
+    routeBoundaries: [], routeBoundaryInvalid: false }
+}
+
+function captureCompletedFillMarker(markers: CompletedFillMarkers, line: string, stdout: boolean): void {
+  if (line === "COMPLETED_FILL_CONTROLLER_ABORTED") { markers.controllerAborted = true; return }
+  if (line === "COMPLETED_FILL_RUNTIME_ERROR") { markers.runtimeError = true; return }
+  if (!stdout) return
+
+  if (line === completedFillWorkerMilestonePrefix || line.startsWith(completedFillWorkerMilestonePrefix + " ")) {
+    if (markers.workerMilestoneInvalid) return
+    const next = completedFillWorkerMilestones[markers.workerMilestoneCount]
+    if (markers.settlement || !next || line !== completedFillWorkerMilestonePrefix + " " + next) markers.workerMilestoneInvalid = true
+    else markers.workerMilestoneCount += 1
+    return
+  }
+
+  if (line === completedFillRequestObservationPrefix || line.startsWith(completedFillRequestObservationPrefix + " ")) {
+    markers.requestObservation = markers.requestObservation === null && !markers.settlement
+      && lastCompletedFillWorkerMilestone(markers) === "reservation_confirmed"
+      ? completedFillRequestObservations.find(value => line === completedFillRequestObservationPrefix + " " + value) ?? "unknown"
+      : "unknown"
+    return
+  }
+  if (line === completedFillAttachmentCapturePrefix || line.startsWith(completedFillAttachmentCapturePrefix + " ")) {
+    markers.attachmentCapture = markers.attachmentCapture === null && !markers.settlement
+      && lastCompletedFillWorkerMilestone(markers) === "reservation_confirmed"
+      ? completedFillAttachmentCaptures.find(value => line === completedFillAttachmentCapturePrefix + " " + value) ?? "unknown"
+      : "unknown"
+    return
+  }
+  if (line === completedFillRouteBoundaryPrefix || line.startsWith(completedFillRouteBoundaryPrefix + " ")) {
+    const value = completedFillRouteBoundaries.find(label => line === completedFillRouteBoundaryPrefix + " " + label)
+    if (!value || markers.settlement || lastCompletedFillWorkerMilestone(markers) !== "reservation_confirmed"
+      || markers.routeBoundaries.length >= completedFillRouteBoundaries.length || markers.routeBoundaries.includes(value)) {
+      markers.routeBoundaryInvalid = true
+    } else markers.routeBoundaries.push(value)
+    return
+  }
+
+  const stage = completedFillStageMarkers.find(marker => marker === line)
+  if (stage) {
+    if (stage === grantFirstAckHeld && !markers.stages[grantFirstArmed]) markers.ackBeforeArm = true
+    markers.stages[stage] = markers.stages[stage] ? 2 : 1
+    return
+  }
+  if (line !== completedFillSettlementPrefix && !line.startsWith(completedFillSettlementPrefix + " ")) return
+  if (markers.settlement) {
+    markers.settlement.count = 2
+    return
+  }
+  const state = completedFillSettlements.find(value => line === completedFillSettlementPrefix + " " + value) ?? "invalid"
+  markers.settlement = { state, count: 1 }
+}
+
+function lastCompletedFillWorkerMilestone(markers: CompletedFillMarkers) {
+  return markers.workerMilestoneInvalid ? "unknown" : completedFillWorkerMilestones[markers.workerMilestoneCount - 1] ?? "unknown"
+}
+
+function requireBoundCompletedFillAttachment(lines: readonly string[]): void {
+  const captures = lines.filter(line => line === completedFillAttachmentCapturePrefix || line.startsWith(completedFillAttachmentCapturePrefix + " "))
+  if (captures.length !== 1 || captures[0] !== completedFillAttachmentCapturePrefix + " bound") {
+    throw new Error("completed_fill_fixture_attachment_binding_unconfirmed")
+  }
+}
+
+function completedFillPreArmRequestDiagnostic(markers: CompletedFillMarkers, persisted: CompletedFillPreArmBoundary): string {
+  if (!persisted.startsWith("reserved_without_arm_attempt_") || lastCompletedFillWorkerMilestone(markers) !== "reservation_confirmed"
+    || markers.settlement?.state !== "submission_uncertain" || markers.settlement.count !== 1) {
+    return "_request_boundary_unknown_attachment_capture_unknown"
+  }
+  const observation = markers.requestObservation
+  // Only the exact DB read can distinguish an attempted arm from one that committed.
+  const request = observation === "arm_attempted" ? "arm_attempted_without_commit" : observation ?? "unknown"
+  return "_request_boundary_" + request + "_attachment_capture_" + (markers.attachmentCapture ?? "unknown")
+}
+
+function completedFillRouteDiagnostic(markers: CompletedFillMarkers, persisted: CompletedFillPreArmBoundary): string {
+  const { routeBoundaries } = markers
+  if (markers.routeBoundaryInvalid) return "unknown"
+  const candidate = routeBoundaries.filter(value => value.startsWith("candidate_"))
+  const entry = routeBoundaries.filter(value => value.startsWith("route_entry_"))
+  const installs = routeBoundaries.filter(value => value.startsWith("route_install_"))
+  const arms = routeBoundaries.filter(value => value.startsWith("route_arm_"))
+  if (candidate.length > 1 || entry.length > 1 || installs.length > 1 || arms.length > 1
+    || (candidate.length === 1 && (entry.length !== 1 || routeBoundaries.indexOf(entry[0]!) > routeBoundaries.indexOf(candidate[0]!)))) return "unknown"
+  if (candidate.length === 1) return candidate[0]!
+  if (entry.length === 1) return entry[0]!
+  if (routeBoundaries.includes("route_install_unconfirmed") && arms.length === 0) return "route_install_unconfirmed"
+  if (routeBoundaries.includes("route_arm_rejected") && installs.includes("route_install_registered")) return "route_arm_rejected"
+  const exactNoRequest = persisted === "reserved_without_arm_attempt_failed_browser_manual"
+    && lastCompletedFillWorkerMilestone(markers) === "reservation_confirmed"
+    && markers.settlement?.state === "submission_uncertain" && markers.settlement.count === 1
+    && markers.requestObservation === "no_matching_request" && markers.attachmentCapture === "bound"
+  return exactNoRequest && installs[0] === "route_install_registered" && arms[0] === "route_arm_accepted"
+    && routeBoundaries.indexOf(installs[0]) < routeBoundaries.indexOf(arms[0])
+    ? "no_matching_route_entry" : "unknown"
+}
+
+function allowedCompletedFillPhases(expected: ExpectedCompletedFillMarker): readonly CompletedFillPhase[] {
+  switch (expected) {
+    case stopFirstArmed:
+    case completedFillStopped:
+      return [stopFirstArmed]
+    case grantFirstArmed:
+      return [grantFirstArmed]
+    case grantFirstAckHeld:
+    case "REVIEWED_MULTIPART_RECEIPT_OBSERVING":
+    case completedFillSubmitted:
+      return [grantFirstArmed, grantFirstAckHeld]
+    default:
+      return []
+  }
+}
+
+type CompletedFillMarkerStatus = "pending" | "ready" | "marker_duplicate" | "controller_aborted" | "runtime_error"
+  | "wrong_phase" | "process_exited" | `early_settlement_${CompletedFillSettlement}` | `unexpected_settlement_${CompletedFillSettlement}`
+
+function completedFillMarkerStatus(
+  markers: CompletedFillMarkers, expected: ExpectedCompletedFillMarker, hasExited: boolean,
+): CompletedFillMarkerStatus {
+  const expectedSettlement = expected === completedFillStopped ? "stopped" : expected === completedFillSubmitted ? "submitted" : null
+  const { settlement, stages } = markers
+  if (settlement?.count === 2 || completedFillStageMarkers.some(marker => stages[marker] === 2)) return "marker_duplicate"
+  if (markers.controllerAborted) return "controller_aborted"
+  if (markers.runtimeError) return "runtime_error"
+  if (settlement && settlement.state !== expectedSettlement) {
+    return expectedSettlement ? `unexpected_settlement_${settlement.state}` : `early_settlement_${settlement.state}`
+  }
+  const allowed = allowedCompletedFillPhases(expected)
+  if (markers.ackBeforeArm || completedFillPhases.some(phase => stages[phase] && !allowed.includes(phase))) return "wrong_phase"
+  if (settlement || (expected !== completedFillStopped && expected !== completedFillSubmitted && stages[expected] === 1)) return "ready"
+  return hasExited ? "process_exited" : "pending"
+}
+
+type PersistedCompletedFillIntent = Parameters<typeof requireCompletedFillStopSettlement>[0]["intent"]
+
+const completedFillEarlyUncertain = "completed_fill_fixture_early_settlement_submission_uncertain"
+type CompletedFillPreArmAttemptErrorCode = SafeSubmissionAttemptErrorCode | "reviewed_submission_invalid" | "reviewed_submission_adapter_unavailable"
+type CompletedFillPreArmAttemptOutcome = "reserved" | "unknown" | `failed_${CompletedFillPreArmAttemptErrorCode}`
+type CompletedFillPreArmBoundary = "claim_without_reservation" | "armed_without_marker" | "unknown"
+  | `reserved_without_arm_attempt_${CompletedFillPreArmAttemptOutcome}`
+type CompletedFillOriginalReceipt = Parameters<typeof requireCompletedFillStopSettlement>[0]["originalFill"]
+type CompletedFillPreArmWitness = Readonly<{
+  intent: PersistedCompletedFillIntent
+  originalFill: CompletedFillOriginalReceipt
+  workerMarkers: CompletedFillMarkers
+  receiverMarkers: CompletedFillMarkers
+}>
+const preArmEventTypes = ["submission_queued", "submission_execution_started", "submission_stop_protocol",
+  "submission_execution_settled", "submission_evidence_recorded", "submitted"] as const
+
+function hasCompletedFillPreArmWitness(order: CompletedFillOrder, witness: CompletedFillPreArmWitness): boolean {
+  const { intent, workerMarkers, receiverMarkers } = witness
+  const phase = order === "stop-first" ? stopFirstArmed : grantFirstArmed
+  return intent.userId === completedFillCandidates[order].userId && isApprovalHash(intent.constraintHash)
+    && intent.submitPayload.applyUrl === reviewedMultipartDestination && matchesApplyTaskSubmitPayload(intent.submitPayload, intent)
+    && intent.receiptId === `application-fill:${intent.applicationTaskId}:${intent.fillTurnId}`
+    && workerMarkers.stages.WORKER_READY === 1 && workerMarkers.stages.COMPLETED_FILL_CONTROLLER_READY === 1
+    && Object.keys(workerMarkers.stages).length === 2
+    && completedFillMarkerStatus(workerMarkers, phase, false) === "early_settlement_submission_uncertain"
+    && receiverMarkers.stages.FIXTURE_READY === 1 && receiverMarkers.stages.REVIEWED_BROWSER_WRITES_SEALED === 1
+    && Object.keys(receiverMarkers.stages).length === 3
+    && completedFillMarkerStatus(receiverMarkers, "REVIEWED_MULTIPART_RECEIVER_ARMED", false) === "ready"
+}
+
+async function readCompletedFillPreArmFacts(
+  tx: Prisma.TransactionClient, { intent, originalFill }: CompletedFillPreArmWitness,
+) {
+  const { applicationTaskId, userId, sessionId, fillTurnId, jobId, workerTaskId, receiptId, submitPayload } = intent
+  const owner = await tx.applicationTask.findUnique({ where: {
+    id: applicationTaskId, userId, sessionId, fillTurnId, fillTurnSessionId: sessionId, fillTurnUserId: userId, jobId, workerTaskId,
+    status: "waiting_for_user", checkpoint: "submission_uncertain", completedAt: null,
+    job: { is: { userId, status: "saved", workflowState: "submitting", appliedAt: null, url: submitPayload.applyUrl } },
+    fillTurn: { is: { status: "completed", error: null, rootTaskId: originalFill.rootTaskId, revision: originalFill.revision,
+      leaseVersion: originalFill.leaseVersion, completedAt: new Date(originalFill.completedAt), terminalEventSequence: originalFill.terminalEventSequence,
+      leaseOwnerId: null, leaseStartedAt: null, leaseExpiresAt: null } },
+  }, select: { id: true } })
+  if (owner?.id !== applicationTaskId) return null
+
+  // Read before comparing exact identity so scoped conflicts cannot look absent.
+  const [approvals, consumptions, attempts, events, otherReservations] = await Promise.all([
+    tx.agentApproval.findMany({
+      where: { OR: [{ id: receiptId }, { userId, sessionId, turnId: fillTurnId, taskId: applicationTaskId, type: "submit_application" }] },
+      take: 2, select: { id: true, userId: true, sessionId: true, turnId: true, taskId: true, jobId: true, toolCallId: true,
+        type: true, scopeHash: true, status: true, decidedAt: true, consumedAt: true, expiresAt: true, resourceHash: true,
+        materialHash: true, answersHash: true, nonceHash: true, revision: true, payload: true },
+    }),
+    tx.agentEvent.findMany({
+      where: { sessionId, type: "approval.consumed", OR: [
+        { correlationId: receiptId }, { idempotencyKey: `approval:${receiptId}:consumed` }, { turnId: fillTurnId, taskId: applicationTaskId },
+      ] }, take: 2,
+      select: { turnId: true, taskId: true, itemId: true, causationId: true, correlationId: true,
+        idempotencyKey: true, actor: true, sequence: true, payload: true },
+    }),
+    tx.submissionAttempt.findMany({
+      where: { OR: [{ receiptId }, { userId, jobId }] }, take: 2,
+      select: { id: true, userId: true, jobId: true, receiptId: true, constraintHash: true, artifactHash: true,
+        state: true, responseRef: true, errorCode: true, createdAt: true },
+    }),
+    tx.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: { in: [...preArmEventTypes] } },
+      take: 4, select: { id: true, type: true, actor: true, body: true, data: true, createdAt: true } }),
+    tx.agentActionReservation.findMany({ where: { OR: [{ approvalId: receiptId },
+      { userId, sessionId, turnId: fillTurnId, jobId, toolCallId: `application-submit:${applicationTaskId}`, action: "submit_application" },
+    ] }, take: 1, select: { id: true } }),
+  ])
+  return otherReservations.length === 0 ? { approvals, consumptions, attempts, events } : null
+}
+
+type CompletedFillPreArmFacts = Awaited<ReturnType<typeof readCompletedFillPreArmFacts>>
+
+async function classifyCompletedFillPreArm(
+  { intent, originalFill }: CompletedFillPreArmWitness, facts: CompletedFillPreArmFacts,
+): Promise<CompletedFillPreArmBoundary> {
+  if (!facts) return "unknown"
+  const { approvals, consumptions, attempts, events } = facts
+  const { submitPayload: _, receiptId, ...binding } = intent
+  const { userId, sessionId, fillTurnId, applicationTaskId, jobId, constraintHash } = binding
+  const toolCallId = `application-submit:${applicationTaskId}`
+  const approval = approvals[0]
+  if (approvals.length !== 1 || !approval || approval.id !== receiptId || approval.userId !== userId
+    || approval.sessionId !== sessionId || approval.turnId !== fillTurnId || approval.taskId !== applicationTaskId
+    || approval.jobId !== jobId || approval.toolCallId !== toolCallId || approval.type !== "submit_application"
+    || approval.scopeHash !== constraintHash || !approval.decidedAt || !approval.expiresAt || approval.decidedAt >= approval.expiresAt
+    || jsonString(jsonRecord(approval.payload), "applicationTaskId") !== applicationTaskId
+    || jsonString(jsonRecord(approval.payload), "jobId") !== jobId) return "unknown"
+
+  const { materialHash, answersHash, nonceHash, revision, expiresAt, resourceHash } = approval
+  if (!isApprovalHash(resourceHash) || !isApprovalHash(materialHash) || !isApprovalHash(answersHash) || !isApprovalHash(nonceHash)
+    || !Number.isSafeInteger(revision) || revision < 0
+    || await hashApprovalScope(protocolScope({ userId, sessionId, turnId: fillTurnId, jobId, toolCallId,
+      action: "submit_application", resourceHash, materialHash, answersHash, revision, expiresAt }, nonceHash)) !== constraintHash) return "unknown"
+
+  const queued = events.filter(event => event.type === "submission_queued")
+  const starts = events.filter(event => event.type === "submission_execution_started")
+  const stages = events.filter(event => event.type === "submission_stop_protocol")
+  const execution = { ...binding, approvalId: receiptId }
+  if (queued.length !== 1 || queued[0]?.actor !== "user" || queued[0].body !== "User approved this job for background submission."
+    || !isDeepStrictEqual(queued[0].data, { ...execution, receiptId }) || events.length !== 1 + starts.length + stages.length) return "unknown"
+  const missingArm = starts.length === 0 && stages.length === 0
+  if (attempts.length === 0) {
+    return missingArm && consumptions.length === 0 && approval.status === "approved" && approval.consumedAt === null
+      ? "claim_without_reservation" : "unknown"
+  }
+  const attempt = attempts[0], consumption = consumptions[0]
+  if (attempts.length !== 1 || !attempt?.id || attempt.userId !== userId || attempt.jobId !== jobId || attempt.receiptId !== receiptId
+    || attempt.constraintHash !== constraintHash || attempt.artifactHash !== resourceHash || attempt.responseRef !== null
+    || !(queued[0].createdAt <= attempt.createdAt)
+    || !(attempt.state === "reserved" && attempt.errorCode === null
+      || attempt.state === "failed" && typeof attempt.errorCode === "string" && attempt.errorCode.trim())
+    || approval.status !== "consumed" || !approval.consumedAt || approval.consumedAt < approval.decidedAt || approval.consumedAt >= expiresAt
+    || consumptions.length !== 1 || !consumption || consumption.turnId !== fillTurnId || consumption.taskId !== applicationTaskId
+    || consumption.itemId !== null || consumption.causationId !== null || consumption.actor !== "system"
+    || consumption.correlationId !== receiptId || consumption.idempotencyKey !== `approval:${receiptId}:consumed`
+    || consumption.sequence <= originalFill.terminalEventSequence || !isDeepStrictEqual(consumption.payload, {
+      approvalId: receiptId, action: "submit_application", scopeHash: constraintHash, revision,
+    })) return "unknown"
+  if (missingArm) {
+    if (attempt.state === "reserved") return "reserved_without_arm_attempt_reserved"
+    const code = attempt.errorCode === "reviewed_submission_invalid" || attempt.errorCode === "reviewed_submission_adapter_unavailable"
+      ? attempt.errorCode : diagnosticSubmissionAttemptErrorCode(attempt.errorCode)
+    return code && code !== "other" ? `reserved_without_arm_attempt_failed_${code}` : "reserved_without_arm_attempt_unknown"
+  }
+
+  const arm = stages[0], start = starts[0], record = parseApplicationSubmissionStopRecord(arm?.data)
+  if (starts.length !== 1 || stages.length !== 1 || !start || !arm || record?.stage !== "armed") return "unknown"
+  const expectedStart = { ...execution, executionId: record.executionId }
+  const expectedArm = { ...expectedStart, receiptId }
+  // The staged gate writes both receipts with NOW() in the same arm transaction.
+  return start.createdAt.getTime() === arm.createdAt.getTime() && attempt.createdAt <= start.createdAt
+    && start.id === `evt_${record.executionId}` && start.actor === "worker" && start.body === "Submit execution started"
+    && isDeepStrictEqual(start.data, expectedStart)
+    && arm.id === applicationSubmissionStopEventId(expectedArm, "armed") && arm.actor === "worker"
+    && arm.body === "Application submission Stop protocol state recorded."
+    && matchesExactApplicationSubmissionStopAttempt(arm.data, expectedArm) ? "armed_without_marker" : "unknown"
+}
+
+async function readCompletedFillPreArmBoundary(
+  observer: Pick<PrismaClient, "$transaction">, order: CompletedFillOrder, witness: CompletedFillPreArmWitness,
+): Promise<CompletedFillPreArmBoundary> {
+  try {
+    assertCompletedFillIntegrationGuard()
+    if (!hasCompletedFillPreArmWitness(order, witness)) return "unknown"
+    const { lockOpenSession } = await import("./transaction")
+    const { userId, sessionId } = witness.intent
+    return await observer.$transaction(async tx => {
+      await requireTaggedConnection(tx, observerApplicationName)
+      await tx.$queryRaw`SELECT set_config('app.user_id', ${userId}, true),
+        set_config('lock_timeout', '300ms', true), set_config('statement_timeout', '600ms', true)`
+      await acquireSourceMaterialFence(tx, [userId])
+      await lockOpenSession(tx, sessionId, userId)
+      return classifyCompletedFillPreArm(witness, await readCompletedFillPreArmFacts(tx, witness))
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 250, timeout: 1_000 })
+  } catch {
+    return "unknown"
+  }
+}
+
+async function writeCompletedFillCommand(child: Child, command: string): Promise<void> {
+  const input = child.stdin
+  if (!input || input.destroyed || input.writableEnded || exited(child)) throw new Error("completed_fill_fixture_command_unavailable")
+  await new Promise<void>((ready, reject) => {
+    const failed = () => reject(new Error("completed_fill_fixture_command_failed"))
+    input.once("error", failed)
+    input.write(command + "\n", error => {
+      if (error) { failed(); return }
+      input.off("error", failed)
+      ready()
+    })
+  })
+}
+
+async function waitCompletedFillMarker(child: Child, expected: ExpectedCompletedFillMarker, timeoutMs = 30_000): Promise<void> {
+  const deadlineAt = Date.now() + timeoutMs
+  while (Date.now() < deadlineAt) {
+    const status = completedFillMarkerStatus(child.completedFillMarkers, expected, exited(child))
+    if (status === "ready") return
+    if (status !== "pending") throw new Error("completed_fill_fixture_" + status)
+    await delay(20)
+  }
+  throw new Error("completed_fill_fixture_marker_timeout")
+}
+
+describe("completed Fill fixture marker diagnostics", () => {
+  function observe(stdout: readonly string[], stderr: readonly string[] = []) {
+    const markers = createCompletedFillMarkers()
+    for (const line of stdout) captureCompletedFillMarker(markers, line, true)
+    for (const line of stderr) captureCompletedFillMarker(markers, line, false)
+    return markers
+  }
+
+  it("keeps the last proven Worker milestone independently of readiness and arm markers", () => {
+    const lines = completedFillWorkerMilestones.slice(0, 6).map(stage => completedFillWorkerMilestonePrefix + " " + stage)
+    const markers = observe([...lines, completedFillSettlementPrefix + " submission_uncertain"])
+    expect(lastCompletedFillWorkerMilestone(markers)).toBe("browser_entered")
+    expect(Object.keys(markers.stages)).toEqual([])
+    expect(completedFillMarkerStatus(markers, stopFirstArmed, false)).toBe("early_settlement_submission_uncertain")
+  })
+
+  it("retains a confirmed reservation before arm and refuses an arm that skipped its reservation", () => {
+    const prefix = completedFillWorkerMilestones.slice(0, -2).map(stage => completedFillWorkerMilestonePrefix + " " + stage)
+    const reservation = completedFillWorkerMilestonePrefix + " reservation_confirmed"
+    const arm = completedFillWorkerMilestonePrefix + " arm_committed"
+    const uncertain = completedFillSettlementPrefix + " submission_uncertain"
+    expect(lastCompletedFillWorkerMilestone(observe([...prefix, reservation, uncertain]))).toBe("reservation_confirmed")
+    expect(lastCompletedFillWorkerMilestone(observe([...prefix, reservation, arm]))).toBe("arm_committed")
+    expect(lastCompletedFillWorkerMilestone(observe([...prefix, arm]))).toBe("unknown")
+  })
+
+  it("fails closed on missing, duplicate, invalid, skipped, or late Worker milestones", () => {
+    const claim = completedFillWorkerMilestonePrefix + " claim_confirmed"
+    const loaded = completedFillWorkerMilestonePrefix + " materials_loaded"
+    const settled = completedFillSettlementPrefix + " submission_uncertain"
+    for (const lines of [[], [claim, claim], [claim, loaded], [claim, completedFillWorkerMilestonePrefix + " raw"],
+      [settled, claim], [completedFillWorkerMilestonePrefix]]) {
+      expect(lastCompletedFillWorkerMilestone(observe(lines))).toBe("unknown")
+    }
+    expect(lastCompletedFillWorkerMilestone(observe([], [claim]))).toBe("unknown")
+  })
+
+  it.each([
+    ["no_matching_request", "no_matching_request"],
+    ["request_seen_without_arm", "request_seen_without_arm"],
+    ["arm_attempted", "arm_attempted_without_commit"],
+  ] as const)("combines the settled %s observation with exact missing-arm proof", (observation, expected) => {
+    const prefix = completedFillWorkerMilestones.slice(0, -1).map(stage => completedFillWorkerMilestonePrefix + " " + stage)
+    const settled = completedFillSettlementPrefix + " submission_uncertain"
+    const markers = observe([...prefix, completedFillAttachmentCapturePrefix + " attachment_unavailable",
+      completedFillRequestObservationPrefix + " " + observation, settled])
+    expect(lastCompletedFillWorkerMilestone(markers)).toBe("reservation_confirmed")
+    expect(completedFillPreArmRequestDiagnostic(markers, "reserved_without_arm_attempt_failed_browser_manual"))
+      .toBe("_request_boundary_" + expected + "_attachment_capture_attachment_unavailable")
+    for (const persisted of ["armed_without_marker", "claim_without_reservation", "unknown"] as const) {
+      expect(completedFillPreArmRequestDiagnostic(markers, persisted)).toBe("_request_boundary_unknown_attachment_capture_unknown")
+    }
+  })
+
+  it("fails closed on premature, duplicate, malformed and late request or attachment observations", () => {
+    const prefix = completedFillWorkerMilestones.slice(0, -1).map(stage => completedFillWorkerMilestonePrefix + " " + stage)
+    const settled = completedFillSettlementPrefix + " submission_uncertain"
+    const request = completedFillRequestObservationPrefix + " arm_attempted"
+    const capture = completedFillAttachmentCapturePrefix + " bound"
+    const unknown = "_request_boundary_unknown_attachment_capture_unknown"
+    const persisted = "reserved_without_arm_attempt_failed_browser_manual"
+    for (const lines of [
+      [request, capture, ...prefix, settled],
+      [...prefix, request, request, capture, capture, settled],
+      [...prefix, completedFillRequestObservationPrefix + " private", completedFillAttachmentCapturePrefix + " private", settled],
+      [...prefix, request, capture, settled, request, capture],
+      [...prefix, settled, request, capture],
+      [...prefix, request, capture, settled, settled],
+    ]) {
+      expect(completedFillPreArmRequestDiagnostic(observe(lines), persisted)).toBe(unknown)
+    }
+    expect(completedFillPreArmRequestDiagnostic(observe([...prefix, settled], [request, capture]), persisted)).toBe(unknown)
+  })
+
+  it("reports no matching route entry only from exact install, arm, request, and attachment evidence", () => {
+    const prefix = completedFillWorkerMilestones.slice(0, -1).map(stage => completedFillWorkerMilestonePrefix + " " + stage)
+    const route = (value: string) => completedFillRouteBoundaryPrefix + " " + value
+    const markers = observe([...prefix, completedFillRequestObservationPrefix + " no_matching_request",
+      completedFillAttachmentCapturePrefix + " bound", route("route_install_registered"), route("route_arm_accepted"),
+      completedFillSettlementPrefix + " submission_uncertain"])
+    expect(completedFillRouteDiagnostic(markers, "reserved_without_arm_attempt_failed_browser_manual")).toBe("no_matching_route_entry")
+    expect(completedFillRouteDiagnostic(markers, "unknown")).toBe("unknown")
+    const reversed = observe([...prefix, completedFillRequestObservationPrefix + " no_matching_request",
+      completedFillAttachmentCapturePrefix + " bound", route("route_arm_accepted"), route("route_install_registered"),
+      completedFillSettlementPrefix + " submission_uncertain"])
+    expect(completedFillRouteDiagnostic(reversed, "reserved_without_arm_attempt_failed_browser_manual")).toBe("unknown")
+  })
+
+  it("reports only the first closed route-entry or candidate result and rejects ambiguous traces", () => {
+    const prefix = completedFillWorkerMilestones.slice(0, -1).map(stage => completedFillWorkerMilestonePrefix + " " + stage)
+    const route = (value: string) => completedFillRouteBoundaryPrefix + " " + value
+    const persisted = "reserved_without_arm_attempt_failed_browser_manual"
+    const rejected = observe([...prefix, route("route_install_registered"), route("route_entry_same_page_main_frame"),
+      route("candidate_rejected_not_armed"), completedFillSettlementPrefix + " submission_uncertain"])
+    expect(completedFillRouteDiagnostic(rejected, persisted)).toBe("candidate_rejected_not_armed")
+    const otherPage = observe([...prefix, route("route_entry_other_page"), completedFillSettlementPrefix + " submission_uncertain"])
+    expect(completedFillRouteDiagnostic(otherPage, persisted)).toBe("route_entry_other_page")
+    for (const lines of [
+      [...prefix, route("untrusted request data"), completedFillSettlementPrefix + " submission_uncertain"],
+      [...prefix, route("route_entry_same_page_main_frame"), route("route_entry_same_page_main_frame"), completedFillSettlementPrefix + " submission_uncertain"],
+      [...prefix, completedFillSettlementPrefix + " submission_uncertain", route("route_entry_same_page_main_frame")],
+    ]) expect(completedFillRouteDiagnostic(observe(lines), persisted)).toBe("unknown")
+  })
+
+  it("requires exactly one bound attachment capture for the protected result", () => {
+    const bound = completedFillAttachmentCapturePrefix + " bound"
+    const unavailable = completedFillAttachmentCapturePrefix + " attachment_unavailable"
+    expect(() => requireBoundCompletedFillAttachment(["WORKER_READY", bound])).not.toThrow()
+    for (const lines of [[], [unavailable], [bound, bound], [bound, unavailable], [bound, completedFillAttachmentCapturePrefix]]) {
+      expect(() => requireBoundCompletedFillAttachment(lines)).toThrow("completed_fill_fixture_attachment_binding_unconfirmed")
+    }
+  })
+
+  it.each(completedFillSettlements)("classifies the closed early %s disposition", state => {
+    const markers = observe([completedFillSettlementPrefix + " " + state])
+    expect(completedFillMarkerStatus(markers, stopFirstArmed, false)).toBe("early_settlement_" + state)
+  })
+
+  it("keeps an early settlement fatal even when the expected phase is already visible", () => {
+    const markers = observe([stopFirstArmed, completedFillStopped])
+    expect(completedFillMarkerStatus(markers, stopFirstArmed, false)).toBe("early_settlement_stopped")
+    expect(completedFillMarkerStatus(markers, completedFillStopped, false)).toBe("ready")
+    expect(completedFillMarkerStatus(observe([completedFillStopped]), completedFillSubmitted, false))
+      .toBe("unexpected_settlement_stopped")
+  })
+
+  it("retains only fixed fields for an unrecognized disposition and unrelated output", () => {
+    const privateText = "private-user-id and raw error material"
+    const markers = observe([privateText, completedFillSettlementPrefix + " stopped " + privateText], [privateText])
+    expect(completedFillMarkerStatus(markers, stopFirstArmed, false)).toBe("early_settlement_invalid")
+    expect(JSON.stringify(markers)).not.toContain(privateText)
+  })
+
+  it("distinguishes controller abort, runtime error, clean absence and process exit", () => {
+    expect(completedFillMarkerStatus(observe(["COMPLETED_FILL_CONTROLLER_ABORTED"]), stopFirstArmed, false)).toBe("controller_aborted")
+    expect(completedFillMarkerStatus(observe([], ["COMPLETED_FILL_CONTROLLER_ABORTED"]), stopFirstArmed, true)).toBe("controller_aborted")
+    expect(completedFillMarkerStatus(observe(["COMPLETED_FILL_RUNTIME_ERROR"]), grantFirstArmed, false)).toBe("runtime_error")
+    const markers = observe([], [stopFirstArmed, completedFillStopped])
+    expect(completedFillMarkerStatus(markers, stopFirstArmed, false)).toBe("pending")
+    expect(completedFillMarkerStatus(markers, stopFirstArmed, true)).toBe("process_exited")
+  })
+
+  it("saturates duplicate observations and rejects a second disposition", () => {
+    const repeated = observe(Array(100).fill(stopFirstArmed))
+    expect(repeated.stages[stopFirstArmed]).toBe(2)
+    expect(completedFillMarkerStatus(repeated, stopFirstArmed, false)).toBe("marker_duplicate")
+    expect(completedFillMarkerStatus(observe([completedFillStopped, completedFillSubmitted]), completedFillStopped, false))
+      .toBe("marker_duplicate")
+  })
+
+  it("rejects foreign, premature and out-of-order phases while allowing the retained grant-first predecessor", () => {
+    expect(completedFillMarkerStatus(observe([grantFirstArmed]), stopFirstArmed, false)).toBe("wrong_phase")
+    const ordered = observe([grantFirstArmed, grantFirstAckHeld])
+    expect(completedFillMarkerStatus(ordered, grantFirstArmed, false)).toBe("wrong_phase")
+    expect(completedFillMarkerStatus(ordered, grantFirstAckHeld, false)).toBe("ready")
+    expect(completedFillMarkerStatus(observe([grantFirstAckHeld, grantFirstArmed]), grantFirstAckHeld, false)).toBe("wrong_phase")
+    expect(completedFillMarkerStatus(observe([grantFirstArmed]), grantFirstAckHeld, false)).toBe("pending")
+  })
+
+  it("throws the closed diagnostic instead of succeeding on an armed marker followed by early settlement", async () => {
+    const child = { completedFillMarkers: observe([stopFirstArmed, "COMPLETED_FILL_STOP_SETTLED commit_uncertain"]),
+      exitCode: null, signalCode: null } as Child
+    await expect(waitCompletedFillMarker(child, stopFirstArmed)).rejects.toThrow("completed_fill_fixture_early_settlement_commit_uncertain")
+  })
+
+  it("accepts the receiver's exact receipt-release marker", () => {
+    const marker = "REVIEWED_MULTIPART_RECEIPT_RELEASED"
+    expect(completedFillMarkerStatus(observe([marker]), marker, false)).toBe("ready")
+  })
+
+  it("keeps the ordinary timeout classification when no marker arrives", async () => {
+    const child = { completedFillMarkers: observe([]), exitCode: null, signalCode: null } as Child
+    await expect(waitCompletedFillMarker(child, stopFirstArmed, 0)).rejects.toThrow("completed_fill_fixture_marker_timeout")
+  })
+})
+
+async function joinCompletedFillProcess(child: Child | undefined): Promise<boolean> {
+  if (!child) return true
+  if (!exited(child)) {
+    const commandSent = await beforeDeadline(() => writeCompletedFillCommand(child, "shutdown"), Date.now() + 1_000)
+      .then(() => true, () => false)
+    if (commandSent && await waitExit(child, 10_000)) return child.exitCode === 0
+    if (!exited(child)) {
+      child.kill("SIGKILL")
+      await waitExit(child, 1_000)
+    }
+    return false
+  }
+  return child.exitCode === 0
+}
+
+describe("completed Fill pre-arm boundary readback", () => {
+  async function fixture(order: CompletedFillOrder = "stop-first") {
+    const { createSubmitIntent } = await import("@/lib/apply-queue-client")
+    const userId = completedFillCandidates[order].userId
+    const sessionId = "session", jobId = "job", fillTurnId = "fill-turn", applicationTaskId = "task"
+    const receiptId = `application-fill:${applicationTaskId}:${fillTurnId}`, toolCallId = `application-submit:${applicationTaskId}`
+    const resourceHash = "a".repeat(64), materialHash = "b".repeat(64), answersHash = "c".repeat(64), nonceHash = "d".repeat(64)
+    const expiresAt = new Date("2026-01-01T02:00:00Z"), decidedAt = new Date("2026-01-01T00:00:00Z")
+    const consumedAt = new Date("2026-01-01T01:00:00Z"), revision = 1
+    const constraintHash = await hashApprovalScope(protocolScope({ userId, sessionId, turnId: fillTurnId, jobId, toolCallId,
+      action: "submit_application", resourceHash, materialHash, answersHash, revision, expiresAt }, nonceHash))
+    const { payload: intent } = createSubmitIntent({ userId, sessionId, fillTurnId, jobId, applicationTaskId,
+      receiptId, constraintHash, operation: "submit", applyUrl: reviewedMultipartDestination, personaId: "server-side", resumePath: "" })
+    const { submitPayload: _, receiptId: approvalId, ...binding } = intent
+    const workerMarkers = createCompletedFillMarkers(), receiverMarkers = createCompletedFillMarkers()
+    for (const marker of ["WORKER_READY", "COMPLETED_FILL_CONTROLLER_READY", "COMPLETED_FILL_STOP_SETTLED submission_uncertain"]) {
+      captureCompletedFillMarker(workerMarkers, marker, true)
+    }
+    for (const marker of ["FIXTURE_READY", "REVIEWED_BROWSER_WRITES_SEALED", "REVIEWED_MULTIPART_RECEIVER_ARMED"]) {
+      captureCompletedFillMarker(receiverMarkers, marker, true)
+    }
+    const originalFill: CompletedFillOriginalReceipt = { rootTaskId: "root", revision: 1, leaseVersion: 1,
+      completedAt: decidedAt.toISOString(), terminalEventSequence: BigInt(4), stepOrdinal: 1, finalResponseSha256: "e".repeat(64) }
+    const witness = { intent, originalFill, workerMarkers, receiverMarkers }
+    const approval = { id: receiptId, userId, sessionId, turnId: fillTurnId, taskId: applicationTaskId, jobId, toolCallId,
+      type: "submit_application", scopeHash: constraintHash, status: "approved", decidedAt, consumedAt: null, expiresAt, resourceHash,
+      materialHash, answersHash, nonceHash, revision, payload: { applicationTaskId, jobId } }
+    const queued = { id: "queued", type: "submission_queued", actor: "user", body: "User approved this job for background submission.",
+      data: { ...binding, approvalId, receiptId }, createdAt: decidedAt }
+    const claimed = { approvals: [approval], consumptions: [], attempts: [], events: [queued] } satisfies NonNullable<CompletedFillPreArmFacts>
+    const consumption = { turnId: fillTurnId, taskId: applicationTaskId, itemId: null, causationId: null,
+      correlationId: receiptId, idempotencyKey: `approval:${receiptId}:consumed`, actor: "system", sequence: BigInt(5),
+      payload: { approvalId, action: "submit_application", scopeHash: constraintHash, revision } }
+    const attempt = { id: "attempt", userId, jobId, receiptId, constraintHash, artifactHash: resourceHash,
+      state: "reserved", responseRef: null, errorCode: null, createdAt: consumedAt } as const
+    const reserved = { approvals: [{ ...approval, status: "consumed", consumedAt }], consumptions: [consumption], attempts: [attempt],
+      events: [queued] } satisfies NonNullable<CompletedFillPreArmFacts>
+    const executionId = "execution", createdAt = new Date("2026-01-01T01:00:01Z")
+    const start = { id: `evt_${executionId}`, type: "submission_execution_started", actor: "worker", body: "Submit execution started",
+      data: { ...binding, approvalId, executionId }, createdAt }
+    const arm = { id: applicationSubmissionStopEventId({ ...binding, approvalId, receiptId }, "armed"),
+      type: "submission_stop_protocol", actor: "worker", body: "Application submission Stop protocol state recorded.", createdAt,
+      data: { ...start.data, receiptId, schemaVersion: APPLICATION_SUBMISSION_STOP_PROTOCOL_SCHEMA, stage: "armed" } }
+    return { witness, claimed, reserved, armed: { ...reserved, events: [queued, start, arm] }, approval, attempt, consumption, queued, start, arm }
+  }
+
+  it.each(completedFillOrders)("binds the early failure to the exact %s witness", async order => {
+    const { witness } = await fixture(order)
+    expect(hasCompletedFillPreArmWitness(order, witness)).toBe(true)
+    expect(hasCompletedFillPreArmWitness(order === "stop-first" ? "grant-first" : "stop-first", witness)).toBe(false)
+    captureCompletedFillMarker(witness.workerMarkers, order === "stop-first" ? stopFirstArmed : grantFirstArmed, true)
+    expect(hasCompletedFillPreArmWitness(order, witness)).toBe(false)
+  })
+
+  it("excludes duplicate, missing, or premature markers", async () => {
+    const { witness } = await fixture()
+    const workerMarkers = { ...witness.workerMarkers, settlement: { state: "submission_uncertain", count: 2 } } as const
+    expect(hasCompletedFillPreArmWitness("stop-first", { ...witness, workerMarkers })).toBe(false)
+    const receiverMarkers = createCompletedFillMarkers()
+    expect(hasCompletedFillPreArmWitness("stop-first", { ...witness, receiverMarkers })).toBe(false)
+    captureCompletedFillMarker(witness.receiverMarkers, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED", true)
+    expect(hasCompletedFillPreArmWitness("stop-first", witness)).toBe(false)
+  })
+
+  it("distinguishes the three exact persisted boundaries", async () => {
+    const { witness, claimed, reserved, armed, attempt } = await fixture()
+    await expect(classifyCompletedFillPreArm(witness, claimed)).resolves.toBe("claim_without_reservation")
+    await expect(classifyCompletedFillPreArm(witness, reserved)).resolves.toBe("reserved_without_arm_attempt_reserved")
+    await expect(classifyCompletedFillPreArm(witness, { ...reserved, attempts: [{ ...attempt, state: "failed", errorCode: "denied" }] }))
+      .resolves.toBe("reserved_without_arm_attempt_unknown")
+    await expect(classifyCompletedFillPreArm(witness, armed)).resolves.toBe("armed_without_marker")
+  })
+
+  it("reports only exact allowlisted error codes from the owned pre-arm attempt", async () => {
+    const { witness, reserved, attempt } = await fixture()
+    const recognized = ["stale_artifact", "submission_guard_denied", "reviewed_submission_invalid",
+      "reviewed_submission_adapter_unavailable", "browser_manual", "browser_412"] as const
+    for (const code of recognized) {
+      await expect(classifyCompletedFillPreArm(witness, { ...reserved, attempts: [{ ...attempt, state: "failed", errorCode: code }] }))
+        .resolves.toBe(`reserved_without_arm_attempt_failed_${code}`)
+    }
+    for (const code of ["provider_409", "approval_private", "browser_manual ", "browser_manual\nprivate-provider-detail"]) {
+      await expect(classifyCompletedFillPreArm(witness, { ...reserved, attempts: [{ ...attempt, state: "failed", errorCode: code }] }))
+        .resolves.toBe("reserved_without_arm_attempt_unknown")
+    }
+  })
+
+  it("fails closed on missing, conflicting, duplicate or out-of-order evidence", async () => {
+    const { witness, claimed, reserved, armed, approval, attempt, consumption, queued, start, arm } = await fixture()
+    const { receiptId: _, ...withoutReceipt } = queued.data
+    const invalid: CompletedFillPreArmFacts[] = [
+      { ...claimed, events: [{ ...queued, data: withoutReceipt }] },
+      { ...claimed, events: [{ ...queued, data: { ...queued.data, receiptId: "other-receipt" } }] },
+      null,
+      { ...claimed, approvals: [] },
+      { ...claimed, approvals: [approval, approval] },
+      { ...claimed, approvals: [{ ...approval, userId: "foreign-owner" }] },
+      { ...claimed, approvals: [{ ...approval, answersHash: "f".repeat(64) }] },
+      { ...claimed, events: [queued, queued] },
+      { ...claimed, consumptions: [consumption] },
+      { ...claimed, events: armed.events },
+      { ...reserved, attempts: [attempt, { ...attempt, receiptId: "other-receipt" }] },
+      { ...reserved, attempts: [{ ...attempt, userId: "foreign-owner" }] },
+      { ...reserved, attempts: [{ ...attempt, state: "submitted" }] },
+      { ...reserved, attempts: [{ ...attempt, state: "failed", errorCode: " " }] },
+      { ...reserved, attempts: [{ ...attempt, errorCode: "stale_artifact" }] },
+      { ...reserved, attempts: [{ ...attempt, createdAt: new Date(0) }] },
+      { ...reserved, attempts: [] },
+      { ...reserved, consumptions: [consumption, consumption] },
+      { ...reserved, consumptions: [{ ...consumption, sequence: witness.originalFill.terminalEventSequence }] },
+      { ...reserved, events: [queued, start] },
+      { ...reserved, events: [queued, arm] },
+      { ...armed, events: [queued, start, arm, arm] },
+      { ...armed, events: [queued, start, { ...arm, data: { ...arm.data, stage: "dispatch_granted" } }] },
+      { ...armed, events: [queued, start, { ...arm, data: { ...arm.data, executionId: "different-execution" } }] },
+      { ...armed, events: [queued, start, { ...arm, id: "wrong-arm-id" }] },
+      { ...armed, events: [queued, start, { ...arm, createdAt: attempt.createdAt }] },
+      { ...armed, events: [...armed.events, { ...start, type: "submission_execution_settled" }] },
+    ]
+    for (const facts of invalid) {
+      await expect(classifyCompletedFillPreArm(witness, facts)).resolves.toBe("unknown")
+    }
+  })
+})
+
+async function liveCompletedFillJob(queue: InstanceType<typeof Queue>, intent?: PersistedCompletedFillIntent) {
+  const jobs = await queue.getJobs(liveApplyStates, 0, 1)
+  const job = jobs[0]
+  if (jobs.length > 1 || (job && (!intent || job.id !== intent.workerTaskId
+    || !isDeepStrictEqual(job.data, intent.submitPayload)))) throw new Error("completed_fill_fixture_queue_conflict")
+  return job
 }
 
 async function assertEgressBlocked(): Promise<void> {
@@ -293,9 +1064,11 @@ async function assertEgressBlocked(): Promise<void> {
   }
 }
 
-function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker",
-  terminalWitness: "pre-intent" | "post-intent" = "pre-intent",
-): Child {
+function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker"
+  | "reviewed-completed-fill-worker", order?: CompletedFillOrder,
+  terminalWitness: "pre-intent" | "post-intent" = "pre-intent"): Child {
+  if ((mode === "reviewed-completed-fill-worker") !== (order !== undefined)) throw new Error("completed_fill_fixture_mode_unavailable")
+  if (order) assertCompletedFillIntegrationGuard()
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
     cwd: workerCwd,
     env: {
@@ -309,14 +1082,19 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
       BULLMQ_STALLED_INTERVAL_MS: "30000",
       ...(mode !== "site" ? {
-        APPLICATION_TASK_FULL_LOOP_USER_ID: mode === "reviewed-submit-worker" ? multipartCandidate.userId
+        APPLICATION_TASK_FULL_LOOP_USER_ID: order ? completedFillCandidates[order].userId
+          : mode === "reviewed-submit-worker" ? multipartCandidate.userId
           : mode === "reviewed-pre-intent-worker"
             ? (terminalWitness === "post-intent" ? postIntentCandidate : preIntentCandidate).userId : ids.user,
       } : {}),
+      ...(order ? { PGAPPNAME: workerApplicationName(order) } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
   }) as Child
-  Object.defineProperties(child, { lines: { value: [] }, errors: { value: [] }, runtimeObservationLines: { value: [] } })
+  Object.defineProperties(child, {
+    lines: { value: [] }, errors: { value: [] }, runtimeObservationLines: { value: [] },
+    completedFillMarkers: { value: createCompletedFillMarkers() },
+  })
   for (const [stream, target] of [[child.stdout, child.lines], [child.stderr, child.errors]] as const) {
     let pending = ""
     stream?.setEncoding("utf8")
@@ -326,8 +1104,10 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       pending = parts.pop() ?? ""
       const lines = parts.map(line => line.trim()).filter(Boolean)
       target.push(...lines)
-      if (target === child.lines) {
-        for (const line of lines) captureMultipartRuntimeObservationLine(child.runtimeObservationLines, line)
+      for (const line of lines) {
+        const stdout = target === child.lines
+        captureCompletedFillMarker(child.completedFillMarkers, line, stdout)
+        if (stdout) captureMultipartRuntimeObservationLine(child.runtimeObservationLines, line)
       }
     })
   }
@@ -572,6 +1352,7 @@ async function jsonResponse(response: Response): Promise<Record<string, unknown>
 async function startReviewedBridge(): Promise<void> {
   const { db } = await import("@/lib/db")
   reviewedRouteDb = db
+  await requireTaggedConnection(db, webApplicationName)
   const { POST } = await import("@/app/api/internal/agent-runtime/reviewed-fill/route")
   const route = "/api/internal/agent-runtime/reviewed-fill"
   let dropped = false
@@ -708,6 +1489,251 @@ async function waitForSubmissionTerminalProof(expected: {
   }
   throw new Error(`Timed out waiting for one exact Worker submission terminal proof; count=${latestCount}`)
 }
+
+const MULTIPART_TERMINAL_TASK_STATUSES = ["queued", "filling", "waiting_for_authorization", "waiting_for_user", "submitted", "failed", "cancelled"] as const
+const MULTIPART_TERMINAL_CHECKPOINTS = ["form_filled", "submission_authorized", "browser_active", "submission_request_started",
+  "submission_verified", "submission_uncertain", "submission_blocked", "user_takeover", "turn_stopped_before_submit"] as const
+const MULTIPART_QUEUE_STATES = ["waiting", "wait", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized"] as const
+const MULTIPART_ATTEMPT_STATES = ["reserved", "submitted", "failed"] as const
+const MULTIPART_ATTACHMENT_DIAGNOSTIC_STATES = [...completedFillAttachmentDiagnostics, "not_observed", "unknown"] as const
+
+function safeDiagnosticEnum(value: unknown, allowed: readonly string[], fallback = "other"): string {
+  return typeof value === "string" && allowed.includes(value) ? value : fallback
+}
+
+function safeDiagnosticCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000 ? value : null
+}
+
+function completedFillAttachmentDiagnostic(lines: readonly string[]) {
+  const candidates = lines.filter(line => line === completedFillAttachmentDiagnosticPrefix || line.startsWith(completedFillAttachmentDiagnosticPrefix))
+  if (candidates.length === 0) return "not_observed"
+  if (candidates.length !== 1) return "unknown"
+  const line = candidates[0]!
+  return completedFillAttachmentDiagnostics.find(value => line === completedFillAttachmentDiagnosticPrefix + " " + value) ?? "unknown"
+}
+
+function reviewedMultipartReleaseEntry(lines: readonly string[]) {
+  const candidates = lines.filter(line => line === reviewedMultipartReleaseEntryMarker || line.startsWith(reviewedMultipartReleaseEntryMarker + " "))
+  if (candidates.length === 0) return "not_observed"
+  return candidates.length === 1 && candidates[0] === reviewedMultipartReleaseEntryMarker ? "entered" : "unknown"
+}
+
+function reviewedMultipartContentLengthRelation(lines: readonly string[]) {
+  const candidates = lines.filter(line => line === reviewedMultipartContentLengthPrefix || line.startsWith(reviewedMultipartContentLengthPrefix + " "))
+  if (candidates.length === 0) return "not_observed"
+  if (candidates.length !== 1) return "unknown"
+  const prefix = reviewedMultipartContentLengthPrefix + " "
+  return reviewedMultipartContentLengthRelations.find(value => candidates[0] === prefix + value) ?? "unknown"
+}
+
+function reviewedMultipartGatePhaseTrace(lines: readonly string[]) {
+  const values = lines.filter(line => line === reviewedMultipartGatePhasePrefix || line.startsWith(reviewedMultipartGatePhasePrefix + " "))
+  if (values.length > reviewedMultipartGatePhases.length) return ["unknown"]
+  return values.map(line => safeDiagnosticEnum(line.slice(reviewedMultipartGatePhasePrefix.length).trim(), reviewedMultipartGatePhases, "unknown"))
+}
+
+function multipartTerminalProofDiagnosticProjection(input: {
+  attachmentCapture: unknown; attachmentDetail: unknown; releaseEntry: unknown; contentLengthRelation: unknown
+  routePhases: unknown; receiver: unknown; task: unknown; attempt: unknown; queue: unknown; proof: unknown; reconciliationFailed: unknown
+}) {
+  const receiver = jsonRecord(input.receiver), task = jsonRecord(input.task), attempt = jsonRecord(input.attempt)
+  const queue = jsonRecord(input.queue), proof = jsonRecord(input.proof)
+  const captureLabels = [...completedFillAttachmentCaptures, "not_observed", "unknown"]
+  return {
+    attachmentCapture: safeDiagnosticEnum(input.attachmentCapture, captureLabels),
+    attachmentDetail: safeDiagnosticEnum(input.attachmentDetail, MULTIPART_ATTACHMENT_DIAGNOSTIC_STATES),
+    releaseEntry: safeDiagnosticEnum(input.releaseEntry, ["entered", "not_observed", "unknown"], "unknown"),
+    contentLengthRelation: safeDiagnosticEnum(input.contentLengthRelation, [...reviewedMultipartContentLengthRelations, "not_observed", "unknown"], "unknown"),
+    routePhases: Array.isArray(input.routePhases) ? input.routePhases.slice(0, reviewedMultipartGatePhases.length)
+      .map(value => safeDiagnosticEnum(value, reviewedMultipartGatePhases, "unknown")) : ["unknown"],
+    receiver: { requests: safeDiagnosticCount(receiver?.requests), accepted: safeDiagnosticCount(receiver?.accepted), receipts: safeDiagnosticCount(receiver?.receipts) },
+    task: {
+      identity: safeDiagnosticEnum(task?.identity, ["exact", "missing", "ambiguous", "unavailable"]),
+      status: safeDiagnosticEnum(task?.status, MULTIPART_TERMINAL_TASK_STATUSES),
+      checkpoint: safeDiagnosticEnum(task?.checkpoint, MULTIPART_TERMINAL_CHECKPOINTS),
+    },
+    attempt: {
+      identity: safeDiagnosticEnum(attempt?.identity, ["exact", "missing", "ambiguous", "mismatch", "unavailable"]),
+      state: safeDiagnosticEnum(attempt?.state, MULTIPART_ATTEMPT_STATES),
+      responsePresent: attempt?.responsePresent === true,
+      constraintMatches: attempt?.constraintMatches === true,
+    },
+    queue: {
+      identity: safeDiagnosticEnum(queue?.identity, ["exact", "missing", "mismatch", "unavailable"]),
+      state: safeDiagnosticEnum(queue?.state, MULTIPART_QUEUE_STATES, "not_checked"),
+      attemptsMade: safeDiagnosticCount(queue?.attemptsMade), attemptsStarted: safeDiagnosticCount(queue?.attemptsStarted),
+      stalledCounter: safeDiagnosticCount(queue?.stalledCounter), attempts: safeDiagnosticCount(queue?.attempts),
+    },
+    proof: {
+      rows: safeDiagnosticEnum(proof?.rows, ["none", "one", "multiple", "unavailable"]),
+      identity: safeDiagnosticEnum(proof?.identity, ["exact", "invalid", "missing", "ambiguous", "unavailable"]),
+      terminalState: safeDiagnosticEnum(proof?.terminalState, ["completed", "failed"]),
+      attemptsMade: safeDiagnosticCount(proof?.attemptsMade), attempts: safeDiagnosticCount(proof?.attempts),
+    },
+    reconciliationFailed: input.reconciliationFailed === true,
+  }
+}
+
+async function multipartTerminalProofDiagnostic(input: {
+  userId: string; jobId: string; sessionId: string; applicationTaskId: string; fillTurnId: string; workerTaskId: string
+  approvalId: string; constraintHash: string; attachmentCapture: unknown; worker: Child
+}) {
+  const [stats, taskRows, attemptRows, proofRows] = await Promise.all([
+    requestFixtureStats().catch(() => null),
+    testDb.applicationTask.findMany({ where: { id: input.applicationTaskId, userId: input.userId, jobId: input.jobId,
+      sessionId: input.sessionId, fillTurnId: input.fillTurnId, workerTaskId: input.workerTaskId },
+    select: { status: true, checkpoint: true }, take: 2 }).catch(() => null),
+    testDb.submissionAttempt.findMany({ where: { receiptId: input.approvalId, userId: input.userId, jobId: input.jobId },
+      select: { state: true, responseRef: true, constraintHash: true }, take: 2 }).catch(() => null),
+    testDb.applicationTaskEvent.findMany({ where: { taskId: input.applicationTaskId, type: "submission_terminal_observed", actor: "worker" },
+      select: { taskId: true, type: true, actor: true, data: true }, take: 2 }).catch(() => null),
+  ])
+  const task = taskRows === null ? { identity: "unavailable" }
+    : taskRows.length !== 1 ? { identity: taskRows.length === 0 ? "missing" : "ambiguous" }
+    : { identity: "exact", status: taskRows[0]?.status, checkpoint: taskRows[0]?.checkpoint }
+  const attempt = attemptRows === null ? { identity: "unavailable" }
+    : attemptRows.length !== 1 ? { identity: attemptRows.length === 0 ? "missing" : "ambiguous" }
+    : { identity: attemptRows[0]?.constraintHash === input.constraintHash ? "exact" : "mismatch",
+      state: attemptRows[0]?.state, responsePresent: Boolean(attemptRows[0]?.responseRef),
+      constraintMatches: attemptRows[0]?.constraintHash === input.constraintHash }
+  let queue: Record<string, unknown> = { identity: "unavailable" }
+  try {
+    const job = await applyQueue?.getJob(input.workerTaskId)
+    if (!job) queue = { identity: applyQueue ? "missing" : "unavailable" }
+    else {
+      const payload = jsonRecord(job.data)
+      const exact = job.id === input.workerTaskId && payload?.operation === "submit" && payload.userId === input.userId
+        && payload.jobId === input.jobId && payload.sessionId === input.sessionId && payload.fillTurnId === input.fillTurnId
+        && payload.applicationTaskId === input.applicationTaskId && payload.receiptId === input.approvalId
+        && payload.constraintHash === input.constraintHash
+      queue = exact ? { identity: "exact", state: await job.getState(), attemptsMade: job.attemptsMade,
+        attemptsStarted: job.attemptsStarted, stalledCounter: job.stalledCounter, attempts: job.opts?.attempts }
+        : { identity: "mismatch" }
+    }
+  } catch { queue = { identity: "unavailable" } }
+  const proofRowsState = proofRows === null ? "unavailable" : proofRows.length === 0 ? "none" : proofRows.length === 1 ? "one" : "multiple"
+  const proofRow = proofRows?.length === 1 ? proofRows[0] : undefined, proofData = jsonRecord(proofRow?.data)
+  const proofMade = proofData?.attemptsMade, proofAttempts = proofData?.attempts
+  const proofExact = proofRows?.length === 1 && proofRow?.taskId === input.applicationTaskId
+    && proofRow.type === "submission_terminal_observed" && proofRow.actor === "worker"
+    && proofData?.applicationTaskId === input.applicationTaskId && proofData.userId === input.userId
+    && proofData.jobId === input.jobId && proofData.sessionId === input.sessionId && proofData.fillTurnId === input.fillTurnId
+    && proofData.workerTaskId === input.workerTaskId && proofData.approvalId === input.approvalId
+    && proofData.receiptId === input.approvalId && proofData.constraintHash === input.constraintHash
+    && (proofData.terminalState === "completed" || proofData.terminalState === "failed")
+    && typeof proofMade === "number" && Number.isSafeInteger(proofMade) && proofMade >= 0
+    && typeof proofAttempts === "number" && Number.isSafeInteger(proofAttempts) && proofAttempts >= 1
+    && (proofData.terminalState !== "failed" || proofMade >= proofAttempts)
+  const proof = { rows: proofRowsState, identity: proofRows === null ? "unavailable"
+    : proofRows.length === 0 ? "missing" : proofRows.length > 1 ? "ambiguous" : proofExact ? "exact" : "invalid",
+    terminalState: proofData?.terminalState, attemptsMade: proofMade, attempts: proofAttempts }
+  return multipartTerminalProofDiagnosticProjection({
+    attachmentCapture: input.attachmentCapture,
+    attachmentDetail: completedFillAttachmentDiagnostic(input.worker.lines),
+    releaseEntry: reviewedMultipartReleaseEntry(input.worker.lines),
+    contentLengthRelation: reviewedMultipartContentLengthRelation(input.worker.lines),
+    routePhases: reviewedMultipartGatePhaseTrace(input.worker.lines),
+    receiver: stats && { requests: stats.reviewedReceiverRequestCount, accepted: stats.reviewedReceiverAcceptedCount, receipts: stats.reviewedReceiverReceiptCount },
+    task, attempt, queue, proof, reconciliationFailed: input.worker.lines.includes("REVIEWED_MULTIPART_QUEUE_RECONCILE_FAILED"),
+  })
+}
+
+describe("multipart terminal proof diagnostic projection", () => {
+  it.each(completedFillAttachmentDiagnostics)("preserves the finite parser detail %s", detail => {
+    const projected = multipartTerminalProofDiagnosticProjection({
+      attachmentCapture: "attachment_unavailable", attachmentDetail: detail,
+      releaseEntry: "not_observed", contentLengthRelation: "not_observed",
+      routePhases: [],
+      receiver: null, task: null, attempt: null, queue: null, proof: null, reconciliationFailed: false,
+    })
+    expect(projected.attachmentDetail).toBe(detail)
+  })
+
+  it("keeps one exact release entry and finite captured length relation", () => {
+    expect(reviewedMultipartReleaseEntry([reviewedMultipartReleaseEntryMarker])).toBe("entered")
+    expect(reviewedMultipartReleaseEntry([])).toBe("not_observed")
+    expect(reviewedMultipartReleaseEntry([reviewedMultipartReleaseEntryMarker, reviewedMultipartReleaseEntryMarker])).toBe("unknown")
+    expect(reviewedMultipartContentLengthRelation([reviewedMultipartContentLengthPrefix + " mismatch"])).toBe("mismatch")
+    expect(reviewedMultipartContentLengthRelation([reviewedMultipartContentLengthPrefix + " private-value"])).toBe("unknown")
+    expect(reviewedMultipartContentLengthRelation([])).toBe("not_observed")
+  })
+
+  it("projects only the finite active-route phase trace", () => {
+    const attemptPhases = ["missing", "ambiguous", "identity_mismatch", "constraint_mismatch", "state_mismatch", "artifact_mismatch"]
+      .flatMap(reason => [`fence_marker_attempt_${reason}`, `fence_boundary_attempt_${reason}`])
+    expect(reviewedMultipartGatePhaseTrace([
+      reviewedMultipartGatePhasePrefix + " route_entry",
+      reviewedMultipartGatePhasePrefix + " candidate_admitted",
+      reviewedMultipartGatePhasePrefix + " verification_rejected",
+      reviewedMultipartGatePhasePrefix + " fence_marker_approval_mismatch",
+      reviewedMultipartGatePhasePrefix + " fence_boundary_lineage_superseded",
+      ...attemptPhases.map(phase => reviewedMultipartGatePhasePrefix + " " + phase),
+      reviewedMultipartGatePhasePrefix + " private_request_value",
+    ])).toEqual(["route_entry", "candidate_admitted", "verification_rejected", "fence_marker_approval_mismatch",
+      "fence_boundary_lineage_superseded", ...attemptPhases, "unknown"])
+    expect(reviewedMultipartGatePhaseTrace([])).toEqual([])
+  })
+
+  it("keeps exact bounded state while dropping identities and payloads", () => {
+    const attachmentDetail = completedFillAttachmentDiagnostic([
+      completedFillAttachmentDiagnosticPrefix + " request_body_unavailable",
+    ])
+    const projected = multipartTerminalProofDiagnosticProjection({
+      attachmentCapture: "bound", attachmentDetail, releaseEntry: "entered", contentLengthRelation: "mismatch",
+      routePhases: ["route_entry", "candidate_admitted", "verification_accepted", "fence_ready", "release_invoked"],
+      receiver: { requests: 1, accepted: 1, receipts: 1, body: "private_body" },
+      task: { identity: "exact", status: "submitted", checkpoint: "submission_verified", id: "private_task" },
+      attempt: { identity: "exact", state: "submitted", responsePresent: true, constraintMatches: true, responseRef: "private_response" },
+      queue: { identity: "exact", state: "completed", attemptsMade: 1, attemptsStarted: 1, stalledCounter: 0, attempts: 3,
+        id: "private_job", payload: "private_payload" },
+      proof: { rows: "one", identity: "exact", terminalState: "completed", attemptsMade: 1, attempts: 3, data: "private_proof" },
+      reconciliationFailed: true,
+    })
+    expect(projected).toEqual({ attachmentCapture: "bound", attachmentDetail: "request_body_unavailable",
+      releaseEntry: "entered", contentLengthRelation: "mismatch",
+      routePhases: ["route_entry", "candidate_admitted", "verification_accepted", "fence_ready", "release_invoked"],
+      receiver: { requests: 1, accepted: 1, receipts: 1 },
+      task: { identity: "exact", status: "submitted", checkpoint: "submission_verified" },
+      attempt: { identity: "exact", state: "submitted", responsePresent: true, constraintMatches: true },
+      queue: { identity: "exact", state: "completed", attemptsMade: 1, attemptsStarted: 1, stalledCounter: 0, attempts: 3 },
+      proof: { rows: "one", identity: "exact", terminalState: "completed", attemptsMade: 1, attempts: 3 }, reconciliationFailed: true })
+    const serialized = JSON.stringify(projected)
+    for (const privateValue of ["private_body", "private_task", "private_response", "private_job", "private_payload", "private_proof"]) {
+      expect(serialized.includes(privateValue)).toBe(false)
+    }
+  })
+
+  it("maps unknown labels and unbounded counters to closed fallback values", () => {
+    const privateText = "private_multipart_error_material"
+    expect(completedFillAttachmentDiagnostic([])).toBe("not_observed")
+    expect(completedFillAttachmentDiagnostic([
+      completedFillAttachmentDiagnosticPrefix + " request_body_unavailable",
+      completedFillAttachmentDiagnosticPrefix + " multipart_attachment_rejected",
+    ])).toBe("unknown")
+    expect(completedFillAttachmentDiagnostic([completedFillAttachmentDiagnosticPrefix + " " + privateText])).toBe("unknown")
+    const projected = multipartTerminalProofDiagnosticProjection({
+      attachmentCapture: "private_error", attachmentDetail: privateText,
+      releaseEntry: privateText, contentLengthRelation: privateText,
+      routePhases: [privateText],
+      receiver: { requests: -1, accepted: Number.MAX_SAFE_INTEGER, receipts: "private_count" },
+      task: { identity: "private_id", status: "private_status", checkpoint: "private_checkpoint" },
+      attempt: { identity: "private_id", state: "private_state", responsePresent: "private_ref", constraintMatches: 1 },
+      queue: { identity: "private_id", state: "private_queue", attemptsMade: -1, attemptsStarted: "private_count", stalledCounter: 0, attempts: 4 },
+      proof: { rows: "private_rows", identity: "private_identity", terminalState: "private_state", attemptsMade: -1, attempts: 1 },
+      reconciliationFailed: "private_error",
+    })
+    expect(projected).toEqual({ attachmentCapture: "other", attachmentDetail: "other",
+      releaseEntry: "unknown", contentLengthRelation: "unknown",
+      routePhases: ["unknown"],
+      receiver: { requests: null, accepted: null, receipts: null },
+      task: { identity: "other", status: "other", checkpoint: "other" },
+      attempt: { identity: "other", state: "other", responsePresent: false, constraintMatches: false },
+      queue: { identity: "other", state: "not_checked", attemptsMade: null, attemptsStarted: null, stalledCounter: 0, attempts: 4 },
+      proof: { rows: "other", identity: "other", terminalState: "other", attemptsMade: null, attempts: 1 }, reconciliationFailed: false })
+    expect(JSON.stringify(projected)).not.toContain(privateText)
+  })
+})
 
 async function matchingQueueJobs(queue: InstanceType<typeof Queue> | undefined, field: "turnId" | "taskId", id: string) {
   if (!queue) return []
@@ -1319,6 +2345,85 @@ describe("multipart root terminal diagnostic projection", () => {
   })
 })
 
+function exactMultipartModelEvent(value: unknown, input: { sessionId: string; turnId: string; rootTaskId: string; stepId: string },
+  type: "model.started" | "model.failed", afterSequence: bigint) {
+  const event = jsonRecord(value), payload = jsonRecord(event?.payload)
+  const payloadKeys = type === "model.started" ? "model,provider,taskId" : "errorCode,model,provider,taskId"
+  const codeValid = type === "model.started" || typeof payload?.errorCode === "string" && payload.errorCode.length > 0
+  return Boolean(event && payload && Object.keys(payload).sort().join(",") === payloadKeys && codeValid
+    && typeof event.id === "string" && event.id.length > 0 && event.sessionId === input.sessionId && event.turnId === input.turnId
+    && event.taskId === input.rootTaskId && event.itemId === null && event.type === type && event.actor === "orchestrator"
+    && event.correlationId === input.stepId && event.idempotencyKey === `turn:${input.turnId}:event:${type === "model.started" ? "model-started" : "model-failed"}:${input.stepId}`
+    && typeof event.sequence === "bigint" && event.sequence > afterSequence && payload.taskId === input.rootTaskId
+    && typeof payload.provider === "string" && payload.provider.length > 0 && typeof payload.model === "string" && payload.model.length > 0)
+}
+
+function multipartModelFailureProjection(input: {
+  sessionId: string; turnId: string; rootTaskId: string; stepId: string; resumedSequence: bigint
+  modelStartedEvents: readonly unknown[]; modelFailedEvents: readonly unknown[]; stepErrorCode?: unknown
+}) {
+  if (input.modelStartedEvents.length === 0) return { state: "missing" as const, errorCode: "none" }
+  if (input.modelStartedEvents.length > 1) return { state: "ambiguous" as const, errorCode: "none" }
+  const started = jsonRecord(input.modelStartedEvents[0])
+  const startedSequence = started?.sequence
+  if (typeof startedSequence !== "bigint" || !exactMultipartModelEvent(started, input, "model.started", input.resumedSequence)) {
+    return { state: "invalid" as const, errorCode: "none" }
+  }
+  if (input.modelFailedEvents.length === 0) {
+    const stepErrorCode = input.stepErrorCode
+    const errorCode = stepErrorCode == null ? "none"
+      : typeof stepErrorCode === "string" && SAFE_MODEL_FAILURE_CODES.has(stepErrorCode) ? stepErrorCode : "present"
+    return { state: "missing" as const, errorCode }
+  }
+  if (input.modelFailedEvents.length > 1) return { state: "ambiguous" as const, errorCode: "none" }
+  const failed = jsonRecord(input.modelFailedEvents[0]), payload = jsonRecord(failed?.payload)
+  if (!exactMultipartModelEvent(failed, input, "model.failed", startedSequence)) return { state: "invalid" as const, errorCode: "none" }
+  const code = payload?.errorCode
+  return { state: "exact" as const, errorCode: typeof code === "string" && SAFE_MODEL_FAILURE_CODES.has(code) ? code : "unknown" }
+}
+
+describe("multipart durable model failure projection", () => {
+  const identity = { sessionId: "private-session", turnId: "private-turn", rootTaskId: "private-root", stepId: "private-step" }
+  const started = { id: "private-start-event", ...identity, taskId: identity.rootTaskId, itemId: null, type: "model.started",
+    actor: "orchestrator", correlationId: identity.stepId, idempotencyKey: `turn:${identity.turnId}:event:model-started:${identity.stepId}`,
+    sequence: BigInt(11), payload: { taskId: identity.rootTaskId, provider: "fixture", model: "fixture-model" } }
+  const failed = { ...started, id: "private-failed-event", type: "model.failed", idempotencyKey: `turn:${identity.turnId}:event:model-failed:${identity.stepId}`,
+    sequence: BigInt(12), payload: { taskId: identity.rootTaskId, provider: "fixture", model: "fixture-model",
+      errorCode: "application_fill_tool_transcript_invalid" } }
+
+  it("projects the exact post-resume Step failure as a closed code only", () => {
+    const projected = multipartModelFailureProjection({ ...identity, resumedSequence: BigInt(10),
+      modelStartedEvents: [started], modelFailedEvents: [failed] })
+    expect(projected).toEqual({ state: "exact", errorCode: "application_fill_tool_transcript_invalid" })
+    expect(JSON.stringify(projected)).not.toContain("private")
+  })
+
+  it("rejects duplicate or mismatched Step evidence and redacts unknown codes", () => {
+    const base = { ...identity, resumedSequence: BigInt(10), modelStartedEvents: [started], modelFailedEvents: [failed] }
+    expect(multipartModelFailureProjection({ ...base, modelStartedEvents: [started, started] }).state).toBe("ambiguous")
+    expect(multipartModelFailureProjection({ ...base, modelFailedEvents: [failed, failed] }).state).toBe("ambiguous")
+    expect(multipartModelFailureProjection({ ...base, modelFailedEvents: [{ ...failed, idempotencyKey: "wrong-key" }] }).state).toBe("invalid")
+    expect(multipartModelFailureProjection({ ...base, modelFailedEvents: [{ ...failed, sequence: BigInt(11) }] }).state).toBe("invalid")
+    expect(multipartModelFailureProjection({ ...base, modelStartedEvents: [{ ...started, sequence: BigInt(10) }], modelFailedEvents: [] }).state).toBe("invalid")
+    const unknown = multipartModelFailureProjection({ ...base, modelFailedEvents: [{ ...failed,
+      payload: { taskId: identity.rootTaskId, provider: "fixture", model: "fixture-model", errorCode: "private-unlisted-code" } }] })
+    expect(unknown).toEqual({ state: "exact", errorCode: "unknown" })
+    expect(JSON.stringify(unknown)).not.toContain("private-unlisted-code")
+  })
+
+  it("uses only a post-resume latest-Step engine error as the missing-event fallback", () => {
+    const startedOnly = { ...identity, resumedSequence: BigInt(10), modelStartedEvents: [started], modelFailedEvents: [] }
+    expect(multipartModelFailureProjection({ ...startedOnly, stepErrorCode: "invalid_output" }))
+      .toEqual({ state: "missing", errorCode: "invalid_output" })
+    expect(multipartModelFailureProjection({ ...startedOnly, stepErrorCode: "private-error" }))
+      .toEqual({ state: "missing", errorCode: "present" })
+    expect(multipartModelFailureProjection({ ...startedOnly, stepErrorCode: null }))
+      .toEqual({ state: "missing", errorCode: "none" })
+    expect(multipartModelFailureProjection({ ...startedOnly, modelStartedEvents: [], stepErrorCode: "invalid_output" }))
+      .toEqual({ state: "missing", errorCode: "none" })
+  })
+})
+
 function multipartApprovalProjection(ack: Record<string, unknown>) {
   if (ack.projectionPending === true) return "pending"
   return ack.projectionPending === undefined && jsonRecord(ack.event) ? "completed" : "unknown"
@@ -1329,21 +2434,26 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
   const records = lines.filter(line => line.startsWith(MULTIPART_RUNTIME_OBSERVATION_PREFIX))
   if (records.length === 0) return { state: "missing" as const }
   if (records.length > 4) return { state: "ambiguous" as const }
-  const phases = ["state_loader", "fill_preparation_loader", "canonical_execute"], outcomes = ["threw", "returned_failure"]
+  const phases = ["state_loader", "fill_preparation_loader", "canonical_execute", "model_step"], outcomes = ["threw", "returned_failure", "tool_call"]
   const categories = ["unknown", "application_fill_binding_invalid", "application_fill_state_invalid",
     "application_fill_material_unavailable", "turn_not_owned", "turn_goal_missing", "turn_intent_invalid",
     "selected_job_preparation_invalid", "scheduled_automation_context_invalid", "cognitive_agenda_receipt_invalid",
     "cognitive_agenda_resume_fence_invalid", "lease_not_available", "lease_lost", "persistence_conflict",
     "database_foreign_key_conflict", "database_unique_conflict", "database_serialization_failure", "database_deadlock",
-    "database_lock_unavailable", "database_query_cancelled"]
+    "database_lock_unavailable", "database_query_cancelled", "plan_advertised", "plan_unadvertised",
+    "wait_advertised", "wait_unadvertised"]
   const observations: Array<{ phase: string; outcome: string; category: string }> = []
   for (const line of records) {
     try {
       const row = jsonRecord(JSON.parse(line.slice(MULTIPART_RUNTIME_OBSERVATION_PREFIX.length)))
+      const modelToolCategory = typeof row?.category === "string" && ["plan_advertised", "plan_unadvertised",
+        "wait_advertised", "wait_unadvertised"].includes(row.category)
       if (!row || Object.keys(row).sort().join(",") !== ["category", "outcome", "phase"].join(",")
         || typeof row.phase !== "string" || !phases.includes(row.phase)
         || typeof row.outcome !== "string" || !outcomes.includes(row.outcome)
-        || typeof row.category !== "string" || !categories.includes(row.category)) return { state: "invalid" as const }
+        || typeof row.category !== "string" || !categories.includes(row.category)
+        || (row.phase === "model_step") !== (row.outcome === "tool_call")
+        || (row.phase === "model_step") !== modelToolCategory) return { state: "invalid" as const }
       observations.push({ phase: row.phase, outcome: row.outcome, category: row.category })
     } catch { return { state: "invalid" as const } }
   }
@@ -1363,6 +2473,15 @@ describe("multipart runtime observation projection", () => {
       { phase: "fill_preparation_loader", outcome: "threw", category: "application_fill_state_invalid" },
     ] })
     expect(JSON.stringify(safe)).not.toContain(privateText)
+    const branch = multipartRuntimeObservationProjection([`REVIEWED_MULTIPART_RUNTIME_OBSERVATION ${JSON.stringify({
+      phase: "model_step", outcome: "tool_call", category: "wait_unadvertised",
+    })}`])
+    expect(branch).toEqual({ state: "observed", observations: [
+      { phase: "model_step", outcome: "tool_call", category: "wait_unadvertised" },
+    ] })
+    expect(multipartRuntimeObservationProjection([`REVIEWED_MULTIPART_RUNTIME_OBSERVATION ${JSON.stringify({
+      phase: "model_step", outcome: "tool_call", category: "agent.wait",
+    })}`])).toEqual({ state: "invalid" })
   })
 
   it("retains a matching diagnostic across later unrelated child output", () => {
@@ -1519,7 +2638,7 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
     testDb.agentEvent.findFirst({ where: { ...turnScope, type: { in: ["session.pause_requested", "session.resume_requested"] } },
       orderBy: { sequence: "desc" }, select: { type: true } }),
     testDb.agentStep.findFirst({ where: { ...turnScope, taskId: rootTaskId }, orderBy: { ordinal: "desc" },
-      select: { status: true, errorCode: true } }),
+      select: { id: true, status: true, errorCode: true } }),
   ])
   const wake = wakeEvents[0]
   const payload = jsonRecord(wake?.payload)
@@ -1533,17 +2652,25 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
       idempotencyKey: "agent-wakeup:" + wake.id + ":resumed", sequence: { gt: wake.sequence } },
     select: { sequence: true, createdAt: true },
   }) : null
-  const [checkpoint, modelStart] = await Promise.all([
+  const [checkpoint, modelStartedEvents] = await Promise.all([
     reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, waitItemId),
-    resumed ? testDb.agentEvent.findFirst({ where: { ...turnScope, taskId: rootTaskId, type: "model.started",
-      actor: "orchestrator", sequence: { gt: resumed.sequence } }, select: { type: true } }) : null,
+    resumed && lastStep ? testDb.agentEvent.findMany({ where: { ...turnScope, taskId: rootTaskId, type: "model.started",
+      actor: "orchestrator", correlationId: lastStep.id, idempotencyKey: `turn:${fillTurnId}:event:model-started:${lastStep.id}`,
+      sequence: { gt: resumed.sequence } }, orderBy: { sequence: "asc" }, take: 2,
+    select: { id: true, sessionId: true, turnId: true, taskId: true, itemId: true, type: true, actor: true,
+      correlationId: true, idempotencyKey: true, sequence: true, payload: true } }) : [],
   ])
+  const modelStepId = typeof lastStep?.id === "string" ? lastStep.id : ""
+  const modelEventScope = { sessionId, turnId: fillTurnId, rootTaskId, stepId: modelStepId }
+  const modelStart = resumed && modelStartedEvents.length === 1
+    && exactMultipartModelEvent(modelStartedEvents[0], modelEventScope, "model.started", resumed.sequence)
+    ? modelStartedEvents[0] : null
   if (!checkpoint.turn || checkpoint.wakeup.eventCount !== wakeEvents.length) return MULTIPART_WAKE_UNAVAILABLE
   // The actual wake consumer binds its resumed delivery to this durable event's lease owner.
   const attempt = wake && resumed ? { ...turnScope, ownerId: `wakeup:${wake.id}` } : null
   const generation = checkpoint.dispatch?.published ? checkpoint.queue.generation : null
   const resumedJobId = attempt && generation !== null ? `agent-turn-${Buffer.from(fillTurnId, "utf8").toString("base64url")}-${generation}` : null
-  const [rootRows, failedEvents, dlqRows, resumedJob] = await Promise.all([
+  const [rootRows, failedEvents, dlqRows, resumedJob, modelFailedEvents] = await Promise.all([
     testDb.subAgentTask.findMany({ where: { id: rootTaskId, rootTaskId, parentTaskId: null, sessionId, turnId: fillTurnId,
       role: "orchestrator", taskType: "root", turn: { is: { id: fillTurnId, sessionId, userId } } }, take: 2,
     select: { id: true, rootTaskId: true, parentTaskId: true, sessionId: true, turnId: true, role: true, taskType: true, status: true, failureReason: true } }),
@@ -1555,7 +2682,14 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
     resumed ? testDb.agentOutbox.findMany({ where: { topic: "agent.turn.dlq", aggregateId: fillTurnId,
       createdAt: { gte: resumed.createdAt } }, take: 2, select: { topic: true, aggregateId: true, idempotencyKey: true, payload: true } }) : [],
     resumedJobId === null ? undefined : turnQueue?.getJob(resumedJobId),
+    modelStart ? testDb.agentEvent.findMany({ where: { ...turnScope, taskId: rootTaskId, type: "model.failed", actor: "orchestrator",
+      correlationId: modelStepId, idempotencyKey: `turn:${fillTurnId}:event:model-failed:${modelStepId}`,
+      sequence: { gt: modelStart.sequence } }, orderBy: { sequence: "asc" }, take: 2,
+    select: { id: true, sessionId: true, turnId: true, taskId: true, itemId: true, type: true, actor: true,
+      correlationId: true, idempotencyKey: true, sequence: true, payload: true } }) : [],
   ])
+  const modelFailure = multipartModelFailureProjection({ ...modelEventScope, resumedSequence: resumed?.sequence ?? BigInt(0),
+    modelStartedEvents, modelFailedEvents, stepErrorCode: lastStep?.errorCode })
   const rootFailure = multipartRootFailureProjection({ rootRows, failedEvents, userId, sessionId, turnId: fillTurnId,
     rootTaskId, turnStatus: turn.status, turnError: turn.error })
 
@@ -1592,6 +2726,7 @@ async function readMultipartWakeDiagnostic(scope: MultipartWakeScope, runtimeWor
       lastStep: multipartDiagnosticState(lastStep?.status, ["queued", "running", "streaming", "waiting_for_tool", "completed", "failed", "interrupted", "cancelled"]),
       errorCode: diagnosticMachineErrorCode(lastStep?.errorCode) ?? "none",
       modelStartedAfterWake: Boolean(modelStart),
+      modelFailure,
     },
     runtimeObservation: multipartRuntimeObservationProjection(runtimeWorker?.runtimeObservationLines),
   }
@@ -1610,13 +2745,16 @@ function captureMultipartWakeDiagnostic(scope: MultipartWakeScope, ack?: Respons
 
 type MultipartWakeDiagnostic = Awaited<ReturnType<typeof captureMultipartWakeDiagnostic>>
 
-async function startReviewedSource(label: "positive" | "denied" | "multipart" | "pre-intent" | "post-intent"): Promise<ReviewedScenario> {
-  const candidate = label === "multipart" ? multipartCandidate
-    : label === "pre-intent" ? preIntentCandidate : label === "post-intent" ? postIntentCandidate : undefined
+async function startReviewedSource(label: ReviewedSourceLabel): Promise<ReviewedScenario> {
+  const order = label === "stop-first" || label === "grant-first" ? label : undefined
+  const candidate = order ? completedFillCandidates[order]
+    : label === "multipart" ? multipartCandidate : label === "pre-intent" ? preIntentCandidate
+      : label === "post-intent" ? postIntentCandidate : undefined
   const { userId, id: resumeId } = await seedCandidate(candidate)
   if (!worker || exited(worker)) {
-    if (label === "pre-intent") throw new Error("reviewed_pre_intent_worker_inactive")
-    if (label === "post-intent") throw new Error("reviewed_post_intent_worker_inactive")
+    if (order || label === "pre-intent" || label === "post-intent") {
+      throw new Error(label === "post-intent" ? "reviewed_post_intent_worker_inactive" : "reviewed_pre_intent_worker_inactive")
+    }
     worker = spawnFixture("worker")
     await waitLine(worker, "WORKER_READY", 90_000)
   }
@@ -1624,7 +2762,7 @@ async function startReviewedSource(label: "positive" | "denied" | "multipart" | 
   reviewedScopes.push(scope)
   await testDb.job.create({ data: {
     id: scope.jobId, userId, company: "ApplyMate Synthetic Fixture Employer", role: "Software Engineer", location: "Dublin",
-    url: label === "multipart" ? reviewedMultipartDestination : reviewedDestination,
+    url: order || label === "multipart" ? reviewedMultipartDestination : reviewedDestination,
     description: "Synthetic selected-job description for isolated reviewed form-fill testing.",
     keywords: "TypeScript", score: 92, workflowState: "ready_to_apply", status: "saved",
   } })
@@ -1738,6 +2876,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     subagentQueue = new Queue("agent-subagents", { connection: { host: "127.0.0.1", port: 6379, db: 15 } })
     await testDb.$connect()
     dbConnected = true
+    const observerUrl = taggedWebUrl.replace(webApplicationName, observerApplicationName)
+      + "&connection_limit=1&connect_timeout=2&pool_timeout=2&socket_timeout=2"
+    completedFillObserver = new PrismaClient({ datasources: { db: { url: observerUrl } } })
+    await requireTaggedConnection(completedFillObserver, observerApplicationName)
     await startReviewedBridge()
     site = spawnFixture("site")
     await waitLine(site, "FIXTURE_READY")
@@ -1750,6 +2892,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     try { await stopFixture(worker) } catch (error) { cleanupError = error }
     try { await stopFixture(site) } catch (error) { cleanupError ??= error }
     try { await stopReviewedBridge() } catch (error) { cleanupError ??= error }
+    try { await completedFillObserver?.$disconnect() } catch (error) { cleanupError ??= error }
     try { await cleanRunArtifacts() } catch (error) { cleanupError ??= error }
     const queueCloseDeadline = Date.now() + 4_000
     try { await closeQueueWithinDeadline(applyQueue, queueCloseDeadline) } catch (error) { cleanupError ??= error }
@@ -2137,7 +3280,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect((await requestFixtureStats()).submitCount).toBe(1)
   }, 300_000)
 
-  async function witnessReviewedFill(label: "positive" | "multipart" | "pre-intent" | "post-intent",
+  async function witnessReviewedFill(label: Exclude<ReviewedSourceLabel, "denied">,
     cleanup?: (callback: () => Promise<void>) => void,
   ) {
     const bridgeOffset = reviewedBridgeAttempts.length
@@ -2267,7 +3410,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     }, 20_000)
     expect(after.reviewedGetCount).toBeGreaterThan(before.reviewedGetCount)
     await assertNoReviewedSubmit(sessionId, applicationTaskId)
-    return { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId: submit.id, artifactHash: manifest.hash,
+    return { userId, sessionId, jobId, applicationTaskId, fillTurnId, sourceTurnId, approvalId: submit.id, artifactHash: manifest.hash,
       fillerTaskId: browserBinding.fillerTaskId, fillerAttemptCount: browserBinding.attemptCount }
   }
 
@@ -2457,6 +3600,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       && completion.sequence === turn.terminalEventSequence && completionPayload?.finalItemId === item.id
       && completionPayload.turnId === fillTurnId && completionPayload.taskId === rootTaskId,
     "Turn completion receipt binds the resumed Fill to its terminal Step and final Item").toBe(true)
+    if (!turn.completedAt || turn.terminalEventSequence === null || typeof turn.finalResponse !== "string") {
+      throw new Error("reviewed_pre_intent_terminal_fingerprint_unavailable")
+    }
+    return Object.freeze({ rootTaskId, revision: turn.revision, leaseVersion: turn.leaseVersion,
+      completedAt: turn.completedAt.toISOString(), terminalEventSequence: turn.terminalEventSequence, stepOrdinal: step.ordinal,
+      finalResponseSha256: createHash("sha256").update(turn.finalResponse).digest("hex") })
   }
 
 
@@ -2757,7 +3906,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if ((worker && !exited(worker)) || priorWorkers !== 0) throw new Error("reviewed_post_intent_worker_not_closed")
       await readReviewedPostIntentDelivery(queue)
       baseline = await requestFixtureStats()
-      worker = postIntentWorker = spawnFixture("reviewed-pre-intent-worker", "post-intent")
+      worker = postIntentWorker = spawnFixture("reviewed-pre-intent-worker", undefined, "post-intent")
       await waitLine(postIntentWorker, "WORKER_READY", 90_000)
 
       stage = "original_fill"
@@ -2924,12 +4073,25 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   }, 300_000)
 
   let reviewedBrowserContained = false
+  let needsFreshMultipartSite = false
   async function witnessBrowserContainment() {
+    if (needsFreshMultipartSite) {
+      assertCompletedFillIntegrationGuard()
+      const queue = applyQueue, priorSite = site
+      if (!queue || priorSite?.exitCode !== 0 || (worker && !exited(worker))
+        || await queue.isPaused() || await queue.getWorkersCount() !== 0) {
+        throw new Error("reviewed_multipart_fixture_not_restored")
+      }
+      await liveCompletedFillJob(queue)
+      site = spawnFixture("site")
+      await waitCompletedFillMarker(site, "FIXTURE_READY")
+      needsFreshMultipartSite = false
+    }
     if (!site?.stdin) throw new Error("reviewed_browser_containment_site_unavailable")
     const before = await requestFixtureStats()
     expect(before).toMatchObject({ reviewedBrowserWritesSealed: false, deniedBrowserWriteCount: 0,
       reviewedReceiverRequestCount: 0, blocked: [] })
-    // Keep write denial latched through teardown, after the existing submission witnesses.
+    // Keep write denial latched for the lifetime of this site.
     site.stdin.write("seal-reviewed-browser-writes\n")
     await waitLine(site, "REVIEWED_BROWSER_WRITES_SEALED")
     const probe = spawnFixture("reviewed-browser-probe")
@@ -2944,6 +4106,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   }
 
   it("denies an unrouted native reviewed POST at the browser front door", witnessBrowserContainment, 90_000)
+  // The legacy multipart test can leave its published job pending if the final hold fails.
+  it.each(completedFillOrders)("settles the real completed-Fill submission with %s", witnessCompletedFillStop, 300_000)
 
   it("requires the actual native multipart attachment before one protected submission and receipt", async ({ onTestFinished }) => {
     if (!reviewedBrowserContained) await witnessBrowserContainment()
@@ -2959,6 +4123,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await witnessReviewedFill("multipart", onTestFinished)
     const fillScope = { id: fillTurnId, userId, sessionId }
     let nativeBound = false
+    let attachmentCapture: typeof completedFillAttachmentCaptures[number] | "not_observed" | "unknown" = "not_observed"
     let holdTimeoutDiagnostics: Promise<[MultipartWakeDiagnostic, MultipartWakeDiagnostic]> | undefined
     try {
       const pendingFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
@@ -3020,6 +4185,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       submitWorkerCommands.write("start-reviewed-multipart-apply\n")
 
       const capture = await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
+      attachmentCapture = completedFillAttachmentCaptures.find(status => capture === `REVIEWED_MULTIPART_CAPTURE ${status}`) ?? "unknown"
       nativeBound = capture === "REVIEWED_MULTIPART_CAPTURE bound"
       if (nativeBound) {
         await Promise.all([waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
@@ -3040,7 +4206,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           .map(status => `REVIEWED_MULTIPART_CAPTURE ${status}`)).toContain(capture)
       }
 
-      await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
+      try {
+        await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
+      } catch (error: unknown) {
+        try {
+          const diagnostic = await multipartTerminalProofDiagnostic({ userId, jobId, sessionId, applicationTaskId, fillTurnId,
+            workerTaskId, approvalId, constraintHash, attachmentCapture, worker: submitWorker })
+          console.error("reviewed_multipart_terminal_proof_diagnostic " + JSON.stringify(diagnostic))
+        } catch { console.error("reviewed_multipart_terminal_proof_diagnostic_unavailable") }
+        throw error
+      }
       const [attempt, terminalTask, approvedReceipt] = await Promise.all([
         testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
         testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
@@ -3087,6 +4262,261 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       ? "REVIEWED_MULTIPART_HOST_DELIVERED_EXACT_ATTACHMENT_AND_RECEIPT\n"
       : "REVIEWED_MULTIPART_HOST_FAIL_CLOSED_ZERO_PRIVATE_REQUESTS\n")
   }, 300_000)
+
+  async function completeReviewedOriginalFill(order: CompletedFillOrder, queue: InstanceType<typeof Queue>) {
+    const fill = await witnessReviewedFill(order)
+    const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, fillerTaskId, fillerAttemptCount } = fill
+    const pending = await pollReviewed("completed_fill_fixture_original_wait_missing", () => testDb.agentTurn.findFirst({
+      where: { id: fillTurnId, userId, sessionId, status: "waiting_for_approval", leaseOwnerId: null, leaseExpiresAt: null },
+      select: { rootTaskId: true, finalResponse: true, leaseVersion: true },
+    }), 30_000)
+    const rootTaskId = pending.rootTaskId
+    if (!rootTaskId || pending.finalResponse !== null) throw new Error("completed_fill_fixture_original_root_missing")
+    const before = await pollReviewed("completed_fill_fixture_original_filler_missing", async () => {
+      const snapshot = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
+      if (snapshot.fillers[0]?.status !== "completed") return null
+      const filler = snapshot.fillers[0]
+      if (snapshot.fillers.length !== 1 || !snapshot.steps.length || filler.id !== fillerTaskId || filler.rootTaskId !== rootTaskId
+        || filler.parentTaskId !== rootTaskId || filler.taskType !== "application_fill_for_review" || !filler.completedAt
+        || filler.attemptCount !== fillerAttemptCount || filler.leaseOwner !== null || filler.leaseExpiresAt !== null
+        || filler.interruptRequestedAt !== null || jsonRecord(filler.result)?.status !== "filled_for_user_review") {
+        throw new Error("completed_fill_fixture_original_filler_invalid")
+      }
+      return snapshot
+    }, 30_000)
+    const browserBefore = await requestFixtureStats()
+    const [autoApply, { GET }, { POST }] = await Promise.all([
+      import("@/lib/auto-apply"),
+      import("@/app/api/agent/sessions/[id]/approvals/[approvalId]/route"),
+      import("@/app/api/agent/sessions/[id]/actions/route"),
+    ])
+    const token = await signedBearer(userId), prefix = "/api/agent/sessions/" + sessionId
+    const receipt = await GET(apiRequest(prefix + "/approvals/" + approvalId, token, "GET"), {
+      params: Promise.resolve({ id: sessionId, approvalId }),
+    })
+    const nonce = receipt.status === 200 ? jsonString(await jsonResponse(receipt), "receiptNonce") : undefined
+    if (!nonce) throw new Error("completed_fill_fixture_approval_receipt_unavailable")
+
+    let release!: (allowed: boolean) => void
+    const gate = new Promise<boolean>(resolve => { release = resolve })
+    let parkedCalls = 0, status: number | "route_error" | undefined, verified = false
+    const originalQueue = autoApply.queueAutonomousApplication
+    const spy = vi.spyOn(autoApply, "queueAutonomousApplication").mockImplementation(async input => {
+      if (input.applicationTaskId === applicationTaskId && input.userId === userId && input.sessionId === sessionId
+        && input.jobId === jobId && input.approvalId === approvalId && !input.replayOnly) {
+        parkedCalls += 1
+        if (!await gate) throw new Error("completed_fill_fixture_submit_entry_closed")
+      }
+      return originalQueue(input)
+    })
+    let approvalRequest: Promise<number | "route_error"> | undefined
+    try {
+      approvalRequest = POST(apiRequest(prefix + "/actions", token, "POST", {
+        type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
+      }), { params: Promise.resolve({ id: sessionId }) }).then(
+        response => { status = response.status; return status },
+        () => { status = "route_error"; return status },
+      )
+      await pollReviewed("completed_fill_fixture_submit_entry_timeout", async () => {
+        if (status !== undefined) throw new Error("completed_fill_fixture_submit_entry_missing")
+        return parkedCalls > 0 ? true : null
+      }, 30_000)
+      await assertReviewedPreIntent(fill, browserBefore)
+      const originalFill = await assertReviewedApprovedFillTerminal(fill, rootTaskId, pending.leaseVersion, before)
+      await assertReviewedPreIntent(fill, browserBefore)
+      if (parkedCalls !== 1 || status !== undefined || !await queue.isPaused()) {
+        throw new Error("completed_fill_fixture_submit_entry_unverified")
+      }
+      verified = true
+      return { fill, originalFill, token }
+    } finally {
+      release(verified)
+      try {
+        const response = approvalRequest && await beforeDeadline(() => approvalRequest!, Date.now() + 20_000)
+        if (verified && response !== 200) throw new Error("completed_fill_fixture_submit_approval_unconfirmed")
+      } finally { spy.mockRestore() }
+    }
+  }
+
+  async function publishCompletedFillIntent(queue: InstanceType<typeof Queue>, fill: ReviewedFillWitness): Promise<PersistedCompletedFillIntent> {
+    const { userId, jobId, sessionId, applicationTaskId, fillTurnId, approvalId } = fill
+    const [approval, rows] = await Promise.all([
+      testDb.agentApproval.findFirst({ where: { id: approvalId, userId, jobId, sessionId, taskId: applicationTaskId, turnId: fillTurnId,
+        type: "submit_application", status: "approved", decidedAt: { not: null }, consumedAt: null }, select: { scopeHash: true } }),
+      testDb.agentOutbox.findMany({ where: { aggregateId: sessionId, topic: "application.submit.dispatch" }, take: 2 }),
+    ])
+    const row = rows[0], payload = jsonRecord(row?.payload), workerTaskId = jsonString(payload, "workerTaskId")
+    const constraintHash = approval?.scopeHash
+    if (rows.length !== 1 || !row || row.publishedAt !== null || row.lastError !== null || row.attemptCount !== 0
+      || !workerTaskId || !constraintHash) throw new Error("completed_fill_fixture_original_intent_missing")
+    const identity = { userId, jobId, sessionId, applicationTaskId, fillTurnId, receiptId: approvalId, constraintHash }
+    const submitPayload = payload?.submitPayload
+    if (!matchesApplyTaskSubmitPayload(submitPayload, identity) || submitPayload.applyUrl !== reviewedMultipartDestination
+      || submitPayload.personaId !== "server-side" || submitPayload.resumePath !== ""
+      || !await matchesReviewedPreIntentSubmitOutbox(row, identity, workerTaskId)) throw new Error("completed_fill_fixture_original_intent_invalid")
+    const intent = { ...identity, workerTaskId, submitPayload }
+
+    await liveCompletedFillJob(queue)
+    if (!await queue.isPaused() || await queue.getWorkersCount() > 1) throw new Error("completed_fill_fixture_publisher_guard_unavailable")
+    // The F.2 ready child has one dormant ordinary Worker. Only its outbox publisher can advance this intent.
+    try {
+      await queue.resume()
+      await pollReviewed("completed_fill_fixture_publish_timeout", async () => {
+        const [current, delivery] = await Promise.all([
+          testDb.agentOutbox.findUnique({ where: { id: row.id }, select: { publishedAt: true, lastError: true, attemptCount: true, payload: true } }),
+          liveCompletedFillJob(queue, intent),
+        ])
+        if (!current || current.lastError !== null || !isDeepStrictEqual(current.payload, row.payload)
+          || (delivery && (await delivery.getState() !== "waiting" || delivery.attemptsStarted !== 0 || delivery.attemptsMade !== 0))) {
+          throw new Error("completed_fill_fixture_delivery_invalid")
+        }
+        return current.publishedAt && current.attemptCount === 1 && delivery ? true : null
+      }, 30_000)
+    } finally { await queue.pause() }
+
+    const delivered = await liveCompletedFillJob(queue, intent)
+    // BullMQ reports jobs in the paused list as waiting.
+    if (!await queue.isPaused() || !delivered || !["waiting", "paused"].includes(await delivered.getState())
+      || delivered.attemptsStarted !== 0 || delivered.attemptsMade !== 0 || delivered.stalledCounter !== 0
+      || await queue.getWorkersCount() > 1) throw new Error("completed_fill_fixture_paused_delivery_unconfirmed")
+    return intent
+  }
+
+  async function witnessCompletedFillStop(order: CompletedFillOrder) {
+    reviewedBrowserContained = false
+    needsFreshMultipartSite = true
+    const queue = applyQueue, observer = completedFillObserver
+    if (!queue || !observer || !turnQueue || !subagentQueue) throw new Error("completed_fill_fixture_resources_unavailable")
+    const lifetime = new AbortController()
+    let selected: Child | undefined, receiver: Child | undefined, joined: Promise<boolean> | undefined
+    let wasPaused: boolean | undefined, failure: Error | undefined
+    let earlyPreArmWitness: CompletedFillPreArmWitness | undefined
+    let stage = "setup"
+    const retire = () => joined ??= joinCompletedFillProcess(selected)
+    const abort = () => { lifetime.abort(); void retire() }
+    try {
+      assertCompletedFillIntegrationGuard()
+      wasPaused = await queue.isPaused()
+      await queue.pause()
+      await stopFixture(worker)
+      if ((worker && !exited(worker)) || await queue.getWorkersCount() !== 0
+        || await turnQueue.isPaused() || await subagentQueue.isPaused()) throw new Error("completed_fill_fixture_previous_worker_not_closed")
+      await liveCompletedFillJob(queue)
+      if (!await joinCompletedFillProcess(site)) throw new Error("completed_fill_fixture_previous_receiver_not_closed")
+      site = receiver = spawnFixture("site")
+      await waitCompletedFillMarker(receiver, "FIXTURE_READY")
+      await writeCompletedFillCommand(receiver, "seal-reviewed-browser-writes")
+      await waitCompletedFillMarker(receiver, "REVIEWED_BROWSER_WRITES_SEALED")
+      const receiverBaseline = await requestFixtureStats()
+      if (!receiverBaseline.reviewedBrowserWritesSealed || receiverBaseline.blocked.length !== 0
+        || [receiverBaseline.reviewedReceiverRequestCount, receiverBaseline.reviewedReceiverAcceptedCount,
+          receiverBaseline.reviewedReceiverReceiptCount].some(count => count !== 0)) throw new Error("completed_fill_fixture_receiver_baseline_invalid")
+
+      stage = "original_fill"
+      worker = selected = spawnFixture("reviewed-completed-fill-worker", order)
+      const stagedWorker = selected
+      await waitCompletedFillMarker(stagedWorker, "WORKER_READY", 90_000)
+      const { fill, originalFill, token } = await completeReviewedOriginalFill(order, queue)
+      const { userId, jobId, sessionId, applicationTaskId, fillTurnId, approvalId, sourceTurnId } = fill
+
+      stage = "published_delivery"
+      const intent = await publishCompletedFillIntent(queue, fill)
+      const coordinates = { userId, jobId, sessionId, applicationTaskId, fillTurnId, approvalId, rootTaskId: originalFill.rootTaskId, sourceTurnId }
+      await writeCompletedFillCommand(stagedWorker, "arm-completed-fill-stop " + JSON.stringify({ order, coordinates }))
+      await waitCompletedFillMarker(stagedWorker, "COMPLETED_FILL_CONTROLLER_READY")
+      await writeCompletedFillCommand(receiver, "arm-reviewed-multipart-receiver")
+      await waitCompletedFillMarker(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
+
+      stage = "armed"
+      await queue.resume()
+      try {
+        await waitCompletedFillMarker(stagedWorker, order === "stop-first" ? stopFirstArmed : grantFirstArmed, 60_000)
+      } catch (error) {
+        if (error instanceof Error && error.message === completedFillEarlyUncertain) {
+          earlyPreArmWitness = { intent, originalFill, workerMarkers: stagedWorker.completedFillMarkers,
+            receiverMarkers: receiver.completedFillMarkers }
+        }
+        throw error
+      }
+      // The exact job is already active. Pause the publisher's terminal recovery while proving BullMQ completion.
+      await queue.pause()
+      const active = await liveCompletedFillJob(queue, intent)
+      if (!active || await active.getState() !== "active" || active.attemptsStarted !== 1 || active.attemptsMade !== 0) {
+        throw new Error("completed_fill_fixture_armed_delivery_unconfirmed")
+      }
+      const witness = await prepareCompletedFillStopWitness({ assertGuarded: assertCompletedFillIntegrationGuard, observer,
+        scope: { userId, sessionId, fillTurnId, jobId, applicationTaskId, workerTaskId: intent.workerTaskId }, ownerToken: token, signal: lifetime.signal })
+      const release = (phase: CompletedFillPhase) => async () => {
+        await writeCompletedFillCommand(stagedWorker, "release-completed-fill-stop " + phase)
+        return true
+      }
+
+      stage = "stop_order"
+      const web = await (async () => {
+        if (order === "stop-first") return witness.run({ order, release: release(stopFirstArmed), abort })
+        await release(grantFirstArmed)()
+        await waitCompletedFillMarker(stagedWorker, grantFirstAckHeld, 8_000)
+        const outcome = await witness.run({ order, release: release(grantFirstAckHeld), abort,
+          webApplicationName, workerApplicationName: workerApplicationName(order) })
+        await waitCompletedFillMarker(stagedWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")
+        await waitCompletedFillMarker(receiver!, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED")
+        await writeCompletedFillCommand(receiver!, "release-reviewed-multipart-receipt")
+        await waitCompletedFillMarker(receiver!, "REVIEWED_MULTIPART_RECEIPT_RELEASED")
+        return outcome
+      })()
+
+      stage = "settlement"
+      const expectedState = order === "stop-first" ? "stopped" : "submitted"
+      await waitCompletedFillMarker(stagedWorker, order === "stop-first" ? completedFillStopped : completedFillSubmitted)
+      const settlement = await requireCompletedFillStopSettlement({
+        assertGuarded: assertCompletedFillIntegrationGuard, db: testDb, queue, intent, originalFill, order, web,
+        receiverBaseline, signal: lifetime.signal,
+        async readReceiver() {
+          const stats = await requestFixtureStats()
+          if (!stats.reviewedBrowserWritesSealed || stats.blocked.length !== 0 || stats.submitCount !== receiverBaseline.submitCount
+            || stats.reviewedSubmitCount !== receiverBaseline.reviewedSubmitCount
+            || stats.deniedBrowserWriteCount !== receiverBaseline.deniedBrowserWriteCount) throw new Error("completed_fill_fixture_receiver_containment_failed")
+          return stats
+        },
+        async readWorker() {
+          requireBoundCompletedFillAttachment(stagedWorker.lines)
+          return {
+            localStartAcknowledgements: stagedWorker.lines.filter(line => line === "REVIEWED_MULTIPART_START_ACKNOWLEDGED").length,
+            tokenMatchedReceipts: stagedWorker.lines.filter(line => line === "REVIEWED_MULTIPART_RECEIPT_VERIFIED").length,
+          }
+        },
+      })
+      expect(settlement.state).toBe(expectedState)
+    } catch (error) {
+      const safe = error instanceof Error && /^completed_fill_[a-z_]{1,90}$/.test(error.message) ? error.message : "unavailable"
+      failure = new Error("completed_fill_integration_" + stage + "_" + safe)
+      if (earlyPreArmWitness) failure.message += "_worker_milestone_" + lastCompletedFillWorkerMilestone(earlyPreArmWitness.workerMarkers)
+    } finally {
+      lifetime.abort()
+      let cleanupFailed = false
+      if (wasPaused !== undefined) {
+        try { await queueOperationBeforeDeadline(queue, () => queue.pause(), Date.now() + 4_000) } catch { cleanupFailed = true }
+      }
+      const workerClosed = await retire()
+      const siteClosed = await joinCompletedFillProcess(receiver)
+      cleanupFailed ||= !workerClosed || !siteClosed
+      if (!failure && !cleanupFailed && wasPaused !== undefined) {
+        try {
+          await liveCompletedFillJob(queue)
+          if (await queue.getWorkersCount() !== 0) throw new Error("completed_fill_fixture_worker_not_closed")
+          if (!wasPaused) await queueOperationBeforeDeadline(queue, () => queue.resume(), Date.now() + 4_000)
+        } catch { cleanupFailed = true }
+      }
+      // A failed case leaves dequeue paused for the suite's existing exact owned-artifact cleanup.
+      if (cleanupFailed) throw new Error(failure ? failure.message + "_cleanup_unconfirmed" : "completed_fill_integration_cleanup_unconfirmed")
+    }
+    if (failure && earlyPreArmWitness) {
+      const persisted = await readCompletedFillPreArmBoundary(observer, order, earlyPreArmWitness)
+      failure.message += "_" + persisted + completedFillPreArmRequestDiagnostic(earlyPreArmWitness.workerMarkers, persisted)
+      failure.message += "_route_boundary_" + completedFillRouteDiagnostic(earlyPreArmWitness.workerMarkers, persisted)
+    }
+    if (failure) throw failure
+  }
 })
 
 async function requestFixtureStats(): Promise<FixtureStats> {

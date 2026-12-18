@@ -10,6 +10,7 @@ vi.mock("../../queue/application-submit-fence.js", () => ({
 
 import { acquireApplicationSubmissionStartFence, isApplicationSubmissionStopped, startApplicationSubmissionStopProbe } from "./application-submission-probe.js";
 import * as reviewedFence from "../../db/reviewed-application-submit-request-fence.js";
+import type { ApplicationSubmitFenceDiagnostic, ApplicationSubmitFenceDiagnosticObserver } from "../../db/reviewed-application-submit-request-fence.js";
 import type { ApplicationSubmitIdentity } from "../../queue/application-submit-fence.js";
 
 const scope = {
@@ -130,25 +131,60 @@ describe("application submission Stop probe", () => {
 
   it("does not open a request when the exact application task is inactive", async () => {
     const { pool, clients, connect } = fakePool("in_progress", false, 0);
+    const diagnostics: ApplicationSubmitFenceDiagnostic[] = []
+    const observer: ApplicationSubmitFenceDiagnosticObserver = value => {
+      expect(clients[0]?.query).toHaveBeenLastCalledWith("ROLLBACK")
+      expect(clients[0]?.release).toHaveBeenCalledOnce()
+      diagnostics.push(value)
+    }
 
-    await expect(acquireApplicationSubmissionStartFence(pool, scope)).resolves.toMatchObject({ state: "inactive" });
+    await expect(acquireApplicationSubmissionStartFence(pool, scope, observer)).resolves.toMatchObject({ state: "inactive" });
 
     expect(connect).toHaveBeenCalledOnce();
     expect(clients[0]?.query).toHaveBeenLastCalledWith("ROLLBACK");
     expect(clients[0]?.release).toHaveBeenCalledOnce();
+    expect(diagnostics).toEqual([{ phase: "marker", rejection: "marker_cas_miss" }])
   });
 
   it("records superseded start callbacks without writing a marker or retaining a request fence", async () => {
     const { pool, clients, connect } = fakePool();
+    const diagnostics: ApplicationSubmitFenceDiagnostic[] = []
     withExactAttemptFence.mockResolvedValueOnce({ kind: "superseded" });
 
-    await expect(acquireApplicationSubmissionStartFence(pool, scope)).resolves.toMatchObject({ state: "inactive" });
+    await expect(acquireApplicationSubmissionStartFence(pool, scope, value => {
+      expect(clients[0]?.query).toHaveBeenLastCalledWith("COMMIT")
+      expect(clients[0]?.release).toHaveBeenCalledOnce()
+      diagnostics.push(value)
+    }))
+      .resolves.toMatchObject({ state: "inactive" });
 
     expect(connect).toHaveBeenCalledOnce();
     expect(clients[0]?.query).not.toHaveBeenCalledWith(expect.stringContaining("UPDATE application_tasks"), expect.anything());
     expect(appendFencedSubmitAudit).toHaveBeenCalledWith(expect.anything(), scope, "submission_start_marker");
     expect(clients[0]?.release).toHaveBeenCalledOnce();
+    expect(diagnostics).toEqual([{ phase: "marker", rejection: "lineage_superseded" }])
   });
+
+  it("distinguishes a superseded boundary after preserving the committed marker", async () => {
+    const { pool, clients } = fakePool();
+    const diagnostics: ApplicationSubmitFenceDiagnostic[] = []
+    withExactAttemptFence.mockImplementationOnce(async (_client: unknown, _identity: ApplicationSubmitIdentity, work: () => Promise<unknown>) => ({
+      kind: "current", value: await work(),
+    })).mockResolvedValueOnce({ kind: "superseded" });
+
+    const fence = await acquireApplicationSubmissionStartFence(pool, scope, value => {
+      expect(clients[1]?.query).toHaveBeenLastCalledWith("COMMIT")
+      expect(clients[1]?.release).toHaveBeenCalledOnce()
+      diagnostics.push(value)
+    })
+
+    expect(fence.state).toBe("inactive")
+    expect(diagnostics).toEqual([{ phase: "boundary", rejection: "lineage_superseded" }])
+    expect(clients[0]?.query).toHaveBeenCalledWith("COMMIT")
+    expect(clients[1]?.query).toHaveBeenCalledWith("COMMIT")
+    expect(clients[1]?.query).not.toHaveBeenCalledWith("ROLLBACK")
+    await fence.release(false)
+  })
 
   it("returns an uncertain outcome when marker COMMIT is ambiguous and never reserves the request boundary", async () => {
     const { pool, clients, connect } = fakePool("in_progress", false, 1, true);
@@ -269,7 +305,7 @@ describe("reviewed submission request boundary", () => {
     const fence = await acquireApplicationSubmissionStartFence(pool, scope);
     try {
       expect(fence.state).toBe("ready");
-      expect(inspect).toHaveBeenNthCalledWith(1, pool, clients[0], scope, { kind: "marker" });
+      expect(inspect).toHaveBeenNthCalledWith(1, pool, clients[0], scope, { kind: "marker" }, expect.any(Object));
       expect(clients[1]?.release).not.toHaveBeenCalled();
     } finally { await fence.release(true); }
     expect(clients[1]?.query).toHaveBeenLastCalledWith("COMMIT");

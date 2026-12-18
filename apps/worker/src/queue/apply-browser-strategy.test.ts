@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { runGreenhouseFlow } from "../flows/greenhouse-flow.js";
 import { getPool } from "../db/apply-results.js";
+import { createCompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js";
 import { createPgApplicationSubmitTool } from "../runtime/tools/application-submit-tool.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import type { ReviewedSubmissionRelease } from "./application-submission-route-gate.js";
-import { runApplyBrowserStrategy, runApplySubmitStrategy, type ReviewedBrowserSubmission } from "./apply-browser-strategy.js";
+import { runApplyBrowserStrategy, runApplySubmitStrategy, runCompletedFillSubmitStrategy, type ReviewedBrowserSubmission } from "./apply-browser-strategy.js";
 
 vi.mock("../flows/greenhouse-flow.js", () => ({ runGreenhouseFlow: vi.fn() }));
 vi.mock("../db/apply-results.js", () => ({ getPool: vi.fn().mockReturnValue({}) }));
@@ -136,6 +137,66 @@ describe("private reviewed strategy admission", () => {
     const options = createTool.mock.calls[0]?.[0];
     expect(options).not.toHaveProperty("submitReviewed");
     await expect(options!.submit({ beforeSubmit: vi.fn() } as never)).rejects.toMatchObject({ code: "browser_manual" });
+  });
+
+
+  describe("the completed Fill typed strategy", () => {
+    const scope = { ...approval, executionId: "execution", workerTaskId: "worker-job" };
+    const completedFillBinding = createCompletedFillSubmitReservationBinding(scope);
+    const options = { scope, completedFillBinding, prepareTransport: vi.fn() };
+    const confirmed = { state: "acknowledged_and_received" } as const;
+    const uncertain = { state: "uncertain", dispatchAcknowledged: true, receiptVerified: false } as const;
+
+    it("carries the exact reservation binding privately into the existing typed tool", async () => {
+      const job = context("greenhouse");
+      const run = vi.fn().mockResolvedValue({ status: "submitted", durationMs: 1 });
+      const reviewed = { run, settle: vi.fn().mockResolvedValue(confirmed) };
+      const execute = vi.fn().mockResolvedValue({ status: "submitted" });
+      createTool.mockReturnValueOnce({ execute } as never);
+
+      await expect(runCompletedFillSubmitStrategy(job, options, reviewed)).resolves.toEqual(confirmed);
+      expect(reviewed.settle).toHaveBeenCalledExactlyOnceWith(true);
+      expect(createTool).toHaveBeenCalledExactlyOnceWith({
+        pool: getPool(), identity: scope, completedFillBinding, submit: expect.any(Function), submitReviewed: expect.any(Function),
+      });
+      expect(execute).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: scope.sessionId, turnId: scope.fillTurnId, taskId: scope.applicationTaskId, toolCallId: "application-submit:task" }),
+        { applicationTargetId: scope.jobId, receiptId: scope.approvalId, constraintHash: scope.constraintHash },
+      );
+      const { submitReviewed, submit } = createTool.mock.calls[0]![0];
+      await expect(submit({ beforeSubmit: vi.fn() } as never)).rejects.toThrow("completed_fill_submit_provider_unavailable");
+      expect(run).not.toHaveBeenCalled();
+      const beforeSubmit = vi.fn();
+      const signal = job.state.stopController.signal;
+      await expect(submitReviewed!(
+        { reviewedCoverLetter: text, target: { applyUrl }, artifact: {}, context: { signal }, beforeSubmit } as never,
+      )).resolves.toEqual({ confirmationId: "application:task" });
+      expect(run).toHaveBeenCalledExactlyOnceWith({ reviewedCoverLetter: text, approvedApplyUrl: applyUrl, signal, beforeSubmit });
+    });
+
+    it("maps only the existing typed reservation callback onto the private milestone", async () => {
+      const observeMilestone = vi.fn();
+      const reviewed = { run: vi.fn(), settle: vi.fn().mockResolvedValue(uncertain) };
+      createTool.mockReturnValueOnce({ execute: vi.fn().mockResolvedValue({ status: "failed" }) } as never);
+      await expect(runCompletedFillSubmitStrategy(context("greenhouse"), { ...options, observeMilestone }, reviewed)).resolves.toEqual(uncertain);
+      expect(observeMilestone).not.toHaveBeenCalled();
+      const { onReservationConfirmed } = createTool.mock.calls[0]![0];
+      expect(onReservationConfirmed).toEqual(expect.any(Function));
+      onReservationConfirmed?.();
+      expect(observeMilestone).toHaveBeenCalledExactlyOnceWith("reservation_confirmed");
+      expect(reviewed.settle).toHaveBeenCalledExactlyOnceWith(false);
+    });
+
+    it.each(["replay", "tool-rejection"] as const)("leaves final disposition to the staged proof on %s", async failure => {
+      const final = failure === "tool-rejection" ? { state: "stopped" } as const : uncertain;
+      const reviewed = { run: vi.fn(), settle: vi.fn().mockResolvedValue(final) };
+      const execute = failure === "tool-rejection" ? vi.fn().mockRejectedValue(new Error("typed caller failed")) : vi.fn().mockResolvedValue({ status: "replayed" });
+      createTool.mockReturnValueOnce({ execute } as never);
+
+      await expect(runCompletedFillSubmitStrategy(context("greenhouse"), options, reviewed)).resolves.toEqual(final);
+      expect(reviewed.settle).toHaveBeenCalledExactlyOnceWith(false);
+      expect(reviewed.run).not.toHaveBeenCalled();
+    });
   });
 
   it("fails closed before any provider when reviewed selection has no submission identity", async () => {

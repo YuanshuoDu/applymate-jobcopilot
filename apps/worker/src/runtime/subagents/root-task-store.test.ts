@@ -376,6 +376,34 @@ describe("createPgRootTaskStore", () => {
     expect(update?.[0]).not.toContain("outputTokenReservationVersion")
   })
 
+  it.each([
+    { previous: ["agent.plan", "jobs.search"], requested: ["agent.wait", "jobs.search"], expected: ["agent.wait", "jobs.search", "agent.plan"] },
+    { previous: ["jobs.search"], requested: ["agent.plan", "jobs.get"], expected: ["jobs.get"] },
+  ])("preserves only the existing Root planning classification during resume", async ({ previous, requested, expected }) => {
+    const fake = fakePool(row({ allowedActions: previous }))
+    await createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs", allowedActions: requested,
+      preserveExistingPlanningClassification: true })
+    const rootRead = fake.client.query.mock.calls.find(([sql]) => sql.includes('FROM "sub_agent_tasks" task') && sql.includes("FOR UPDATE"))
+    const update = fake.client.query.mock.calls.find(([sql]) => sql.includes('SET "status" = \'running\''))
+    expect(rootRead?.[1]).toEqual(["root-turn-1", lease.sessionId, lease.turnId])
+    expect(update?.[1]?.[3]).toBe(JSON.stringify(expected))
+  })
+
+  it("fails closed on malformed existing actions before rebinding a resume Root", async () => {
+    const fake = fakePool(row({ allowedActions: { malformed: true } }))
+    await expect(createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs", allowedActions: [],
+      preserveExistingPlanningClassification: true })).rejects.toThrow("root_allowed_actions_invalid")
+    expect(fake.client.query.mock.calls.some(([sql]) => sql.includes('SET "status" = \'running\''))).toBe(false)
+    expect(fake.calls).toContain("ROLLBACK")
+  })
+
+  it("fails closed rather than creating a Root for planning-classification retention", async () => {
+    const fake = fakePool(null, 1, "running", "user-1", "root-turn-1")
+    await expect(createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs", allowedActions: ["jobs.search"],
+      preserveExistingPlanningClassification: true })).rejects.toThrow("root_task_missing")
+    expect(fake.client.query.mock.calls.some(([sql]) => sql.includes("INSERT INTO \"sub_agent_tasks\""))).toBe(false)
+  })
+
   it("rejects a secret bearing snapshot", async () => {
     const fake = fakePool()
     await expect(createPgRootTaskStore(fake.pool).ensure({ lease, goal: "Find jobs", toolPolicySnapshot: { apiKey: "secret" } })).rejects.toThrow("tool_policy_contains_secret")

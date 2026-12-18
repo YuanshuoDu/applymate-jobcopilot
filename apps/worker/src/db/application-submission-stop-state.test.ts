@@ -15,6 +15,8 @@ vi.mock("./submission-guard.js", () => ({ withExactSubmissionClientWrite: mocks.
 
 import {
   hasExactApplicationSubmissionDispatchGrantWithClient,
+  hasExactApplicationSubmissionStopBeforeGrantWithClient,
+  readExactApplicationSubmissionStopDispositionWithClient,
   recordApplicationSubmissionStopStage,
 } from "./application-submission-stop-state.js"
 import { markSubmissionRequestStarted, type ApplicationSubmissionStartScope } from "./application-task-state.js"
@@ -35,6 +37,7 @@ const startData = {
   userId: scope.userId, workerTaskId: scope.workerTaskId,
 }
 const startEvent = { taskId: scope.applicationTaskId, type: "submission_execution_started", actor: "worker", data: startData }
+const boundaryEvent = { id: "evt_" + scope.executionId, actor: "worker", exact: true }
 const { executionId: _executionId, ...stopEventKey } = attempt
 
 function stageRow(stage: ApplicationSubmissionStopStage, overrides: Record<string, unknown> = {}) {
@@ -48,7 +51,7 @@ function stageRow(stage: ApplicationSubmissionStopStage, overrides: Record<strin
 }
 
 function harness(options: {
-  taskRows?: readonly unknown[]; attemptRows?: readonly unknown[]; approval?: unknown | null; startedRows?: readonly unknown[]; events?: readonly unknown[]
+  taskRows?: readonly unknown[]; attemptRows?: readonly unknown[]; approval?: unknown | null; startedRows?: readonly unknown[]; boundaryRows?: readonly unknown[]; events?: readonly unknown[]
 } = {}) {
   const events = [...(options.events ?? [])] as Array<Record<string, unknown>>
   const calls: Array<{ sql: string; values: unknown[] }> = []
@@ -57,6 +60,7 @@ function harness(options: {
     if (sql.includes("FROM application_tasks")) return { rows: options.taskRows ?? [{ status: "filling", checkpoint: "submission_request_started", workerTaskId: scope.workerTaskId }], rowCount: 1 }
     if (sql.includes('FROM "submission_attempt"')) return { rows: options.attemptRows ?? [{ artifactHash: "artifact-hash", state: "reserved" }], rowCount: 1 }
     if (sql.includes('WHERE "id" = $1') && sql.includes('FROM "application_task_events"')) return { rows: options.startedRows ?? [startEvent], rowCount: 1 }
+    if (sql.includes('AS "exact"')) return { rows: options.boundaryRows ?? [boundaryEvent], rowCount: 1 }
     if (sql.includes('WHERE "id" = ANY($1::text[])')) {
       const ids = values[0] as string[]
       return { rows: events.filter(row => ids.includes(String(row.id))), rowCount: events.length }
@@ -184,4 +188,76 @@ describe("Worker application submission Stop storage", () => {
     await expect(recordApplicationSubmissionStopStage(test.pool, test.client, scope, "armed")).resolves.toBe("fenced")
     expect(test.events).toEqual([corrupt])
   })
+})
+
+
+describe("same-attempt Stop before dispatch", () => {
+  const armed = stageRow("armed")
+  const stopped = stageRow("stop_requested")
+
+  it("reads the exact marker and both closed stages under locks", async () => {
+    const test = harness({ events: [armed, stopped] })
+    await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(test.client, scope)).resolves.toBe(true)
+    expect(test.calls.map(({ sql }) => sql)).toEqual([
+      expect.stringMatching(/AS "exact"[\s\S]*FOR UPDATE/),
+      expect.stringMatching(/WHERE "id" = ANY[\s\S]*FOR UPDATE/),
+    ])
+  })
+
+  it.each([
+    ["no armed stage", [stopped]],
+    ["duplicate Stop stage", [armed, stopped, stopped]],
+    ["foreign execution in a Stop row", [armed, { ...stopped, data: { ...stopped.data, executionId: "other" } }]],
+    ["extra data in a Stop row", [armed, { ...stopped, data: { ...stopped.data, extra: true } }]],
+    ["wrong Stop actor", [armed, { ...stopped, actor: "worker" }]],
+  ])("rejects %s", async (_label, events) => {
+    const test = harness({ events })
+    await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(test.client, scope)).resolves.toBe(false)
+    expect(test.calls).toHaveLength(2)
+  })
+
+  it.each([
+    ["missing marker", []],
+    ["non-exact marker", [{ ...boundaryEvent, exact: false }]],
+    ["ambiguous marker", [boundaryEvent, boundaryEvent]],
+  ])("rejects a %s before reading the stages", async (_label, boundaryRows) => {
+    const test = harness({ boundaryRows, events: [armed, stopped] })
+    await expect(hasExactApplicationSubmissionStopBeforeGrantWithClient(test.client, scope)).resolves.toBe(false)
+    expect(test.calls).toHaveLength(1)
+  })
+})
+
+describe("same-attempt Stop disposition", () => {
+  const armed = stageRow("armed"), stopped = stageRow("stop_requested"), grant = stageRow("dispatch_granted")
+
+  it.each([
+    ["missing", []],
+    ["armed", [armed]],
+    ["granted", [armed, grant]],
+    ["recorded", [armed, stopped]],
+    ["conflict", [grant]],
+    ["conflict", [stopped]],
+    ["conflict", [armed, stopped, grant]],
+    ["conflict", [armed, armed]],
+    ["conflict", [armed, { ...stopped, actor: "worker" }]],
+    ["conflict", [armed, { ...stopped, data: { ...stopped.data, executionId: "another-execution" } }]],
+    ["conflict", [armed, { ...stopped, data: { ...stopped.data, extra: true } }]],
+  ] as const)("returns %s using one read of the canonical rows %#", async (expected, events) => {
+    const test = harness({ events })
+    await expect(readExactApplicationSubmissionStopDispositionWithClient(test.client, scope)).resolves.toBe(expected)
+    expect(test.calls).toEqual([{
+      sql: expect.stringMatching(/^SELECT[\s\S]*WHERE "id" = ANY[\s\S]*FOR UPDATE/),
+      values: [["armed", "stop_requested", "dispatch_granted"].map(stage =>
+        applicationSubmissionStopEventId(stopEventKey, stage as ApplicationSubmissionStopStage))],
+    }])
+    expect(mocks.withFence).not.toHaveBeenCalled()
+  })
+
+  it.each([{ turnId: "another-fill" }, { executionId: "" }, { constraintHash: "invalid" }])(
+    "distinguishes an invalid scope from missing stages %#", async drift => {
+      const test = harness()
+      await expect(readExactApplicationSubmissionStopDispositionWithClient(test.client, { ...scope, ...drift })).resolves.toBe("conflict")
+      expect(test.calls).toEqual([])
+    },
+  )
 })
