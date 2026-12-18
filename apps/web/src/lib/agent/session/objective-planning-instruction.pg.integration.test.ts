@@ -235,7 +235,7 @@ describePg("objective planning instruction source and consent", () => {
       text: "New instruction", requestId }
     await expect(saveObjectivePlanningInstruction(client, scope, reauthorization))
       .rejects.toMatchObject({ code: "planning_instruction_capacity_exceeded", status: 409 })
-    expect((await client.personaFact.findUniqueOrThrow({ where: { id: original.id } })).updatedAt).toEqual(revoked.updatedAt)
+    expect((await client.personaFact.findUniqueOrThrow({ where: { id: original.id } })).updatedAt.toISOString()).toBe(revoked.updatedAt)
     await client.personaFact.delete({ where: { id: baseIds[0]! } })
     const reauthorized = await saveObjectivePlanningInstruction(client, scope, reauthorization)
     expect(reauthorized).toMatchObject({ id: original.id, text: reauthorization.text, enabled: true })
