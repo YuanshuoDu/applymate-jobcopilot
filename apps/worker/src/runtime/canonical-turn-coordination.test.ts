@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { TaskGraphCommandPort, TaskGraphCurrentState } from "./subagents/task-graph-command-port.js"
 import type { TurnLease } from "./turns/lease.js"
 import { createCanonicalTurnCoordination } from "./canonical-turn-coordination.js"
+import { taskGraphSourceIntentRefreshBinding } from "./context/task-graph-source-intent-context.js"
 import { SessionPauseRequestedError } from "./session-gate.js"
 import { NATIVE_COORDINATION_RECEIPT_SCHEMA } from "./tools/task-graph-coordination-bridge.js"
 
@@ -27,10 +28,12 @@ function graph(nodes: TaskGraphCurrentState["nodes"] = [{
 function makeCoordination(
   readCurrent = vi.fn(async () => graph()),
   readCurrentForPlanning?: ReturnType<typeof vi.fn>,
+  readCurrentForPlanningWithClient?: ReturnType<typeof vi.fn>,
 ) {
   const commandPort = {
     appendAndSchedule: vi.fn(), appendNativeCoordination: vi.fn(), readCurrent,
     ...(readCurrentForPlanning ? { readCurrentForPlanning } : {}),
+    ...(readCurrentForPlanningWithClient ? { readCurrentForPlanningWithClient } : {}),
   } as unknown as TaskGraphCommandPort
   const coordination = createCanonicalTurnCoordination({ enabled: true, commandPort, lease })
   coordination.bindRoot({ id: "root-1", attemptCount: 2 } as never)
@@ -76,6 +79,22 @@ describe("canonical Turn native coordination", () => {
     await expect(current.coordination.checkNativeGraphCompletion()).resolves.toBeNull()
     expect(genericRead).toHaveBeenCalledTimes(1)
     expect(planningRead).toHaveBeenCalledTimes(1)
+  })
+
+  it("binds only a complete pending-input projection and rereads it on the caller transaction client", async () => {
+    const currentGraph = graph()
+    const planning = { current: { ...currentGraph, sourceIntent: [{ nodeKey: "node-1", goal: "Inspect", successCriteria: [], inputRelation: "unknown" }] },
+      graphItemId: "graph-item-1", currentInputCheckpoint: null }
+    const planningRead = vi.fn(async () => planning)
+    const planningReadWithClient = vi.fn(async () => ({ ...planning, currentInputCheckpoint: { inputThroughSequence: 9n } }))
+    const current = makeCoordination(vi.fn(async () => currentGraph), planningRead, planningReadWithClient)
+    const refreshed = await current.coordination.refresh(snapshot as never)
+    expect(taskGraphSourceIntentRefreshBinding(refreshed)).toMatchObject({ graphItemId: "graph-item-1", graphRevision: 3,
+      scope: { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentAttemptCount: 2 } })
+    const client = { query: vi.fn() }
+    const currentStep = { stepId: "step-1", attempt: 1 }
+    await current.coordination.readCurrentForPlanningWithClient(client as never, currentStep)
+    expect(planningReadWithClient).toHaveBeenCalledWith(client, expect.objectContaining({ rootTaskId: "root-1", turnLeaseVersion: 4 }), currentStep)
   })
 
   it("keeps a recovered native receipt as a completion requirement when the graph is absent", async () => {

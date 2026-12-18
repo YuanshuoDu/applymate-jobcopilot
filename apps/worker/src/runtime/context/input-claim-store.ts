@@ -1,5 +1,6 @@
 import type pg from "pg"
 import type { TenantScope } from "@jobcopilot/agent-protocol"
+import type { TaskGraphPlanningCurrentState } from "../subagents/task-graph-command-port.js"
 import { confirmAnalystCoverage, recordConfirmedAnalystCoverage, type AnalystCoverageCandidate } from "./task-graph-analyst-coverage-context.js"
 import { persistObservedSteeringMarker, type SteeringMarkerWrite } from "./steering-marker-store.js"
 import { readRootInputContext, type RootInputContextRow } from "./root-input-context-reader.js"
@@ -12,6 +13,7 @@ export interface InputClaimTransaction {
   loadUnresolvedSteeringInputs?(input: HydrationScope & { lease?: TurnExecutionFence }): Promise<readonly StoredAgentInput[]>
   loadRootInputContext?(input: { sessionId: string; turnId: string; inputId: string; lease?: TurnExecutionFence }): Promise<StoredAgentInput | null>
   appendObservedSteeringMarker?(input: SteeringMarkerWrite): Promise<void>
+  readTaskGraphPlanningForStep?(input: { stepId: string; attempt: number }): Promise<TaskGraphPlanningCurrentState>
 }
 export interface InputClaimStore {
   readonly scope: TenantScope; withTransaction<T>(work: (transaction: InputClaimTransaction) => Promise<T>): Promise<T>
@@ -23,6 +25,7 @@ export class InputClaimStoreError extends Error {
 type CheckpointRow = { inputThroughSequence: bigint | string; consumedInputIds: unknown }
 export type InputClaimQueryClient = Pick<pg.PoolClient, "query">
 type QueryClient = InputClaimQueryClient
+export type TaskGraphPlanningStepReader = (client: InputClaimQueryClient, input: { stepId: string; attempt: number }) => Promise<TaskGraphPlanningCurrentState>
 type InputRow = RootInputContextRow
 const mapInput = createStoredAgentInputMapper(message => new InputClaimStoreError("store_conflict", message))
 function checkpoint(row: CheckpointRow): StepCheckpoint {
@@ -77,7 +80,7 @@ function followUpSql(includeUnclaimed: boolean): string {
 function sortInputs(inputs: StoredAgentInput[]): StoredAgentInput[] {
   return inputs.sort((left, right) => left.acceptedSequence < right.acceptedSequence ? -1 : left.acceptedSequence > right.acceptedSequence ? 1 : left.id.localeCompare(right.id))
 }
-function createTransaction(client: QueryClient, scope: TenantScope): InputClaimTransaction {
+function createTransaction(client: QueryClient, scope: TenantScope, taskGraphReader?: TaskGraphPlanningStepReader): InputClaimTransaction {
   return {
     async getCheckpoint(input) {
       await assertInputClaimOwnerFence(client, scope, input, input.lease)
@@ -188,14 +191,15 @@ function createTransaction(client: QueryClient, scope: TenantScope): InputClaimT
       await assertInputClaimOwnerFence(client, scope, input, input.lease)
       await persistObservedSteeringMarker(client, { userId: scope.userId, sessionId: input.sessionId, turnId: input.turnId, taskId: input.taskId, lease: input.lease ? { ownerId: input.lease.ownerId, now: input.lease.now } : undefined }, input)
     },
+    ...(taskGraphReader ? { readTaskGraphPlanningForStep: input => taskGraphReader(client, input) } : {}),
   }
 }
 /** Bind to a caller-owned transaction; the caller begins it and establishes its tenant setting. */
-export function createPgInputClaimTransaction(client: InputClaimQueryClient, scope: TenantScope): InputClaimTransaction {
-  return createTransaction(client, Object.freeze({ userId: scope.userId }))
+export function createPgInputClaimTransaction(client: InputClaimQueryClient, scope: TenantScope, taskGraphReader?: TaskGraphPlanningStepReader): InputClaimTransaction {
+  return createTransaction(client, Object.freeze({ userId: scope.userId }), taskGraphReader)
 }
 
-export function createPgInputClaimStore(pool: Pick<pg.Pool, "connect">, scope: TenantScope): InputClaimStore {
+export function createPgInputClaimStore(pool: Pick<pg.Pool, "connect">, scope: TenantScope, taskGraphReader?: TaskGraphPlanningStepReader): InputClaimStore {
   const boundScope = Object.freeze({ userId: scope.userId })
   return {
     scope: boundScope,
@@ -205,7 +209,7 @@ export function createPgInputClaimStore(pool: Pick<pg.Pool, "connect">, scope: T
       try {
         await client.query("BEGIN")
         await client.query("SELECT set_config($1, $2, true)", ["app.user_id", boundScope.userId])
-        const result = await work(createPgInputClaimTransaction(client, boundScope))
+        const result = await work(createPgInputClaimTransaction(client, boundScope, taskGraphReader))
         await client.query("COMMIT")
         committed = true
         return result

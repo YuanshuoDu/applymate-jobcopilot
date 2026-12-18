@@ -131,8 +131,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     const selectedJobRootMode = selectedJobMode || Boolean(selectedJobBatch)
     let acceptedGraphWitness: Extract<Awaited<ReturnType<typeof selectedJobArtifactCompletionGateWithWitness>>, { ok: true }>['witness'] | undefined
     const nativeVerification = createCanonicalNativeVerificationRuntime({
-      pool, factory: options.nativeVerificationFactory, coordination: turnCoordination, durableWaitPort,
-      enabled: taskGraphPlanningEnabled,
+      pool, factory: options.nativeVerificationFactory, coordination: turnCoordination, durableWaitPort, enabled: taskGraphPlanningEnabled,
     })
     const nativeRootContext = await loadNativeVerificationRootContext({ state, selectedJobMode: selectedJobRootMode, taskGraphPlanningEnabled, nativeVerification, refreshTaskGraph: turnCoordination.refresh })
     const selectedJobCompletion = selectedJobMode ? createCanonicalSelectedJobCompletion({
@@ -199,8 +198,9 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     const modelSnapshot = preparedContext.modelSnapshot
     const routeTool = createToolRouterExecutor(toolRuntime.router)
     const rootToolGuards = createCanonicalRootToolGuards({ interactiveDiscoveryMode, selectedJobMode: selectedJobRootMode, objectiveTaskGraphMode: objectiveTaskGraphMode || Boolean(selectedJobBatch), objectiveRootTools: rootTools, routeTool, validateArguments: (name, args) => toolRuntime.registry.validateArguments(name, args, "1") })
+    const taskGraphPlanningReader = taskGraphPlanningEnabled ? turnCoordination.readCurrentForPlanningWithClient.bind(turnCoordination) : undefined
     const contextBuilder = withObjectiveLastSlotRepairContext(createCanonicalTurnContextBuilder({
-      pool, store: createPgInputClaimStore(pool, state.scope), baseBuilder: contextBuilderFactory?.call(options, { pool, scope: state.scope }), scope: state.scope, lease,
+      pool, store: createPgInputClaimStore(pool, state.scope, taskGraphPlanningReader), baseBuilder: contextBuilderFactory?.call(options, { pool, scope: state.scope }), scope: state.scope, lease,
       rootTaskId: root.id, rootAttemptCount: root.attemptCount, rootInputId: state.rootInputId,
       turnInput: state.turnInput, rootTaskObjective: { goal: root.goal, successCriteria: root.successCriteria },
       taskGraphTemplateRoles: setup.taskGraphTemplateRoles,
@@ -209,7 +209,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       certifiedObjectiveSnapshot,
       crossSessionRootTaskHistoryEnabled: crossSessionRootTaskHistoryEnabled && taskGraphPlanningEnabled && !selectedJobRootMode,
       objectiveHistoryIndexEnabled: productionFlags?.objectiveHistoryIndexEnabled === true && taskGraphPlanningEnabled && !selectedJobRootMode,
-      selectedJobMemories: state.selectedJobMemories, selectedJobId: selectedJobPreparation?.jobId,
+      taskGraphPlanningReader, selectedJobMemories: state.selectedJobMemories, selectedJobId: selectedJobPreparation?.jobId,
     }), objectiveTaskGraphMode && taskGraphPlanningEnabled && state.source === "user" && state.automationRunMode === undefined && !selectedJobRootMode && !scheduledDraftMode ? root.id : undefined)
     const actorRole = (record(state.toolPolicySnapshot).role as PolicyRole | undefined) ?? "orchestrator"
     let webOwnsExecution = false

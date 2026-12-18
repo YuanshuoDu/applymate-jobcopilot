@@ -4,7 +4,7 @@ import type { TurnEngineOptions } from "./turns/turn-engine-types.js"
 import type { TurnLease } from "./turns/lease.js"
 import { executionOwnerFence, type ExecutionOwnerFence } from "./execution-owner.js"
 import { readCurrentRootBudget, type CurrentRootBudgetObservation } from "./turns/turn-engine-root-budget.js"
-import type { InputClaimStore } from "./context/input-claim-store.js"
+import type { InputClaimStore, TaskGraphPlanningStepReader } from "./context/input-claim-store.js"
 import { createPgContextOwnerFence, StepContextBuilder, type StepContextRequest } from "./context/step-context-builder.js"
 import type { HydrationScope } from "./context/steering-reconciliation-context.js"
 import { injectSelectedJobMemory, type SelectedJobMemoryRecord } from "./context/selected-job-memory.js"
@@ -66,6 +66,7 @@ type Input = Readonly<{
   certifiedObjectiveSnapshot?: boolean | "certified-explicit"
   crossSessionRootTaskHistoryEnabled?: boolean
   objectiveHistoryIndexEnabled?: boolean
+  taskGraphPlanningReader?: TaskGraphPlanningStepReader
   currentRootBudgetReader?: (owner: ExecutionOwnerFence) => Promise<CurrentRootBudgetObservation>
 }>
 
@@ -200,6 +201,7 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
         built = await buildCanonicalRootTaskHistoryContext({ pool: input.pool, scope: input.scope, lease: input.lease,
           rootTaskId: input.rootTaskId, rootAttemptCount: input.rootAttemptCount, reader: rootTaskHistoryReader,
           base: { buildInTransaction: base.buildInTransaction.bind(base) }, request, snapshot,
+          taskGraphPlanningReader: input.taskGraphPlanningReader,
           turnInput: input.turnInput,
           crossSessionRootTaskHistoryEnabled: input.crossSessionRootTaskHistoryEnabled,
           objectiveHistoryIndexEnabled: input.objectiveHistoryIndexEnabled })

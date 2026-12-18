@@ -1,20 +1,20 @@
+import type { PoolClient } from "pg"
 import type { StepContextSnapshot } from "./context/step-context-builder.js"
-import type { TaskGraphCommandPort, TaskGraphCurrentState, TaskGraphExecutionScope, TaskGraphReadScope } from "./subagents/task-graph-command-port.js"
+import type { TaskGraphCommandPort, TaskGraphCurrentState, TaskGraphExecutionScope, TaskGraphPlanningCurrentState, TaskGraphReadScope } from "./subagents/task-graph-command-port.js"
 import type { TurnLease } from "./turns/lease.js"
 import type { SubagentTaskRecord } from "./subagents/types.js"
 import type { NativeCoordinationRuntimeOptions } from "./tools/coordination-types.js"
 import { nativeCoordinationReceipts, nativeReceiptsMatchGraph } from "./canonical-turn-native-graph-context.js"
 import { mergeTaskGraphCurrentObservation } from "./canonical-turn-task-graph-context.js"
+import { bindTaskGraphSourceIntentRefresh, taskGraphSourceIntentRefreshCandidate } from "./context/task-graph-source-intent-context.js"
 import { isSessionPauseRequestedError } from "./session-gate.js"
 
 export type NativeGraphCompletionDecision = Readonly<{ ok: false; blocker: string; feedback: string }>
 const graphFences = new Set(["task_graph_session_fenced", "task_graph_turn_fenced", "task_graph_parent_fenced", "task_graph_step_fenced"])
-type PlanningCurrentState = TaskGraphCurrentState & Readonly<{ sourceIntent?: unknown }>
 type PlanningReadPort = TaskGraphCommandPort & Readonly<{
-  readCurrentForPlanning?: (scope: TaskGraphReadScope) => Promise<Readonly<{
-    current: PlanningCurrentState
-    currentInputCheckpoint: unknown
-  }>>
+  readCurrentForPlanning?: (scope: TaskGraphReadScope) => Promise<TaskGraphPlanningCurrentState>
+  readCurrentForPlanningWithClient?: (client: Pick<PoolClient, "query">, scope: TaskGraphReadScope,
+    currentStep: Readonly<{ stepId: string; attempt: number }>) => Promise<TaskGraphPlanningCurrentState>
 }>
 
 /** Shares root fencing, refresh and durable native-receipt requirements across one Turn. */
@@ -27,6 +27,7 @@ export function createCanonicalTurnCoordination(input: Readonly<{
   bindRoot(root: Pick<SubagentTaskRecord, "id" | "attemptCount">): void
   refresh(snapshot: StepContextSnapshot): Promise<StepContextSnapshot>
   readScope(): TaskGraphReadScope
+  readCurrentForPlanningWithClient(client: Pick<PoolClient, "query">, currentStep: Readonly<{ stepId: string; attempt: number }>): Promise<TaskGraphPlanningCurrentState>
   executionScope(stepId: string): TaskGraphExecutionScope
   hasNativeTasks(): Promise<boolean>
   checkNativeGraphCompletion(): Promise<NativeGraphCompletionDecision | null>
@@ -60,18 +61,22 @@ export function createCanonicalTurnCoordination(input: Readonly<{
       turnLeaseVersion: input.lease.leaseVersion, parentLeaseOwner: input.lease.ownerId, parentAttemptCount: root.attemptCount,
     }
   }
-  async function currentGraph(forPlanning = false) {
+  async function currentGraph() {
     if (!input.commandPort) throw new Error("task_graph_runtime_dependencies_unavailable")
-    const port = input.commandPort as PlanningReadPort
-    currentState = forPlanning && port.readCurrentForPlanning
-      ? (await port.readCurrentForPlanning(readScope())).current
-      : await port.readCurrent(readScope())
+    currentState = await input.commandPort.readCurrent(readScope())
     return currentState
   }
   return {
     nativeOptions,
     bindRoot(value) { root = value },
     readScope,
+    readCurrentForPlanningWithClient(client, currentStep) {
+      const port = input.commandPort as PlanningReadPort | undefined
+      if (!input.enabled || !port?.readCurrentForPlanningWithClient) throw new Error("task_graph_planning_reader_unavailable")
+      if (!currentStep.stepId.trim() || currentStep.stepId.trim() !== currentStep.stepId
+        || !Number.isSafeInteger(currentStep.attempt) || currentStep.attempt !== 1) throw new Error("task_graph_current_step_invalid")
+      return port.readCurrentForPlanningWithClient(client, readScope(), currentStep)
+    },
     executionScope(stepId) {
       if (!stepId.trim()) throw new TypeError("task_graph_step_id_required")
       return { ...readScope(), stepId }
@@ -82,10 +87,19 @@ export function createCanonicalTurnCoordination(input: Readonly<{
     },
     async refresh(snapshot) {
       remember(snapshot)
-      const state = await currentGraph(true)
+      let planning: TaskGraphPlanningCurrentState | undefined
+      const port = input.commandPort as PlanningReadPort | undefined
+      if (port?.readCurrentForPlanning) {
+        planning = await port.readCurrentForPlanning(readScope())
+        currentState = planning.current
+      }
+      const state = planning?.current ?? await currentGraph()
       const required = [...receipts.values()]
       if (!root || !nativeReceiptsMatchGraph(required, state, root.id)) throw new Error("task_graph_native_coordination_missing")
-      return mergeTaskGraphCurrentObservation(snapshot, state)
+      const refreshed = mergeTaskGraphCurrentObservation(snapshot, state)
+      return planning && typeof planning.graphItemId === "string" && taskGraphSourceIntentRefreshCandidate(refreshed, planning)
+        ? bindTaskGraphSourceIntentRefresh(refreshed, { scope: readScope(), graphItemId: planning.graphItemId, graphRevision: planning.current.revision })
+        : refreshed
     },
     async checkNativeGraphCompletion() {
       if (receipts.size === 0) return null

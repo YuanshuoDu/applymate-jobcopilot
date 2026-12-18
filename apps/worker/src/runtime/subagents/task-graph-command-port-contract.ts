@@ -54,7 +54,7 @@ export type TaskGraphCommandPort = Readonly<{
   /** Root-only planning read with receipt-derived source intent and a private checkpoint for dependency promotion. */
   readCurrentForPlanning?(scope: TaskGraphReadScope): Promise<TaskGraphPlanningCurrentState>
   /** Reads planning provenance using a caller-owned transaction; checkpoint remains private to the context builder. */
-  readCurrentForPlanningWithClient?(client: PoolClient, scope: TaskGraphReadScope): Promise<TaskGraphPlanningCurrentState>
+  readCurrentForPlanningWithClient?(client: Pick<PoolClient, "query">, scope: TaskGraphReadScope, currentStep?: Readonly<{ stepId: string; attempt: number }>): Promise<TaskGraphPlanningCurrentState>
   /** Reads one bounded advisory page from the current owner-fenced graph. */
   readCurrentResultPage?(scope: TaskGraphReadScope, request: TaskGraphResultPageRequest): Promise<TaskGraphResultPage>
   /** Reads unverified Scout IDs only from a reselected same-session prior Root. */

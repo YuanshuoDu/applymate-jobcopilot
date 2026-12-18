@@ -1,6 +1,6 @@
 import type pg from "pg"
 import type { TenantScope } from "@jobcopilot/agent-protocol"
-import { createPgInputClaimTransaction, type InputClaimTransaction } from "./context/input-claim-store.js"
+import { createPgInputClaimTransaction, type InputClaimTransaction, type TaskGraphPlanningStepReader } from "./context/input-claim-store.js"
 import type { StepContextRequest } from "./context/step-context-builder.js"
 import type { TurnLease } from "./turns/lease.js"
 import { withRootTaskHistorySessionAuthorization } from "./context/root-task-history-session-memory.js"
@@ -89,6 +89,7 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
   pool: Pick<pg.Pool, "connect">; scope: TenantScope; lease: TurnLease; rootTaskId: string; rootAttemptCount: number
   reader: DirectRootTaskHistoryReader; base: RootHistoryTransactionalBuilder
   request: StepContextRequest; snapshot: StepContextSnapshot; turnInput?: unknown
+  taskGraphPlanningReader?: TaskGraphPlanningStepReader
   crossSessionRootTaskHistoryEnabled?: boolean; objectiveHistoryIndexEnabled?: boolean
 }>): Promise<StepContext> {
   const now = input.request.now ?? new Date(), historyRequest: DirectRootTaskHistoryLoadInput = {
@@ -112,7 +113,7 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
     }, async (transactionClient, authorization, historyReadAllowed, searchFootprintReadAllowed?: boolean) => {
       if (certified && transactionClient !== client) throw historyTransactionConflict()
       const prepared = historyReadAllowed ? await certified?.prepare(transactionClient, historyRequest) : undefined
-      const claimTransaction = createPgInputClaimTransaction(transactionClient, input.scope)
+      const claimTransaction = createPgInputClaimTransaction(transactionClient, input.scope, input.taskGraphPlanningReader)
       const sameSessionOutcomes = prepared?.outcomes ?? await input.reader.loadWithClient!(transactionClient, historyRequest)
       const cleanSnapshot = withoutCallerSearchFootprints(input.snapshot)
       let sameSessionSnapshot = appendCanonicalRootTaskHistoryOutcomes({ snapshot: cleanSnapshot,

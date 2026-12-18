@@ -185,6 +185,7 @@ export type TaskGraphCurrentState = Readonly<{
 /** Private planning read; checkpoint data stays outside the model-facing state. */
 export type TaskGraphPlanningCurrentState = Readonly<{
   current: TaskGraphCurrentState & Readonly<{ sourceIntent: readonly TaskGraphSourceIntentNode[] }>
+  graphItemId?: string | null
   currentInputCheckpoint: TaskGraphSourceCheckpoint | null
 }>
 export class TaskGraphCommandError extends Error {

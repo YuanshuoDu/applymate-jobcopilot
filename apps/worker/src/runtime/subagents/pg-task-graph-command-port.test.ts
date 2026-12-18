@@ -1023,7 +1023,12 @@ describe("createPgTaskGraphCommandPort", () => {
   it("reloads graph state through the caller-owned client without opening another transaction", async () => {
     const input = scheduleInput()
     const deadline = "2026-11-23T12:30:00.000Z", observedAt = "2026-11-23T12:00:00.000Z"
-    const fake = fakePool(input, { includeReplay: false, taskRows: [{
+    const sourceStep = { id: "root-step", userId: input.scope.userId, turnUserId: input.scope.userId,
+      sessionId: input.scope.sessionId, turnId: input.scope.turnId, rootTaskId: input.scope.rootTaskId,
+      taskId: input.scope.rootTaskId, status: "streaming", attempt: 1, inputThroughSequence: "7", consumedInputIds: [],
+      sessionEventSequence: "7", checkpointInputsValid: true, hasPendingAcceptedInputs: false,
+      isDiscoveredCurrent: false, isExplicitCurrent: true, activeCount: 1 }
+    const fake = fakePool(input, { includeReplay: false, sourceStepRows: [sourceStep], taskRows: [{
       id: "child-1", status: "queued", role: "analyst", taskType: "research", failureReason: null, result: null,
       absoluteDeadlineAtUtc: deadline, deadlineObservedAtUtc: observedAt,
     }] })
@@ -1040,10 +1045,20 @@ describe("createPgTaskGraphCommandPort", () => {
     expect(fake.calls.find(call => call.sql.startsWith("SELECT set_config"))?.values).toEqual([input.scope.userId])
     expect(fake.calls.some(call => call.sql.startsWith('SELECT "id" FROM "agent_sessions"'))).toBe(true)
     expect(fake.calls.some(call => call.sql.startsWith('SELECT item."id"'))).toBe(true)
+    const explicit = await port.readCurrentForPlanningWithClient!(fake.client as unknown as pg.PoolClient, scope,
+      { stepId: "root-step", attempt: 1 })
+    const explicitQuery = fake.calls.filter(call => call.sql.startsWith("WITH current_candidates AS MATERIALIZED")).at(-1)
+    expect(explicitQuery?.values[0]).toEqual(["root-step"])
+    expect(explicitQuery?.values[6]).toBe("root-step")
+    expect(explicitQuery?.values[7]).toBe(false)
+    expect(explicit.currentInputCheckpoint).toEqual({ inputThroughSequence: 7n })
+    const staleAttempt = await port.readCurrentForPlanningWithClient!(fake.client as unknown as pg.PoolClient, scope,
+      { stepId: "root-step", attempt: 2 })
+    expect(staleAttempt.currentInputCheckpoint).toBeNull()
     const taskReads = fake.calls.filter(call => call.sql.startsWith('SELECT task."id", task."status"'))
-    expect(taskReads).toHaveLength(2)
+    expect(taskReads).toHaveLength(4)
     expect(taskReads[0]?.sql).not.toContain("statement_timestamp()")
-    expect(taskReads[1]?.sql).toContain("statement_timestamp()")
+    expect(taskReads.slice(1).every(call => call.sql.includes("statement_timestamp()"))).toBe(true)
   })
 
   it("derives counts from the same owner-scoped LoadedGraph without another SELECT", async () => {
