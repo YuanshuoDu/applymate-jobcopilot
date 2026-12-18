@@ -36,6 +36,37 @@ function content(nodes: unknown[], schemaVersion = graphVersion, extra: Record<s
   return { schemaVersion, nodes, ...extra }
 }
 
+function objectiveTailorSnapshot() {
+  const source = (role: 'scout' | 'analyst', key: string, taskId: string, dependsOn: string[]) => ({ key, taskId, templateId: role,
+    goal: 'PRIVATE_SOURCE_GOAL', successCriteria: ['PRIVATE_SOURCE_CRITERION'], dependsOn, depth: role === 'scout' ? 1 : 2,
+    verificationDisposition: 'typed', verification: { schemaVersion: 'agent-harness.v2.task-graph-verification.v1', role,
+      criteria: [{ id: role === 'scout' ? 'candidate-count' : 'finding-count',
+        check: { kind: role === 'scout' ? 'candidate_count_gte' : 'finding_count_gte', minimum: 1 } }] } })
+  return { schemaVersion: 'agent-harness.v2.task-graph', nodes: [
+    source('scout', 'scout-key', secondChildTaskId, []), source('analyst', 'analyst-key', childTaskId, ['scout-key']),
+    { key: 'writer-key', taskId: 'subagent-12345678-1234-4234-8234-abcdefabcdef', templateId: 'cover_letter_writer',
+      goal: 'PRIVATE_DRAFT', successCriteria: ['PRIVATE'], dependsOn: ['analyst-key'], depth: 3, verificationDisposition: 'specialized' },
+    { key: 'reviewer-key', taskId: 'subagent-abcdefab-cdef-4234-8234-123456789012', templateId: 'cover_letter_reviewer',
+      goal: 'PRIVATE_REVIEW', successCriteria: ['PRIVATE'], dependsOn: ['writer-key'], depth: 4, verificationDisposition: 'specialized' },
+  ], objectiveTailor: { schemaVersion: 'agent-harness.v2.objective-tailor-graph.v1', sourceNodeCount: 2, slots: [
+    { slotId: 'tailor-1', sourceAnalystNodeKey: 'analyst-key', writerNodeKey: 'writer-key', reviewerNodeKey: 'reviewer-key' },
+  ] } }
+}
+
+function objectiveTailorSnapshotWithRepairs() {
+  const snapshot = objectiveTailorSnapshot(), [scout, analyst, ...tail] = snapshot.nodes
+  const repairedScout = { ...scout, key: 'scout-repair-key', taskId: 'task-scout-repair', goal: ' PRIVATE_REPAIRED_SCOUT ',
+    successCriteria: [' PRIVATE_REPAIRED_SCOUT_CRITERION '], repairOf: { graphRootTaskId: rootTaskId, nodeKey: 'scout-key',
+      taskId: secondChildTaskId, criterionIds: ['candidate-count'] } }
+  const repairedAnalyst = { ...analyst, key: 'analyst-repair-key', taskId: 'task-analyst-repair', goal: ' PRIVATE_REPAIRED_ANALYST ',
+    successCriteria: [' PRIVATE_REPAIRED_ANALYST_CRITERION '], repairOf: { graphRootTaskId: rootTaskId, nodeKey: 'analyst-key',
+      taskId: childTaskId, criterionIds: ['finding-count'] } }
+  return { ...snapshot, rootSuccessCriteria: ['  PRIVATE_ROOT_CRITERION  '],
+    nodes: [{ ...scout, goal: ` ${scout.goal} `, successCriteria: [` ${scout.successCriteria[0]} `] }, analyst,
+      repairedScout, repairedAnalyst, ...tail],
+    objectiveTailor: { ...snapshot.objectiveTailor, sourceNodeCount: 4 } }
+}
+
 describe("agent stream redaction", () => {
   it("redacts credential-shaped strings", () => {
     expect(redactStreamString("Bearer very-secret-token sk-12345678")).toBe("Bearer [REDACTED] [REDACTED]")
@@ -351,21 +382,32 @@ describe("agent stream redaction", () => {
   })
 
   it("streams only a canonical TaskGraph source manifest beside the ordinary final answer", () => {
+    const objectiveTailorFinalOutcomes = { schemaVersion: 'agent-harness.v2.objective-tailor-final-outcomes.v1', slots: [
+      { ordinal: 1, status: 'ready' }, { ordinal: 2, status: 'rejected' },
+    ] }
     const source = { sourceKey: canonicalTaskGraphSourceKey("final-item", 3, 0), nodeIndex: 0,
       role: "scout", taskStatus: "completed", resultState: "missing" }
     const manifest = { schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION, graphRevision: 3, sources: [source] }
     const payload = { itemId: "final-item", status: "completed", content: {
       text: "Safe answer", final: { response: "Safe answer" }, taskGraphSources: manifest,
+      objectiveTailorFinalOutcomes,
       taskId: "PRIVATE_TASK_ID", rawResult: "PRIVATE_RAW_RESULT",
     } }
     const projected = redactStreamEventPayload("item.completed", payload, { ...identity, itemId: "final-item" })
-    expect(projected).toEqual({ itemId: "final-item", status: "completed", content: { text: "Safe answer", taskGraphSources: manifest } })
+    expect(projected).toEqual({ itemId: "final-item", status: "completed", content: { text: "Safe answer", taskGraphSources: manifest, objectiveTailorFinalOutcomes } })
     expect(JSON.stringify(projected)).not.toMatch(/PRIVATE_TASK_ID|PRIVATE_RAW_RESULT|sessionId|graphItemId/)
 
     const malformed = redactStreamEventPayload("item.completed", { ...payload, content: {
       ...payload.content, taskGraphSources: { ...manifest, sources: [{ ...source, sourceKey: `src_${"A".repeat(43)}` }] },
     } }, { ...identity, itemId: "final-item" })
-    expect(malformed).toEqual({ itemId: "final-item", status: "completed", content: { text: "Safe answer" } })
+    expect(malformed).toEqual({ itemId: "final-item", status: "completed", content: { text: "Safe answer", objectiveTailorFinalOutcomes } })
+
+    const invalidSidecar = redactStreamEventPayload('item.completed', { ...payload, content: {
+      ...payload.content, objectiveTailorFinalOutcomes: { ...objectiveTailorFinalOutcomes, privateProof: 'PRIVATE' },
+    } }, { ...identity, itemId: 'final-item' })
+    expect(invalidSidecar).toEqual({ itemId: 'final-item', status: 'completed', content: { text: 'Safe answer', taskGraphSources: manifest } })
+    const nonFinal = redactStreamEventPayload('item.delta', { content: { objectiveTailorFinalOutcomes: objectiveTailorFinalOutcomes } }, identity)
+    expect(JSON.stringify(nonFinal)).not.toContain('objectiveTailorFinalOutcomes')
   })
 
   it("preserves a V3 opaque artifact-version proof without exposing artifact identity", () => {
@@ -418,6 +460,87 @@ describe("agent stream redaction", () => {
       item: { content: unknown }
     }
     expect(malformedEvent.item.content).toBe("[REDACTED]")
+  })
+
+  it('streams only a marked wave hint on proposal and matching lifecycle events', () => {
+    const snapshot = objectiveTailorSnapshot()
+    const proposal = redactStreamEventPayload('item.started', {
+      kind: 'proposal', fingerprint: 'PRIVATE_FINGERPRINT', receipt: { privateProof: 'PRIVATE_PROOF' }, revision: 23, item: item(snapshot, { revision: 23 }),
+    }, identity) as { item: { content: unknown; taskId: string } }
+    const hint = { objectiveTailorProgressHint: {
+      schemaVersion: 'agent-harness.v2.objective-tailor-progress-hint.v1', sourceNodeCount: 2, slotCount: 1,
+    } }
+    expect(proposal.item.content).toEqual(hint)
+    expect(proposal.item.taskId).toBe(rootTaskId)
+    expect(JSON.stringify(proposal)).not.toMatch(/PRIVATE_|writer-key|reviewer-key|analyst-key|jobId|digest|receipt|fingerprint/)
+
+    const lifecycle = redactStreamEventPayload('item.delta', {
+      kind: 'lifecycle', event: { type: 'task.completed', nodeKey: 'analyst-key', privateProof: 'PRIVATE_EVENT_PROOF' }, revision: 24,
+      item: item(snapshot, { revision: 24 }),
+    }, childIdentity) as { item: { content: unknown } }
+    expect(lifecycle.item.content).toEqual(hint)
+    expect(JSON.stringify(lifecycle)).not.toMatch(/analyst-key|PRIVATE_EVENT_PROOF|event/)
+
+    const wrongTask = redactStreamEventPayload('item.delta', {
+      kind: 'lifecycle', event: { type: 'task.completed', nodeKey: 'analyst-key' }, revision: 24,
+      item: item(snapshot, { revision: 24 }),
+    }, { ...childIdentity, taskId: secondChildTaskId }) as { item: { content: unknown } }
+    expect(wrongTask.item.content).toEqual({})
+  })
+
+  it('keeps a finite hint for typed Scout and Analyst repairs with Worker-preserved whitespace', () => {
+    const snapshot = objectiveTailorSnapshotWithRepairs()
+    const projected = redactStreamEventPayload('item.started', {
+      kind: 'proposal', fingerprint: 'PRIVATE_FINGERPRINT', receipt: { privateProof: 'PRIVATE_RECEIPT' }, revision: 25,
+      item: item(snapshot, { revision: 25 }),
+    }, identity) as { item: { content: unknown } }
+    expect(projected.item.content).toEqual({ objectiveTailorProgressHint: {
+      schemaVersion: 'agent-harness.v2.objective-tailor-progress-hint.v1', sourceNodeCount: 4, slotCount: 1,
+    } })
+    expect(JSON.stringify(projected)).not.toMatch(/PRIVATE_|repairOf|rootTaskId|nodeKey|criterionIds/)
+  })
+
+  it('minimizes every rejected marked projection to safe envelope data', () => {
+    const snapshot = objectiveTailorSnapshot()
+    const invalidMarker = { ...snapshot, objectiveTailor: { ...snapshot.objectiveTailor, privateProof: 'PRIVATE_MARKER' } }
+    const rejected = redactStreamEventPayload('item.started', {
+      kind: 'proposal', fingerprint: 'PRIVATE_FINGERPRINT', receipt: { privateProof: 'PRIVATE_RECEIPT' }, revision: 31,
+      privateDiagnostic: 'PRIVATE_DIAGNOSTIC', item: item(invalidMarker, { revision: 31, privateItemField: 'PRIVATE_ITEM' }),
+    }, identity)
+    const safeEnvelope = { kind: 'proposal', revision: 31, item: {
+      schemaVersion: 'agent-harness.v2', id: itemId, sessionId, turnId, type: 'task_graph', revision: 31, content: {},
+    } }
+    expect(rejected).toEqual(safeEnvelope)
+    expect(JSON.stringify(rejected)).not.toMatch(/PRIVATE_|analyst-key|writer-key|reviewer-key|objectiveTailor/)
+    expect(redactStreamEventPayload('task_graph', {
+      kind: 'proposal', fingerprint: 'PRIVATE_FINGERPRINT', receipt: { privateProof: 'PRIVATE_RECEIPT' }, revision: 31,
+      item: item(invalidMarker, { revision: 31 }),
+    }, identity)).toEqual(safeEnvelope)
+
+    const validProposal = { kind: 'proposal', fingerprint: 'PRIVATE_FINGERPRINT', receipt: { privateProof: 'PRIVATE_RECEIPT' },
+      revision: 33, item: item(snapshot, { revision: 33 }) }
+    for (const mismatch of [
+      { ...identity, sessionId: 'other-session' }, { ...identity, turnId: 'other-turn' },
+      { ...identity, itemId: 'other-item' }, { ...identity, taskId: 'other-task' },
+    ]) {
+      const projection = redactStreamEventPayload('item.started', validProposal, mismatch) as { item: { content: unknown } }
+      expect(projection.item.content).toEqual({})
+      expect(JSON.stringify(projection)).not.toMatch(/PRIVATE_|analyst-key|writer-key|reviewer-key/)
+    }
+
+    const ordinary = { kind: 'ordinary', content: 'Keep its existing generic redaction' }
+    expect(redactStreamEventPayload('item.delta', ordinary, identity)).toEqual(redactStreamValue(ordinary))
+  })
+
+  it('uses the safe envelope when a recognized hint fails task identity validation', () => {
+    const unsafeRootTaskId = 'unsafe-12345678-1234-4234-8234-123456789012'
+    const result = redactStreamEventPayload('item.started', {
+      kind: 'proposal', fingerprint: 'PRIVATE_FINGERPRINT', receipt: { privateProof: 'PRIVATE_RECEIPT' }, revision: 32,
+      item: item(objectiveTailorSnapshot(), { taskId: unsafeRootTaskId, revision: 32 }),
+    }, { ...identity, taskId: unsafeRootTaskId }) as { item: { taskId?: string; content: unknown } }
+    expect(result.item).not.toHaveProperty('taskId')
+    expect(result.item.content).toEqual({})
+    expect(JSON.stringify(result)).not.toMatch(/PRIVATE_|analyst-key|writer-key|reviewer-key|unsafe-/)
   })
 
   it("preserves legacy TaskGraph identifiers with surrounding whitespace when generic redaction leaves them unchanged", () => {
