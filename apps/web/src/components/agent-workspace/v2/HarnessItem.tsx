@@ -32,6 +32,8 @@ export function HarnessItem({ item, highlightedFinal = false, onSuggestedAction 
   const final = item.phase === 'final_answer'
   const accent = final ? 'var(--c-success)' : item.type === 'reasoning_summary' ? '#7c3aed' : 'var(--primary)'
   const title = itemTitle(item.type, t)
+  const cancelledFollowUp = item.type === 'user_message' && isRecord(item.content)
+    && item.content.deliveryStatus === 'cancelled' && item.content.deliveryCancellationReason === 'no_progress'
 
   return (
     <article
@@ -53,6 +55,9 @@ export function HarnessItem({ item, highlightedFinal = false, onSuggestedAction 
         {final && <span data-agent-final-label="true" style={{ marginLeft: 'auto', color: accent, fontSize: 10, fontWeight: 700 }}>{t('agent.finalAnswer')}</span>}
       </div>
       {renderItemBody(item, t, lang, onSuggestedAction)}
+      {cancelledFollowUp && <p role="status" data-agent-input-cancelled="no_progress" style={{ color: 'var(--text-muted)', fontSize: 12 }}>
+        {t('agent.followUpCancelled')}
+      </p>}
       <div style={{ marginTop: 11, paddingTop: 8, borderTop: '1px solid var(--border)', color: 'var(--text-muted)', fontSize: 10 }}>
         {t('agent.itemStatus')}: {itemStatusLabel(item.status, t)}
       </div>
