@@ -12575,7 +12575,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   const discoveryFailureOwner = fixture()
   const discoveryRestartOwner = fixture()
   const objectivePreModelRestartOwner = fixture()
-  const boundedV1ObjectiveRestartOwner = fixture()
+  const boundedV1ObjectiveFinalSlotOwner = fixture()
+  const boundedV1ObjectiveReconcileOwner = fixture()
   const scoutHistoryRestartOwner = fixture()
   const verificationRepairOwner = fixture()
   const lateRepairOwner = fixture()
@@ -12703,7 +12704,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       }
     }
     const fixtureOwners = [owner, resumeFailureOwner, failureOwner, operationalFailureOwner, operationalDeadlineOwner, operationalAppendOwner, stopOwner, restartOwner, artifactOwner, correctionOwner, cancelledOwner, discoveryOwner,
-      discoveryFailureOwner, discoveryRestartOwner, objectivePreModelRestartOwner, boundedV1ObjectiveRestartOwner,
+      discoveryFailureOwner, discoveryRestartOwner, objectivePreModelRestartOwner,
+      boundedV1ObjectiveFinalSlotOwner, boundedV1ObjectiveReconcileOwner,
       scoutHistoryRestartOwner, verificationRepairOwner, lateRepairOwner,
       locationRepairOwner, locationMismatchOwner, locationConflictOwner, locationForeignOwner, replanApplicabilityOwner, supersededReadOnlyScoutOwner,
       successiveReplanOwner, successiveReplanProcessOwner, leaseRecoveryOwner,
@@ -17538,7 +17540,11 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   }, 240_000)
 
   it("replays a bounded-v1 ObjectiveStart Step without allocating after the final budget slot", async () => {
-    const value = boundedV1ObjectiveRestartOwner
+    for (const scenario of [
+      { value: boundedV1ObjectiveFinalSlotOwner, maxSteps: 5, reconcileThenComplete: false },
+      { value: boundedV1ObjectiveReconcileOwner, maxSteps: 6, reconcileThenComplete: true },
+    ] as const) {
+    const { value, maxSteps, reconcileThenComplete } = scenario
     const [{ TURN_QUEUE_NAME }, subagentQueue, turnDispatch] = await Promise.all([
       import("../turns/turn-queue.js"), import("../../queue/subagent-queue.js"), import("../turns/recovery-scanner.js"),
     ])
@@ -17575,19 +17581,19 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     expect(turnStart.rows).toHaveLength(1)
     expect(turnStart.rows[0]).toMatchObject({ source: "user", executionMode: "canonical_task_graph", status: "queued" })
     expect(record(turnStart.rows[0]?.input)?.intent).toEqual(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
-    // Before the post-Wait Root Step, the Root has used Plan and Wait while Scout uses two Steps
-    // for the search tool call and its result. The root-family ledger is therefore 4/5.
-    // The post-Wait Root Step occupies the final slot.
+    // Plan and Wait use two Root Steps; Scout's search call and result use two more root-family Steps.
+    // The pre-recovery ledger is 4/5 in the final-slot run; the post-Wait Root Step occupies slot five.
+    // The reconcile run reserves one normal follow-up Step, so its synthetic maxSteps is six.
     // ObjectiveStart has no client budget override; bound only this synthetic queued Turn.
     const boundedTurnBudget = await pool!.query<{ budgetSnapshot: unknown }>(`UPDATE "agent_turns"
       SET "budgetSnapshot" = jsonb_set(
         jsonb_set(COALESCE("budgetSnapshot", '{}'::jsonb), '{limits}', COALESCE("budgetSnapshot"->'limits', '{}'::jsonb), true),
-        '{limits,maxSteps}', '5'::jsonb, true)
+        '{limits,maxSteps}', to_jsonb($4::int), true)
       WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "source"='user'
         AND "executionMode"='canonical_task_graph' AND "status"='queued' AND "rootTaskId" IS NULL
-      RETURNING "budgetSnapshot"`, [value.turnId, value.sessionId, value.userId])
+      RETURNING "budgetSnapshot"`, [value.turnId, value.sessionId, value.userId, maxSteps])
     expect(boundedTurnBudget.rows).toHaveLength(1)
-    expect(record(record(boundedTurnBudget.rows[0]?.budgetSnapshot)?.limits)?.maxSteps).toBe(5)
+    expect(record(record(boundedTurnBudget.rows[0]?.budgetSnapshot)?.limits)?.maxSteps).toBe(maxSteps)
     await pool!.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "url", "description", "source", "updatedAt")
       VALUES ($1, $2, 'Objective Restart Fixture', 'Software Engineer', 'Dublin', 'saved', $3, 'Bounded restart role', 'greenhouse', CURRENT_TIMESTAMP)`,
     [jobId, value.userId, `https://jobs.example.invalid/${jobId}`])
@@ -18143,9 +18149,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       }
       const expectedHeldOrdinal = preStepLedger.maxOrdinal + 1
       const preStepMax = record(record(preStepLedger.turnBudget)?.limits)?.maxSteps
-      expect(preStepMax).toBe(5)
-      expect(record(record(preStepLedger.rootBudget)?.limits)?.maxSteps).toBe(5)
-      expect((preStepMax as number) - preStepLedger.familyUsedSteps).toBe(1)
+      expect(preStepMax).toBe(maxSteps)
+      expect(record(record(preStepLedger.rootBudget)?.limits)?.maxSteps).toBe(maxSteps)
+      expect((preStepMax as number) - preStepLedger.familyUsedSteps).toBe(maxSteps - 4)
       const steerService = await createDisposableWebSteerService(databaseUrl!)
       try {
         for (let index = 0; index < 72; index += 1) {
@@ -18329,8 +18335,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       )
       expect(rootBudget.rows).toHaveLength(1)
       expect(rootBudget.rows[0]).toMatchObject({ usedSteps: 3, scoutSteps: 2, familyUsedSteps: 5 })
-      expect(record(record(rootBudget.rows[0]?.turnBudget)?.limits)?.maxSteps).toBe(5)
-      expect(record(record(rootBudget.rows[0]?.rootBudget)?.limits)?.maxSteps).toBe(5)
+      expect(record(record(rootBudget.rows[0]?.turnBudget)?.limits)?.maxSteps).toBe(maxSteps)
+      expect(record(record(rootBudget.rows[0]?.rootBudget)?.limits)?.maxSteps).toBe(maxSteps)
       const consumedIds = Array.isArray(heldStep.consumedInputIds)
         && heldStep.consumedInputIds.every(inputId => typeof inputId === "string")
         ? heldStep.consumedInputIds as string[] : null
@@ -18425,6 +18431,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       workerThree = startTaskGraphRestartWorker("resume-discovery", {
         ...value, jobId, rootTaskId, objectiveStart: true, holdRootBeforeModelStart: true,
         boundedV1ObjectiveResume: true, boundedV1ObjectiveWaitId: wait.id, captureObjectiveContextFingerprint: true,
+        boundedV1ObjectiveFinalSlot: !reconcileThenComplete,
       }, workerEnv)
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       const resumedGateLine = await waitForProcessLine(workerThree, "P3_DISCOVERY_ROOT_BEFORE_MODEL_START ", 90_000)
@@ -18468,6 +18475,32 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       )
       expect(beforeResumeModel.rows).toEqual([{ id: heldStep.id, ordinal: expectedHeldOrdinal,
         status: "streaming", stepStarted: 1, agendas: 1, modelStarted: 0 }])
+      const admissionBudget = await pool!.query<{
+        rootStepCount: number; familyStepCount: number; rootAgendaCount: number
+        turnMaxSteps: string; rootMaxSteps: string
+      }>(`SELECT
+          (SELECT COUNT(*)::int FROM "agent_steps" AS root_step
+            WHERE root_step."sessionId"=turn."sessionId" AND root_step."turnId"=turn."id"
+              AND root_step."taskId"=turn."rootTaskId") AS "rootStepCount",
+          (SELECT COUNT(*)::int FROM "agent_steps" AS family_step
+            LEFT JOIN "sub_agent_tasks" AS family_task ON family_task."id"=family_step."taskId"
+              AND family_task."sessionId"=family_step."sessionId" AND family_task."turnId"=family_step."turnId"
+            WHERE family_step."sessionId"=turn."sessionId" AND family_step."turnId"=turn."id"
+              AND (family_step."taskId" IS NULL OR family_task."rootTaskId"=turn."rootTaskId")) AS "familyStepCount",
+          (SELECT COUNT(*)::int FROM "agent_events" AS root_event
+            WHERE root_event."sessionId"=turn."sessionId" AND root_event."turnId"=turn."id"
+              AND root_event."taskId"=turn."rootTaskId" AND root_event."type"='cognitive.agenda') AS "rootAgendaCount",
+          turn."budgetSnapshot"->'limits'->>'maxSteps' AS "turnMaxSteps",
+          root."budgetSnapshot"->'limits'->>'maxSteps' AS "rootMaxSteps"
+        FROM "agent_turns" AS turn
+        JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+        JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"
+          AND root."turnId"=turn."id" AND root."rootTaskId"=turn."rootTaskId"
+        WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4
+          AND session."userId"=$3 LIMIT 2`,
+      [value.turnId, value.sessionId, value.userId, rootTaskId])
+      expect(admissionBudget.rows).toEqual([{ rootStepCount: 3, familyStepCount: 5, rootAgendaCount: 3,
+        turnMaxSteps: String(maxSteps), rootMaxSteps: String(maxSteps) }])
       const resumeModelDeadline = Date.now() + 90_000
       const waitForResumeModelPhase = (prefix: string) =>
         waitForProcessLine(workerThree!, prefix, Math.max(1, resumeModelDeadline - Date.now()))
@@ -18536,7 +18569,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(resumed.rows).toHaveLength(1)
       expect(resumed.rows[0]).toMatchObject({ id: heldStep.id, ordinal: expectedHeldOrdinal,
         status: "completed", inputThroughSequence: heldStep.inputThroughSequence,
-        consumedInputIds: consumedIds, rootStepCount: 3, rootAgendaCount: 3, agendaEventId: heldStep.agendaEventId,
+        consumedInputIds: consumedIds,
+        rootStepCount: reconcileThenComplete ? 4 : 3, rootAgendaCount: reconcileThenComplete ? 4 : 3,
+        agendaEventId: heldStep.agendaEventId,
         stepStarted: 1, agendas: 1, modelStarted: 1, modelCompleted: 1, modelFailed: 0 })
       const reconciliation = await pool!.query<{
         callCount: number; completedCallCount: number; resultCount: number; acceptedResultCount: number
@@ -18567,7 +18602,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
              AND ("content"->'output'->>'revision')=("callContent"->'input'->>'expectedRevision')
              AND "content"->'output'->>'reconciledInputCount'='72') AS "acceptedResultCount"`,
       [heldStep.id, value.sessionId, value.turnId, rootTaskId, value.userId])
-      expect(reconciliation.rows).toEqual([{ callCount: 1, completedCallCount: 1, resultCount: 1, acceptedResultCount: 1 }])
+      expect(reconciliation.rows).toEqual([reconcileThenComplete
+        ? { callCount: 1, completedCallCount: 1, resultCount: 1, acceptedResultCount: 1 }
+        : { callCount: 0, completedCallCount: 0, resultCount: 0, acceptedResultCount: 0 }])
       const completedTurn = await pool!.query<{ status: string; finalResponse: string | null }>(
         `SELECT "status", "finalResponse" FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`,
         [value.turnId, value.sessionId, value.userId],
@@ -18609,13 +18646,46 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         [value.turnId, value.sessionId, value.userId, rootTaskId, scout.rows[0]!.id],
       )
       expect(finalBudget.rows).toHaveLength(1)
-      expect(finalBudget.rows[0]).toMatchObject({ usedSteps: 3, scoutSteps: 2, familyUsedSteps: 5 })
-      expect(record(record(finalBudget.rows[0]?.turnBudget)?.limits)?.maxSteps).toBe(5)
-      expect(record(record(finalBudget.rows[0]?.rootBudget)?.limits)?.maxSteps).toBe(5)
+      expect(finalBudget.rows[0]).toMatchObject({ usedSteps: reconcileThenComplete ? 4 : 3, scoutSteps: 2,
+        familyUsedSteps: reconcileThenComplete ? 6 : 5 })
+      expect(record(record(finalBudget.rows[0]?.turnBudget)?.limits)?.maxSteps).toBe(maxSteps)
+      expect(record(record(finalBudget.rows[0]?.rootBudget)?.limits)?.maxSteps).toBe(maxSteps)
+      if (reconcileThenComplete) {
+        const continuationSteps = await pool!.query<{
+          id: string; ordinal: number; status: string; stepStarted: number; agendas: number
+          modelStarted: number; modelCompleted: number; modelFailed: number
+        }>(`SELECT step."id", step."ordinal", step."status",
+            (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+              AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='step.started'
+              AND event."correlationId"=step."id") AS "stepStarted",
+            (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+              AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='cognitive.agenda'
+              AND event."correlationId"=step."id") AS "agendas",
+            (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+              AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='model.started'
+              AND event."correlationId"=step."id") AS "modelStarted",
+            (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+              AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='model.completed'
+              AND event."correlationId"=step."id") AS "modelCompleted",
+            (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId"=step."sessionId"
+              AND event."turnId"=step."turnId" AND event."taskId"=step."taskId" AND event."type"='model.failed'
+              AND event."correlationId"=step."id") AS "modelFailed"
+          FROM "agent_steps" AS step
+          JOIN "agent_turns" AS turn ON turn."id"=step."turnId" AND turn."sessionId"=step."sessionId"
+            AND turn."userId"=$5 AND turn."rootTaskId"=$4
+          JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+          WHERE step."sessionId"=$2 AND step."turnId"=$3 AND step."taskId"=$4
+            AND step."ordinal"=$6 AND step."id"<>$1 AND session."userId"=$5 LIMIT 2`,
+        [heldStep.id, value.sessionId, value.turnId, rootTaskId, value.userId, expectedHeldOrdinal + 1])
+        expect(continuationSteps.rows).toHaveLength(1)
+        expect(continuationSteps.rows[0]).toMatchObject({ ordinal: expectedHeldOrdinal + 1, status: "completed",
+          stepStarted: 1, agendas: 1, modelStarted: 1, modelCompleted: 1, modelFailed: 0 })
+        expect(continuationSteps.rows[0]?.id).not.toBe(heldStep.id)
+      }
       expect(workerThree.output.filter(line => line === "P3_BOUNDED_V1_OBJECTIVE_FINAL_CANDIDATE")).toHaveLength(1)
       const rounds = workerThree.output.filter(line => line.startsWith("P3_OBJECTIVE_ROOT_MODEL_STREAM "))
         .map(line => record(JSON.parse(line.slice("P3_OBJECTIVE_ROOT_MODEL_STREAM ".length)))?.round)
-      expect(rounds).toEqual([1, 2])
+      expect(rounds).toEqual(reconcileThenComplete ? [1, 2] : [1])
       await stopProcessFixture(workerThree)
       workerThree = undefined
     } finally {
@@ -18629,6 +18699,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         }
         await killProcessFixture(workerThree)
       }
+    }
     }
   }, 240_000)
 

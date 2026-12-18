@@ -3486,6 +3486,14 @@ async function startDiscoveryRuntime(workerOwnerId, resume, workerLeaseOwnerIds 
               throw new Error("p3_bounded_v1_objective_graph_revision_invalid")
             }
             const reconciliation = record(latestToolResult(request, boundedV1ObjectiveReconcileCallId))
+            if (ids.boundedV1ObjectiveFinalSlot === true) {
+              if (modelRounds !== 1 || reconciliation !== null) {
+                throw new Error("p3_bounded_v1_objective_final_slot_model_round_invalid")
+              }
+              say("P3_BOUNDED_V1_OBJECTIVE_FINAL_CANDIDATE")
+              yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.final", response: "p3-process-restart-bounded-v1-witness" }) }
+              yield { type: "completed", finishReason: "stop" }; return
+            }
             if (reconciliation === null && modelRounds === 1) {
               yield toolCall(boundedV1ObjectiveReconcileCallId, "agent.reconcile", {
                 decision: "keep", expectedRevision: graph.revision,
