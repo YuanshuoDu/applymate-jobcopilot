@@ -5,7 +5,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const ui = vi.hoisted(() => ({
   calls: [] as Array<{ url: string; enabled: boolean; cache: boolean }>,
   responses: new Map<string, unknown>(),
-  activeQueryKey: null as string | null,
   lang: 'en',
   authStatus: 'authenticated',
   userId: 'user-1',
@@ -14,7 +13,7 @@ const ui = vi.hoisted(() => ({
 vi.mock('@/lib/hooks', () => ({
   useApi: (url: string, options: { enabled?: boolean; cache?: boolean } = {}) => {
     ui.calls.push({ url, enabled: options.enabled !== false, cache: options.cache !== false })
-    return ui.responses.get(ui.activeQueryKey ?? url) ?? ui.responses.get(url)
+    return ui.responses.get(url)
       ?? { data: null, loading: true, error: null, refetch: () => undefined }
   },
 }))
@@ -74,36 +73,21 @@ function progress(overrides: Record<string, unknown> = {}) {
   }
 }
 
-function renderAndCaptureQueryKey(
+function renderAndCaptureQueryElement(
   lifecycleRevision: number,
   progressRequest: ObjectiveTailorProgressRequest = request,
-): string | null {
-  let key: string | null = null
+): React.ReactElement | null {
+  let queryElement: React.ReactElement | null = null
   function Capture() {
-    const query = ObjectiveTailorProgress({ request: progressRequest, lifecycleRevision })
-    key = query.key
-    return query
+    queryElement = ObjectiveTailorProgress({ request: progressRequest, lifecycleRevision })
+    return queryElement
   }
   renderToStaticMarkup(<Capture />)
-  return key
-}
-
-function renderAtLifecycleRevision(lifecycleRevision: number): string {
-  const queryKey = renderAndCaptureQueryKey(lifecycleRevision)
-  if (!queryKey) throw new Error('expected keyed Objective Tailor progress query')
-  ui.activeQueryKey = queryKey
-  try { return renderToStaticMarkup(<ObjectiveTailorProgress request={request} lifecycleRevision={lifecycleRevision} />) }
-  finally { ui.activeQueryKey = null }
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>(resolvePromise => { resolve = resolvePromise })
-  return { promise, resolve }
+  return queryElement
 }
 
 describe('ObjectiveTailorProgress', () => {
-  beforeEach(() => { ui.calls = []; ui.responses.clear(); ui.activeQueryKey = null; ui.lang = 'en'; ui.authStatus = 'authenticated'; ui.userId = 'user-1' })
+  beforeEach(() => { ui.calls = []; ui.responses.clear(); ui.lang = 'en'; ui.authStatus = 'authenticated'; ui.userId = 'user-1' })
 
   it('reads the exact V2 hint from a timeline item and never falls back from a newer malformed graph', () => {
     const valid = item()
@@ -140,55 +124,27 @@ describe('ObjectiveTailorProgress', () => {
     expect(shouldRefetchObjectiveTailorProgress(-1, 5, true)).toBe(false)
   })
 
-  it('keys the actual query child by lifecycle revision and authenticated identity', () => {
+  it('returns a distinct keyed query child for each lifecycle revision and authenticated identity', () => {
     const url = buildObjectiveTailorProgressUrl(identity)
-    const firstLifecycle = renderAndCaptureQueryKey(41)
-    const nextLifecycle = renderAndCaptureQueryKey(42)
+    const firstLifecycle = renderAndCaptureQueryElement(41)
+    const nextLifecycle = renderAndCaptureQueryElement(42)
+    if (!firstLifecycle || !nextLifecycle) throw new Error('expected Objective Tailor progress query elements')
     const expectedLifecycle = objectiveTailorProgressQueryKey(url, 42, 'authenticated', 'user-1')
-    expect(nextLifecycle).toBe(expectedLifecycle)
-    expect(nextLifecycle).not.toBe(firstLifecycle)
+    expect(nextLifecycle.key).toBe(expectedLifecycle)
+    expect(nextLifecycle.key).not.toBe(firstLifecycle.key)
 
     const nextRequest = { ...request, identity: { ...identity, graphItemId: 'graph-two' } }
-    const switchedUrl = renderAndCaptureQueryKey(42, nextRequest)
+    const switchedUrl = renderAndCaptureQueryElement(42, nextRequest)
     ui.userId = 'user-2'
-    const switchedUser = renderAndCaptureQueryKey(42)
-    expect(switchedUrl).not.toBe(nextLifecycle)
-    expect(switchedUser).not.toBe(nextLifecycle)
-    expect(objectiveTailorProgressQueryKey(url, 42, 'loading', null)).not.toBe(switchedUser)
-  })
+    const switchedUser = renderAndCaptureQueryElement(42)
+    if (!switchedUrl || !switchedUser) throw new Error('expected Objective Tailor progress query elements')
+    expect(switchedUrl.key).not.toBe(nextLifecycle.key)
+    expect(switchedUser.key).not.toBe(nextLifecycle.key)
+    expect(objectiveTailorProgressQueryKey(url, 42, 'loading', null)).not.toBe(switchedUser.key)
 
-  it('keeps the newest progress when an older lifecycle response resolves last', async () => {
-    const url = buildObjectiveTailorProgressUrl(identity)
-    const olderKey = renderAndCaptureQueryKey(41)
-    const newerKey = renderAndCaptureQueryKey(42)
-    if (!olderKey || !newerKey) throw new Error('expected keyed Objective Tailor progress queries')
-    expect(olderKey).not.toBe(newerKey)
-    expect(ui.calls.slice(-2).map(call => call.url)).toEqual([url, url])
-
-    const older = deferred<ReturnType<typeof progress>>()
-    const newer = deferred<ReturnType<typeof progress>>()
-    // The test mock keeps query state by the actual keyed child, as React does
-    // when the lifecycle revision changes while the request URL stays fixed.
-    const recordResponse = (key: string, response: ReturnType<typeof deferred<ReturnType<typeof progress>>>) => response.promise.then(value => {
-      ui.responses.set(key, { data: { progress: value }, loading: false, error: null, refetch: () => undefined })
-    })
-    const olderRecorded = recordResponse(olderKey, older)
-    const newerRecorded = recordResponse(newerKey, newer)
-
-    expect(renderAtLifecycleRevision(41)).toContain('data-objective-tailor-progress="unavailable"')
-    expect(renderAtLifecycleRevision(42)).toContain('data-objective-tailor-progress="unavailable"')
-
-    const newestProgress = progress({ slots: progress().slots.map((slot, index) => index === 1 ? { ...slot, phase: 'completed' } : slot) })
-    newer.resolve(newestProgress)
-    await newerRecorded
-    expect(renderAtLifecycleRevision(42)).toContain('Slot 2: Review complete')
-
-    const staleProgress = progress({ slots: progress().slots.map((slot, index) => index === 1 ? { ...slot, phase: 'failed' } : slot) })
-    older.resolve(staleProgress)
-    await olderRecorded
-    const finalHtml = renderAtLifecycleRevision(42)
-    expect(finalHtml).toContain('Slot 2: Review complete')
-    expect(finalHtml).not.toContain('Slot 2: Failed')
+    // This Node-only test asserts the actual React child key, which React uses
+    // as the remount boundary. It does not mount DOM output or prove an
+    // out-of-order network response race; that needs a DOM-backed hook test.
   })
 
   it('renders only bounded source and slot statuses for the exact response identity', () => {
