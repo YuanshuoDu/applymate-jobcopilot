@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "pg"
 import type { ReviewedApplicationFillSourceSelection } from "@jobcopilot/shared"
+import { APPLICATION_SUBMISSION_STOP_STAGES, applicationSubmissionStopEventId } from "@jobcopilot/shared/application-submission-stop-protocol"
 import { withExactAttemptFence } from "../queue/application-submit-fence.js"
 import { createPgApprovalStore } from "../runtime/approval/pg-store.js"
 import type { ApplicationSubmissionStartScope } from "./application-task-state.js"
@@ -10,6 +11,13 @@ import {
 } from "./reviewed-application-submit-material.js"
 import { acquireSourceMaterialFence } from "./source-material-fence.js"
 import { persistReviewedSubmissionStopBeforeRelease } from "./reviewed-application-submit-stop.js"
+import {
+  hasExpectedApplicationSubmissionStartMarkerWithClient,
+  hasNormallyCompletedApplicationSubmissionTurnWithClient,
+  readApplicationSubmissionTurnStopStateWithClient,
+} from "./reviewed-application-submit-turn-state.js"
+export { inspectApprovedReviewedSubmissionStart } from "./reviewed-application-submit-pre-arm.js"
+export type { ApprovedReviewedSubmissionObservation } from "./reviewed-application-submit-pre-arm.js"
 
 type ReviewedRequestProof = Readonly<{
   kind: "reviewed"
@@ -20,6 +28,7 @@ type ReviewedRequestProof = Readonly<{
 }>
 export type SubmissionRequestProof = Readonly<{ kind: "legacy" }> | ReviewedRequestProof
 type RequestPhase = Readonly<{ kind: "marker" }> | Readonly<{ kind: "boundary"; marker: SubmissionRequestProof }>
+  | Readonly<{ kind: "normal_completed_marker" }> | Readonly<{ kind: "normal_completed_grant"; marker: SubmissionRequestProof }>
 type RequestProofResult = Readonly<{ kind: "current"; proof: SubmissionRequestProof }>
   | Readonly<{ kind: "stopped_before_release" }>
   | Readonly<{ kind: "reviewed_stop_unproven" }>
@@ -32,35 +41,58 @@ type AttemptRow = {
 export async function inspectApplicationSubmitRequestFence(
   pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, phase: RequestPhase,
 ): Promise<RequestProofResult> {
+  const normalCompletedMarker = phase.kind === "normal_completed_marker"
+  const normalCompletedGrant = phase.kind === "normal_completed_grant"
+  const normalCompletionPhase = normalCompletedMarker || normalCompletedGrant
+  if (normalCompletionPhase && (scope.turnId !== scope.fillTurnId || !scope.turnId.trim()
+    || (normalCompletedGrant && phase.marker.kind !== "reviewed"))) return { kind: "inactive" }
   const hint = await readReviewedApplicationSubmitSelection(client, scope)
-  const expected = phase.kind === "boundary" ? phase.marker : undefined
+  if (normalCompletionPhase && hint.kind !== "selected") return { kind: "inactive" }
+  const expected = phase.kind === "boundary" || normalCompletedGrant ? phase.marker : undefined
   const needsSourceFence = hint.kind === "selected" || expected?.kind === "reviewed"
   if (needsSourceFence) await acquireSourceMaterialFence(client, [scope.userId])
 
   const result = await withExactAttemptFence(client, scope, async (): Promise<RequestProofResult> => {
-    const stopped = await readApplicationSubmissionStoppedWithClient(client, scope)
-    const exactReviewedBoundary = phase.kind === "boundary" && expected?.kind === "reviewed"
+    const normalCompletion = normalCompletionPhase && await hasNormallyCompletedApplicationSubmissionTurnWithClient(client, scope)
+    if (normalCompletionPhase && !normalCompletion) return { kind: "inactive" }
+    const stopped = normalCompletion ? false : await readApplicationSubmissionStoppedWithClient(client, scope)
+    const exactReviewedBoundary = (phase.kind === "boundary" || normalCompletedGrant) && expected?.kind === "reviewed"
     const stoppedResult = (): RequestProofResult => exactReviewedBoundary ? { kind: "reviewed_stop_unproven" } : { kind: "stopped" }
-    if (stopped && !exactReviewedBoundary) return { kind: "stopped" }
+    const invalidProof = (): RequestProofResult => stopped && !normalCompletion ? stoppedResult() : { kind: "inactive" }
+    if (stopped && !normalCompletion && !exactReviewedBoundary) return { kind: "stopped" }
     const selection = await readReviewedApplicationSubmitSelection(client, scope)
-    if (!sameSelection(hint, selection) || selection.kind === "invalid") return stopped ? stoppedResult() : { kind: "inactive" }
+    if (!sameSelection(hint, selection) || selection.kind === "invalid") return invalidProof()
     if (selection.kind === "absent") {
+      if (normalCompletionPhase) return { kind: "inactive" }
       if (expected?.kind === "reviewed" || await hasReviewedSubmissionEvidence(client, scope)) return stopped ? stoppedResult() : { kind: "inactive" }
       return { kind: "current", proof: { kind: "legacy" } }
     }
     if (expected && (expected.kind !== "reviewed" || expected.sourceTurnId !== selection.sourceTurnId)) {
-      return stopped ? stoppedResult() : { kind: "inactive" }
+      return invalidProof()
     }
-    const proof = await readCurrentReviewedRequest(pool, client, scope, phase.kind, selection.sourceTurnId)
-    if (!proof || (expected?.kind === "reviewed" && !sameReservation(expected, proof))) return stopped ? stoppedResult() : { kind: "inactive" }
-    if (stopped && proof.kind === "reviewed" && await persistReviewedSubmissionStopBeforeRelease(client, scope, proof)) {
+    if (normalCompletedMarker) {
+      const key = {
+        sessionId: scope.sessionId, fillTurnId: scope.fillTurnId, applicationTaskId: scope.applicationTaskId,
+        userId: scope.userId, jobId: scope.jobId, approvalId: scope.approvalId, receiptId: scope.approvalId,
+        constraintHash: scope.constraintHash, workerTaskId: scope.workerTaskId,
+      }
+      const priorStages = await client.query<{ id: string }>(
+        'SELECT "id" FROM "application_task_events" WHERE "id" = ANY($1::text[]) LIMIT 4',
+        [APPLICATION_SUBMISSION_STOP_STAGES.map(stage => applicationSubmissionStopEventId(key, stage))],
+      )
+      if (priorStages.rows.length !== 0) return { kind: "inactive" }
+    }
+    const requestPhase = phase.kind === "marker" || normalCompletedMarker ? "marker" : "boundary"
+    const proof = await readCurrentReviewedRequest(pool, client, scope, requestPhase, selection.sourceTurnId)
+    if (!proof || (expected?.kind === "reviewed" && !sameReservation(expected, proof))) return invalidProof()
+    if (stopped && !normalCompletion && proof.kind === "reviewed" && await persistReviewedSubmissionStopBeforeRelease(client, scope, proof)) {
       return { kind: "stopped_before_release" }
     }
-    if (stopped) return stoppedResult()
+    if (stopped && !normalCompletion) return stoppedResult()
     return { kind: "current", proof }
   })
   if (result.kind === "superseded") {
-    return { kind: phase.kind === "boundary" && (hint.kind !== "absent" || expected?.kind === "reviewed") ? "inactive" : "superseded" }
+    return { kind: (phase.kind === "boundary" || normalCompletedGrant) && (hint.kind !== "absent" || expected?.kind === "reviewed") ? "inactive" : "superseded" }
   }
   return result.value
 }
@@ -75,7 +107,7 @@ function sameReservation(a: ReviewedRequestProof, b: ReviewedRequestProof): bool
 }
 
 async function readCurrentReviewedRequest(
-  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, phase: RequestPhase["kind"], sourceTurnId: string,
+  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, phase: "marker" | "boundary", sourceTurnId: string,
 ): Promise<ReviewedRequestProof | null> {
   if (scope.turnId !== scope.fillTurnId || !scope.workerTaskId.trim() || !scope.executionId.trim()) return null
   const expectedCheckpoint = phase === "marker" ? "browser_active" : "submission_request_started"
@@ -107,7 +139,7 @@ async function readCurrentReviewedRequest(
   const expiresAt = Date.parse(approval.scope.expiresAt)
   if (!(decidedAt <= consumedAt && consumedAt < expiresAt)) return null
 
-  if (!await hasExpectedStartMarker(client, scope, phase)) return null
+  if (!await hasExpectedApplicationSubmissionStartMarkerWithClient(client, scope, phase)) return null
   const material = await readReviewedApplicationSubmitMaterial({
     client, identity: scope, sourceTurnId, currentSource: true, approval: { ...approval.scope, payload: approval.payload },
   })
@@ -115,38 +147,8 @@ async function readCurrentReviewedRequest(
   return { kind: "reviewed", sourceTurnId, reservationId: attempt.id, artifactHash: material.artifactHash, consumedAt: approval.consumedAt }
 }
 
-async function hasExpectedStartMarker(client: PoolClient, scope: ApplicationSubmissionStartScope, phase: RequestPhase["kind"]): Promise<boolean> {
-  const id = `evt_${scope.executionId}`
-  const payload = {
-    executionId: scope.executionId, workerTaskId: scope.workerTaskId, applicationTaskId: scope.applicationTaskId,
-    userId: scope.userId, jobId: scope.jobId, sessionId: scope.sessionId, fillTurnId: scope.fillTurnId,
-    approvalId: scope.approvalId, constraintHash: scope.constraintHash,
-  }
-  const starts = await client.query<{ id: string; actor: string; exact: boolean }>(
-    `SELECT "id", "actor", ("data" = $4::jsonb) AS "exact" FROM "application_task_events"
-       WHERE "taskId" = $1 AND "type" = 'submission_execution_started'
-         AND ("data"->>'approvalId' = $2 OR "id" = $3 OR "data"->>'workerTaskId' = $5) LIMIT 2 FOR UPDATE`,
-    [scope.applicationTaskId, scope.approvalId, id, JSON.stringify(payload), scope.workerTaskId],
-  )
-  if (phase === "marker") return starts.rows.length === 0
-  const marker = starts.rows[0]
-  return starts.rows.length === 1 && marker?.id === id && marker.actor === "worker" && marker.exact === true
-}
-
 export async function readApplicationSubmissionStoppedWithClient(client: PoolClient, scope: ApplicationSubmissionStartScope): Promise<boolean> {
-  const session = await client.query<{ status: string }>(
-    `SELECT "status" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2`, [scope.sessionId, scope.userId],
-  )
-  const turn = await client.query<{ status: string }>(
-    `SELECT "status" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
-    [scope.turnId, scope.sessionId, scope.userId],
-  )
-  const interrupted = await client.query<{ stopped: boolean }>(
-    `SELECT EXISTS (SELECT 1 FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'turn.interrupted') AS "stopped"`,
-    [scope.sessionId, scope.turnId],
-  )
-  const sessionStatus = session.rows[0]?.status
-  const turnStatus = turn.rows[0]?.status
-  return !sessionStatus || ["aborted", "archived", "closed", "completed", "failed", "cancelled"].includes(sessionStatus)
-    || !turnStatus || ["interrupted", "cancelled", "completed", "failed"].includes(turnStatus) || interrupted.rows[0]?.stopped === true
+  const state = await readApplicationSubmissionTurnStopStateWithClient(client, scope)
+  return !state.sessionStatus || ["aborted", "archived", "closed", "completed", "failed", "cancelled"].includes(state.sessionStatus)
+    || !state.turnStatus || ["interrupted", "cancelled", "completed", "failed"].includes(state.turnStatus) || state.interrupted
 }
