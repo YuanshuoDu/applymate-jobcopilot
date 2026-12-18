@@ -29,6 +29,7 @@ function disposableUrl(): string | null {
 const databaseUrl = disposableUrl(), describePg = databaseUrl ? describe : describe.skip
 let prisma: PrismaClient | undefined
 const owners = new Set<string>()
+const mailboxSessions = new Set<string>()
 
 async function createOwner(client: PrismaClient): Promise<string> {
   const id = `planning-instruction-owner-${randomUUID()}`
@@ -63,6 +64,7 @@ async function createSource(client: PrismaClient, userId: string, parts: readonl
 async function createMailboxSource(client: PrismaClient, userId: string) {
   const id = randomUUID(), sessionId = `mailbox-session-${id}`, turnId = `mailbox-turn-${id}`
   const rootTaskId = `mailbox-root-${id}`, taskId = `mailbox-child-${id}`
+  mailboxSessions.add(sessionId)
   await client.agentSession.create({ data: { id: sessionId, userId, goal: "Plan a job search", status: "running", source: "user" } })
   await client.agentTurn.create({ data: { id: turnId, sessionId, userId, rootTaskId, status: "in_progress", source: "user",
     executionMode: "canonical_task_graph", input: { schemaVersion: "test" }, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} } })
@@ -81,6 +83,11 @@ describePg("objective planning instruction source and consent", () => {
   beforeAll(async () => { prisma = new PrismaClient({ datasources: { db: { url: databaseUrl! } } }); await prisma.$connect() })
   afterEach(async () => {
     if (!prisma) return
+    // Outbox rows do not cascade with the session; the next suite drains the shared queue.
+    for (const sessionId of mailboxSessions) {
+      await prisma.agentOutbox.deleteMany({ where: { aggregateId: sessionId } })
+    }
+    mailboxSessions.clear()
     for (const id of owners) await prisma.user.delete({ where: { id } }).catch(() => undefined)
     owners.clear()
   })
