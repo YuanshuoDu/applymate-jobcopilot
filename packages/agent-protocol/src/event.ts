@@ -20,6 +20,7 @@ export const AgentEventTypeSchema = Type.Union([
   Type.Literal('item.failed'),
   Type.Literal('input.accepted'),
   Type.Literal('input.consumed'),
+  Type.Literal('input.cancelled'),
   Type.Literal('tool_call.started'),
   Type.Literal('tool_call.completed'),
   Type.Literal('tool_call.failed'),

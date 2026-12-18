@@ -10,6 +10,7 @@ const EVIDENCE_TOOLS = new Set(["jobs.search", "jobs.get", "jobs.discover", "too
 const MAX_TOTAL_BYTES = 2 * 1024 * 1024
 const MAX_OBSERVATION_BYTES = 512 * 1024
 const MAX_DURABLE_CHUNK_BYTES = 4096
+const MAX_ARCHIVED_RESULT_BYTES = MAX_TOTAL_BYTES
 const TOOL_RESULT_REF = /^tool-result-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const SHA256 = /^[0-9a-f]{64}$/
 
@@ -42,7 +43,10 @@ export function validateTaskGraphVerificationItems(values: readonly unknown[], s
   return items
 }
 
-export function canonicalTaskGraphReadObservations(items: readonly Row[], outcomes: ReadonlyMap<string, "completed" | "failed">): Array<{ id: string; content: Row }> {
+export function canonicalTaskGraphReadObservations(
+  items: readonly Row[], outcomes: ReadonlyMap<string, "completed" | "failed">,
+  options: Readonly<{ allowArchivedSponsorshipJobsGet?: boolean }> = {},
+): Array<{ id: string; content: Row }> {
   const results = new Map(items.filter(item => item.type === "tool_result").map(item => [String((item.content as Row).toolCallId), item] as const))
   const observations: Array<{ id: string; content: Row }> = []
   let totalBytes = 0
@@ -81,6 +85,11 @@ export function canonicalTaskGraphReadObservations(items: readonly Row[], outcom
       const jobs = (row.jobs as Row[]).map(job => ({ id: job.id, source: source(job, "jobs.read"), observedSource: observedSource(job), location: location(job) }))
       if (jobs.some(job => !job.source || job.observedSource === undefined || job.location === undefined)) throw new Error("task_graph_verification_output_invalid")
       projected = { jobs }
+    } else if (toolName === "jobs.get" && options.allowArchivedSponsorshipJobsGet === true
+      && content.toolVersion === "1" && validArchivedSponsorshipJobsGet(row)) {
+      // Sponsorship candidate attribution and archive proof revalidation happen later.
+      // Do not turn archived listings into generic TaskGraph evidence.
+      continue
     } else if (toolName === "jobs.get" && row && (row.job === null || record(row.job) && text((row.job as Row).id))) {
       if (row.job === null) projected = { job: null }
       else {
@@ -111,6 +120,15 @@ export function canonicalTaskGraphReadObservations(items: readonly Row[], outcom
     observations.push({ id: `tool-result:${callId}`, content: { toolCallId: callId, toolName, input: projectedInput, status: "completed", output: projected, errorCode: null } })
   }
   return observations
+}
+
+function validArchivedSponsorshipJobsGet(output: Row | undefined): boolean {
+  const reference = output && exactRecord(output, ["$ref", "sizeBytes", "sha256"])
+  return Boolean(reference
+    && typeof reference.$ref === "string" && TOOL_RESULT_REF.test(reference.$ref)
+    && Number.isSafeInteger(reference.sizeBytes) && (reference.sizeBytes as number) > 0
+    && (reference.sizeBytes as number) <= MAX_ARCHIVED_RESULT_BYTES
+    && typeof reference.sha256 === "string" && SHA256.test(reference.sha256))
 }
 
 function canonicalToolResultRead(input: unknown, output: unknown): { input: Row; output: Row } | undefined {

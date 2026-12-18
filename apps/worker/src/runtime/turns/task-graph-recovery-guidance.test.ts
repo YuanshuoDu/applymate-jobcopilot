@@ -246,13 +246,15 @@ describe("TaskGraph recovery guidance", () => {
       repairReceipt: { ...completeRepair.repairReceipt!, criterionIds: [earlierCheck.id], repairNodeKey: "sibling-repair", repairTaskId: "sibling-task" },
     }
     const matching = contextFor({ feedback, nodes: [original, siblingRepair] })
-    const resumed = buildTaskGraphRecoveryInstruction(matching, RECOVERY_TOOLS, ROOT_ID, true)
+    const resumed = buildTaskGraphRecoveryInstruction(matching, RECOVERY_TOOLS, ROOT_ID, undefined, "single_missing")
     expect(resumed).not.toBeNull()
     expect(resumed).toEqual(buildTaskGraphRecoveryInstruction(matching, RECOVERY_TOOLS, ROOT_ID))
-    expect(buildTaskGraphRecoveryInstruction(contextFor({ feedback }), RECOVERY_TOOLS, ROOT_ID, true)).toBeNull()
+    expect(buildTaskGraphRecoveryInstruction(contextFor({ feedback }), RECOVERY_TOOLS, ROOT_ID, undefined, "single_missing")).toBeNull()
     for (const existing of [currentRepair, completeRepair]) {
       const context = contextFor({ feedback, nodes: [original, siblingRepair, existing] })
-      expect(buildTaskGraphRecoveryInstruction(context, RECOVERY_TOOLS, ROOT_ID, true)).toBeNull()
+      expect(buildTaskGraphRecoveryInstruction(context, RECOVERY_TOOLS, ROOT_ID, undefined, "single_missing")).toBeNull()
+      expect(buildTaskGraphRecoveryInstruction(context, RECOVERY_TOOLS, ROOT_ID, "single_missing"))
+        .toEqual(buildTaskGraphRecoveryInstruction(context, RECOVERY_TOOLS, ROOT_ID))
     }
     expect(guidance([original, siblingRepair, currentRepair], RECOVERY_TOOLS, feedback)).toContain("Use the visible agent.wait")
   })

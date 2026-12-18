@@ -25,7 +25,68 @@ const agendaReceipt = {
   },
 }
 
+const acceptedFollowUpId = `evt_${'a'.repeat(64)}`
+const cancellationId = `evt_${'b'.repeat(64)}`
+function followUpCancellationFixture(acceptedPayload: Record<string, unknown> = {}) {
+  const message = baseItem('message-item-1', { type: 'user_message', status: 'completed', content: {
+    parts: [{ type: 'text', text: 'Follow up after the current run' }], clientMessageId: 'message-key-1', source: 'user', disposition: 'queued_follow_up',
+  } })
+  const accepted = { schemaVersion: 'agent-harness.v2', id: acceptedFollowUpId, sessionId: 'session-1', turnId: 'turn-1',
+    itemId: message.id, taskId: null, type: 'input.accepted', actor: 'user', sequence: '1', correlationId: 'turn-1',
+    payload: { inputId: 'input-1', clientMessageId: 'message-key-1', delivery: 'follow_up', source: 'user', disposition: 'queued_follow_up', ...acceptedPayload } }
+  const failed = { schemaVersion: 'agent-harness.v2', id: `evt_${'c'.repeat(64)}`, sessionId: 'session-1', turnId: 'turn-1',
+    itemId: 'final-item-1', taskId: 'root-1', type: 'turn.failed', actor: 'orchestrator', sequence: '7', correlationId: 'turn-1',
+    payload: { turnId: 'turn-1', taskId: 'root-1', errorCode: 'no_progress', finalItemId: 'final-item-1',
+      final: { schemaVersion: 'agent-harness.v2.final', completed: false, terminalReason: 'no_progress' } } }
+  const cancelled = { schemaVersion: 'agent-harness.v2', id: cancellationId, sessionId: 'session-1', turnId: 'turn-1',
+    itemId: null, taskId: 'root-1', type: 'input.cancelled', actor: 'orchestrator', sequence: '8', correlationId: 'turn-1',
+    causationId: acceptedFollowUpId, payload: { delivery: 'follow_up', reasonCode: 'no_progress' } }
+  let state = timelineReducer(createTimelineState('session-1'), { type: 'hydrate', items: [message] })
+  state = timelineReducer(state, { type: 'event', event: accepted })
+  state = timelineReducer(state, { type: 'event', event: failed })
+  return { state, message, accepted, failed, cancelled }
+}
+
 describe('timeline reducer', () => {
+  it('projects the same message after cold hydration/replay and reconnect after acceptance', () => {
+    const seed = followUpCancellationFixture()
+    const cold = timelineReducer(seed.state, { type: 'event', event: normalizeTimelineEvent(seed.cancelled) })
+    const message = cold.itemsById[seed.message.id]!
+    expect(message.status).toBe('completed')
+    expect(message.content).toMatchObject({ deliveryStatus: 'cancelled', deliveryCancellationReason: 'no_progress',
+      clientMessageId: 'message-key-1', parts: [{ text: 'Follow up after the current run' }] })
+
+    const duplicate = timelineReducer(cold, { type: 'event', event: normalizeTimelineEvent({ ...seed.cancelled,
+      id: `evt_${'c'.repeat(64)}`, sequence: '9' }) })
+    expect(duplicate.itemsById[seed.message.id]?.content).toEqual(message.content)
+
+    const malformed = timelineReducer(seed.state, { type: 'event', event: normalizeTimelineEvent({ ...seed.cancelled,
+      causationId: 'raw-private-event-id' }) })
+    expect(malformed.itemsById[seed.message.id]?.content).not.toHaveProperty('deliveryStatus')
+  })
+
+  it.each([
+    { label: 'foreign cause', patch: { causationId: `evt_${'d'.repeat(64)}` } },
+    { label: 'wrong turn', patch: { turnId: 'turn-foreign', correlationId: 'turn-foreign' } },
+    { label: 'wrong root', patch: { taskId: 'root-foreign' } },
+    { label: 'wrong actor', patch: { actor: 'user' } },
+    { label: 'bound item', patch: { itemId: 'message-item-1' } },
+    { label: 'unknown event version', patch: { type: 'input.cancelled.v9' } },
+    { label: 'wrong reason', patch: { payload: { delivery: 'follow_up', reasonCode: 'interrupt' } } },
+    { label: 'extra payload data', patch: { payload: { delivery: 'follow_up', reasonCode: 'no_progress', text: 'private' } } },
+  ])('does not mark a follow-up for $label', ({ patch }) => {
+    const seed = followUpCancellationFixture()
+    const state = timelineReducer(seed.state, { type: 'event', event: { ...seed.cancelled, ...patch, sequence: '9' } })
+    expect(state.itemsById[seed.message.id]?.status).toBe('completed')
+    expect(state.itemsById[seed.message.id]?.content).not.toHaveProperty('deliveryStatus')
+  })
+
+  it('requires the accepted event and user message to agree on the queued follow-up identity', () => {
+    const seed = followUpCancellationFixture({ source: 'system' })
+    const state = timelineReducer(seed.state, { type: 'event', event: normalizeTimelineEvent({ ...seed.cancelled, sequence: '9' }) })
+    expect(state.itemsById[seed.message.id]?.content).not.toHaveProperty('deliveryStatus')
+  })
+
   it('hydrates the durable snapshot and merges transient tail into one indexed projection', () => {
     const state = timelineReducer(createTimelineState('session-1'), {
       type: 'hydrate', items: [baseItem('item-1')], deltas: [event({ payload: { text: 'working' }, revision: 1 })],
