@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { PrismaClient } from '@prisma/client'
+import { Prisma, PrismaClient } from '@prisma/client'
 import { readPersonalUsage } from './personal-usage'
 
 vi.mock('@/lib/entitlements', () => ({ getEffectiveEntitlements: vi.fn(async () => ({ limits: { ai_credits: null } })) }))
@@ -84,6 +84,7 @@ describePg('personal usage with disposable PostgreSQL', () => {
         ('admin-model', 'owner-a', 'agent', 'openai', 'admin-model', 'admin', 'success', 7, 3, '2026-10-24 00:00:00'),
         ('legacy-probe', 'owner-a', 'providerTest', 'openai', 'models-catalog', 'unknown', 'error', 0, 0, '2026-10-24 00:00:00')
       `)
+      await tx.$executeRawUnsafe('ALTER TABLE ai_usage_events ADD COLUMN usage_observation_schema_version text, ADD COLUMN usage_observation jsonb')
       await tx.$executeRawUnsafe('ALTER TABLE ai_usage_events ENABLE ROW LEVEL SECURITY')
       await tx.$executeRawUnsafe("CREATE POLICY usage_owner ON ai_usage_events USING (user_id = current_setting('app.user_id', true))")
       await tx.$executeRawUnsafe('GRANT SELECT ON ai_usage_events TO "' + role + '"')
@@ -91,16 +92,81 @@ describePg('personal usage with disposable PostgreSQL', () => {
       await tx.$executeRawUnsafe("SELECT set_config('app.user_id', 'owner-a', true)")
       const now = new Date('2026-10-28T12:00:00.000Z')
       const week = await readPersonalUsage(tx, 'owner-a', 7, now)
-      expect(week.summary).toEqual({ calls: 3, inputTokens: 157, outputTokens: 28, totalTokens: 185 })
+      expect(week.summary).toMatchObject({ calls: 3, inputTokens: 157, outputTokens: 28, totalTokens: 185,
+        usageAccounting: { inputTokens: { knownTotal: 157, unknownCount: 0 }, outputTokens: { knownTotal: 28, unknownCount: 0 }, totalTokens: { knownTotal: 185, unknownCount: 0 } } })
       expect(week.daily).toHaveLength(7)
       expect(week.daily[0]).toMatchObject({ date: '2026-10-22', calls: 1, totalTokens: 120 })
       expect(week.daily[6]).toMatchObject({ date: '2026-10-28', calls: 1, totalTokens: 55 })
       expect(week.models).toHaveLength(3)
       expect((await readPersonalUsage(tx, 'owner-b', 7, now)).summary.calls).toBe(0)
       const month = await readPersonalUsage(tx, 'owner-a', 30, now)
-      expect(month.summary).toEqual({ calls: 4, inputTokens: 160, outputTokens: 28, totalTokens: 188 })
-    }, { timeout: 30_000 })
+      expect(month.summary).toMatchObject({ calls: 4, inputTokens: 160, outputTokens: 28, totalTokens: 188,
+        usageAccounting: { totalTokens: { knownTotal: 188, unknownCount: 0 } } })
+    }, { timeout: 30_000, isolationLevel: 'RepeatableRead' })
   })
+
+  it('keeps aggregate and tied-key keyset pages on one snapshot during concurrent observation updates', async () => {
+    const schemaName = 'usage_snapshot_' + randomUUID().replaceAll('-', '')
+    const scopedUrl = new URL(databaseUrl!)
+    scopedUrl.searchParams.set('schema', schemaName)
+    const reader = new PrismaClient({ datasources: { db: { url: scopedUrl.toString() } } })
+    const writer = new PrismaClient({ datasources: { db: { url: scopedUrl.toString() } } })
+    const userId = 'snapshot-owner-' + randomUUID().replaceAll('-', '')
+    const observationVersion = 'agent-harness.v2.model-usage-observation.v1'
+    const partial = JSON.stringify({ schemaVersion: observationVersion,
+      inputTokens: { kind: 'known', value: 1 }, outputTokens: { kind: 'unknown', reason: 'provider_omitted' },
+      cost: { kind: 'unknown', reason: 'provider_omitted' } })
+    const complete = JSON.stringify({ schemaVersion: observationVersion,
+      inputTokens: { kind: 'known', value: 1 }, outputTokens: { kind: 'known', value: 1 },
+      cost: { kind: 'known', value: 0, source: 'adapter_estimate' } })
+    let release!: () => void
+    let signalPage!: () => void
+    const resumePage = new Promise<void>(resolve => { release = resolve })
+    const firstPage = new Promise<void>(resolve => { signalPage = resolve })
+    let blocked = false
+    try {
+      await db.$executeRawUnsafe(`CREATE SCHEMA "${schemaName}"`)
+      await reader.$executeRawUnsafe(`CREATE TABLE ai_usage_events (
+        id text PRIMARY KEY, user_id text NOT NULL, feature_key text NOT NULL, provider text NOT NULL, model text NOT NULL,
+        status text NOT NULL, input_tokens integer NOT NULL, output_tokens integer NOT NULL, estimated_cost_usd double precision NOT NULL,
+        usage_observation_schema_version text, usage_observation jsonb, created_at timestamp(3) NOT NULL
+      )`)
+      await reader.$executeRawUnsafe(`INSERT INTO ai_usage_events
+        (id,user_id,feature_key,provider,model,status,input_tokens,output_tokens,estimated_cost_usd,created_at)
+        VALUES ('legacy',$1,'agent','fixture','shared','success',5,7,0,'2026-10-28 11:00:00')`, userId)
+      await reader.$executeRawUnsafe(`INSERT INTO ai_usage_events
+        (id,user_id,feature_key,provider,model,status,input_tokens,output_tokens,estimated_cost_usd,
+         usage_observation_schema_version,usage_observation,created_at)
+        SELECT 'observed-' || LPAD(n::text,3,'0'), $1, 'agent','fixture','shared','success',1,0,0,$2,$3::jsonb,'2026-10-28 11:00:00'
+        FROM generate_series(0,250) AS n`, userId, observationVersion, partial)
+
+      const readPromise = reader.$transaction(async tx => readPersonalUsage({
+        $queryRaw: async <T,>(statement: Prisma.Sql): Promise<T> => {
+          const rows = await tx.$queryRaw<T>(statement)
+          if (!blocked && statement.text.includes('LIMIT')) { blocked = true; signalPage(); await resumePage }
+          return rows
+        },
+      }, userId, 7, new Date('2026-10-28T12:00:00Z')), { isolationLevel: 'RepeatableRead', timeout: 30_000 })
+
+      const reachedFirstPage = await Promise.race([firstPage.then(() => true), readPromise.then(() => false)])
+      if (!reachedFirstPage) throw new Error('Reader finished before the first keyset page')
+      await writer.$executeRawUnsafe(`UPDATE ai_usage_events SET usage_observation_schema_version=$1, usage_observation=$2::jsonb WHERE id='legacy'`, observationVersion, complete)
+      await writer.$executeRawUnsafe(`UPDATE ai_usage_events SET output_tokens=1, usage_observation=$1::jsonb WHERE id='observed-250'`, JSON.stringify({
+        schemaVersion: observationVersion, inputTokens: { kind: 'known', value: 1 }, outputTokens: { kind: 'known', value: 1 },
+        cost: { kind: 'unknown', reason: 'provider_omitted' },
+      }))
+      release()
+      const result = await readPromise
+      expect(result.summary).toEqual({ calls: 252, inputTokens: 256, outputTokens: 7, totalTokens: 12,
+        usageAccounting: { schemaVersion: 'agent-harness.v2.personal-usage-accounting.v1',
+          inputTokens: { knownTotal: 256, unknownCount: 0 }, outputTokens: { knownTotal: 7, unknownCount: 251 },
+          totalTokens: { knownTotal: 12, unknownCount: 251 } } })
+    } finally {
+      release()
+      await Promise.all([reader.$disconnect(), writer.$disconnect()])
+      await db.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`)
+    }
+  }, 50_000)
   it('applies the actual tenant migration without exposing or modifying another owner', async () => {
     const migration = readFileSync(join(process.cwd(), 'prisma/migrations/20261028220000_secure_personal_ai_usage/migration.sql'), 'utf8')
     await db.$transaction(async tx => {
@@ -324,6 +390,7 @@ describePg('personal usage with disposable PostgreSQL', () => {
         check (usage_start_protocol_version in (0, 1)),
         check (provider_started_at is null or usage_start_protocol_version = 1)
       ) ON COMMIT DROP`)
+      await tx.$executeRawUnsafe('ALTER TABLE ai_usage_events ADD COLUMN usage_observation_schema_version text, ADD COLUMN usage_observation jsonb')
       await tx.$executeRawUnsafe(`CREATE TEMP TABLE agent_sessions (
         id text primary key, "userId" text not null, status text not null
       ) ON COMMIT DROP`)
@@ -427,9 +494,10 @@ describePg('personal usage with disposable PostgreSQL', () => {
       expect(rows.map(row => row.status)).toEqual(['released', 'released', 'success'])
       for (const row of rows) expect(row.delta).toBeLessThan(0.01)
       const result = await readPersonalUsage(tx, input.userId, 7)
-      expect(result.summary).toEqual({ calls: 1, inputTokens: 10, outputTokens: 4, totalTokens: 14 })
+      expect(result.summary).toMatchObject({ calls: 1, inputTokens: 10, outputTokens: 4, totalTokens: 14,
+        usageAccounting: { totalTokens: { knownTotal: 14, unknownCount: 0 } } })
       expect(result.models).toEqual([expect.objectContaining({ provider: input.provider, model: input.model, calls: 1 })])
-    }, { timeout: 30_000 })
+    }, { timeout: 30_000, isolationLevel: 'RepeatableRead' })
   }, 40_000)
 
 })

@@ -116,6 +116,28 @@ describe('Personal usage in Settings', () => {
     expect(html).not.toContain('Success rate')
   })
 
+  it('labels observed totals as known and shows requests with incomplete token measurements', () => {
+    const version = 'agent-harness.v2.personal-usage-accounting.v1'
+    const metric = (knownTotal: number, unknownCount = 0) => ({ knownTotal, unknownCount })
+    const full = { schemaVersion: version, inputTokens: metric(12, 3), outputTokens: metric(20), totalTokens: metric(20, 3) }
+    const empty = { schemaVersion: version, inputTokens: metric(0), outputTokens: metric(0), totalTokens: metric(0) }
+    const observed = {
+      ...recorded,
+      summary: { calls: 4, inputTokens: 12, outputTokens: 20, totalTokens: 20, usageAccounting: full },
+      daily: recorded.daily.map((row, index) => index === 29
+        ? { ...row, calls: 4, inputTokens: 12, outputTokens: 20, totalTokens: 20, usageAccounting: full }
+        : { ...row, usageAccounting: empty }),
+      models: [{ provider: 'example-provider', model: 'example-model', calls: 4, inputTokens: 12, outputTokens: 20, totalTokens: 20, usageAccounting: full }],
+    }
+    mocks.api.mockImplementation((url: string) => ({ data: url.startsWith('/api/me/usage') ? observed : activities, loading: false, error: null, refetch: vi.fn() }))
+    const html = renderToStaticMarkup(<SettingsUsageActivity />)
+    expect(html).toContain('Known input tokens')
+    expect(html).toContain('12')
+    expect(html).toContain('3 requests not fully measured')
+    expect(html).toContain('Known total tokens')
+    expect(html).not.toContain('1,200')
+  })
+
   it('renders Chinese labels without an internal diagnostics panel', () => {
     mocks.lang = 'zh'
     const html = renderToStaticMarkup(<SettingsUsageActivity />)

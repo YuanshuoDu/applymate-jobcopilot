@@ -22,7 +22,7 @@ export async function GET(request: NextRequest) {
     // Never take an owner from query parameters. The transaction also applies
     // tenant RLS when enabled; the query retains its explicit owner predicate.
     const usage = await runWithTenantContext(auth.userId, () => db.$transaction(tx =>
-      readPersonalUsage(tx, auth.userId, days),
+      readPersonalUsage(tx, auth.userId, days), { isolationLevel: 'RepeatableRead' },
     ))
     return NextResponse.json({ ...usage, ownerId: auth.userId }, { headers })
   } catch {

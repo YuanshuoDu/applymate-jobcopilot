@@ -32,6 +32,7 @@ describe('GET /api/me/usage', () => {
     const payload = await response.json()
     expect(response.status).toBe(200)
     expect(mocks.tenantContext).toHaveBeenCalledWith('signed-in-user', expect.any(Function))
+    expect(mocks.transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: 'RepeatableRead' })
     const statement = mocks.queryRaw.mock.calls[0][0]
     expect(statement.values).toEqual(['signed-in-user', new Date('2026-10-22T00:00:00Z'), new Date('2026-10-28T12:00:00Z')])
     expect(statement.text).toMatch(/WHERE user_id = \$1/)
@@ -46,12 +47,16 @@ describe('GET /api/me/usage', () => {
   })
 
   it('defaults to 30 days and returns only aggregate usage fields', async () => {
-    mocks.queryRaw.mockResolvedValue([{ date: '2026-10-28', provider: 'minimax', model: 'MiniMax-M3', calls: BigInt('2'), inputTokens: BigInt('90'), outputTokens: BigInt('10') }])
+    mocks.queryRaw.mockImplementation((statement: { text: string }) => statement.text.includes('LIMIT') ? [] : [{
+      date: '2026-10-28', provider: 'minimax', model: 'MiniMax-M3', calls: BigInt('2'), legacyCalls: BigInt('2'), inputTokens: BigInt('90'), outputTokens: BigInt('10'),
+    }])
     const response = await GET(new NextRequest('http://localhost/api/me/usage'))
     const payload = await response.json()
     expect(payload.days).toBe(30)
     expect(payload.from).toBe('2026-09-29T00:00:00.000Z')
-    expect(payload.summary).toEqual({ calls: 2, inputTokens: 90, outputTokens: 10, totalTokens: 100 })
+    expect(payload.summary).toEqual({ calls: 2, inputTokens: 90, outputTokens: 10, totalTokens: 100,
+      usageAccounting: { schemaVersion: 'agent-harness.v2.personal-usage-accounting.v1', inputTokens: { knownTotal: 90, unknownCount: 0 },
+        outputTokens: { knownTotal: 10, unknownCount: 0 }, totalTokens: { knownTotal: 100, unknownCount: 0 } } })
     expect(Object.keys(payload).sort()).toEqual(['daily', 'days', 'from', 'models', 'ownerId', 'summary', 'timezone', 'to'])
     expect(JSON.stringify(payload)).not.toMatch(/cost|quality|successRate|userId|featureKey|errorCode/)
   })

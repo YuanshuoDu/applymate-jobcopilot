@@ -63,6 +63,7 @@ pgDescribe('cover letter auth and usage on disposable PostgreSQL', () => {
       runtime text NOT NULL, output_reservation_required boolean NOT NULL DEFAULT false, provider_started_at timestamp(3),
       usage_start_protocol_version integer NOT NULL DEFAULT 0 CHECK (usage_start_protocol_version IN (0, 1)),
       created_at timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      usage_observation_schema_version text, usage_observation jsonb,
       CHECK (provider_started_at IS NULL OR usage_start_protocol_version = 1),
       observed_role text, observed_user text
     )`)
@@ -150,8 +151,9 @@ pgDescribe('cover letter auth and usage on disposable PostgreSQL', () => {
       expect(rows).toEqual([{ user_id: adminUser, feature_key: 'providerTest', observed_role: candidate, observed_user: adminUser }])
       const budget = await admin.$queryRawUnsafe<Array<{count:bigint}>>(`SELECT count(*) AS count FROM "${schema}".ai_budgets WHERE user_id = $1`, adminUser)
       expect(Number(budget[0].count)).toBe(0)
-      const usage = await runWithTenantContext(adminUser, () => appDb.$transaction(tx => readPersonalUsage(tx, adminUser, 30)))
-      expect(usage.summary).toEqual({ calls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 })
+      const usage = await runWithTenantContext(adminUser, () => appDb.$transaction(tx => readPersonalUsage(tx, adminUser, 30), { isolationLevel: 'RepeatableRead' }))
+      expect(usage.summary).toMatchObject({ calls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0,
+        usageAccounting: { inputTokens: { knownTotal: 0, unknownCount: 0 } } })
       expect(usage.models).toEqual([])
     } finally { mocks.creditLimit = null }
   }, 40_000)

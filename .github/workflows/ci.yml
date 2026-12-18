@@ -608,6 +608,11 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
         run: pnpm --filter @jobcopilot/web exec prisma generate --schema prisma/schema.prisma
+      - name: Build Web workspace dependencies for Personal Usage PostgreSQL tests
+        if: ${{ !cancelled() }}
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: pnpm turbo build --filter=@jobcopilot/web^...
       - name: Verify partial usage storage and candidate ACL on disposable PostgreSQL
         env:
           CI: "true"
@@ -653,6 +658,62 @@ jobs:
             src/lib/agent/control-plane/agent-root-usage-migration.pg.integration.test.ts \
             src/lib/agent/control-plane/agent-usage-reconciliation.pg.integration.test.ts \
             src/lib/agent/control-plane/agent-root-usage-reservations.pg.integration.test.ts
+      - name: Verify authenticated usage route and owner RLS on disposable PostgreSQL
+        if: ${{ !cancelled() }}
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/personal_usage_disposable
+          PERSONAL_USAGE_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/personal_usage_disposable
+          PERSONAL_USAGE_PG_TEST_DISPOSABLE: "true"
+          PERSONAL_USAGE_PG_TEST_REQUIRED: "true"
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          RESULT_PATH: ${{ runner.temp }}/personal-usage-activity-vitest.json
+        run: |
+          set -euo pipefail
+          readonly EXPECTED_USAGE_URL=postgresql://postgres:postgres@127.0.0.1:5432/personal_usage_disposable
+          readonly EXPECTED_AGENT_URL=postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          trap 'rm -f -- "$RESULT_PATH" > /dev/null 2>&1' EXIT
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "$EXPECTED_USAGE_URL"
+          test "$PERSONAL_USAGE_PG_TEST_URL" = "$EXPECTED_USAGE_URL"
+          test "$PERSONAL_USAGE_PG_TEST_DISPOSABLE" = "true"
+          test "$PERSONAL_USAGE_PG_TEST_REQUIRED" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$EXPECTED_AGENT_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          if ! pnpm --filter @jobcopilot/web exec vitest run --no-file-parallelism \
+            src/app/api/me/personal-usage-activity.pg.integration.test.ts \
+            --reporter=json --outputFile.json="$RESULT_PATH" > /dev/null 2>&1; then
+            echo 'personal_usage_activity_pg_tests_failed' >&2
+            exit 1
+          fi
+          node - "$RESULT_PATH" <<'NODE'
+          try {
+            const { readFileSync } = require("node:fs")
+            const path = require("node:path")
+            const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+            const suites = report.testResults
+            const expected = path.resolve(process.env.GITHUB_WORKSPACE, "apps/web/src/app/api/me/personal-usage-activity.pg.integration.test.ts")
+            const assertions = Array.isArray(suites) && suites.length === 1 ? suites[0].assertionResults : undefined
+            const requiredTitles = [
+              "projects partial and JSON-null observations through the authenticated owner RLS route",
+              "applies real tenant RLS even when a query tries to select the other account",
+            ]
+            const required = Array.isArray(assertions) && requiredTitles.map(title =>
+              assertions.filter(test => test.title === title && test.status === "passed")).every(matches => matches.length === 1)
+            if (report.success !== true || report.numTotalTests !== 9 || report.numPassedTests !== 9
+              || report.numFailedTests !== 0 || report.numPendingTests !== 0 || report.numTodoTests !== 0
+              || !Array.isArray(suites) || suites.length !== 1
+              || suites[0].name !== expected || suites[0].status !== "passed" || !Array.isArray(assertions)
+              || assertions.length !== 9 || assertions.some(test => test.status !== "passed") || !required) throw new Error()
+            console.log("personal_usage_activity_route_rls_passed_9")
+          } catch {
+            console.error("personal_usage_activity_route_rls_report_failed")
+            process.exitCode = 1
+          }
+          NODE
       - name: Build Worker workspace before focused test
         id: agent_runtime_worker_build
         env:
