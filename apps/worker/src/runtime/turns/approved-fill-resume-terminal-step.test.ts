@@ -49,9 +49,20 @@ async function prepare(claimedProof = proof) {
   const resumed = { ...route, id: "event-resumed", taskId: null, sequence: "12", type: "turn.resumed", actor: "system",
     correlationId: proof.turnId, causationId: wake.id, idempotencyKey: `agent-wakeup:${wake.id}:resumed`, payload: { ...wait, resumedFromEventId: wake.id } }
   const dispatchId = "turn-dispatch-1"
-  const query = vi.fn(async (sql: string) => {
+  const query = vi.fn(async (sql: string, args: readonly unknown[] = []) => {
     if (sql.includes("AS transaction_id") || sql.includes("AS lock_acquired")) return { rows: [{ transaction_id: "77" }] }
     if (sql.includes('SELECT session."userId", turn."rootTaskId"')) return { rows: [{ userId: proof.userId, rootTaskId: proof.rootTaskId }] }
+    if (sql.includes('FROM "application_tasks" AS app') && sql.includes('JOIN "agent_approvals" AS approval')) {
+      expect(args).toEqual([payload.turnId, payload.sessionId, proof.userId])
+      expect(sql).toContain(`app."checkpoint"='form_filled'`)
+      expect(sql).toContain(`approval."type"='submit_application' AND approval."status"='approved'`)
+      expect(sql).toContain(`item."type"='approval_request' AND item."status"='completed'`)
+      return { rows: [{ "?column?": 1 }] }
+    }
+    if (sql.includes('SELECT "id", "userId", "status" FROM "agent_sessions"')) {
+      expect(args).toEqual([payload.sessionId, proof.userId])
+      return { rows: [{ id: proof.sessionId, userId: proof.userId, status: "running" }] }
+    }
     if (sql.includes('SELECT "id" FROM "agent_sessions"')) return { rows: [{ id: proof.sessionId }] }
     if (sql.startsWith('UPDATE "agent_turns"')) return { rows: [{
       id: proof.turnId, sessionId: proof.sessionId, userId: proof.userId, rootTaskId: proof.rootTaskId, leaseOwnerId: payload.ownerId,
