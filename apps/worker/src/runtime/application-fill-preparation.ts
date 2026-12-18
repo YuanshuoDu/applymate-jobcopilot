@@ -46,10 +46,7 @@ export async function loadApplicationFillPreparation(
       || task.fillTurnUserId !== lease.userId || task.fillTurnSessionId !== lease.sessionId) {
       throw new Error("application_fill_binding_invalid")
     }
-    if (
-      task.status === "filling"
-      && (task.checkpoint === "browser_active" || task.checkpoint === "submission_authorized")
-    ) {
+    if (task.status === "filling" && task.checkpoint === "browser_active") {
       return await commitUnavailable(client, () => { committed = true })
     }
     if (task.status === "filling" && task.checkpoint === "submission_authorized") {

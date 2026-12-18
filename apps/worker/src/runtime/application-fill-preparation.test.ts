@@ -79,6 +79,7 @@ describe("application-fill preparation", () => {
     expect(test.calls.some(call => call.sql.includes('FROM "application_tasks"'))).toBe(false)
     expect(test.calls.some(call => call.sql === "COMMIT")).toBe(true)
     expect(test.calls.some(call => call.sql === "ROLLBACK")).toBe(false)
+    expect(resumeAdmission.read).not.toHaveBeenCalled()
     expect(test.client.release).toHaveBeenCalledOnce()
   })
 
