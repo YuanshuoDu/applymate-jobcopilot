@@ -1,6 +1,7 @@
 import type pg from "pg"
 import { getPool } from "../../db/apply-results.js"
 import { persistWakeupTurnDispatchInTransaction } from "../turns/recovery-scanner.js"
+import { prepareSessionForWakeup } from "./session-reopen.js"
 import { AGENT_TURN_WAKEUP_TOPIC, parseWakeup, type AgentTurnWakeupPayload, type WakeupResult } from "./types.js"
 import { appendWakeupResumeEvent, assertWakeupEvent, isScheduledContinuationQuestion, lockReviewedRootLease, reviewedWaitReference, TerminalWakeupError, validateWakeupPayload, verifyReviewedWait } from "../wait-settlement.js"
 type Client = pg.PoolClient
@@ -100,12 +101,7 @@ async function resumeInTransaction(client: Client, payload: AgentTurnWakeupPaylo
     [payload.turnId, payload.sessionId, session.userId, payload.nextTurnRevision],
   )
   if (updated.rowCount !== 1) return { status: "already_resumed", sessionId: payload.sessionId, turnId: payload.turnId, itemId: payload.itemId, toolCallId: payload.toolCallId }
-  await client.query(
-    `UPDATE "agent_executions"
-     SET "status" = 'queued', "error" = NULL, "completedAt" = NULL
-     WHERE "userId" = $1 AND "sessionId" = $2 AND "status" = 'waiting_for_user'`,
-    [session.userId, payload.sessionId],
-  )
+  await prepareSessionForWakeup(client, { sessionId: payload.sessionId, turnId: payload.turnId, session })
   await appendWakeupResumeEvent(client, payload, session.userId)
   if (!await persistWakeupTurnDispatchInTransaction(client, payload.turnId, payload.sessionId, payload.eventId)) throw new TerminalWakeupError("outbox_scope_mismatch", "Turn dispatch lineage does not match wakeup scope")
   return { status: "resumed", sessionId: payload.sessionId, turnId: payload.turnId, itemId: payload.itemId, toolCallId: payload.toolCallId }

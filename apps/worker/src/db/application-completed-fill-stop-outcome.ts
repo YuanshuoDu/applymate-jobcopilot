@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from "pg"
 import { withExactAttemptFence } from "../queue/application-submit-fence.js"
 import { createPgApprovalStore } from "../runtime/approval/pg-store.js"
 import type { SubmissionAttempt } from "./application-submit-repo.js"
+import { markCompletedFillExecutionStoppedWithClient, matchesCompletedFillLedgerScope, type CompletedFillLedgerIdentity } from "./application-completed-fill-execution-ledger.js"
 import { hasExactApplicationSubmissionStopBeforeGrantWithClient } from "./application-submission-stop-state.js"
 import type { ApplicationSubmissionStartScope } from "./application-task-state.js"
 import {
@@ -15,6 +16,7 @@ import { hasNormallyCompletedApplicationSubmissionTurnWithClient } from "./revie
 import { acquireSourceMaterialFence } from "./source-material-fence.js"
 
 export type CompletedFillSubmissionStopOutcome = "settled" | "duplicate" | "unavailable"
+const PRIVATE_STOP_ERROR = "user_stopped_before_release"
 
 type AttemptRow = Pick<SubmissionAttempt,
   "id" | "userId" | "jobId" | "receiptId" | "constraintHash" | "artifactHash" | "state" | "responseRef" | "errorCode">
@@ -86,7 +88,7 @@ async function hasConflictingSuccess(client: PoolClient, scope: ApplicationSubmi
 }
 
 async function settleUnderOwnerLock(
-  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope,
+  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, ledger?: CompletedFillLedgerIdentity,
 ): Promise<CompletedFillSubmissionStopOutcome> {
   if (!await hasNormallyCompletedApplicationSubmissionTurnWithClient(client, scope)) return "unavailable"
   const selection = await readReviewedApplicationSubmitSelection(client, scope)
@@ -96,15 +98,33 @@ async function settleUnderOwnerLock(
   const attempt = await readStopReservation(pool, client, scope, selection.sourceTurnId)
   if (!attempt || !await hasExactApplicationSubmissionStopBeforeGrantWithClient(client, scope)
     || await hasConflictingSuccess(client, scope, attempt)) return "unavailable"
-  if (target === "stopped") return "duplicate"
+  if (ledger && !matchesCompletedFillLedgerScope(ledger, scope, selection.sourceTurnId, attempt.artifactHash)) return "unavailable"
+  const exactStoppedAttempt = attempt.state === "failed" && attempt.errorCode === PRIVATE_STOP_ERROR
+  if (target === "stopped") {
+    if (ledger && (!exactStoppedAttempt || !await markCompletedFillExecutionStoppedWithClient(client, ledger, attempt.id, "replay"))) return "unavailable"
+    return "duplicate"
+  }
+
+  let canCloseLedger = exactStoppedAttempt
+  if (ledger && attempt.state === "reserved") {
+    const failed = await client.query<{ id: string }>(`UPDATE "submission_attempt" SET "state"='failed',"errorCode"=$1,"updatedAt"=CURRENT_TIMESTAMP
+      WHERE "id"=$2 AND "userId"=$3 AND "jobId"=$4 AND "receiptId"=$5 AND "constraintHash"=$6 AND "artifactHash"=$7
+        AND "state"='reserved' AND "responseRef" IS NULL RETURNING "id"`,
+    [PRIVATE_STOP_ERROR, attempt.id, scope.userId, scope.jobId, scope.approvalId, scope.constraintHash, attempt.artifactHash])
+    if (failed.rowCount !== 1 || failed.rows.length !== 1 || failed.rows[0]?.id !== attempt.id) throw new Error("completed_fill_stop_attempt_changed")
+    canCloseLedger = true
+  }
 
   await writeStoppedSubmissionTaskAndJobWithClient(client, scope)
+  if (ledger && canCloseLedger && !await markCompletedFillExecutionStoppedWithClient(client, ledger, attempt.id, "fresh")) {
+    throw new Error("completed_fill_stop_ledger_changed")
+  }
   return "settled"
 }
 
 /** Private settlement entry after the stopped route and typed submission have joined. */
 export async function settleCompletedFillSubmissionStop(
-  pool: Pool, scope: ApplicationSubmissionStartScope, binding: CompletedFillSubmitReservationBinding,
+  pool: Pool, scope: ApplicationSubmissionStartScope, binding: CompletedFillSubmitReservationBinding, ledger?: CompletedFillLedgerIdentity,
 ): Promise<CompletedFillSubmissionStopOutcome> {
   try {
     const bound = readCompletedFillSubmitReservationScope(binding, scope)
@@ -118,7 +138,7 @@ export async function settleCompletedFillSubmissionStop(
       await client.query("BEGIN")
       await client.query("SELECT set_config($1, $2, true)", ["app.user_id", bound.userId])
       await acquireSourceMaterialFence(client, [bound.userId])
-      const result = await withExactAttemptFence(client, bound, () => settleUnderOwnerLock(pool, client, bound))
+      const result = await withExactAttemptFence(client, bound, () => settleUnderOwnerLock(pool, client, bound, ledger))
       committing = true
       if ((await client.query("COMMIT")).command !== "COMMIT") throw new Error("reviewed_submission_stop_commit_unconfirmed")
       discard = false

@@ -21,6 +21,10 @@ export const REVIEW_APPLICATION_TITLE = "Review selected application"
 export const REVIEW_APPLICATION_BODY = "Approve these reviewed materials for a later form fill. This approval does not authorize submission."
 const TTL_MS = 15 * 60_000
 type Row = Record<string, unknown>
+type ReviewIssuanceStage = "preflight" | "begin" | "tenant_context" | "source_fence" | "session_lock" | "session_admission" | "turn_lock"
+  | "root_lock" | "prior_approval" | "rejected_task" | "rejected_replay" | "artifact_context" | "application_task"
+  | "selected_artifact" | "approval_hashes" | "stored_approval" | "approval_replay" | "binding_conflict" | "approval_issue"
+  | "approval_receipt" | "binding_write" | "commit"
 export type ReviewedApplicationReviewIntent = Extract<TurnIntent, { kind: typeof REVIEWED_APPLICATION_REVIEW_INTENT.kind }>
 type Queryable = Pick<PoolClient, "query">
 export type ReviewedApplicationReviewResult = Readonly<{ status: "issued" | "waiting" | "approved" | "rejected"; approvalId: string; waitItemId: string }>
@@ -32,74 +36,97 @@ export async function issueOrReplayReviewedApplicationReview(input: {
 }): Promise<ReviewedApplicationReviewResult> {
   const { lease } = input
   const now = input.now ?? new Date(), request = parseReviewedApplicationReviewIntent(input.intent)
-  if (!request || request.sourceTurnId === lease.turnId || !hasLeaseIdentity(lease, input.rootTaskId) || !date(now)) return { status: "denied" }
+  if (!request || request.sourceTurnId === lease.turnId || !hasLeaseIdentity(lease, input.rootTaskId) || !date(now)) {
+    diagnoseReviewIssuance("denied", "preflight")
+    return { status: "denied" }
+  }
   const approvalId = reviewedApplicationApprovalId(lease.turnId), toolCallId = `review_application:${lease.turnId}`
   const client = await input.pool.connect()
-  let open = false
+  let open = false, stage: ReviewIssuanceStage = "begin"
   try {
     await client.query("BEGIN"); open = true
+    stage = "tenant_context"
     await client.query("SELECT set_config($1,$2,true)", ["app.user_id", lease.userId])
+    stage = "source_fence"
     await acquireSourceMaterialFence(client, [lease.userId])
-    if (!await lockSession(client, lease)) return await finish(client, "ROLLBACK", { status: "denied" })
+    stage = "session_lock"
+    if (!await lockSession(client, lease)) return await denyReviewIssuance(client, stage)
+    stage = "session_admission"
     await assertSessionWorkAdmission(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId })
+    stage = "turn_lock"
     const lockedTurn = await lockReviewTurn(client, lease, input.rootTaskId, request)
-    if (!lockedTurn || !await lockLiveRoot(client, lease, input.rootTaskId, lockedTurn.leaseExpiresAt)) {
-      return await finish(client, "ROLLBACK", { status: "denied" })
-    }
+    if (!lockedTurn) return await denyReviewIssuance(client, stage)
+    stage = "root_lock"
+    if (!await lockLiveRoot(client, lease, input.rootTaskId, lockedTurn.leaseExpiresAt)) return await denyReviewIssuance(client, stage)
     const { revision } = lockedTurn
+    stage = "prior_approval"
     const priorRows = (await client.query(`SELECT "taskId", "status" FROM "agent_approvals"
       WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "turnId"=$4 LIMIT 2`,
     [approvalId, lease.userId, lease.sessionId, lease.turnId])).rows
-    if (priorRows.length > 1) return await finish(client, "ROLLBACK", { status: "denied" })
+    if (priorRows.length > 1) return await denyReviewIssuance(client, stage)
     const prior = record(priorRows[0])
     if (prior?.status === "rejected") {
+      stage = "rejected_task"
       if (!text(prior.taskId, 256) || !await lockRejectedReviewTask(client, {
         userId: lease.userId, sessionId: lease.sessionId, jobId: request.jobId, taskId: prior.taskId,
-      })) return await finish(client, "ROLLBACK", { status: "denied" })
+      })) return await denyReviewIssuance(client, stage)
       const stored = await loadReviewedApplicationReviewApproval(client, approvalId, lease)
-      if (stored.length !== 1) return await finish(client, "ROLLBACK", { status: "denied" })
+      if (stored.length !== 1) return await denyReviewIssuance(client, "rejected_replay")
       const replay = await readRejectedReviewedApplicationReview(client, {
         value: stored[0], lease, intent: request, applicationTaskId: prior.taskId, approvalId, toolCallId,
         title: REVIEW_APPLICATION_TITLE, body: REVIEW_APPLICATION_BODY,
       })
-      return await finish(client, replay ? "COMMIT" : "ROLLBACK", replay ?? { status: "denied" })
+      if (!replay) return await denyReviewIssuance(client, "rejected_replay")
+      return await finish(client, "COMMIT", replay)
     }
+    stage = "artifact_context"
     const context = await loadSelectedJobArtifactContext(client, lease.userId, request.jobId)
-    if (context.preparation.jobId !== request.jobId || !text(context.baseResumeId, 256)) return await finish(client, "ROLLBACK", { status: "denied" })
+    if (context.preparation.jobId !== request.jobId || !text(context.baseResumeId, 256)) return await denyReviewIssuance(client, stage)
+    stage = "application_task"
     const applicationTaskId = await lockOrCreateReviewedApplicationTask(client, {
       userId: lease.userId, sessionId: lease.sessionId, jobId: request.jobId, resumeId: context.baseResumeId, now,
     })
-    if (!applicationTaskId) return await finish(client, "ROLLBACK", { status: "denied" })
+    if (!applicationTaskId) return await denyReviewIssuance(client, stage)
+    stage = "selected_artifact"
     const proof = await readSelectedJobReviewedArtifactWithClient(client, {
       userId: lease.userId, sessionId: lease.sessionId, jobId: request.jobId, sourceTurnId: request.sourceTurnId,
     })
     if (!proof || proof.jobId !== request.jobId || proof.sourceTurnId !== request.sourceTurnId
-      || proof.sourceDigest !== context.preparation.sourceDigest) return await finish(client, "ROLLBACK", { status: "denied" })
+      || proof.sourceDigest !== context.preparation.sourceDigest) return await denyReviewIssuance(client, stage)
+    stage = "approval_hashes"
     const hashes = await approvalHashes(lease, applicationTaskId, proof)
-    if (!hashes) return await finish(client, "ROLLBACK", { status: "denied" })
+    if (!hashes) return await denyReviewIssuance(client, stage)
     const scope = scopeInput(lease, request, toolCallId, hashes, revision, new Date(now.getTime() + TTL_MS))
+    stage = "stored_approval"
     const stored = await loadReviewedApplicationReviewApproval(client, approvalId, lease)
-    if (stored.length > 1) return await finish(client, "ROLLBACK", { status: "denied" })
+    if (stored.length > 1) return await denyReviewIssuance(client, stage)
     if (stored.length === 1) {
       const replay = await readReviewedApplicationReviewReplay(client, { value: stored[0], lease, intent: request,
         proof: proofProjection(proof), applicationTaskId, approvalId, toolCallId, hashes, title: REVIEW_APPLICATION_TITLE, body: REVIEW_APPLICATION_BODY, now })
-      return await finish(client, replay ? "COMMIT" : "ROLLBACK", replay ?? { status: "denied" })
+      if (!replay) return await denyReviewIssuance(client, "approval_replay")
+      return await finish(client, "COMMIT", replay)
     }
-    if (await hasReviewedApplicationReviewBinding(client, applicationTaskId, lease.turnId, approvalId)) return await finish(client, "ROLLBACK", { status: "denied" })
+    stage = "binding_conflict"
+    if (await hasReviewedApplicationReviewBinding(client, applicationTaskId, lease.turnId, approvalId)) return await denyReviewIssuance(client, stage)
     const store = createPgApprovalStore(input.pool, { userId: lease.userId })
+    stage = "approval_issue"
     const issued = await store.issueInTransaction(client, {
       approvalId, taskId: applicationTaskId, scope, title: REVIEW_APPLICATION_TITLE, body: REVIEW_APPLICATION_BODY, payload: { applicationTaskId, jobId: request.jobId },
       impact: { externalSubmission: false, jobId: request.jobId },
     })
     const receipt = issued.approval
+    stage = "approval_receipt"
     if (!issuedReceiptMatches(receipt, scope, applicationTaskId, approvalId)) throw new Error("review_receipt_invalid")
     const binding = bindingFor(lease, request, proof, applicationTaskId, approvalId, toolCallId, hashes, revision, scope.expiresAt)
+    stage = "binding_write"
     await writeReviewedApplicationReviewBinding(client, binding, now)
+    stage = "commit"
     await client.query("COMMIT"); open = false
     return { status: "issued", approvalId, waitItemId: `agent-wait:approval:${approvalId}` }
   } catch (error) {
     if (open) await client.query("ROLLBACK").catch(() => undefined)
     if (isSessionPauseRequestedError(error)) throw error
+    diagnoseReviewIssuance("exception", stage)
     return { status: "denied" }
   } finally { client.release() }
 }
@@ -212,4 +239,11 @@ function text(value: unknown, limit: number): value is string { return typeof va
 async function finish<T>(client: PoolClient, command: "COMMIT" | "ROLLBACK", result: T): Promise<T> {
   await client.query(command)
   return result
+}
+function diagnoseReviewIssuance(outcome: "denied" | "exception", stage: ReviewIssuanceStage): void {
+  if (process.env.NODE_ENV === "test" && process.env.AGENT_REVIEWED_APPLICATION_REVIEW_ISSUANCE_DIAGNOSTICS === "1") console.info(`reviewed_application_review_issuance_${outcome}=${stage}`)
+}
+async function denyReviewIssuance(client: PoolClient, stage: ReviewIssuanceStage): Promise<{ status: "denied" }> {
+  diagnoseReviewIssuance("denied", stage)
+  return await finish(client, "ROLLBACK", { status: "denied" })
 }

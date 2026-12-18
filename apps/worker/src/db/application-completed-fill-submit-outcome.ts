@@ -3,6 +3,7 @@ import type { CompletedFillBrowserResult } from "../queue/application-completed-
 import { recordApplicationSubmissionEvidence } from "../queue/application-submission-evidence.js"
 import { recordSubmissionExecutionSettledWithClient, withExactAttemptFence } from "../queue/application-submit-fence.js"
 import { createPgApprovalStore } from "../runtime/approval/pg-store.js"
+import { markCompletedFillExecutionUnknownWithClient, matchesCompletedFillLedgerScope, type CompletedFillLedgerIdentity } from "./application-completed-fill-execution-ledger.js"
 import { readExactApplicationSubmissionStopDispositionWithClient } from "./application-submission-stop-state.js"
 import { finishClaimedApplicationTaskWithClient, type ApplicationSubmissionStartScope } from "./application-task-state.js"
 import { readCompletedFillSubmitReservationScope, readReviewedApplicationSubmitSelection, type CompletedFillSubmitReservationBinding } from "./reviewed-application-submit-material.js"
@@ -33,7 +34,7 @@ const activeSettlements = new WeakMap<CompletedFillSubmitReservationBinding, "in
 /** Private staged settlement. Stop terminalization belongs to the dedicated exact Stop writer. */
 export async function settleCompletedFillSubmissionOutcome(
   pool: Pool, scope: ApplicationSubmissionStartScope, completedFillBinding: CompletedFillSubmitReservationBinding,
-  outcome: CompletedFillBrowserResult,
+  outcome: CompletedFillBrowserResult, ledger?: CompletedFillLedgerIdentity,
 ): Promise<CompletedFillSubmitSettlement> {
   const bound = readCompletedFillSubmitReservationScope(completedFillBinding, scope)
   if (!bound || bound.turnId !== scope.turnId || bound.executionId !== scope.executionId || bound.workerTaskId !== scope.workerTaskId
@@ -55,7 +56,7 @@ export async function settleCompletedFillSubmissionOutcome(
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", bound.userId])
     await acquireSourceMaterialFence(client, [bound.userId])
     const tenantClient = client
-    const exact = await withExactAttemptFence(tenantClient, bound, () => settleWithClient(pool, tenantClient, bound, disposition))
+    const exact = await withExactAttemptFence(tenantClient, bound, () => settleWithClient(pool, tenantClient, bound, disposition, ledger))
     resolution = exact.kind === "current" ? exact.value : unavailable
     if ("written" in resolution && resolution.written) {
       phase = "commit"
@@ -87,12 +88,15 @@ export async function settleCompletedFillSubmissionOutcome(
 
 async function settleWithClient(
   pool: Pool, client: PoolClient, scope: Readonly<ApplicationSubmissionStartScope>, outcome: BrowserOutcome,
+  ledger?: CompletedFillLedgerIdentity,
 ): Promise<CompletedFillSubmitSettlement> {
   const owners = await readOwners(client, scope)
-  if (!owners || !await hasNormallyCompletedApplicationSubmissionTurnWithClient(client, scope)
-    || (await readReviewedApplicationSubmitSelection(client, scope)).kind !== "selected") return unavailable
-  const attempt = await readAuthorizedAttempt(pool, client, scope)
+  if (!owners || !await hasNormallyCompletedApplicationSubmissionTurnWithClient(client, scope)) return unavailable
+  const selection = await readReviewedApplicationSubmitSelection(client, scope)
+  if (selection.kind !== "selected" || (ledger && !matchesCompletedFillLedgerScope(ledger, scope, selection.sourceTurnId, ledger.artifactHash))) return unavailable
+  const attempt = await readAuthorizedAttempt(pool, client, scope, ledger?.artifactHash)
   if (attempt === undefined) return unavailable
+  if (ledger && attempt && attempt.artifactHash !== ledger.artifactHash) return unavailable
 
   const marker = await hasExpectedApplicationSubmissionStartMarkerWithClient(client, scope, "boundary")
   if (!marker && !await hasNoStartMarker(client, scope)) return unavailable
@@ -143,6 +147,7 @@ async function settleWithClient(
   }
   if (!inFlight) return unavailable
   if (!await finishClaimedApplicationTaskWithClient(client, scope, "uncertain")) throw new Error("Incomplete staged uncertainty settlement")
+  if (ledger && !await markCompletedFillExecutionUnknownWithClient(client, ledger)) throw new Error("Incomplete private uncertainty settlement")
   return { state: "submission_uncertain", written: true }
 }
 
@@ -158,7 +163,9 @@ async function readOwners(client: PoolClient, scope: ApplicationSubmissionStartS
 }
 
 /** Receipt identity and artifact hash come from the already-reserved attempt, under the canonical lock order. */
-async function readAuthorizedAttempt(pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope): Promise<Attempt | null | undefined> {
+async function readAuthorizedAttempt(
+  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope, expectedArtifactHash?: string,
+): Promise<Attempt | null | undefined> {
   const { rows } = await client.query<Attempt>(`SELECT "id", "userId", "jobId", "receiptId", "constraintHash", "artifactHash", "state", "responseRef", "errorCode"
     FROM "submission_attempt" WHERE "receiptId" = $1 LIMIT 2 FOR UPDATE`, [scope.approvalId])
   const attempt = rows[0]
@@ -168,6 +175,7 @@ async function readAuthorizedAttempt(pool: Pool, client: PoolClient, scope: Appl
   const payload = approval?.payload as { applicationTaskId?: unknown; jobId?: unknown } | null | undefined
   if (!approval || approval.scope.toolCallId !== `application-submit:${scope.applicationTaskId}` || approval.type !== "submit_application"
     || payload?.applicationTaskId !== scope.applicationTaskId || payload.jobId !== scope.jobId) return undefined
+  if (expectedArtifactHash && approval.scope.resourceHash !== expectedArtifactHash) return undefined
   if (!attempt) return approval.status === "approved" && approval.consumedAt === null ? null : undefined
   const consumed = Date.parse(approval.consumedAt ?? "")
   return approval.status === "consumed" && Date.parse(approval.decidedAt ?? "") <= consumed && consumed < Date.parse(approval.scope.expiresAt)

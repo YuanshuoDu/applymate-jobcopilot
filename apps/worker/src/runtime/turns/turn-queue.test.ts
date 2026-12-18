@@ -202,6 +202,7 @@ function pool(mode: { source?: string; executionMode?: string | null } = {}) {
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push(sql); queries.push([sql, params])
+      if (sql.includes("has_function_privilege")) return { rows: [{ installed: false, enabled: false }], rowCount: 1 }
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "42" }], rowCount: 1 }
       return { rows: [{ ...lease, id: lease.turnId, leaseOwnerId: lease.ownerId, source: mode.source ?? "user", executionMode: mode.executionMode ?? null }], rowCount: 1 }
     }),
@@ -215,6 +216,7 @@ function interruptedAfterHeartbeatPool() {
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push([sql, params])
+      if (sql.includes("has_function_privilege")) return { rows: [{ installed: false, enabled: false }], rowCount: 1 }
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "42" }], rowCount: 1 }
       if (containsSql(sql, 'SET "leaseExpiresAt"')) return { rows: [], rowCount: 0 }
       if (containsSql(sql, 'SET "leaseOwnerId"=NULL,"leaseExpiresAt"=$5')) return { rows: [], rowCount: 0 }
@@ -233,6 +235,7 @@ function waitingPool() {
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push(sql)
+      if (sql.includes("has_function_privilege")) return { rows: [{ installed: false, enabled: false }], rowCount: 1 }
       if (containsSql(sql, `SET "status" = 'in_progress'`)) {
         state.turnStatus = "in_progress"
         state.leaseOwnerId = String(params?.[2])
@@ -448,6 +451,7 @@ describe("Turn queue processor", () => {
       connect: vi.fn(async () => {
         const client = {
           query: vi.fn(async (sql: string) => {
+            if (sql.includes("has_function_privilege")) return { rows: [{ installed: false, enabled: false }], rowCount: 1 }
             if (containsSql(sql, `SET "status" = 'in_progress'`)) {
               if (claimed) return { rows: [], rowCount: 0 }
               claimed = true
@@ -481,6 +485,7 @@ describe("Turn queue processor", () => {
     const claimClient = {
       query: vi.fn(async (sql: string) => {
         fake.calls.push(sql)
+        if (sql.includes("has_function_privilege")) return { rows: [{ installed: false, enabled: false }], rowCount: 1 }
         return { rows: [{ ...lease, id: lease.turnId, leaseOwnerId: lease.ownerId }], rowCount: 1 }
       }),
       release: vi.fn(),
@@ -653,6 +658,7 @@ describe("Turn queue processor", () => {
     const client = {
       query: vi.fn(async (sql: string, params?: unknown[]) => {
         queries.push([sql, params])
+        if (sql.includes("has_function_privilege")) return { rows: [{ installed: false, enabled: false }], rowCount: 1 }
         if (containsSql(sql, `SET "status" = 'in_progress'`)) {
           state.status = "in_progress"
           state.ownerId = String(params?.[2])

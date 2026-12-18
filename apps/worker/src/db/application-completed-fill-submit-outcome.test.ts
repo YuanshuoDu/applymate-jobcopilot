@@ -1,11 +1,14 @@
 import type { Pool, PoolClient } from "pg"
+import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import {
   APPLICATION_SUBMISSION_STOP_PROTOCOL_SCHEMA, applicationSubmissionStopEventId, type ApplicationSubmissionStopStage,
 } from "@jobcopilot/shared/application-submission-stop-protocol"
 import { recordApplicationSubmissionEvidence } from "../queue/application-submission-evidence.js"
+import { completedFillQueueClaimIdentities } from "../queue/application-completed-fill-outbox.js"
 import type { CompletedFillBrowserResult } from "../queue/application-completed-fill-browser.js"
+import type { CompletedFillLedgerIdentity } from "./application-completed-fill-execution-ledger.js"
 import type { ApplicationSubmissionStartScope } from "./application-task-state.js"
 import { settleCompletedFillSubmissionOutcome } from "./application-completed-fill-submit-outcome.js"
 import { createCompletedFillSubmitReservationBinding, readReviewedApplicationSubmitSelection } from "./reviewed-application-submit-material.js"
@@ -25,13 +28,16 @@ vi.mock("./reviewed-application-submit-turn-state.js", async importOriginal => (
   hasNormallyCompletedApplicationSubmissionTurnWithClient: vi.fn(),
 }))
 
+const applicationTaskId = "task", fillTurnId = "fill", approvalId = "receipt"
+const workerTaskId = `apply-submit-${createHash("sha256").update(JSON.stringify([applicationTaskId, fillTurnId, approvalId])).digest("hex")}`
 const scope: ApplicationSubmissionStartScope = Object.freeze({
-  applicationTaskId: "task", userId: "owner", jobId: "job", sessionId: "session", fillTurnId: "fill", turnId: "fill",
-  workerTaskId: "worker-job", executionId: "execution", approvalId: "receipt", constraintHash: "a".repeat(64),
+  applicationTaskId, userId: "owner", jobId: "job", sessionId: "session", fillTurnId, turnId: fillTurnId,
+  workerTaskId, executionId: "execution", approvalId, constraintHash: "a".repeat(64),
 })
 const { turnId: _, ...execution } = scope
 const stopAttempt = { ...execution, receiptId: scope.approvalId }
 const artifactHash = "b".repeat(64)
+const privateLedger = completedFillQueueClaimIdentities(scope, "source", artifactHash, "fixture-lock")!.ledger
 const confirmed = { state: "acknowledged_and_received" } as const
 const uncertain = { state: "uncertain", dispatchAcknowledged: false, receiptVerified: false } as const
 const unavailable = { state: "unavailable" } as const
@@ -50,7 +56,7 @@ type FixtureOptions = {
   stages?: ApplicationSubmissionStopStage[]
   settlement?: "none" | "exact" | "wrong" | "duplicate"
   malformedStop?: boolean
-  failure?: "job" | "task" | "settlement" | "commit" | "rolled-back-commit" | "source" | "read"
+  failure?: "job" | "task" | "settlement" | "commit" | "rolled-back-commit" | "source" | "read" | "ledger unknown"
   fillerDrift?: boolean
 }
 type QueryReply = { rows: Record<string, unknown>[]; rowCount: number; command: string }
@@ -168,6 +174,7 @@ function fixture(options: FixtureOptions = {}) {
     if (statement.startsWith('SELECT status FROM application_tasks')) return reply([{ status: "submitted" }])
     if (statement.startsWith("UPDATE agent_sessions")) return write("session summary")
     if (statement.startsWith("WITH starts AS") && statement.includes("'submission_execution_settled'")) return write("settlement", [{ id: "settled" }])
+    if (statement.includes("completed_fill_execution_unknown_v1")) return write("ledger unknown", [{ applied: true }])
     throw new Error("Unexpected settlement SQL: " + sql)
   })
   const client = { query, release: vi.fn<(destroy?: boolean) => void>(() => { trace.push("release") }) }
@@ -178,7 +185,8 @@ function fixture(options: FixtureOptions = {}) {
   const binding = createCompletedFillSubmitReservationBinding(scope)
   return {
     pool, query, client, tenant, trace, writes, pendingWrites, committedWrites, approval, binding,
-    run: (result: CompletedFillBrowserResult = confirmed) => settleCompletedFillSubmissionOutcome(pool, scope, binding, result),
+    run: (result: CompletedFillBrowserResult = confirmed, ledger?: CompletedFillLedgerIdentity) =>
+      settleCompletedFillSubmissionOutcome(pool, scope, binding, result, ledger),
   }
 }
 
@@ -270,6 +278,20 @@ describe("acknowledged completed Fill settlement", () => {
 })
 
 describe("uncertain completed Fill settlement", () => {
+  it("records the exact private execution as unknown in the same commit as the uncertain Task", async () => {
+    const test = fixture({ attempt: { state: "reserved", responseRef: null, errorCode: null } })
+    await expect(test.run(uncertain, privateLedger)).resolves.toEqual({ state: "submission_uncertain", written: true })
+    expect(test.committedWrites).toEqual(["task", "task event", "session summary", "ledger unknown"])
+    expect(test.trace.indexOf("ledger unknown")).toBeLessThan(test.trace.indexOf("COMMIT"))
+  })
+
+  it("rolls back the Task when the exact private ledger cannot record uncertainty", async () => {
+    const test = fixture({ attempt: { state: "reserved", responseRef: null, errorCode: null }, failure: "ledger unknown" })
+    await expect(test.run(uncertain, privateLedger)).resolves.toEqual(unavailable)
+    expect(test.committedWrites).toEqual([])
+    expect(test.trace).toContain("ROLLBACK")
+  })
+
   it.each([
     { marker: "none", stages: [], attempt: null, owners: { checkpoint: "browser_active" } },
     { stages: ["armed"], attempt: { state: "failed", responseRef: null, errorCode: "browser_manual" } },

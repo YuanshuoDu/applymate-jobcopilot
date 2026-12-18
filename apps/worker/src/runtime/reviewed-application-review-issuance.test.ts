@@ -128,7 +128,7 @@ beforeEach(() => {
     mocks.state.requestEvent = { sessionId: lease.sessionId, turnId: lease.turnId, itemId: null, taskId: issue.taskId,
       type: "approval.requested", actor: "orchestrator", correlationId: issue.approvalId,
       idempotencyKey: `approval:${issue.approvalId}:requested`, payload: { approvalId: issue.approvalId, action: "review_application", scopeHash, revision: issue.scope.revision } }
-    mocks.state.startedEvent = { sessionId: lease.sessionId, turnId: lease.turnId, itemId: waitId, taskId: issue.taskId,
+    mocks.state.startedEvent = { sessionId: lease.sessionId, turnId: lease.turnId, itemId: waitId, taskId: null,
       type: "item.started", actor: "orchestrator", correlationId: waitId, idempotencyKey: `agent-wait:${waitId}:started`,
       payload: { itemId: waitId, waitKind: "approval", approvalId: issue.approvalId, toolCallId: issue.scope.toolCallId } }
     mocks.state.wait = { id: waitId, sessionId: lease.sessionId, turnId: lease.turnId, stepId: null, taskId: null,
@@ -151,6 +151,21 @@ function persistDecision(decision: "approved" | "rejected", decidedAt = new Date
 }
 
 describe("issueOrReplayReviewedApplicationReview", () => {
+  it("emits only a closed preflight diagnostic in explicit test mode", async () => {
+    vi.stubEnv("NODE_ENV", "test")
+    vi.stubEnv("AGENT_REVIEWED_APPLICATION_REVIEW_ISSUANCE_DIAGNOSTICS", "1")
+    const output = vi.spyOn(console, "info").mockImplementation(() => undefined)
+    const f = input({ intent: { kind: "invalid" } })
+    try {
+      await expect(issueOrReplayReviewedApplicationReview(f)).resolves.toEqual({ status: "denied" })
+      expect(f.pool.connect).not.toHaveBeenCalled()
+      expect(output).toHaveBeenCalledExactlyOnceWith("reviewed_application_review_issuance_denied=preflight")
+    } finally {
+      output.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
+
   it("preserves the typed pause denial immediately after locking the Session", async () => {
     mocks.state.paused = true
     await expect(issueOrReplayReviewedApplicationReview(input())).rejects.toBeInstanceOf(SessionPauseRequestedError)

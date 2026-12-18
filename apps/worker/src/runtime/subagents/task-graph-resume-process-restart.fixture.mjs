@@ -212,11 +212,26 @@ function restoredGraphGuardMarker(error) {
   else if (message.startsWith("p3_restored_graph_source_projection_missing:")) marker = "source_projection_missing"
   return RESTORED_GRAPH_GUARD_MARKERS.has(marker) ? marker : "other"
 }
+const DISCOVERY_GUARD_FAILURES = new Map([
+  ["p3_discovery_restored_scout_not_completed", "discovery_restored_scout_not_completed"],
+  ["p3_discovery_replan_tool_missing", "discovery_replan_tool_missing"],
+  ["p3_discovery_analyst_plan_task_mismatch", "discovery_analyst_plan_task_mismatch"],
+  ["p3_discovery_analyst_wait_tool_missing", "discovery_analyst_wait_tool_missing"],
+  ["p3_discovery_analyst_task_missing", "discovery_analyst_task_missing"],
+  ["p3_discovery_analyst_wait_receipt_invalid", "discovery_analyst_wait_receipt_invalid"],
+  ["p3_durable_wait_result_missing", "discovery_wait_result_missing"],
+  ["p3_typed_verification_report_not_restored:finding-count", "discovery_analyst_verification_not_restored"],
+  ["p3_discovery_final_graph_incomplete", "discovery_final_graph_incomplete"],
+])
 function safeFailureCategory(error) {
   const code = record(error)?.code
   if (typeof code === "string") {
     const category = STEP_ERROR_CLASS_BY_CODE.get(code.toLowerCase())
     if (category) return category
+  }
+  if (error instanceof Error) {
+    const discoveryGuard = DISCOVERY_GUARD_FAILURES.get(error.message)
+    if (discoveryGuard) return discoveryGuard
   }
   if (error instanceof Error && error.message === "p3_persisted_plan_ledger_projection_invalid") {
     return "plan_ledger_projection_invalid"
@@ -228,7 +243,9 @@ function safeFailureCategory(error) {
 function assertSafeFailureCategoryProjection() {
   const known = safeFailureCategory(new Error("p3_persisted_plan_ledger_projection_invalid"))
   const unknown = safeFailureCategory(new Error("p3_persisted_plan_ledger_projection_invalid:private-detail"))
-  if (known !== "plan_ledger_projection_invalid" || unknown !== "other") {
+  if (known !== "plan_ledger_projection_invalid" || unknown !== "other"
+    || [...DISCOVERY_GUARD_FAILURES].some(([message, category]) => safeFailureCategory(new Error(message)) !== category
+      || safeFailureCategory(new Error(message + ":private-detail")) !== "other")) {
     throw new Error("p3_failure_category_projection_self_test_failed")
   }
 }

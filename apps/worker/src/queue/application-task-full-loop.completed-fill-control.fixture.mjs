@@ -5,8 +5,10 @@ import {
   COMPLETED_FILL_GRANT_FIRST_ACK_HELD, COMPLETED_FILL_STOP_FIRST_ARMED,
 } from "./application-task-full-loop.completed-fill-barriers.fixture.mjs"
 
-const DATABASE = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+const ADMIN_DATABASE = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const REDIS = "redis://127.0.0.1:6379/15"
+const ORDINARY_LOGIN = "applymate_full_loop_worker"
+const PRIVATE_LOGIN = "applymate_full_loop_completed_worker"
 const MAX_LINE = 4096
 const INPUT_CLOSE_TIMEOUT_MS = 1_000
 const ARM = "arm-completed-fill-stop "
@@ -27,6 +29,14 @@ const ROUTE_BOUNDARIES = new Set([
   "candidate_rejected_lifecycle", "candidate_rejected_started", "candidate_rejected_not_armed",
   "candidate_rejected_armed_intent", "candidate_rejected_duplicate", "candidate_admitted",
 ])
+
+function localDatabaseUrl(value, login) {
+  try {
+    const url = new URL(value)
+    return url.protocol === "postgresql:" && url.hostname === "127.0.0.1" && url.port === "5432"
+      && url.pathname === "/applymate_agent_brain_ci" && decodeURIComponent(url.username) === login && !!url.password
+  } catch { return false }
+}
 const SETTLEMENTS = new Set(["stopped", "submitted", "submission_uncertain", "pre_claim_unavailable",
   "stale_scope", "commit_uncertain", "unchanged", "unavailable"])
 
@@ -36,7 +46,11 @@ export async function readCompletedFillWorkerFixtureEnvironment() {
   const socketPath = `${path}.rs`, caPath = env.AGENT_TEST_TLS_CA_PATH
   const tag = env.PGAPPNAME
   if (process.platform !== "linux" || env.CI !== "true" || env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true"
-    || env.AGENT_RUNTIME_PG_TEST_REQUIRED !== "true" || env.AGENT_RUNTIME_PG_TEST_URL !== DATABASE || env.DATABASE_URL !== DATABASE
+    || env.AGENT_RUNTIME_PG_TEST_REQUIRED !== "true" || env.AGENT_RUNTIME_PG_TEST_URL !== ADMIN_DATABASE
+    || env.ENABLE_COMPLETED_FILL_PRIVATE_WORKER !== "1"
+    || env.DATABASE_URL !== env.COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL
+    || !localDatabaseUrl(env.DATABASE_URL, ORDINARY_LOGIN)
+    || !localDatabaseUrl(env.COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL, PRIVATE_LOGIN)
     || env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true" || env.RUN_AGENT_TURN_REDIS_INTEGRATION !== "1"
     || env.AGENT_TURN_REDIS_TEST_URL !== REDIS || env.REDIS_URL !== REDIS
     || env.APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED !== "true" || env.CLOAK_PROXY_URL !== "http://127.0.0.1:9443"
@@ -97,9 +111,10 @@ function closeOwnedParentInput(input) {
 }
 
 /** One worker fixture, with the parent pipe as the sole command source. */
-export async function createCompletedFillStopFixtureControl({ queue, environment, report }) {
+export async function createCompletedFillStopFixtureControl({ queue, pool, environment, report }) {
   const ordinaryIdle = () => queue.applyWorker.opts?.autorun === false && queue.applyWorker.isRunning() === false
-  if (!ordinaryIdle() || await queue.applyQueue.isPaused() !== true || !ordinaryIdle()) throw new Error(ABORTED)
+  if (!pool || typeof pool.connect !== "function" || !queue.completedFillQueue
+    || await queue.completedFillQueue.isPaused() || !ordinaryIdle() || await queue.applyQueue.isPaused() !== true || !ordinaryIdle()) throw new Error(ABORTED)
   const { userId, socketPath, ca } = environment
   let controller, attempt, controllerClose, closing, detachParent, parentInputClose, pendingPhase
   let ready = false, settled = false, aborted = false, stopping = false, listening = false
@@ -127,7 +142,7 @@ export async function createCompletedFillStopFixtureControl({ queue, environment
       const phases = order === "stop-first" ? [COMPLETED_FILL_STOP_FIRST_ARMED]
         : [COMPLETED_FILL_GRANT_FIRST_ARMED, COMPLETED_FILL_GRANT_FIRST_ACK_HELD]
       let nextPhase = 0, workerMilestones = 0, requestObservations = 0, attachmentCaptures = 0
-      controller = createGuardedCompletedFillFixtureController({ queue, order, coordinates, ca, socketPath, observeMilestone(milestone) {
+      controller = createGuardedCompletedFillFixtureController({ queue, pool, order, coordinates, ca, socketPath, observeMilestone(milestone) {
         if (!ready || settled || aborted || stopping) return
         // Preserve one duplicate so the reader can reject ambiguous evidence.
         if (REQUEST_OBSERVATIONS.has(milestone)) {

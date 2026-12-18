@@ -3,8 +3,11 @@ import process from "node:process"
 import { isDeepStrictEqual } from "node:util"
 import { hashApprovalScope, isApprovalHash } from "@jobcopilot/agent-protocol"
 import { readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js"
+import { readCompletedFillDispatchStateWithClient } from "../db/application-completed-fill-execution-ledger.js"
+import { COMPLETED_FILL_DISPATCH_TOPIC, lockCompletedFillPrivateSource, matchesCompletedFillPrivateOutbox } from "../db/completed-fill-dispatch-intent.js"
+import { completedFillDispatchKeys } from "./application-completed-fill-outbox.js"
 import { protocolScope } from "../runtime/approval/types.js"
-import { REVIEWED_MULTIPART_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
+import { REVIEWED_MULTIPART_URL, REVIEWED_COMPLETED_FILL_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
 
 const TOPIC = "application.submit.dispatch"
 const sha256 = value => createHash("sha256").update(value).digest("hex")
@@ -13,7 +16,12 @@ const validId = value => typeof value === "string" && value.length > 0 && value.
   && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value)
 
 /** Reads selection evidence on the fixture-owned, tenant-bound repeatable-read or serializable read-only client. */
-export async function readGuardedCompletedFillTarget(client, coordinates) {
+export async function readGuardedCompletedFillTarget(client, coordinates, options = {}) {
+  if (options !== undefined && (options === null || typeof options !== "object"
+    || Object.keys(options).some(key => key !== "privateDispatch")
+    || (options.privateDispatch !== undefined && typeof options.privateDispatch !== "boolean"))) return null
+  const privateDispatch = options?.privateDispatch === true
+  const applyUrl = privateDispatch ? REVIEWED_COMPLETED_FILL_URL : REVIEWED_MULTIPART_URL
   const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, rootTaskId, sourceTurnId } = coordinates ?? {}
   if (typeof userId !== "string" || userId !== process.env.APPLICATION_TASK_FULL_LOOP_USER_ID || userId.length > 128
     || !/^full-loop-user-[a-zA-Z0-9_-]+$/.test(userId)
@@ -27,8 +35,9 @@ export async function readGuardedCompletedFillTarget(client, coordinates) {
   if (tenant?.bound !== true) return null
   const scope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId }
   if (!await hasOriginalRootReceipt(client, scope, rootTaskId)) return null
-  const constraintHash = await readApprovedScopeHash(client, scope)
-  if (!constraintHash) return null
+  const approved = await readApprovedScopeHash(client, scope)
+  if (!approved) return null
+  const { scopeHash: constraintHash, resourceHash: artifactHash } = approved
   const selection = await readReviewedApplicationSubmitSelection(client, { ...scope, constraintHash })
   if (selection.kind !== "selected" || selection.sourceTurnId === fillTurnId
     || (sourceTurnId !== undefined && sourceTurnId !== selection.sourceTurnId)) return null
@@ -36,8 +45,10 @@ export async function readGuardedCompletedFillTarget(client, coordinates) {
   const digest = sha256(JSON.stringify([applicationTaskId, fillTurnId, approvalId]))
   const workerTaskId = `apply-submit-${digest}`
   const identity = { applicationTaskId, userId, jobId, sessionId, fillTurnId, receiptId: approvalId, constraintHash }
-  if (!await hasQueuedIntent(client, identity, workerTaskId)) return null
-  return readPublishedIntent(client, identity, workerTaskId, digest)
+  if (!await hasQueuedIntent(client, identity, workerTaskId, applyUrl)) return null
+  return privateDispatch
+    ? readPublishedPrivateIntent(client, identity, workerTaskId, selection.sourceTurnId, artifactHash, applyUrl, digest)
+    : readPublishedIntent(client, identity, workerTaskId, digest)
 }
 
 async function hasOriginalRootReceipt(client, { userId, sessionId, fillTurnId }, rootTaskId) {
@@ -106,10 +117,10 @@ async function readApprovedScopeHash(client, { userId, sessionId, fillTurnId, ap
     || !(expiresAt instanceof Date) || !Number.isFinite(expiresAt.getTime())) return null
   const scope = protocolScope({ userId, sessionId, turnId: fillTurnId, jobId, toolCallId,
     action: "submit_application", resourceHash, materialHash, answersHash, revision, expiresAt }, nonceHash)
-  return await hashApprovalScope(scope) === scopeHash ? scopeHash : null
+  return await hashApprovalScope(scope) === scopeHash ? { scopeHash, resourceHash } : null
 }
 
-async function hasQueuedIntent(client, identity, workerTaskId) {
+async function hasQueuedIntent(client, identity, workerTaskId, applyUrl) {
   const { applicationTaskId, userId, jobId, sessionId, fillTurnId, receiptId } = identity
   const event = only(await client.query(`SELECT event.actor, event.body, event.data FROM "application_tasks" AS task
     JOIN "Job" AS job ON job.id = task."jobId" AND job."userId" = task."userId"
@@ -120,7 +131,7 @@ async function hasQueuedIntent(client, identity, workerTaskId) {
       AND job.status = 'saved' AND job."workflowState" = 'queued' AND job.url = $7
       AND (event.data->>'workerTaskId' = $6 OR event.data->>'receiptId' = $8
         OR event.data->>'approvalId' = $8 OR event.data->>'fillTurnId' = $5) LIMIT 2`,
-  [applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, REVIEWED_MULTIPART_URL, receiptId]))
+  [applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, applyUrl, receiptId]))
   return event?.actor === "user" && event.body === "User approved this job for background submission."
     && isDeepStrictEqual(event.data, { ...identity, approvalId: receiptId, workerTaskId })
 }
@@ -142,4 +153,32 @@ async function readPublishedIntent(client, identity, workerTaskId, digest) {
   if (!isDeepStrictEqual(row.payload, { ...identity, workerTaskId, submitPayload })) return null
   Object.freeze(row.payload.submitPayload)
   return Object.freeze(row.payload)
+}
+
+async function readPublishedPrivateIntent(client, identity, workerTaskId, sourceTurnId, artifactHash, applyUrl, digest) {
+  const scope = { userId: identity.userId, sessionId: identity.sessionId, turnId: identity.fillTurnId,
+    fillTurnId: identity.fillTurnId, applicationTaskId: identity.applicationTaskId, jobId: identity.jobId,
+    approvalId: identity.receiptId, constraintHash: identity.constraintHash, workerTaskId, executionId: `fixture:${digest}` }
+  if (!await lockCompletedFillPrivateSource(client, scope)) return null
+  const source = only(await client.query(`SELECT "id", "topic", "aggregateId", "idempotencyKey", "payload", "publishedAt", "attemptCount", "lastError"
+    FROM "agent_outbox" WHERE "id" = $1 AND "aggregateId" = $2 AND "topic" = $3 LIMIT 2`,
+  [`application-submit-outbox-${digest}`, identity.sessionId, COMPLETED_FILL_DISPATCH_TOPIC]))
+  if (!source || !(source.publishedAt instanceof Date) || !Number.isSafeInteger(source.attemptCount)
+    || source.attemptCount !== 1 || source.lastError !== null
+    || !matchesCompletedFillPrivateOutbox({ id: source.id, topic: source.topic, aggregateId: source.aggregateId,
+      idempotencyKey: source.idempotencyKey, payload: source.payload }, { ...identity, workerTaskId }, applyUrl)) return null
+  const keys = completedFillDispatchKeys({ userId: identity.userId, sessionId: identity.sessionId, fillTurnId: identity.fillTurnId,
+    applicationTaskId: identity.applicationTaskId, jobId: identity.jobId, approvalId: identity.receiptId,
+    constraintHash: identity.constraintHash, workerTaskId, sourceTurnId, artifactHash }, 1)
+  if (!keys) return null
+  const dispatch = await readCompletedFillDispatchStateWithClient(client, { scope: {
+    userId: identity.userId, sessionId: identity.sessionId, turnId: identity.fillTurnId, fillTurnId: identity.fillTurnId,
+    applicationTaskId: identity.applicationTaskId, jobId: identity.jobId, approvalId: identity.receiptId,
+    constraintHash: identity.constraintHash, workerTaskId,
+  }, ledgerId: keys.ledgerId, outboxId: keys.outboxId, sourceTurnId, artifactHash, generation: 1,
+  dispatchKey: keys.dispatchKey, queueJobId: keys.queueJobId, sourceOutboxId: keys.sourceOutboxId,
+  sourceIdempotencyKey: keys.sourceIdempotencyKey })
+  if (dispatch?.executionState !== "queued" || dispatch.dispatchState !== "published" || !dispatch.sourcePublished) return null
+  Object.freeze(source.payload.submitPayload)
+  return Object.freeze({ ...source.payload, dispatchTopic: COMPLETED_FILL_DISPATCH_TOPIC })
 }

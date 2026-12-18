@@ -4,21 +4,22 @@ import { DelayedError, UnrecoverableError, type Job } from "bullmq"
 import type { Pool, PoolClient } from "pg"
 import { getPool } from "../db/apply-results.js"
 import { isUserActive, type ApplicationSubmissionStartScope } from "../db/application-task-state.js"
-import {
-  createCompletedFillSubmitReservationBinding, type CompletedFillSubmitReservationBinding,
-} from "../db/reviewed-application-submit-material.js"
-import { inspectApprovedReviewedSubmissionStart, inspectQueuedReviewedSubmissionReadiness } from "../db/reviewed-application-submit-pre-arm.js"
-import { claimUnattendedSubmissionWithClient } from "../db/submission-guard.js"
+import { COMPLETED_FILL_DISPATCH_TOPIC, completedFillDispatchTopic, type CompletedFillDispatchTarget } from "../db/completed-fill-dispatch-intent.js"
+import type { CompletedFillLedgerIdentity } from "../db/application-completed-fill-execution-ledger.js"
+import type { CompletedFillSubmitReservationBinding } from "../db/reviewed-application-submit-material.js"
 import { checkRateLimit } from "../rate-limit.js"
 import { turnEngineTenantTransaction } from "../runtime/turns/turn-engine-owner-sql.js"
 import { matchesSubmitJobPayload, type SubmitOutboxIntent } from "./application-submit-outbox-terminal-recovery.js"
+import { claimCompletedFillSubmission, consumeCommittedCompletedFillLedger, consumeConfirmedCompletedFillClaimFailure,
+  forgetCompletedFillQueueLease, inspectCompletedFillQueuedReadiness, rememberCompletedFillQueueLease, renewCompletedFillQueueLease } from "./application-completed-fill-claim.js"
 import { evaluateUnattendedApplyControl } from "./unattended-apply-control.js"
 
 const admissionBrand: unique symbol = Symbol("completedFillAdmission")
 export type CompletedFillAdmission = Readonly<{ [admissionBrand]: true }>
 type ReadyHandler = (scope: Readonly<ApplicationSubmissionStartScope>) => Promise<void>
 type AdmissionBinding = {
-  readonly target: SubmitOutboxIntent
+  readonly target: CompletedFillDispatchTarget
+  readonly pool?: Pool
   readonly onReady: ReadyHandler
   handedOff: boolean
 }
@@ -29,31 +30,44 @@ export type ConfirmedCompletedFillBrowserClaim = Readonly<{ [confirmedClaimBrand
 export type CompletedFillClaimHandoff = Readonly<{
   scope: Readonly<ApplicationSubmissionStartScope>
   completedFillBinding: CompletedFillSubmitReservationBinding
+  completedFillLedger: CompletedFillLedgerIdentity | null
   submitPayload: Readonly<SubmitOutboxIntent["submitPayload"]>
   job: Job<ApplyTaskPayload>
+  pool: Pool
   isQueuePaused: () => Promise<boolean>
   workerSignal: AbortSignal | undefined
   isCurrent: () => boolean
 }>
-export type CompletedFillClaimSettlement = Pick<CompletedFillClaimHandoff, "scope" | "completedFillBinding">
+export type CompletedFillClaimSettlement = Pick<CompletedFillClaimHandoff, "scope" | "completedFillBinding" | "completedFillLedger" | "pool">
 type ClaimAdmission = Pick<CompletedFillClaimHandoff, "job" | "isQueuePaused" | "workerSignal"> & {
   readonly pool: Pool
-  readonly target: SubmitOutboxIntent
+  readonly target: CompletedFillDispatchTarget
+  readonly queueToken?: string
+  readonly renewQueueLease: () => Promise<boolean>
   open: boolean
   state: "ready" | "requested" | "transferred"
 }
 const pendingClaims = new WeakMap<Readonly<ApplicationSubmissionStartScope>, ClaimAdmission>()
 const confirmedClaims = new WeakMap<ConfirmedCompletedFillBrowserClaim, Readonly<{ admission: ClaimAdmission; contents: CompletedFillClaimHandoff }>>()
 
+/** Renew only the exact BullMQ job lease retained by its private admission. */
+export async function renewCompletedFillJobLease(job: Job<ApplyTaskPayload>, scope: Readonly<ApplicationSubmissionStartScope>): Promise<boolean> {
+  return renewCompletedFillQueueLease(job, scope)
+}
+
 /** The dedicated fixture binds one persisted submit intent and a handler that owns later phases. */
 export function createCompletedFillAdmission(input: Readonly<{
-  target: SubmitOutboxIntent
+  target: CompletedFillDispatchTarget
+  pool?: Pool
   onReady: ReadyHandler
 }>): CompletedFillAdmission {
-  const { target, onReady } = input
+  const { target, pool, onReady } = input
+  const topic = completedFillDispatchTopic(target)
+  if (!topic || (topic === COMPLETED_FILL_DISPATCH_TOPIC && !pool)) throw unavailable()
   const admission: CompletedFillAdmission = Object.freeze({ [admissionBrand]: true })
   bindings.set(admission, {
     target: Object.freeze({ ...target, submitPayload: Object.freeze({ ...target?.submitPayload }) }),
+    ...(pool ? { pool } : {}),
     onReady,
     handedOff: false,
   })
@@ -74,15 +88,21 @@ export function createCompletedFillJobProcessor(admission: CompletedFillAdmissio
     if (!scope) throw unavailable()
 
     let readiness: "ready" | "not_ready"
-    let pool: Pool
+    let pool = binding.pool ?? getPool()
+    const privateDispatch = completedFillDispatchTopic(target) === COMPLETED_FILL_DISPATCH_TOPIC
+    const leaseCurrent = () => !signal?.aborted && job.id === target.workerTaskId && job.token === token
+      && typeof token === "string" && !!token.trim() && token !== "0" && matchesSubmitJobPayload(job.data, target)
+    const renewQueueLease = async () => {
+      try { return leaseCurrent() && await job.extendLock(token!, 30_000) === 1 && leaseCurrent() } catch { return false }
+    }
+    if (privateDispatch && !leaseCurrent()) throw unavailable()
     try {
-      pool = getPool()
       if (await isQueuePaused() || !await isUserActive(pool, scope.userId)
         || !(await evaluateUnattendedApplyControl(pool, target.submitPayload.applyUrl, scope.userId)).allowed) {
         throw unavailable()
       }
       const observed = await turnEngineTenantTransaction(pool, scope.userId, client =>
-        readBoundQueuedReadinessWithClient(pool, client as PoolClient, scope, target))
+        inspectCompletedFillQueuedReadiness(pool, client as PoolClient, scope, target))
       if (observed !== "ready" && observed !== "not_ready") throw unavailable()
       readiness = observed
     } catch {
@@ -99,7 +119,8 @@ export function createCompletedFillJobProcessor(admission: CompletedFillAdmissio
     }
 
     binding.handedOff = true
-    const claimAdmission: ClaimAdmission = { pool, target, job, isQueuePaused, workerSignal: signal, open: true, state: "ready" }
+    const claimAdmission: ClaimAdmission = { pool, target, job, isQueuePaused, workerSignal: signal, queueToken: token,
+      renewQueueLease, open: true, state: "ready" }
     pendingClaims.set(scope, claimAdmission)
     try {
       await onReady(scope)
@@ -109,6 +130,7 @@ export function createCompletedFillJobProcessor(admission: CompletedFillAdmissio
     } finally {
       claimAdmission.open = false
       pendingClaims.delete(scope)
+      forgetCompletedFillQueueLease(job)
     }
   }
 }
@@ -122,17 +144,32 @@ export async function claimCompletedFillBrowser(
   pendingClaims.delete(scope)
   admission.state = "requested"
   const { job, isQueuePaused, workerSignal, target } = admission
+  const privateDispatch = completedFillDispatchTopic(target) === COMPLETED_FILL_DISPATCH_TOPIC
   let browserCurrent = true
   const isCurrent = () => browserCurrent &&= admission.open && !signal?.aborted && !workerSignal?.aborted
     && job.id === scope.workerTaskId && matchesSubmitJobPayload(job.data, target)
+    && (!privateDispatch || (typeof admission.queueToken === "string" && job.token === admission.queueToken))
   if (!isCurrent()) return null
-  const completedFillBinding = await claimInTransaction(admission, scope, isCurrent)
+  let completedFillBinding: CompletedFillSubmitReservationBinding | undefined
+  try {
+    completedFillBinding = await claimCompletedFillSubmission(admission.pool, scope, target,
+      async () => isCurrent() && (!privateDispatch || await admission.renewQueueLease()), undefined, admission.queueToken)
+  } catch (error: unknown) {
+    const confirmed = consumeConfirmedCompletedFillClaimFailure(error)
+    if (!confirmed || !sameClaimScope(confirmed.scope, scope)) return null
+    completedFillBinding = confirmed.binding
+    browserCurrent = false
+  }
   if (!completedFillBinding || !admission.open) return null
+  const completedFillLedger = privateDispatch ? consumeCommittedCompletedFillLedger(completedFillBinding, scope) : null
+  if (privateDispatch && !completedFillLedger) return null
+  if (privateDispatch && browserCurrent) rememberCompletedFillQueueLease(job, scope, admission.renewQueueLease)
   // Capture any loss of browser eligibility before exposing the commit proof.
   isCurrent()
   const claim = Object.freeze({}) as ConfirmedCompletedFillBrowserClaim
   const contents = Object.freeze({
-    scope, completedFillBinding, submitPayload: admission.target.submitPayload, job, isQueuePaused, workerSignal, isCurrent,
+    scope, completedFillBinding, completedFillLedger, submitPayload: admission.target.submitPayload, job, pool: admission.pool,
+    isQueuePaused, workerSignal, isCurrent,
   })
   confirmedClaims.set(claim, { admission, contents })
   return claim
@@ -147,7 +184,8 @@ export function takeConfirmedCompletedFillClaimForSettlement(
   claim: ConfirmedCompletedFillBrowserClaim, scope: Readonly<ApplicationSubmissionStartScope>,
 ): CompletedFillClaimSettlement | null {
   const taken = takeConfirmedClaim(claim, "settlement", scope)
-  return taken && Object.freeze({ scope: taken.scope, completedFillBinding: taken.completedFillBinding })
+  return taken && Object.freeze({ scope: taken.scope, completedFillBinding: taken.completedFillBinding,
+    completedFillLedger: taken.completedFillLedger, pool: taken.pool })
 }
 
 function takeConfirmedClaim(
@@ -159,39 +197,6 @@ function takeConfirmedClaim(
   confirmedClaims.delete(claim)
   admitted.admission.state = "transferred"
   return admitted.contents
-}
-
-async function claimInTransaction(
-  admission: ClaimAdmission, scope: Readonly<ApplicationSubmissionStartScope>, isCurrent: () => boolean,
-): Promise<CompletedFillSubmitReservationBinding | null> {
-  const { pool, target } = admission
-  let client: PoolClient | undefined
-  let transactionOpen = false
-  let committing = false
-  let discard = false
-  try {
-    client = await pool.connect()
-    if (!isCurrent()) return null
-    transactionOpen = true
-    await client.query("BEGIN")
-    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    if (!isCurrent() || await readBoundQueuedReadinessWithClient(pool, client, scope, target) !== "ready"
-      || !isCurrent()) throw unavailable()
-    if (await claimUnattendedSubmissionWithClient(client, scope, scope.workerTaskId) !== "claimed" || !isCurrent()) throw unavailable()
-    const binding = createCompletedFillSubmitReservationBinding(scope)
-    const postClaim = await inspectApprovedReviewedSubmissionStart(pool, client, scope, binding)
-    if (postClaim?.kind !== "approved_reviewed_unreserved" || !isCurrent()) throw unavailable()
-    committing = true
-    if ((await client.query("COMMIT")).command !== "COMMIT") throw unavailable()
-    transactionOpen = false
-    return binding
-  } catch {
-    const rollback = transactionOpen && await client?.query("ROLLBACK").catch(() => undefined)
-    discard = committing || (transactionOpen && (!rollback || rollback.command !== "ROLLBACK"))
-    return null
-  } finally {
-    client?.release(discard || undefined)
-  }
 }
 
 function buildScope(target: SubmitOutboxIntent, job: Job<ApplyTaskPayload>): Readonly<ApplicationSubmissionStartScope> | null {
@@ -210,20 +215,10 @@ function buildScope(target: SubmitOutboxIntent, job: Job<ApplyTaskPayload>): Rea
     constraintHash, workerTaskId, executionId: randomUUID(), turnId: fillTurnId })
 }
 
-async function readBoundQueuedReadinessWithClient(
-  pool: Pool, client: PoolClient, scope: Readonly<ApplicationSubmissionStartScope>, target: SubmitOutboxIntent,
-): Promise<"ready" | "not_ready" | "unavailable"> {
-  const observation = await inspectQueuedReviewedSubmissionReadiness(pool, client, scope)
-  if (observation.kind !== "ready" && observation.kind !== "not_ready") return "unavailable"
-  // The readiness reader checks intent identity and material. Bind the full delivery and destination under its locks.
-  const delivery = await client.query<{ exact: boolean }>(`SELECT job."url" = $3 AND EXISTS (
-    SELECT 1 FROM "agent_outbox" AS outbox WHERE outbox."topic" = 'application.submit.dispatch'
-      AND outbox."aggregateId" = $4 AND outbox."payload"->>'workerTaskId' = $5
-      AND outbox."payload"->'submitPayload' = $6::jsonb) AS "exact"
-    FROM "Job" AS job WHERE job."id" = $1 AND job."userId" = $2 LIMIT 2`,
-  [scope.jobId, scope.userId, target.submitPayload.applyUrl, scope.sessionId, scope.workerTaskId,
-    JSON.stringify(target.submitPayload)])
-  return delivery.rows.length === 1 && delivery.rows[0]?.exact === true ? observation.kind : "unavailable"
+function sameClaimScope(a: Readonly<ApplicationSubmissionStartScope>, b: Readonly<ApplicationSubmissionStartScope>): boolean {
+  const keys: readonly (keyof ApplicationSubmissionStartScope)[] = ["userId", "sessionId", "turnId", "fillTurnId", "applicationTaskId",
+    "jobId", "approvalId", "constraintHash", "workerTaskId", "executionId"]
+  return keys.every(key => a[key] === b[key])
 }
 
 async function deferUnfinishedJob(job: Job<ApplyTaskPayload>, token: string | undefined): Promise<never> {

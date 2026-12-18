@@ -9,7 +9,8 @@ import { HOST, REVIEWED_COVER_LETTER, REVIEWED_FILL_BRIDGE_PATH, REVIEWED_SOURCE
   fixtureModel, required, reviewedChildModel, reviewedMultipartFinalGate, reviewedPlanModel, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
 import { applicationFillStageTrace, traceApplicationFillExecutor } from "./application-task-full-loop.trace-support.mjs"
 import { createReviewedFixtureQueueWorker, createReviewedSubmitReceiver, provisionReviewedSubmitTransport,
-  REVIEWED_MULTIPART_PATH, REVIEWED_MULTIPART_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
+  REVIEWED_MULTIPART_PATH, REVIEWED_MULTIPART_URL, REVIEWED_COMPLETED_FILL_PATH, REVIEWED_COMPLETED_FILL_URL }
+  from "./application-task-full-loop.reviewed-submit-transport.mjs"
 
 const [, , mode] = process.argv
 const SOCKET = process.env.APPLICATION_TASK_FULL_LOOP_SOCKET_PATH
@@ -97,7 +98,8 @@ async function startSite() {
       response.writeHead(204).end()
       return
     }
-    const multipart = reviewedBrowserWritesSealed && requestUrl.pathname === REVIEWED_MULTIPART_PATH
+    const multipart = reviewedBrowserWritesSealed
+      && [REVIEWED_MULTIPART_PATH, REVIEWED_COMPLETED_FILL_PATH].includes(requestUrl.pathname)
     if (request.method === "GET" && (requestUrl.pathname === REVIEWED_FORM_PATH || multipart)) {
       reviewedGetCount += 1
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
@@ -267,9 +269,11 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
   const completedEnvironment = await completedFill?.readCompletedFillWorkerFixtureEnvironment()
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
-  const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
+  const adminDatabaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
+  const databaseUrl = reviewedCompletedFill ? required("COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL") : adminDatabaseUrl
   const redisUrl = required("AGENT_TURN_REDIS_TEST_URL")
-  if (databaseUrl !== process.env.DATABASE_URL || redisUrl !== process.env.REDIS_URL
+  if (databaseUrl !== process.env.DATABASE_URL || (!reviewedCompletedFill && databaseUrl !== adminDatabaseUrl)
+    || redisUrl !== process.env.REDIS_URL
     || process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true"
     || process.env.AGENT_RUNTIME_PG_TEST_REQUIRED !== "true"
     || process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true"
@@ -281,19 +285,29 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
   const [{ createCanonicalTurnRuntime }, { loadCanonicalTurnState }, { loadApplicationFillPreparation },
     { createMultipartRuntimeObserver, armMultipartRuntimeObservation, armMultipartFinalGate }, { createOptionalProductionChildExecutor }, { startProductionAgentRuntime },
     { startProductionWorkerRuntime }, { resolveProductionAgentFlags }, taskGraphCommandPortModule,
-    taskGraphTemplatesModule, queue, outbox, { withCloakContext, closeAllSlots }, redis, reviewedOutbox] = await Promise.all([
+    taskGraphTemplatesModule, queue, outbox, { withCloakContext, closeAllSlots }, redis, reviewedOutbox,
+    completedFillPublisherModule] = await Promise.all([
     import("../runtime/canonical-turn-runtime.ts"), import("../runtime/canonical-turn-state.ts"),
     import("../runtime/application-fill-preparation.ts"), import("./application-task-full-loop.multipart-runtime-observation.fixture.mjs"),
     import("../runtime/subagents/production-child-runtime.ts"),
     import("./production-bootstrap.ts"), import("./production-worker-runtime.ts"), import("../runtime/production-agent-flags.ts"),
     import("../runtime/subagents/pg-task-graph-command-port.ts"), import("../runtime/subagents/task-graph-templates.ts"),
     import("./apply-queue.ts"), import("./application-submit-outbox.ts"), import("../cloak/pool.js"), import("../redis.ts"), import("./reviewed-fill-handoff-outbox.ts"),
+    import("./application-completed-fill-publisher.ts"),
   ])
+  let completedFillWorkerPoolResource, completedFillDispatchQueue, completedFillDispatchPublisher, completedControl
+  if (reviewedCompletedFill) {
+    const { openCompletedFillWorkerPool } = await import("../db/application-completed-fill-worker-pool.ts")
+    completedFillWorkerPoolResource = await openCompletedFillWorkerPool({ ordinaryPool: pool })
+    if (!completedFillWorkerPoolResource) throw new Error("completed_fill_worker_pool_unavailable")
+    completedFillDispatchQueue = queue.createCompletedFillDispatchQueue()
+  }
   if (reviewedPreIntent && !await queue.applyQueue.isPaused()) throw new Error("reviewed_pre_intent_queue_not_paused")
-  const completedControl = completedFill && await completedFill.createCompletedFillStopFixtureControl({
-    queue, environment: completedEnvironment, report: say,
+  completedControl = completedFill && await completedFill.createCompletedFillStopFixtureControl({
+    queue: { ...queue, completedFillQueue: completedFillDispatchQueue }, pool: completedFillWorkerPoolResource?.pool,
+    environment: completedEnvironment, report: say,
   })
-  const approvedFillTerminalAdmission = reviewedPreIntent || reviewedCompletedFill
+  const approvedFillTerminalAdmission = reviewedPreIntent || reviewedCompletedFill || reviewedSubmit
     ? (await import("../runtime/turns/turn-queue-admission.ts")).protectedApprovedFillTerminalAdmission : undefined
   const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: true,
     coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
@@ -307,7 +321,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
   })
   let bootstrap
   const multipartGate = reviewedSubmit ? reviewedMultipartFinalGate(userId, say) : undefined,
-    observer = createMultipartRuntimeObserver(reviewedSubmit, userId, say, createCanonicalTurnRuntime,
+    observer = createMultipartRuntimeObserver(reviewedSubmit || reviewedPreIntent, userId, say, createCanonicalTurnRuntime,
       loadCanonicalTurnState, loadApplicationFillPreparation)
   await withCloakContext(userId, async page => {
     const response = await page.goto("https://boards.greenhouse.io/example/jobs/1")
@@ -347,6 +361,11 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     }),
   })
   const publisher = outbox.startApplicationSubmitOutboxPublisher(pool, queue.applyQueue, { pollMs: 250 })
+  if (reviewedCompletedFill && completedFillWorkerPoolResource && completedFillDispatchQueue) {
+    completedFillDispatchPublisher = completedFillPublisherModule.startCompletedFillDispatchPublisher(
+      completedFillWorkerPoolResource.pool, completedFillDispatchQueue, { enabled: true, pollMs: 250,
+        onError: () => say("COMPLETED_FILL_PRIVATE_PUBLISHER_UNAVAILABLE") })
+  }
   let applyWorker = queue.applyWorker
   if (multipartGate) {
     const [ca, { getPersonaValue }] = await Promise.all([
@@ -421,6 +440,20 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
         await consumer?.close()
         say("REVIEWED_WAKEUP_CONSUMER_CLOSED")
       })
+    }
+  }
+  if (reviewedCompletedFill) {
+    let privateCloseFailed = false
+    for (const close of [
+      () => completedFillDispatchPublisher?.close(),
+      () => completedFillDispatchQueue?.close(),
+      () => completedFillWorkerPoolResource?.close(),
+    ]) {
+      try { await close() } catch { privateCloseFailed = true }
+    }
+    if (privateCloseFailed) {
+      process.exitCode = 1
+      say("COMPLETED_FILL_PRIVATE_RESOURCES_CLOSE_UNCONFIRMED")
     }
   }
   await closeFullLoopFixtureWorker({

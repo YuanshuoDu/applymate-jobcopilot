@@ -10,14 +10,16 @@ type StopCoordinates = Readonly<{ userId: string; sessionId: string; jobId: stri
   fillTurnId: string; approvalId: string; rootTaskId: string; sourceTurnId?: string }>
 type CloseResult = "closed" | "uncertain"
 type Environment = Readonly<{ userId: string; socketPath: string; ca: Buffer }>
-type Queue = { applyQueue: { isPaused(): Promise<boolean> }; applyWorker: { opts: { autorun: boolean }; isRunning(): boolean } }
+type TestPool = Readonly<{ connect(): Promise<unknown> }>
+type Queue = { completedFillQueue: { isPaused(): Promise<boolean> }; applyQueue: { isPaused(): Promise<boolean> };
+  applyWorker: { opts: { autorun: boolean }; isRunning(): boolean } }
 type WorkerFixtureControl = Readonly<{ waitForParent(input: TestParent, onWakeup: (command: WakeupCommand) => void): Promise<void>;
   close(): Promise<CloseResult> }>
-type ControllerInput = Readonly<{ queue: Queue; order: Order; coordinates: StopCoordinates; socketPath: string; ca: Buffer;
+type ControllerInput = Readonly<{ queue: Queue; pool: TestPool; order: Order; coordinates: StopCoordinates; socketPath: string; ca: Buffer;
   report(marker: string): void; observeMilestone(milestone: string): void }>
 type Controller = Readonly<{ start(): Promise<void>; release(marker: string): boolean;
   waitForSettlement(): Promise<Readonly<{ state: string; written?: boolean }>>; close(): Promise<CloseResult> }>
-const createControl = createCompletedFillStopFixtureControl as (input: { queue: Queue; environment: Environment;
+const createControl = createCompletedFillStopFixtureControl as (input: { queue: Queue; pool: TestPool; environment: Environment;
   report(marker: string): void }) => Promise<WorkerFixtureControl>
 const readEnvironment = readCompletedFillWorkerFixtureEnvironment as () => Promise<Environment>
 
@@ -37,10 +39,16 @@ const owner = "full-loop-user-control-fixture", applicationTaskId = "fixture-app
 const coordinates: StopCoordinates = Object.freeze({ userId: owner, applicationTaskId, fillTurnId, jobId: "fixture-job",
   sessionId: "fixture-session", approvalId: `application-fill:${applicationTaskId}:${fillTurnId}`, rootTaskId: "fixture-root", sourceTurnId: "fixture-source" })
 const socket = "/fixture/site.sock", caPath = "/fixture/tls-ca.pem", ca = Buffer.from("synthetic-test-ca")
-const database = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci", redis = "redis://127.0.0.1:6379/15"
+const database = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+const ordinaryDatabase = "postgresql://applymate_full_loop_worker:fixture-only@127.0.0.1:5432/applymate_agent_brain_ci"
+const privateDatabase = "postgresql://applymate_full_loop_completed_worker:fixture-only@127.0.0.1:5432/applymate_agent_brain_ci"
+const redis = "redis://127.0.0.1:6379/15"
 const env = {
   CI: "true", AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true", AGENT_RUNTIME_PG_TEST_REQUIRED: "true",
-  AGENT_RUNTIME_PG_TEST_URL: database, DATABASE_URL: database, AGENT_TURN_REDIS_TEST_DISPOSABLE: "true",
+  AGENT_RUNTIME_PG_TEST_URL: database, DATABASE_URL: ordinaryDatabase,
+  COMPLETED_FILL_ORDINARY_WORKER_DATABASE_URL: ordinaryDatabase, COMPLETED_FILL_PRIVATE_WORKER_DATABASE_URL: privateDatabase,
+  ENABLE_COMPLETED_FILL_PRIVATE_WORKER: "1", RLS_RUNTIME_MODE: "on", RLS_CANDIDATE_ROLE: "applymate_candidate",
+  AGENT_TURN_REDIS_TEST_DISPOSABLE: "true",
   RUN_AGENT_TURN_REDIS_INTEGRATION: "1", AGENT_TURN_REDIS_TEST_URL: redis, REDIS_URL: redis,
   APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED: "true", CLOAK_PROXY_URL: "http://127.0.0.1:9443",
   CLOAKBROWSER_AUTO_UPDATE: "false", APPLICATION_TASK_FULL_LOOP_USER_ID: owner, APPLICATION_TASK_FULL_LOOP_SOCKET_PATH: socket,
@@ -72,14 +80,16 @@ function deferred<T>() {
 }
 
 function guardedQueue() {
-  return { applyQueue: { isPaused: vi.fn(async () => true) },
+  return { completedFillQueue: { isPaused: vi.fn(async () => false) }, applyQueue: { isPaused: vi.fn(async () => true) },
     applyWorker: { opts: { autorun: false }, isRunning: vi.fn(() => false), run: vi.fn() } }
 }
+
+function fixturePool(): TestPool { return { connect: vi.fn(async () => ({})) } }
 
 const ownedControls: WorkerFixtureControl[] = []
 
 async function fixture() {
-  const queue = guardedQueue(), parent = new TestParent(), wakeups = vi.fn<(command: WakeupCommand) => void>()
+  const queue = guardedQueue(), pool = fixturePool(), parent = new TestParent(), wakeups = vi.fn<(command: WakeupCommand) => void>()
   const ready = deferred<void>(), aborted = deferred<void>(), terminal = deferred<string>()
   const settlement = deferred<{ state: string; written?: boolean }>()
   const controller = { start: vi.fn(async (): Promise<void> => undefined), release: vi.fn((_marker: string) => true),
@@ -91,12 +101,12 @@ async function fixture() {
     if (marker === abortMarker) aborted.resolve(undefined)
     if (marker.startsWith("COMPLETED_FILL_STOP_SETTLED ")) terminal.resolve(marker)
   })
-  const control = await createControl({ queue, environment: await readEnvironment(), report })
+  const control = await createControl({ queue, pool, environment: await readEnvironment(), report })
   ownedControls.push(control)
   const parentTerminated = control.waitForParent(parent, wakeups)
   const fromController = (marker: string) => mocks.createController.mock.calls[0]![0].report(marker)
   const observeMilestone = (milestone: string) => mocks.createController.mock.calls[0]![0].observeMilestone(milestone)
-  return { queue, control, parent, wakeups, parentTerminated, controller, settlement, report, ready, aborted, terminal, fromController, observeMilestone }
+  return { queue, pool, control, parent, wakeups, parentTerminated, controller, settlement, report, ready, aborted, terminal, fromController, observeMilestone }
 }
 
 beforeEach(() => {
@@ -154,7 +164,7 @@ describe("protected completed Fill Worker mode", () => {
     if (fault === "unpaused") queue.applyQueue.isPaused.mockResolvedValue(false)
     if (fault === "active after pause check") queue.applyWorker.isRunning.mockReturnValueOnce(false).mockReturnValueOnce(true)
     if (fault === "autorun enabled") queue.applyWorker.opts.autorun = true
-    await expect(createControl({ queue, environment: await readEnvironment(), report })).rejects.toThrow(abortMarker)
+    await expect(createControl({ queue, pool: fixturePool(), environment: await readEnvironment(), report })).rejects.toThrow(abortMarker)
     expect(mocks.createController).not.toHaveBeenCalled()
     expect(queue.applyWorker.run).not.toHaveBeenCalled()
     expect(report).not.toHaveBeenCalled()
@@ -170,7 +180,7 @@ describe("bounded one-shot controller commands on the parent pipe", () => {
     expect(mocks.createController).not.toHaveBeenCalled()
     parent.emit("data", command.slice(17) + "\r\n")
     await test.ready.promise
-    expect(mocks.createController).toHaveBeenCalledExactlyOnceWith({ order, coordinates, queue: test.queue, ca,
+    expect(mocks.createController).toHaveBeenCalledExactlyOnceWith({ order, coordinates, queue: test.queue, pool: test.pool, ca,
       socketPath: `${socket}.rs`, report: expect.any(Function), observeMilestone: expect.any(Function) })
     expect(Object.isFrozen(mocks.createController.mock.calls[0]![0].coordinates)).toBe(true)
     expect(controller.start).toHaveBeenCalledOnce()
@@ -405,8 +415,9 @@ it("joins a real Worker child while its parent's stdin pipe stays open", async (
   const probe = [
     "import { createCompletedFillStopFixtureControl } from " + JSON.stringify(moduleUrl),
     "const applyWorker = { opts: { autorun: false }, isRunning: () => false, close: () => new Promise(resolve => setImmediate(resolve)) }",
-    "const queue = { applyWorker, applyQueue: { isPaused: async () => true } }",
-    "const control = await createCompletedFillStopFixtureControl({ queue, environment: {}, report: () => {} })",
+    "const queue = { applyWorker, applyQueue: { isPaused: async () => true }, completedFillQueue: { isPaused: async () => false } }",
+    "const pool = { connect: async () => { throw new Error('fixture pool must not be used') } }",
+    "const control = await createCompletedFillStopFixtureControl({ queue, pool, environment: {}, report: () => {} })",
     'process.stdin.setEncoding("utf8")',
     "const stopped = control.waitForParent(process.stdin, () => {})",
     'process.stdout.write("PIPE_READY\\n")',

@@ -4,6 +4,7 @@ import { POST } from "./route"
 
 const mocks = vi.hoisted(() => ({
   requireAuth: vi.fn(),
+  requireAuthWithTenantContext: vi.fn(),
   sessionFindFirst: vi.fn(),
   sessionUpdate: vi.fn(),
   approvalFindFirst: vi.fn(),
@@ -44,6 +45,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/api-helpers", () => ({
   requireAuth: mocks.requireAuth,
+  requireAuthWithTenantContext: mocks.requireAuthWithTenantContext,
   isErrorResponse: (val: unknown) => val instanceof Response,
   ok: (data: unknown, status = 200) => Response.json(data, { status }),
   err: (message: string, status = 400) => Response.json({ error: message }, { status }),
@@ -152,6 +154,7 @@ let applicationTaskStatus = "waiting_for_authorization"
 describe("agent session actions API", () => {
   beforeEach(() => {
     mocks.requireAuth.mockReset()
+    mocks.requireAuthWithTenantContext.mockReset()
     mocks.sessionFindFirst.mockReset()
     mocks.sessionUpdate.mockReset()
     mocks.approvalFindFirst.mockReset()
@@ -184,6 +187,10 @@ describe("agent session actions API", () => {
     mocks.applicationFillTaskGraphEnabled.mockReset().mockReturnValue(false)
     mocks.queueAutonomousApplication.mockReset()
     mocks.requireAuth.mockResolvedValue({ userId: "user_1" })
+    mocks.requireAuthWithTenantContext.mockImplementation(async (_request: unknown, handler: (userId: string) => Promise<Response>) => {
+      const auth = await mocks.requireAuth(_request)
+      return auth instanceof Response ? auth : handler(auth.userId)
+    })
     mocks.sessionFindFirst.mockResolvedValue({ id: "session_1" })
     turnStatus = "waiting_for_approval"
     mocks.queryRaw.mockResolvedValue([{ id: "session_1" }])
@@ -257,6 +264,7 @@ describe("agent session actions API", () => {
 
     expect(res.status).toBe(200)
     await expect(res.json()).resolves.toMatchObject({ turnId: "turn_fill_1", taskId: "turn_fill_1", duplicate: true })
+    expect(mocks.requireAuthWithTenantContext).toHaveBeenCalledOnce()
     expect(mocks.resolveLegacyApproval).not.toHaveBeenCalled()
     expect(mocks.queueApplicationFill).not.toHaveBeenCalled()
   })

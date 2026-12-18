@@ -2,10 +2,18 @@ import { createHash } from "node:crypto"
 import type { Prisma } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, REVIEWED_APPLICATION_REVIEW_INTENT } from "@jobcopilot/agent-protocol"
 import { buildAgentSelectedJobMaterial, hashReviewedApplicationMaterialProof } from "@jobcopilot/shared"
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { hashArtifactContent } from "../artifacts/hash"
 import { readReviewedApplicationReviewDecision } from "./reviewed-application-review-decision"
+
+const tenant = vi.hoisted(() => ({
+  rls: vi.fn(() => false), userId: vi.fn(() => "owner-1"), authenticated: vi.fn(() => false),
+}))
+vi.mock("@/lib/db/tenant-store", () => ({
+  tenantRlsEnabled: tenant.rls, currentTenantUserId: tenant.userId,
+  isTenantContextAuthenticated: tenant.authenticated,
+}))
 
 const userId = "owner-1", sessionId = "session-1", turnId = "review-turn-1", jobId = "job-1", taskId = "task-1"
 const sourceTurnId = "source-turn-1", rootTaskId = "source-root-1", artifactId = "artifact-1", version = 2
@@ -66,7 +74,8 @@ async function fixture() {
   const request = { sessionId, turnId, taskId, itemId: null, actor: "orchestrator", type: "approval.requested",
     correlationId: approvalId, idempotencyKey: "approval:" + approvalId + ":requested",
     payload: { approvalId, action, scopeHash: approval.scopeHash, revision } }
-  const started = { sessionId, turnId, taskId, itemId, actor: "orchestrator", type: "item.started",
+  // projectApprovalWaitInTransaction emits item.started with taskId null.
+  const started = { sessionId, turnId, taskId: null as string | null, itemId, actor: "orchestrator", type: "item.started",
     correlationId: itemId, idempotencyKey: "agent-wait:" + itemId + ":started",
     payload: { itemId, waitKind: "approval", approvalId, toolCallId } }
   const task = { ...identity, id: taskId, resumeId: baseResume.id, status: "waiting_for_user", checkpoint: "materials_ready",
@@ -100,9 +109,16 @@ async function fixture() {
     applicationTask: { findFirst: findFirst(task) },
     subAgentTask: { findFirst: findFirst(root) },
     agentArtifact: { findFirst: findFirst(head) },
-    agentArtifactVersion: { findFirst: findFirst(draft) },
+    agentArtifactVersion: { findFirst: vi.fn(async ({ where, select }: {
+      where: Criteria; select: { reviews?: { where: Criteria; take: number } }
+    }) => {
+      if (!matches(draft, where) || !select.reviews) return null
+      return { content: draft.content, reviews: reviews.filter(row => matches(row, select.reviews!.where))
+        .slice(0, select.reviews.take).map(row => ({ id: row.id })) }
+    }) },
     agentArtifactReview: { findMany: vi.fn(async ({ where, take }: Query & { take: number }) =>
       reviews.filter(row => matches(row, where)).slice(0, take)) },
+    $queryRaw: vi.fn(async (_query: unknown): Promise<unknown[]> => []),
     $queryRawUnsafe: vi.fn(async (sql: string, ...args: unknown[]) => {
       if (!sql.trimStart().startsWith("SELECT")) throw new Error("expected a read")
       if (sql.includes('FROM "Job"') && args[0] === jobId && args[1] === userId) return [job]
@@ -124,6 +140,39 @@ const unavailable = { status: "unavailable" }
 const approved = { status: "reviewed_approved", jobId, sourceTurnId }
 
 describe("readReviewedApplicationReviewDecision", () => {
+  beforeEach(() => {
+    tenant.rls.mockReset().mockReturnValue(false)
+    tenant.userId.mockReset().mockReturnValue(userId)
+    tenant.authenticated.mockReset().mockReturnValue(false)
+  })
+
+  it("uses signed private material reads under the restricted login without direct artifact-table reads", async () => {
+    tenant.rls.mockReturnValue(true)
+    tenant.authenticated.mockReturnValue(true)
+    const state = await fixture()
+    state.tx.$queryRaw.mockImplementation(async query => {
+      const sql = String(query)
+      if (sql.includes("app_read_owned_cover_letter_head")) return [state.head]
+      if (sql.includes("app_read_owned_reviewed_cover_letter_version")) return [{ content: state.draft.content }]
+      throw new Error("unexpected private reader")
+    })
+
+    await expect(state.decide()).resolves.toEqual(approved)
+    expect(state.tx.$queryRaw).toHaveBeenCalledTimes(2)
+    expect(state.tx.agentArtifactVersion.findFirst).not.toHaveBeenCalled()
+    expect(state.tx.agentArtifactReview.findMany).not.toHaveBeenCalled()
+  })
+
+  it("fails closed when the restricted read lacks authenticated tenant context", async () => {
+    tenant.rls.mockReturnValue(true)
+    const state = await fixture()
+
+    await expect(state.decide()).resolves.toEqual(unavailable)
+    expect(state.tx.$queryRaw).not.toHaveBeenCalled()
+    expect(state.tx.agentArtifactVersion.findFirst).not.toHaveBeenCalled()
+    expect(state.tx.agentArtifactReview.findMany).not.toHaveBeenCalled()
+  })
+
   it("uses the current owned proof and returns the verified Job and issued source Turn", async () => {
     const state = await fixture()
     await expect(state.decide()).resolves.toEqual(approved)
@@ -203,6 +252,7 @@ describe("readReviewedApplicationReviewDecision", () => {
     ["foreign session owner", state => { state.approval.session.userId = "foreign" }],
     ["wrong Wait scope", state => { state.wait.content.scopeHash = "0".repeat(64) }],
     ["missing Wait start fact", state => { state.auditEvents.pop() }],
+    ["wrong approval request task", state => { state.request.taskId = "another-task" }],
     ["wrong Wait owner task", state => { state.started.taskId = "another-task" }],
     ["resolved receipt", state => { state.approval.status = "approved" }],
     ["receipt hash drift", state => { state.approval.scopeHash = "0".repeat(64) }],

@@ -129,7 +129,7 @@ async function projectApprovalWait(client: Client, input: IssueApprovalReceiptIn
   )
   const updated = await client.query(`UPDATE "agent_turns" SET "status" = 'waiting_for_approval', "revision" = "revision" + 1, "completedAt" = NULL, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = $1 AND "sessionId" = $2 AND "revision" = $3`, [input.scope.turnId, input.scope.sessionId, input.scope.revision])
   if (updated.rowCount !== 1) throw new ApprovalStoreError("approval_revision_mismatch", "Approval Turn changed while creating the wait")
-  await appendAudit(client, { sessionId: input.scope.sessionId, turnId: input.scope.turnId, itemId, taskId: input.taskId ?? null, type: "item.started", actor: "orchestrator", approvalId: itemId, payload: { itemId, waitKind: "approval", approvalId, toolCallId: input.scope.toolCallId }, key: `agent-wait:${itemId}:started` })
+  await appendAudit(client, { sessionId: input.scope.sessionId, turnId: input.scope.turnId, itemId, taskId: null, type: "item.started", actor: "orchestrator", approvalId: itemId, payload: { itemId, waitKind: "approval", approvalId, toolCallId: input.scope.toolCallId }, key: `agent-wait:${itemId}:started` })
   return itemId
 }
 async function withTransaction<T>(pool: pg.Pool, userId: string, work: (client: Client) => Promise<T>): Promise<T> {

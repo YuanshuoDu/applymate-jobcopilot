@@ -20,6 +20,7 @@ type FakeOptions = {
   rows?: FakeOutboxRow[]
   dispatchRows?: FakeDispatchRow[]
   sessionStatus?: string
+  sessionPausePending?: boolean
   sessionSequenceRows?: Array<string | bigint | null>
   turn?: {
     userId: string; status: string; revision: number; source?: string; executionMode?: string | null; input?: unknown
@@ -100,17 +101,19 @@ function fakePool(options: FakeOptions = {}) {
     : options.item
   const event = options.event === undefined ? { sessionId: currentWakeup.sessionId, turnId: currentWakeup.turnId, itemId: currentWakeup.itemId, type: "turn.wakeup", payload: wakeupEnvelope(currentWakeup).payload } : options.event
   const execution = options.execution === undefined ? { userId: "user_1", sessionId: wakeup.sessionId, status: "waiting_for_user", error: "old error", completedAt: "old completion" } : options.execution
+  let sessionStatus = options.sessionStatus ?? "running"
   let failEventOnce = options.failEventOnce ?? false
   let failExecutionUpdateOnce = options.failExecutionUpdateOnce ?? false
   let failDispatchAfterWriteOnce = options.failDispatchAfterWriteOnce ?? false
   let dispatchRows = (options.dispatchRows ?? []).map(row => ({ ...row }))
   let sessionSequenceCall = 0
-  let transactionSnapshot: { turn: typeof turn; execution: typeof execution; dispatchRows: FakeDispatchRow[] } | null = null
+  let transactionSnapshot: { turn: typeof turn; execution: typeof execution; dispatchRows: FakeDispatchRow[]; sessionStatus: string } | null = null
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       calls.push([sql, params])
       if (sql === "BEGIN") {
-        transactionSnapshot = { turn: turn ? { ...turn } : turn, execution: execution ? { ...execution } : execution, dispatchRows: dispatchRows.map(row => ({ ...row })) }
+        transactionSnapshot = { turn: turn ? { ...turn } : turn, execution: execution ? { ...execution } : execution,
+          dispatchRows: dispatchRows.map(row => ({ ...row })), sessionStatus }
         return { rows: [], rowCount: 0 }
       }
       if (sql === "COMMIT") {
@@ -122,6 +125,7 @@ function fakePool(options: FakeOptions = {}) {
           turn = transactionSnapshot.turn ? { ...transactionSnapshot.turn } : transactionSnapshot.turn
           if (execution && transactionSnapshot.execution) Object.assign(execution, transactionSnapshot.execution)
           dispatchRows = transactionSnapshot.dispatchRows.map(row => ({ ...row }))
+          sessionStatus = transactionSnapshot.sessionStatus
         }
         transactionSnapshot = null
         return { rows: [], rowCount: 0 }
@@ -135,7 +139,11 @@ function fakePool(options: FakeOptions = {}) {
         return { rows: row ? [row] : [], rowCount: row ? 1 : 0 }
       }
       if (sql.includes('SELECT "userId", "status" FROM "agent_sessions"')) {
-        return { rows: [{ userId: "user_1", status: options.sessionStatus ?? "running" }], rowCount: 1 }
+        return { rows: [{ userId: "user_1", status: sessionStatus }], rowCount: 1 }
+      }
+      if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session')) {
+        const admitted = sessionStatus === "running" && !options.sessionPausePending
+        return { rows: admitted ? [{ id: currentWakeup.sessionId }] : [], rowCount: admitted ? 1 : 0 }
       }
       if (sql.includes('FROM "agent_events"')) {
         if (sql.includes("type\" = 'approval.resolved'")) return { rows: reviewedResolutionEvent ? [reviewedResolutionEvent] : [], rowCount: reviewedResolutionEvent ? 1 : 0 }
@@ -160,6 +168,11 @@ function fakePool(options: FakeOptions = {}) {
         : { rows: [{ id: turn?.rootTaskId, status: reviewedWait?.rootSettled ? "waiting_for_user" : "running",
           leaseOwner: reviewedWait?.rootSettled ? null : turn?.leaseOwnerId }], rowCount: 1 }
       if (sql.includes('UPDATE "agent_sessions"')) {
+        if (sql.includes('SET "status" = \'running\'')) {
+          const matches = sessionStatus === "waiting_for_user" && params?.[0] === currentWakeup.sessionId && params?.[1] === "user_1"
+          if (matches) sessionStatus = "running"
+          return { rows: [], rowCount: matches ? 1 : 0 }
+        }
         const configured = options.sessionSequenceRows?.[sessionSequenceCall++]
         const eventSequence = configured === undefined ? "10" : configured
         return eventSequence === null ? { rows: [], rowCount: 0 } : { rows: [{ eventSequence }], rowCount: 1 }
@@ -213,7 +226,8 @@ function fakePool(options: FakeOptions = {}) {
   const pool = { connect: vi.fn(async () => client) } as unknown as pg.Pool
   return {
     pool, client, calls, outboxUpdates, rows, dispatchRows: () => dispatchRows, execution,
-    get turn() { return turn }, setLiveLease(hasLiveLease: boolean) { if (turn) turn = { ...turn, hasLiveLease } },
+    get turn() { return turn }, get sessionStatus() { return sessionStatus },
+    setLiveLease(hasLiveLease: boolean) { if (turn) turn = { ...turn, hasLiveLease } },
   }
 }
 
@@ -226,6 +240,22 @@ function hasWrite(calls: Array<[string, unknown[] | undefined]>): boolean {
 }
 
 describe("Agent wakeup consumer", () => {
+  it("reopens a waiting Session for its exact wake only when the pause fence admits work", async () => {
+    const waiting = fakePool({ sessionStatus: "waiting_for_user" })
+    await expect(resumeAgentTurn(waiting.pool, wakeup)).resolves.toMatchObject({ status: "resumed" })
+    expect(waiting.sessionStatus).toBe("running")
+    expect(hasCall(waiting.calls, 'SET "status" = \'running\'')).toBe(true)
+    expect(hasCall(waiting.calls, 'SELECT session."id" FROM "agent_sessions" AS session')).toBe(true)
+
+    const paused = fakePool({ sessionStatus: "waiting_for_user", sessionPausePending: true })
+    await expect(resumeAgentTurn(paused.pool, wakeup)).rejects.toMatchObject({ code: "session_pause_requested" })
+    expect(paused.sessionStatus).toBe("waiting_for_user")
+    expect(paused.turn).toMatchObject({ status: "waiting_for_user", revision: wakeup.nextTurnRevision })
+    expect(paused.execution).toMatchObject({ status: "waiting_for_user", error: "old error", completedAt: "old completion" })
+    expect(paused.dispatchRows()).toHaveLength(0)
+    expect(paused.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_events"'))).toBe(false)
+  })
+
   it("resumes the same Turn and preserves the original toolCallId", async () => {
     const fake = fakePool()
     const result = await resumeAgentTurn(fake.pool, wakeup)

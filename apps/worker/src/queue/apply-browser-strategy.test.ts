@@ -63,6 +63,13 @@ describe("private reviewed strategy admission", () => {
     } as unknown as ApplyJobRunContext;
   }
 
+  function completedContext() {
+    const current = context("greenhouse");
+    current.completedFillPool = getPool();
+    current.completedFillLedger = Object.freeze({}) as NonNullable<ApplyJobRunContext["completedFillLedger"]>;
+    return current;
+  }
+
   beforeEach(() => {
     createTool.mockReset().mockReturnValue({ execute: vi.fn().mockResolvedValue(manual) } as never);
   });
@@ -148,7 +155,7 @@ describe("private reviewed strategy admission", () => {
     const uncertain = { state: "uncertain", dispatchAcknowledged: true, receiptVerified: false } as const;
 
     it("carries the exact reservation binding privately into the existing typed tool", async () => {
-      const job = context("greenhouse");
+      const job = completedContext();
       const run = vi.fn().mockResolvedValue({ status: "submitted", durationMs: 1 });
       const reviewed = { run, settle: vi.fn().mockResolvedValue(confirmed) };
       const execute = vi.fn().mockResolvedValue({ status: "submitted" });
@@ -178,7 +185,7 @@ describe("private reviewed strategy admission", () => {
       const observeMilestone = vi.fn();
       const reviewed = { run: vi.fn(), settle: vi.fn().mockResolvedValue(uncertain) };
       createTool.mockReturnValueOnce({ execute: vi.fn().mockResolvedValue({ status: "failed" }) } as never);
-      await expect(runCompletedFillSubmitStrategy(context("greenhouse"), { ...options, observeMilestone }, reviewed)).resolves.toEqual(uncertain);
+      await expect(runCompletedFillSubmitStrategy(completedContext(), { ...options, observeMilestone }, reviewed)).resolves.toEqual(uncertain);
       expect(observeMilestone).not.toHaveBeenCalled();
       const { onReservationConfirmed } = createTool.mock.calls[0]![0];
       expect(onReservationConfirmed).toEqual(expect.any(Function));
@@ -193,7 +200,7 @@ describe("private reviewed strategy admission", () => {
       const execute = failure === "tool-rejection" ? vi.fn().mockRejectedValue(new Error("typed caller failed")) : vi.fn().mockResolvedValue({ status: "replayed" });
       createTool.mockReturnValueOnce({ execute } as never);
 
-      await expect(runCompletedFillSubmitStrategy(context("greenhouse"), options, reviewed)).resolves.toEqual(final);
+      await expect(runCompletedFillSubmitStrategy(completedContext(), options, reviewed)).resolves.toEqual(final);
       expect(reviewed.settle).toHaveBeenCalledExactlyOnceWith(false);
       expect(reviewed.run).not.toHaveBeenCalled();
     });

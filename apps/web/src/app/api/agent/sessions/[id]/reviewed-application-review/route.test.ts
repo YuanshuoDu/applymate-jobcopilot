@@ -5,8 +5,10 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock("@/lib/api-helpers", () => ({
-  requireAuth: mocks.requireAuth,
-  isErrorResponse: (value: unknown) => value instanceof Response,
+  requireAuthWithTenantContext: async (request: Request, handler: (userId: string) => Promise<Response>) => {
+    const auth = await mocks.requireAuth(request)
+    return auth instanceof Response ? auth : handler(auth.userId)
+  },
   ok: (data: unknown, status = 200) => Response.json(data, { status }),
   err: (message: string, status = 400) => Response.json({ error: message }, { status }),
 }))

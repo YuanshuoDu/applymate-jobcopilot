@@ -173,10 +173,19 @@ class IntegrationPg {
     this.calls.push(sql)
     const trimmed = sql.trim()
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(trimmed) || sql.includes("set_config")) return { rows: [], rowCount: 0 }
+    if (sql.includes("has_function_privilege")) return { rows: [{ installed: false, enabled: false }], rowCount: 1 }
     if (sql.includes('SELECT clock_timestamp() AS "checkedAt"')) return { rows: [{ checkedAt: NOW }], rowCount: 1 }
     if (sql.includes('MIN(COALESCE(wait."nextReconcileAt", wait."suspendedAt"))')) {
       // This end-to-end fixture contains only the root task's wait; nested child waits are exercised separately.
       return { rows: [], rowCount: 0 }
+    }
+    if (sql.includes('ORDER BY dispatch."createdAt" ASC')) {
+      const rows = this.state.sessionStatus === "running" && sql.includes('SELECT dispatch."id", dispatch."aggregateId", session."userId"')
+        && values[0] === "agent.turn.dispatch" ? this.outbox
+        .filter(row => row.aggregateId === SESSION_ID && row.topic === "agent.turn.dispatch" && row.publishedAt === null)
+        .slice(0, Math.max(0, Number(values[1]) || 0))
+        .map(row => ({ id: row.id, aggregateId: row.aggregateId, userId: USER_ID })) : []
+      return { rows, rowCount: rows.length }
     }
     if (sql.includes('SELECT item."content" FROM "agent_items" AS item JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId" JOIN "agent_sessions" AS session ON session."id" = item."sessionId"')
       && sql.includes('WHERE item."id" = $1 AND item."sessionId" = $2 AND item."turnId" = $3 AND item."taskId" = $4 AND item."type" =')
@@ -206,8 +215,12 @@ class IntegrationPg {
         && !["aborted", "archived"].includes(this.state.sessionStatus) && Boolean(this.state.turn.rootTaskId)
       return eligible ? { rows: [{ ...this.turnRow(), sessionStatus: this.state.sessionStatus }], rowCount: 1 } : { rows: [], rowCount: 0 }
     }
-    if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"') && sql.includes('FROM "agent_outbox" AS dispatch') && sql.includes('JOIN "agent_sessions" AS session') && sql.includes('session."id" = dispatch."aggregateId"')) {
-      const rows = this.state.sessionStatus === "running" ? this.outbox.filter(row => row.aggregateId === SESSION_ID && row.topic === "agent.turn.dispatch" && row.publishedAt === null).map(row => ({ id: row.id, aggregateId: SESSION_ID, payload: row.payload, attemptCount: row.attemptCount })) : []
+    if (sql.includes('SELECT dispatch."id", dispatch."aggregateId", dispatch."payload", dispatch."attemptCount"')
+      && sql.includes('session."userId"') && sql.includes('FROM "agent_outbox" AS dispatch')
+      && sql.includes('JOIN "agent_sessions" AS session') && sql.includes('session."id" = dispatch."aggregateId"')) {
+      const rows = this.state.sessionStatus === "running" ? this.outbox.filter(row => row.id === String(values[0])
+        && row.aggregateId === String(values[1]) && row.topic === values[2] && row.publishedAt === null
+        && USER_ID === values[3]).map(row => ({ id: row.id, aggregateId: SESSION_ID, userId: USER_ID, payload: row.payload, attemptCount: row.attemptCount })) : []
       return { rows, rowCount: rows.length }
     }
     if (sql.includes('SELECT "id", "payload", "attemptCount"') && sql.includes('FROM "agent_outbox"')) {
@@ -234,7 +247,14 @@ class IntegrationPg {
     }
     if (sql.startsWith('SELECT "id", "rootTaskId" FROM "agent_turns"')) return { rows: [{ id: TURN_ID, rootTaskId: this.state.turn.rootTaskId }], rowCount: 1 }
     if (sql.includes('FROM "agent_turns" AS turn') && sql.includes('FOR UPDATE')) return { rows: [this.turnRow()], rowCount: 1 }
-    if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session') && sql.includes("FOR UPDATE")) return this.state.sessionStatus === "running" ? { rows: [{ id: SESSION_ID }], rowCount: 1 } : { rows: [], rowCount: 0 }
+    if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session') && sql.includes("FOR UPDATE")) {
+      const matches = values[0] === SESSION_ID && values[1] === USER_ID && this.state.sessionStatus === "running"
+      return matches ? { rows: [{ id: SESSION_ID }], rowCount: 1 } : { rows: [], rowCount: 0 }
+    }
+    if (sql.includes('SELECT "id" FROM "agent_sessions"') && sql.includes("FOR UPDATE")) {
+      const matches = values[0] === SESSION_ID && values[1] === USER_ID && this.state.sessionStatus === "running"
+      return matches ? { rows: [{ id: SESSION_ID }], rowCount: 1 } : { rows: [], rowCount: 0 }
+    }
     if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) return this.sessionRow()
     if (sql.includes('UPDATE "agent_sessions"') && sql.includes('"eventSequence"')) {
       if (this.state.sessionStatus !== "running") return { rows: [], rowCount: 0 }
@@ -284,6 +304,13 @@ class IntegrationPg {
       return { rows: [], rowCount: 1 }
     }
     if (sql.startsWith('INSERT INTO "agent_outbox"')) { this.outbox.push({ id: String(values[0]), aggregateId: String(values[2]), topic: String(values[1]), payload: JSON.parse(String(values[4])) as Record<string, unknown>, attemptCount: 0, publishedAt: null }); return { rows: [], rowCount: 1 } }
+    if (sql.startsWith('UPDATE "agent_outbox"') && sql.includes('SET "publishedAt" = CURRENT_TIMESTAMP')
+      && sql.includes('WHERE "id" = $1 AND "aggregateId" = $2 AND "topic" = $3 AND "publishedAt" IS NULL')) {
+      const row = this.outbox.find(candidate => candidate.id === String(values[0])
+        && candidate.aggregateId === String(values[1]) && candidate.topic === values[2] && candidate.publishedAt === null)
+      if (row) row.publishedAt = NOW
+      return { rows: [], rowCount: row ? 1 : 0 }
+    }
     if (sql.startsWith('UPDATE "agent_outbox"')) {
       const row = this.outbox.find(candidate => candidate.id === String(values[0]))
       if (row) row.publishedAt = NOW

@@ -152,7 +152,7 @@ async function persistedReviewedFill(
   const proofRows: ReadonlyArray<readonly [string, readonly Row[]]> = [
     ['FROM "agent_turns" AS turn JOIN "agent_sessions"', [{ id: turnId, userId, sessionId, source: "user", status: "in_progress",
       executionMode: null, rootTaskId, revision: proof.turnRevision, leaseOwnerId: payload.ownerId, leaseVersion: proof.turnLeaseVersion,
-      leaseExpiresAt: new Date(now.getTime() + leaseMs), sessionStatus: "waiting_for_user",
+      leaseExpiresAt: new Date(now.getTime() + leaseMs), sessionStatus: "running",
       input: { reviewedApplicationMaterialSource: { schemaVersion: "agent-harness.v2.selected-job-reviewed-fill-source.v1", sourceTurnId: binding.sourceTurnId } } }]],
     ['FROM "sub_agent_tasks" AS root', [{ id: rootTaskId, status: "waiting_for_user", attemptCount: 1, leaseOwner: null, leaseExpiresAt: null }]],
     ['FROM "sub_agent_tasks" AS filler', [{ id: fillerTaskId, attemptCount: 1, result: { status: "filled_for_user_review" } }]],
@@ -188,12 +188,12 @@ describe("approved Fill terminal claim", () => {
         const [begin, isolation, lookup, tenant, source, xid, session, turn, root] = test.query.mock.calls
         expect(begin).toEqual(["BEGIN"])
         expect(isolation).toEqual(["SET TRANSACTION ISOLATION LEVEL READ COMMITTED"])
-        expect(lookup).toEqual([expect.stringContaining('turn."userId"=session."userId"'), [payload.sessionId, payload.turnId]])
+        expect(lookup).toEqual([expect.stringContaining(`session."status"='running'`), [payload.sessionId, payload.turnId]])
         expect(lookup?.[0]).not.toMatch(/FOR (UPDATE|SHARE)/)
         expect(tenant).toEqual(["SELECT set_config($1, $2, true)", ["app.user_id", proof.userId]])
         expect(source).toEqual([expect.stringContaining("pg_advisory_xact_lock"), [buildAgentSourceMaterialFenceKey(proof.userId)]])
         expect(xid).toEqual(["SELECT pg_current_xact_id()::text AS transaction_id"])
-        expect(session).toEqual([expect.stringContaining(`"status"='waiting_for_user' FOR UPDATE`), [payload.sessionId, proof.userId]])
+        expect(session).toEqual([expect.stringContaining(`"status"='running' FOR UPDATE`), [payload.sessionId, proof.userId]])
         expect(turn).toEqual([expect.stringContaining('UPDATE "agent_turns"'), [payload.turnId, payload.sessionId, proof.userId,
           payload.ownerId, now, leaseMs, proof.rootTaskId, stopKey]])
         expect(turn?.[0]).toContain('"leaseExpiresAt"=$5::timestamp(3) + ($6 * INTERVAL \'1 millisecond\')')

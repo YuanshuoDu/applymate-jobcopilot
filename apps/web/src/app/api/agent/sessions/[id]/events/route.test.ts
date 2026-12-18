@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const mocks = vi.hoisted(() => ({
   requireAuth: vi.fn(),
+  requireAuthWithTenantContext: vi.fn(),
   featureEnabled: vi.fn(),
   findSession: vi.fn(),
   findEvents: vi.fn(),
@@ -11,6 +12,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/api-helpers", () => ({
   requireAuth: mocks.requireAuth,
+  requireAuthWithTenantContext: mocks.requireAuthWithTenantContext,
   isErrorResponse: (val: unknown) => val instanceof Response,
   ok: (data: unknown, status = 200) => Response.json(data, { status }),
   err: (message: string, status = 400) => Response.json({ error: message }, { status }),
@@ -47,12 +49,17 @@ describe("agent session events API", () => {
   beforeEach(() => {
     vi.resetModules()
     mocks.requireAuth.mockReset()
+    mocks.requireAuthWithTenantContext.mockReset()
     mocks.featureEnabled.mockReset()
     mocks.findSession.mockReset()
     mocks.findEvents.mockReset()
     mocks.findAgentEvents.mockReset()
     mocks.findAgentItems.mockReset()
     mocks.requireAuth.mockResolvedValue({ userId: "user_1" })
+    mocks.requireAuthWithTenantContext.mockImplementation(async (_request: unknown, handler: (userId: string) => Promise<Response>) => {
+      const auth = await mocks.requireAuth(_request)
+      return auth instanceof Response ? auth : handler(auth.userId)
+    })
     mocks.featureEnabled.mockResolvedValue(false)
   })
 
@@ -95,6 +102,7 @@ describe("agent session events API", () => {
       where: { id: "session_1", userId: "user_1" },
       select: { id: true },
     })
+    expect(mocks.requireAuthWithTenantContext).toHaveBeenCalledTimes(1)
     expect(mocks.findEvents).toHaveBeenCalledWith({
       where: { sessionId: "session_1" },
       orderBy: { createdAt: "asc" },

@@ -218,6 +218,12 @@ describe("reviewed submit material", () => {
     await expect(state.read()).resolves.toEqual(state.expected)
   })
 
+  it("rejects a present but malformed legacy base instead of treating it as absent", async () => {
+    const state = await fixture("legacy")
+    state.base.baseHash = hashArtifactContent("different manifest")
+    await expect(state.read()).resolves.toEqual(unavailable)
+  })
+
   it("denies newer review evidence without the persisted selector even if the remaining receipt uses v1", async () => {
     const legacy = await fixture("legacy"), reviewed = await fixture()
     legacy.artifacts[0] = reviewed.base
@@ -351,10 +357,14 @@ async function mountQueue(state: Awaited<ReturnType<typeof fixture>>) {
         events.push(data)
       }),
     },
-    agentOutbox: { findUnique: findFirst(intents), create: vi.fn(async ({ data }: { data: typeof intents[number] }) => {
-      trace.push("outbox-write")
-      intents.push(data)
-    }) },
+    agentOutbox: {
+      findUnique: findFirst(intents),
+      findMany: vi.fn(async ({ where }: Query) => intents.filter(row => matches(row, where))),
+      create: vi.fn(async ({ data }: { data: typeof intents[number] }) => {
+        trace.push("outbox-write")
+        intents.push(data)
+      }),
+    },
     activity: { create: vi.fn(async () => { trace.push("activity-write") }) },
   }
   queue.db.user.findUnique.mockResolvedValue({ accountStatus: "active" })

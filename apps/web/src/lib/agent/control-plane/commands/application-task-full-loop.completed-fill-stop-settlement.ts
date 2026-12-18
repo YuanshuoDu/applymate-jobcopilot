@@ -23,6 +23,7 @@ type Options = Readonly<{
   db: Pick<PrismaClient, "$transaction">
   queue: { getJob(id: string): Promise<QueueJob | null | undefined> }
   intent: Intent
+  privateDispatch?: true
   originalFill: OriginalFill
   order: "stop-first" | "grant-first"
   web: Readonly<{ outcome: "stop_requested" | "too_late" | "submitted" | "uncertain"; waitedForWorker: boolean }>
@@ -74,7 +75,7 @@ export async function requireCompletedFillStopSettlement(options: Options): Prom
       if (!["active", "waiting", "paused", "completed"].includes(queueState)) fail("queue")
       await delay(25, undefined, { signal })
     }
-    await bounded(signal, () => readDurable(options.db, intent, originalFill, digest, sent))
+    await bounded(signal, () => readDurable(options.db, intent, originalFill, digest, sent, options.privateDispatch === true))
     const [receiver, worker] = await bounded(signal, () => Promise.all([options.readReceiver(), options.readWorker()]))
     const counters = (value: ReceiverStats) => [value.reviewedReceiverRequestCount, value.reviewedReceiverAcceptedCount, value.reviewedReceiverReceiptCount]
     const before = counters(receiverBaseline), after = counters(receiver)
@@ -89,7 +90,7 @@ export async function requireCompletedFillStopSettlement(options: Options): Prom
   }
 }
 
-async function readDurable(db: Options["db"], intent: Intent, fill: OriginalFill, digest: string, sent: boolean): Promise<void> {
+async function readDurable(db: Options["db"], intent: Intent, fill: OriginalFill, digest: string, sent: boolean, privateDispatch: boolean): Promise<void> {
   const { submitPayload, ...binding } = intent
   const { applicationTaskId, userId, sessionId, fillTurnId, jobId, workerTaskId, receiptId, constraintHash } = binding
   const toolCallId = `application-submit:${applicationTaskId}`, key = `application-submit:${digest}`, outboxId = `application-submit-outbox-${digest}`
@@ -116,7 +117,8 @@ async function readDurable(db: Options["db"], intent: Intent, fill: OriginalFill
       ] }, take: 2 }),
       tx.agentActionReservation.count({ where: { OR: [{ approvalId: receiptId }, { userId, sessionId, turnId: fillTurnId, jobId, toolCallId, action: "submit_application" }] } }),
       tx.submissionAttempt.findMany({ where: { OR: [{ receiptId }, { userId, jobId }] }, take: 2 }),
-      tx.agentOutbox.findMany({ where: { topic: SUBMIT_TOPIC, OR: [{ aggregateId: sessionId }, { id: outboxId }, { idempotencyKey: key }] }, take: 2 }),
+      tx.agentOutbox.findMany({ where: { topic: { in: [SUBMIT_TOPIC, "application.completed-fill.dispatch.v1"] },
+        OR: [{ aggregateId: sessionId }, { id: outboxId }, { idempotencyKey: key }] }, take: 2 }),
       tx.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: { in: [
         "submission_queued", "submission_execution_started", "submission_execution_settled", "submission_stop_protocol", "submission_evidence_recorded", "submitted",
       ] } }, take: 8, select: { id: true, type: true, actor: true, body: true, data: true } }),
@@ -143,7 +145,8 @@ async function readDurable(db: Options["db"], intent: Intent, fill: OriginalFill
         ? attempt.state !== "submitted" || attempt.responseRef !== `application:${applicationTaskId}` || attempt.errorCode !== null
         : attempt.responseRef !== null || !(attempt.state === "reserved" && attempt.errorCode === null
           || attempt.state === "failed" && typeof attempt.errorCode === "string" && attempt.errorCode.trim()))) fail("reservation")
-    if (outbox?.id !== outboxId || outbox.topic !== SUBMIT_TOPIC || outbox.aggregateId !== sessionId || outbox.idempotencyKey !== key || !outbox.publishedAt
+    if (outbox?.id !== outboxId || outbox.topic !== (privateDispatch ? "application.completed-fill.dispatch.v1" : SUBMIT_TOPIC)
+      || outbox.aggregateId !== sessionId || outbox.idempotencyKey !== key || !outbox.publishedAt
       || outbox.lastError !== null || outbox.attemptCount < 1 || !equal(outbox.payload, intent)) fail("outbox")
     requireEvents(events, binding, attempt, sent)
   }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 1_000, timeout: 3_000 })

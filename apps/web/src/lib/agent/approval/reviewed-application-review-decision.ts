@@ -11,6 +11,7 @@ import {
 
 import { hashArtifactContent } from "../artifacts/hash"
 import { waitItemId } from "../broker/item-ids"
+import { readOwnedCoverLetterHead, readOwnedReviewedCoverLetterVersion } from "./owned-agent-artifact-read"
 import { protocolScope } from "./types"
 
 const ISSUED_EVENT = "reviewed_application_review_issued"
@@ -20,6 +21,10 @@ const TOOL_CALL_PREFIX = "review_application:"
 const REVIEW_TITLE = "Review selected application"
 const REVIEW_BODY = "Approve these reviewed materials for a later form fill. This approval does not authorize submission."
 const UNAVAILABLE = Object.freeze({ status: "unavailable" } as const)
+type WaitFailure = "wait_item" | "wait_content" | "wait_events" | "wait_event_scope" | "wait_request"
+  | "wait_start_missing" | "wait_start_task" | "wait_start_item" | "wait_start_idempotency" | "wait_start_payload"
+type DiagnosticCategory = "input" | "approval" | "source_fence" | "turn" | "issuance" | "nonce" | WaitFailure
+  | "task" | "artifact" | "material" | "exception" | "accepted"
 type Tx = Prisma.TransactionClient
 type Row = Record<string, unknown>
 type Approval = Prisma.AgentApprovalGetPayload<{}>
@@ -30,17 +35,28 @@ type Input = Readonly<{
 type Result = typeof UNAVAILABLE | { status: "legacy" } | { status: "reviewed_rejected" }
   | { status: "reviewed_approved"; jobId: string; sourceTurnId: string }
 
+function diagnose(category: DiagnosticCategory): void {
+  if (process.env.NODE_ENV === "test" && process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS === "1") {
+    console.info(`reviewed_approval_check=${category}`)
+  }
+}
+
+function unavailable(category: DiagnosticCategory): typeof UNAVAILABLE {
+  diagnose(category)
+  return UNAVAILABLE
+}
+
 /** Run under the owner source-material fence and approval locks, in the same transaction as the caller's CAS. */
 export async function readReviewedApplicationReviewDecision(tx: Tx, input: Input): Promise<Result> {
   try {
     if (![input.userId, input.sessionId, input.approvalId].every(id) || !validDate(input.now)
-      || (input.decision !== "approved" && input.decision !== "rejected")) return UNAVAILABLE
+      || (input.decision !== "approved" && input.decision !== "rejected")) return unavailable("input")
     const approval = await tx.agentApproval.findFirst({
       where: { id: input.approvalId, userId: input.userId, sessionId: input.sessionId },
       include: { session: { select: { userId: true, status: true } } },
     })
     if (!approval || approval.id !== input.approvalId || approval.userId !== input.userId
-      || approval.sessionId !== input.sessionId || approval.session.userId !== input.userId) return UNAVAILABLE
+      || approval.sessionId !== input.sessionId || approval.session.userId !== input.userId) return unavailable("approval")
     const { turnId, taskId } = approval
     const [turn, events] = await Promise.all([
       turnId ? tx.agentTurn.findFirst({ where: { id: turnId, userId: input.userId, sessionId: input.sessionId },
@@ -58,7 +74,7 @@ export async function readReviewedApplicationReviewDecision(tx: Tx, input: Input
     const marked = intent?.kind === REVIEWED_APPLICATION_REVIEW_INTENT.kind || events.length > 0
       || approval.id.startsWith(APPROVAL_PREFIX) || approval.toolCallId?.startsWith(TOOL_CALL_PREFIX)
     if (!marked) return input.requestedSourceTurnId === undefined ? { status: "legacy" } : UNAVAILABLE
-    if (!input.sourceMaterialFenceAcquired) return UNAVAILABLE
+    if (!input.sourceMaterialFenceAcquired) return unavailable("source_fence")
     if (!turn || !envelope || !intent || !id(turnId) || !id(taskId) || events.length !== 1
       || ["aborted", "archived"].includes(approval.session.status)
       || turn.id !== turnId || turn.userId !== input.userId || turn.sessionId !== input.sessionId
@@ -67,29 +83,31 @@ export async function readReviewedApplicationReviewDecision(tx: Tx, input: Input
       || ["selectedJobPreparation", "verifiedShortlistSelection", "verificationRequirements"].some(key => Object.hasOwn(envelope, key))
       || intent.kind !== REVIEWED_APPLICATION_REVIEW_INTENT.kind || !validate(TurnIntentSchema, intent)
       || !id(intent.jobId) || !id(intent.sourceTurnId) || intent.sourceTurnId === turnId
-      || (input.requestedSourceTurnId !== undefined && input.requestedSourceTurnId !== intent.sourceTurnId)) return UNAVAILABLE
+      || (input.requestedSourceTurnId !== undefined && input.requestedSourceTurnId !== intent.sourceTurnId)) return unavailable("turn")
 
     const proof = await verifiedIssuance(approval, events[0]!, { taskId, turnId, jobId: intent.jobId, sourceTurnId: intent.sourceTurnId }, input.now)
-    if (!proof) return UNAVAILABLE
+    if (!proof) return unavailable("issuance")
     if (input.decision === "approved" && (!id(input.receiptNonce)
-      || await hashApprovalNonce(input.receiptNonce) !== approval.nonceHash)) return UNAVAILABLE
-    if (!await currentWait(tx, approval, turnId, taskId, proof.jobId)) return UNAVAILABLE
+      || await hashApprovalNonce(input.receiptNonce) !== approval.nonceHash)) return unavailable("nonce")
+    const waitFailure = await currentWait(tx, approval, turnId, taskId, proof.jobId)
+    if (waitFailure) return unavailable(waitFailure)
     const task = await tx.applicationTask.findFirst({
       where: { id: taskId, userId: approval.userId, sessionId: approval.sessionId, jobId: proof.jobId,
         status: "waiting_for_user", checkpoint: "materials_ready", workerTaskId: null, startedAt: null, completedAt: null,
         fillTurnId: null, fillTurnSessionId: null, fillTurnUserId: null },
       select: { id: true, resumeId: true },
     })
-    if (!task || task.id !== taskId) return UNAVAILABLE
+    if (!task || task.id !== taskId) return unavailable("task")
     if (input.decision === "rejected") return { status: "reviewed_rejected" }
 
-    if (!id(task.resumeId) || !await currentReviewedArtifact(tx, approval, proof)) return UNAVAILABLE
+    if (!id(task.resumeId) || !await currentReviewedArtifact(tx, approval, proof)) return unavailable("artifact")
     const source = await readAgentSelectedJobMaterial(prismaMaterialClient(tx), { userId: approval.userId, jobId: proof.jobId })
     if (source.preparation.jobId !== proof.jobId || source.preparation.sourceDigest !== proof.sourceDigest
-      || source.baseResume.id !== task.resumeId) return UNAVAILABLE
+      || source.baseResume.id !== task.resumeId) return unavailable("material")
+    diagnose("accepted")
     return { status: "reviewed_approved", jobId: proof.jobId, sourceTurnId: proof.sourceTurnId }
   } catch {
-    return UNAVAILABLE
+    return unavailable("exception")
   }
 }
 
@@ -128,7 +146,7 @@ async function verifiedIssuance(
   return approval.scopeHash === await hashApprovalScope(scope) ? proof : null
 }
 
-async function currentWait(tx: Tx, approval: Approval, turnId: string, taskId: string, jobId: string): Promise<boolean> {
+async function currentWait(tx: Tx, approval: Approval, turnId: string, taskId: string, jobId: string): Promise<WaitFailure | null> {
   const { sessionId, id: approvalId, toolCallId, title, body, scopeHash, revision, expiresAt } = approval
   const itemId = waitItemId("approval", approvalId)
   const [item, events] = await Promise.all([
@@ -146,22 +164,29 @@ async function currentWait(tx: Tx, approval: Approval, turnId: string, taskId: s
     }),
   ])
   const impact = { externalSubmission: false, jobId }
-  if (!validDate(expiresAt) || !item || item.id !== itemId || !validDate(item.startedAt) || !sameJson(item.content, {
+  if (!validDate(expiresAt) || !item || item.id !== itemId) return "wait_item"
+  if (!validDate(item.startedAt) || !sameJson(item.content, {
     waitKind: "approval", approvalId, toolCallId, action: "review_application", title, body, impact,
     scopeHash, receiptRevision: revision, expiresAt: expiresAt.toISOString(), decision: null,
-  }) || events.length !== 2 || events.some(event => event.sessionId !== sessionId || event.turnId !== turnId
-    || event.taskId !== taskId || event.actor !== "orchestrator")) return false
+  })) return "wait_content"
+  if (events.length !== 2) return "wait_events"
+  if (events.some(event => event.sessionId !== sessionId || event.turnId !== turnId || event.actor !== "orchestrator")) return "wait_event_scope"
   const request = events.find(event => event.type === "approval.requested")
   const start = events.find(event => event.type === "item.started")
   const issuedScopeHash = record(request?.payload)?.scopeHash
   // The request event retains its original hash when the current receipt and Wait are rotated.
-  return Boolean(request && request.itemId === null && request.correlationId === approvalId
-    && request.idempotencyKey === "approval:" + approvalId + ":requested"
-    && isApprovalHash(issuedScopeHash) && issuedScopeHash.length === 64
-    && sameJson(request.payload, { approvalId, action: "review_application", scopeHash: issuedScopeHash, revision })
-    && start && start.itemId === itemId && start.correlationId === itemId
-    && start.idempotencyKey === "agent-wait:" + itemId + ":started"
-    && sameJson(start.payload, { itemId, waitKind: "approval", approvalId, toolCallId }))
+  if (!request || request.taskId !== taskId || request.itemId !== null || request.correlationId !== approvalId
+    || request.idempotencyKey !== "approval:" + approvalId + ":requested" || !isApprovalHash(issuedScopeHash)
+    || issuedScopeHash.length !== 64 || !sameJson(request.payload, { approvalId, action: "review_application", scopeHash: issuedScopeHash, revision })) {
+    return "wait_request"
+  }
+  // Keep the rejection closed while identifying which exact persisted start predicate failed.
+  if (!start) return "wait_start_missing"
+  if (start.taskId !== null) return "wait_start_task"
+  if (start.itemId !== itemId || start.correlationId !== itemId) return "wait_start_item"
+  if (start.idempotencyKey !== "agent-wait:" + itemId + ":started") return "wait_start_idempotency"
+  if (!sameJson(start.payload, { itemId, waitKind: "approval", approvalId, toolCallId })) return "wait_start_payload"
+  return null
 }
 
 async function currentReviewedArtifact(tx: Tx, approval: Approval, proof: ReviewedApplicationMaterialProof): Promise<boolean> {
@@ -178,21 +203,15 @@ async function currentReviewedArtifact(tx: Tx, approval: Approval, proof: Review
       rootTaskId, parentTaskId: null, role: "orchestrator", taskType: "root", depth: 0, status: "completed" }, select: { id: true } }),
     tx.agentItem.findFirst({ where: { id: graphId, sessionId, turnId: sourceTurnId, taskId: rootTaskId,
       type: "task_graph", revision: proof.graphRevision }, select: { id: true } }),
-    tx.agentArtifact.findFirst({ where: { id: artifactId, userId, jobId, artifactType: "cover_letter", lifecycle: "draft",
-      version, hash: contentHash }, select: { id: true, content: true } }),
-    tx.agentArtifactVersion.findFirst({ where: { artifactId, version, userId, sessionId, jobId, artifactType: "cover_letter",
-      contentHash, sourceDigest, taskId: proof.writerTaskId }, select: { id: true, content: true } }),
+    readOwnedCoverLetterHead(tx, { userId, artifactId, jobId, version, contentHash }),
+    readOwnedReviewedCoverLetterVersion(tx, { userId, sessionId, jobId, artifactId, version, contentHash, sourceDigest,
+      writerTaskId: proof.writerTaskId, reviewerTaskId: proof.reviewerTaskId,
+      reviewerToolCallId: proof.reviewerToolCallId, reviewHash: proof.reviewHash }),
   ])
   if (root?.id !== rootTaskId || graph?.id !== graphId || head?.id !== artifactId
     || !sameJson(head.content, { kind: "agent_artifact_version", artifactId, version, contentHash })
     || typeof material?.content !== "string" || hashArtifactContent(material.content) !== contentHash) return false
-  const receipts = await tx.agentArtifactReview.findMany({
-    where: { artifactVersionId: material.id, userId, sessionId, jobId, artifactId, version, contentHash, sourceDigest,
-      currentSourceDigest: sourceDigest, status: "passed", taskId: proof.reviewerTaskId,
-      toolCallId: proof.reviewerToolCallId, reviewHash: proof.reviewHash },
-    take: 2, select: { id: true },
-  })
-  return receipts.length === 1
+  return true
 }
 
 function selectedSource(value: unknown, jobId: string): boolean {

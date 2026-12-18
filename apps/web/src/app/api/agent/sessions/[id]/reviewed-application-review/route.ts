@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server"
 
 import { applicationFillTaskGraphEnabled } from "@/lib/auto-apply"
-import { err, isErrorResponse, ok, requireAuth } from "@/lib/api-helpers"
+import { err, ok, requireAuthWithTenantContext } from "@/lib/api-helpers"
 import { ReviewedApplicationReviewCommandService } from "@/lib/agent/control-plane/commands/reviewed-application-review"
 import { db } from "@/lib/db"
 
@@ -67,26 +67,27 @@ function noStore<T extends Response>(response: T): T {
 }
 
 export async function POST(request: NextRequest, context: RouteContext) {
-  const auth = await requireAuth(request)
-  if (isErrorResponse(auth)) return noStore(auth)
+  const response = await requireAuthWithTenantContext(request, async userId => {
 
   const { id: sessionId } = await context.params
-  const session = await db.agentSession.findFirst({ where: { id: sessionId, userId: auth.userId }, select: { id: true } })
-  if (!session) return noStore(err("Session not found", 404))
+  const session = await db.agentSession.findFirst({ where: { id: sessionId, userId }, select: { id: true } })
+  if (!session) return err("Session not found", 404)
   if (!applicationFillTaskGraphEnabled()) {
-    return noStore(err("Reviewed application review is unavailable while TaskGraph fill is disabled", 409))
+    return err("Reviewed application review is unavailable while TaskGraph fill is disabled", 409)
   }
 
   const body = parseBody(await readBoundedJson(request))
-  if (!body) return noStore(err("Invalid reviewed application review request", 422))
+  if (!body) return err("Invalid reviewed application review request", 422)
 
   try {
     const result = await new ReviewedApplicationReviewCommandService(db).start({
-      sessionId, userId: auth.userId, clientMessageId: body.idempotencyKey, sourceTurnId: body.sourceTurnId,
+      sessionId, userId, clientMessageId: body.idempotencyKey, sourceTurnId: body.sourceTurnId,
     })
     const response = ok({ turnId: result.turnId, disposition: result.disposition }, result.disposition === "duplicate" ? 200 : 202)
-    return noStore(response)
+    return response
   } catch (error: unknown) {
-    return noStore(commandErrorResponse(error))
+    return commandErrorResponse(error)
   }
+  })
+  return noStore(response)
 }

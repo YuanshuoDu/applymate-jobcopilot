@@ -5,13 +5,16 @@ import { createCompletedFillSubmitReservationBinding } from "../db/reviewed-appl
 import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow, type ReviewedGreenhouseSubmitForm } from "../flows/greenhouse-flow.js"
 import type { SubmissionRequestIntent } from "../flows/submission-intent.js"
 import {
-  prepareCompletedFillReviewedBrowser, type CompletedFillBrowserOptions, type ReviewedSubmissionReceipt,
+  executeBrowserSubmitTool, prepareCompletedFillReviewedBrowser, readReviewedSubmissionRequirement,
+  type CompletedFillBrowserOptions, type ReviewedSubmissionReceipt,
 } from "./application-completed-fill-browser.js"
 import { createApplicationSubmissionRouteHandler, type ReviewedSubmissionStartAck, type SubmissionRequestProtection } from "./application-submission-route-gate.js"
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
 
 const db = vi.hoisted(() => ({ pool: { connect: vi.fn() }, inspect: vi.fn(), record: vi.fn(), markStarted: vi.fn(), hasGrant: vi.fn() }))
+const submitTool = vi.hoisted(() => ({ create: vi.fn() }))
 vi.mock("../db/apply-results.js", () => ({ getPool: () => db.pool }))
+vi.mock("../runtime/tools/application-submit-tool.js", () => ({ createPgApplicationSubmitTool: submitTool.create }))
 vi.mock("../db/application-task-state.js", () => ({ markSubmissionRequestStarted: db.markStarted }))
 vi.mock("../db/reviewed-application-submit-request-fence.js", () => ({ inspectApplicationSubmitRequestFence: db.inspect }))
 vi.mock("../db/application-submission-stop-state.js", () => ({
@@ -37,7 +40,9 @@ function deferred<T>() {
 }
 
 function client() {
-  return { query: vi.fn<(statement: string) => Promise<unknown>>().mockResolvedValue({}), release: vi.fn() }
+  return { query: vi.fn<(statement: string) => Promise<unknown>>().mockImplementation(async statement => ({
+    command: statement === "BEGIN" || statement === "COMMIT" || statement === "ROLLBACK" ? statement : "SELECT 1", rows: [],
+  })), release: vi.fn() }
 }
 
 function nativeGuards(input: Parameters<typeof runGreenhouseFlow>[2]) {
@@ -151,6 +156,41 @@ beforeEach(() => {
 })
 
 describe("staged browser settlement", () => {
+  it("keeps ordinary submit reads and execution on the ordinary pool", async () => {
+    const ordinaryClient = client()
+    const privatePool = { connect: vi.fn() }
+    db.pool.connect.mockResolvedValueOnce(ordinaryClient)
+    const context = {
+      submissionIdentity: scope, completedFillPool: privatePool, completedFillLedger: undefined,
+      payload: { userId: scope.userId, jobId: scope.jobId, applicationTaskId: scope.applicationTaskId, receiptId: scope.approvalId, constraintHash: scope.constraintHash },
+      state: { stopController: new AbortController() }, startedAt: Date.now(),
+    } as unknown as ApplyJobRunContext
+
+    await readReviewedSubmissionRequirement(context)
+    const execute = vi.fn().mockResolvedValue({ status: "failed", confirmationId: null, postSubmitUrl: null, errorCode: "fixture", output: null })
+    submitTool.create.mockReturnValue({ execute })
+    await executeBrowserSubmitTool(context, scope, scope, { submit: vi.fn() })
+
+    expect(db.pool.connect).toHaveBeenCalledOnce()
+    expect(privatePool.connect).not.toHaveBeenCalled()
+    expect(submitTool.create).toHaveBeenCalledWith(expect.objectContaining({ pool: db.pool, identity: scope }))
+    expect(execute).toHaveBeenCalledOnce()
+  })
+
+  it("does not fall back to the ordinary pool when private completion evidence is missing", async () => {
+    const context = {
+      submissionIdentity: scope, payload: { userId: scope.userId, jobId: scope.jobId, applicationTaskId: scope.applicationTaskId,
+        receiptId: scope.approvalId, constraintHash: scope.constraintHash }, state: { stopController: new AbortController() }, startedAt: Date.now(),
+    } as unknown as ApplyJobRunContext
+    const completedFillBinding = createCompletedFillSubmitReservationBinding(scope)
+    const ports = { submit: vi.fn(), completedFillBinding }
+
+    await expect(readReviewedSubmissionRequirement(context, true)).resolves.toBe("required")
+    await expect(executeBrowserSubmitTool(context, scope, scope, ports, true)).rejects.toThrow("completed_fill_private_pool_unavailable")
+    expect(db.pool.connect).not.toHaveBeenCalled()
+    expect(submitTool.create).not.toHaveBeenCalled()
+  })
+
   it("reports fixed route installation, arm, entry, and candidate labels without awaiting the observer", async () => {
     const observeRouteBoundary = vi.fn<NonNullable<CompletedFillBrowserOptions["observeRouteBoundary"]>>(
       () => new Promise<void>(() => undefined),
@@ -247,9 +287,9 @@ describe("staged browser settlement", () => {
   it.each([false, true])("joins the held commit and browser abort after native completion (reject=%s)", async reject => {
     const test = fixture()
     test.click({ reject })
-    const committing = deferred<void>(), commit = deferred<void>()
+    const committing = deferred<void>(), commit = deferred<{ command: string }>()
     test.holdClient.query.mockImplementation(statement => {
-      if (statement !== "COMMIT") return Promise.resolve({})
+      if (statement !== "COMMIT") return Promise.resolve({ command: statement === "BEGIN" || statement === "ROLLBACK" ? statement : "SELECT 1", rows: [] })
       committing.resolve(undefined)
       return commit.promise
     })
@@ -289,7 +329,7 @@ describe("staged browser settlement", () => {
     expect(test.routeContinue).not.toHaveBeenCalled()
     expect(test.prepareHeld).toHaveBeenCalledOnce()
 
-    commit.resolve(undefined)
+    commit.resolve({ command: "COMMIT" })
     await aborting.promise
     expect(test.observeReceipt).not.toHaveBeenCalled()
     aborted.resolve(undefined)

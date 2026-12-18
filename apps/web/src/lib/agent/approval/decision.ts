@@ -39,6 +39,15 @@ interface ApprovalFreshnessRow {
   userId: string
 }
 
+type ReviewedApprovalTransition = "reader_accepted" | "freshness_accepted" | "approval_cas_accepted"
+  | "source_binding_started" | "source_binding_accepted"
+
+function diagnoseReviewedApprovalTransition(category: ReviewedApprovalTransition): void {
+  if (process.env.NODE_ENV === "test" && process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS === "1") {
+    console.info(`reviewed_approval_transition=${category}`)
+  }
+}
+
 export async function assertApprovalTurnActiveInTransaction(
   tx: Tx,
   scope: { userId: string; sessionId: string; turnId: string },
@@ -123,12 +132,19 @@ export async function resolvePendingApprovalInTransaction(
   if (reviewed.status === "unavailable") {
     throw new ApprovalStoreError("approval_scope_mismatch", "Reviewed application approval is unavailable")
   }
+  if (reviewed.status === "reviewed_approved") diagnoseReviewedApprovalTransition("reader_accepted")
   await assertApprovalFreshnessInTransaction(tx, { id: row.id, sessionId: row.sessionId, turnId, userId: input.userId })
+  if (reviewed.status === "reviewed_approved") diagnoseReviewedApprovalTransition("freshness_accepted")
   const updated = await tx.agentApproval.updateMany({
     where: { id: input.id, userId: input.userId, sessionId: input.sessionId, status: "pending", turnId, revision: row.revision },
     data: { status: input.decision, decidedAt: input.now },
   })
   if (updated.count !== 1) throw new ApprovalStoreError("approval_not_approved", "Approval receipt resolution raced with another decision")
-  if (reviewed.status === "reviewed_approved") await appendReviewedFillSourceBindingInTransaction(tx, resolvedRow, reviewed)
+  if (reviewed.status === "reviewed_approved") {
+    diagnoseReviewedApprovalTransition("approval_cas_accepted")
+    diagnoseReviewedApprovalTransition("source_binding_started")
+    await appendReviewedFillSourceBindingInTransaction(tx, resolvedRow, reviewed)
+    diagnoseReviewedApprovalTransition("source_binding_accepted")
+  }
   return resolvedRow
 }

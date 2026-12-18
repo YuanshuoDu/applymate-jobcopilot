@@ -6,6 +6,7 @@ import {
   type CooperativeHeldSubmissionTransport,
 } from "../runtime/interrupt/application-submission-held-acknowledgement.js"
 import { createApplicationSubmissionStartGate } from "../runtime/interrupt/application-submission-start-gate.js"
+import { renewCompletedFillJobLease } from "./application-completed-fill-admission.js"
 import type { ApplyJobRunContext } from "./apply-job-runner.js"
 import { observeCompletedFillRouteBoundary, type CompletedFillRouteBoundary, type CompletedFillRouteBoundaryObserver } from "./application-submission-route-candidate.js"
 
@@ -95,7 +96,9 @@ export async function runHeldSubmissionRoute(
     if (!transport || !isCurrent(scope)) return "unavailable"
 
     const signal = state.stopController.signal
-    const gate = createApplicationSubmissionStartGate(getPool(), scope)
+    if (context.completedFillLedger && !await renewCompletedFillJobLease(context.job, scope)) return "unavailable"
+    const pool = context.completedFillLedger ? context.completedFillPool : getPool(); if (!pool) return "unavailable"
+    const gate = createApplicationSubmissionStartGate(pool, scope, context.completedFillLedger)
     state.submissionExecutionStartAttempted = true
     const arm = await gate.arm()
     if (arm === "stopped") return "stopped"
@@ -107,6 +110,7 @@ export async function runHeldSubmissionRoute(
     const grant = await gate.grant()
     if (grant === "stopped") return "stopped"
     if (grant !== "granted" || !isCurrent(scope)) return "uncertain"
+    if (context.completedFillLedger && !await renewCompletedFillJobLease(context.job, scope)) return "uncertain"
 
     const acknowledgement = await acknowledgeHeldApplicationSubmission({
       gate, attemptToken, transport: Object.freeze({ ...transport, gate }), signal,

@@ -9,8 +9,47 @@ BEGIN
 END $$;
 
 GRANT applymate_candidate TO CURRENT_USER;
+REVOKE applymate_tenant_proof_owner FROM applymate_candidate;
 GRANT USAGE ON SCHEMA public TO applymate_candidate;
 GRANT EXECUTE ON FUNCTION app_current_user_id() TO applymate_candidate;
+REVOKE ALL ON SCHEMA app_private FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON TABLE app_private.tenant_context_signing_keys FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON FUNCTION app_private.verified_tenant_context_user_id() FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON FUNCTION app_private.app_read_runtime_feature_flag_decision(text, text, text) FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON FUNCTION app_private.app_read_owned_application_artifact_status(text, text, text, text, text, jsonb) FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON FUNCTION app_private.app_read_owned_cover_letter_head(text, text, text, integer, text) FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON FUNCTION app_private.app_read_owned_reviewed_cover_letter_version(text, text, text, text, integer, text, text, text, text, text, text) FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON TABLE app_private.reviewed_fill_handoff_owners, app_private.reviewed_fill_handoff_lookup_nonces FROM PUBLIC, applymate_candidate;
+REVOKE SELECT (outbox_id, user_id, auth_version, session_id, application_task_id, approval_id, predecessor_turn_id, registered_at)
+  ON TABLE app_private.reviewed_fill_handoff_owners FROM PUBLIC, applymate_candidate;
+REVOKE INSERT (outbox_id, user_id, auth_version, session_id, application_task_id, approval_id, predecessor_turn_id, registered_at)
+  ON TABLE app_private.reviewed_fill_handoff_owners FROM PUBLIC, applymate_candidate;
+REVOKE UPDATE (outbox_id, user_id, auth_version, session_id, application_task_id, approval_id, predecessor_turn_id, registered_at)
+  ON TABLE app_private.reviewed_fill_handoff_owners FROM PUBLIC, applymate_candidate;
+REVOKE REFERENCES (outbox_id, user_id, auth_version, session_id, application_task_id, approval_id, predecessor_turn_id, registered_at)
+  ON TABLE app_private.reviewed_fill_handoff_owners FROM PUBLIC, applymate_candidate;
+REVOKE SELECT (nonce, expires_at) ON TABLE app_private.reviewed_fill_handoff_lookup_nonces FROM PUBLIC, applymate_candidate;
+REVOKE INSERT (nonce, expires_at) ON TABLE app_private.reviewed_fill_handoff_lookup_nonces FROM PUBLIC, applymate_candidate;
+REVOKE UPDATE (nonce, expires_at) ON TABLE app_private.reviewed_fill_handoff_lookup_nonces FROM PUBLIC, applymate_candidate;
+REVOKE REFERENCES (nonce, expires_at) ON TABLE app_private.reviewed_fill_handoff_lookup_nonces FROM PUBLIC, applymate_candidate;
+REVOKE SELECT (key_id, signing_key, valid_from, valid_until)
+  ON TABLE app_private.tenant_context_signing_keys FROM PUBLIC, applymate_candidate;
+REVOKE INSERT (key_id, signing_key, valid_from, valid_until)
+  ON TABLE app_private.tenant_context_signing_keys FROM PUBLIC, applymate_candidate;
+REVOKE UPDATE (key_id, signing_key, valid_from, valid_until)
+  ON TABLE app_private.tenant_context_signing_keys FROM PUBLIC, applymate_candidate;
+REVOKE REFERENCES (key_id, signing_key, valid_from, valid_until)
+  ON TABLE app_private.tenant_context_signing_keys FROM PUBLIC, applymate_candidate;
+REVOKE ALL ON FUNCTION app_private.register_reviewed_fill_handoff_owner(text), app_private.resolve_reviewed_fill_handoff_owner(text) FROM PUBLIC, applymate_candidate;
+GRANT USAGE ON SCHEMA app_private TO applymate_candidate;
+GRANT EXECUTE ON FUNCTION app_private.app_read_owned_reviewed_cover_letter_version(text, text, text, text, integer, text, text, text, text, text, text) TO applymate_candidate;
+GRANT EXECUTE ON FUNCTION app_private.register_reviewed_fill_handoff_owner(text), app_private.resolve_reviewed_fill_handoff_owner(text) TO applymate_candidate;
+DO $$
+BEGIN
+  IF to_regprocedure('app_private.app_has_owned_application_artifact(text,text,text)') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION app_private.app_has_owned_application_artifact(text, text, text) FROM PUBLIC, applymate_candidate';
+  END IF;
+END $$;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   "User", "Account", "Session", "user_plan_changes", "user_plan_subscriptions", "user_feature_overrides",

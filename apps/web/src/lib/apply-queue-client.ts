@@ -5,6 +5,7 @@ import { Prisma } from "@prisma/client";
 import { matchesApplyTaskSubmitPayload, type ApplyTaskSubmitPayload } from "@jobcopilot/shared";
 import { asRecord, AutoApplyError } from "./auto-apply-guards";
 import { removePendingSubmitJobWithReceipt } from "./apply-queue-removal";
+import { isSubmitDispatchTopic, LEGACY_SUBMIT_DISPATCH_TOPIC } from "./completed-fill-dispatch-intent";
 
 type ApplyQueuePayload = EnqueueApplyInput;
 
@@ -15,7 +16,7 @@ export function createSubmitIntent(submitPayload: ApplyTaskSubmitPayload) {
   const workerTaskId = "apply-submit-" + digest;
   return {
     id: "application-submit-outbox-" + digest,
-    topic: "application.submit.dispatch",
+    topic: LEGACY_SUBMIT_DISPATCH_TOPIC,
     aggregateId: submitPayload.sessionId,
     idempotencyKey: "application-submit:" + digest,
     payload: {
@@ -30,7 +31,7 @@ type SubmitIntent = ReturnType<typeof createSubmitIntent>;
 
 function matchesSubmitIntent(value: unknown, expected: SubmitIntent): boolean {
   const row = asRecord(value), payload = asRecord(row.payload), identity = expected.payload;
-  return row.id === expected.id && row.topic === expected.topic && row.aggregateId === expected.aggregateId &&
+  return row.id === expected.id && isSubmitDispatchTopic(row.topic) && row.aggregateId === expected.aggregateId &&
     row.idempotencyKey === expected.idempotencyKey && payload.applicationTaskId === identity.applicationTaskId &&
     payload.userId === identity.userId && payload.jobId === identity.jobId && payload.sessionId === identity.sessionId &&
     payload.fillTurnId === identity.fillTurnId && payload.receiptId === identity.receiptId &&
@@ -47,11 +48,15 @@ function matchesSubmitEvent(value: unknown, expected: SubmitIntent): boolean {
 }
 
 export async function resolveExistingSubmitIntent(tx: Prisma.TransactionClient, intent: SubmitIntent): Promise<string> {
-  const [outbox, events] = await Promise.all([
-    tx.agentOutbox.findUnique({ where: { idempotencyKey: intent.idempotencyKey } }),
+  const [outboxRows, events] = await Promise.all([
+    tx.agentOutbox.findMany({ where: { OR: [
+      { idempotencyKey: intent.idempotencyKey }, { id: intent.id },
+    ] } }),
     tx.applicationTaskEvent.findMany({ where: { taskId: intent.payload.applicationTaskId, type: "submission_queued" }, select: { data: true } }),
   ]);
-  if (!matchesSubmitIntent(outbox, intent) || !events.some(event => matchesSubmitEvent(event.data, intent))) {
+  const exactEvents = events.filter(event => asRecord(event.data).workerTaskId === intent.payload.workerTaskId);
+  if (outboxRows.length !== 1 || !matchesSubmitIntent(outboxRows[0], intent)
+    || exactEvents.length !== 1 || !matchesSubmitEvent(exactEvents[0]?.data, intent)) {
     throw new AutoApplyError("The existing submit intent conflicts with the current approved attempt.");
   }
   return intent.payload.workerTaskId;

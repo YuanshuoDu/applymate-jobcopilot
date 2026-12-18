@@ -106,7 +106,7 @@ export async function runCompletedFillSubmitStrategy(
       submitReviewed: createReviewedBrowserSubmitProvider({ run: reviewed.run, confirmationId: "application:" + options.scope.applicationTaskId }),
       completedFillBinding: options.completedFillBinding,
       ...(observeMilestone ? { onReservationConfirmed: () => observeMilestone("reservation_confirmed") } : {}),
-    });
+    }, true);
     submitted = result.status === "submitted";
   } catch { /* The route retains its definitive outcome through a tool failure. */ }
   return reviewed.settle(submitted);

@@ -4,6 +4,7 @@ import { lockAndReadReviewedSubmitMaterial, replayReceiptScopeMatches } from "@/
 import { createSubmitIntent, enqueueApplyTask, isReplayableSubmitState, resolveExistingSubmitIntent } from "@/lib/apply-queue-client";
 import { AgentCommandService } from '@/lib/agent/control-plane/commands/agent-command-service'
 import { claimUnmarkedLegacyApplicationFill } from "@/lib/agent/approval/reviewed-fill-admission"
+import { selectSubmitDispatchTopic } from "@/lib/completed-fill-dispatch-intent"
 import { requireLegacyPolicy } from '@/lib/agent/policy/legacy'
 import { applicationFillTaskGraphEnabled, asRecord, assertActiveAccount, assertJobPreflight, assertUnattendedApplyEnabled, AutoApplyError, validateAutoApplyUrl } from "./auto-apply-guards";
 
@@ -144,6 +145,7 @@ export async function queueAutonomousApplication(input: {
         || !(current.checkpoint === "form_filled" || (replayOnly && current.checkpoint === "queue_retry"))) throw new AutoApplyError(SUBMIT_NOT_READY);
       if (expiresAt <= new Date()) throw new AutoApplyError(SUBMIT_EXPIRED);
       if (!proof || proof.mode === "unavailable" || proof.scopeHash !== constraintHash) throw new AutoApplyError(SUBMIT_SCOPE_CHANGED);
+      const persistedIntent = { ...intent, topic: selectSubmitDispatchTopic(proof.mode) };
 
       try {
         requireLegacyPolicy({
@@ -183,7 +185,7 @@ export async function queueAutonomousApplication(input: {
         taskId: applicationTaskId, type: "submission_queued", actor: "user", body: "User approved this job for background submission.",
         data: { applicationTaskId, userId, jobId, sessionId, fillTurnId, approvalId, receiptId: approvalId, constraintHash, workerTaskId },
       } });
-      await tx.agentOutbox.create({ data: { ...intent, payload: intent.payload as unknown as Prisma.InputJsonObject } });
+      await tx.agentOutbox.create({ data: { ...persistedIntent, payload: persistedIntent.payload as unknown as Prisma.InputJsonObject } });
       await tx.activity.create({ data: { userId, jobId, type: "agent_action",
         text: "Agent queued this application after explicit per-job user authorization.", color: "#7C3AED" } });
       return workerTaskId;

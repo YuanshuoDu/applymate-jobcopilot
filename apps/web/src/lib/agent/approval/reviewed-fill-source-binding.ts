@@ -1,6 +1,7 @@
 import type { Prisma } from "@prisma/client"
 import { buildReviewedFillHandoffOutboxData } from "@jobcopilot/shared"
 
+import { isTenantContextAuthenticated, tenantRlsEnabled } from "@/lib/db/tenant-store"
 import { acquireSourceMaterialFence } from "../source-material-fence"
 import type { ResolvedApprovalRow } from "./decision"
 import type { readReviewedApplicationReviewDecision } from "./reviewed-application-review-decision"
@@ -10,6 +11,30 @@ export const REVIEWED_MATERIAL_SOURCE_BOUND = "reviewed_material_source_bound" a
 export const REVIEWED_MATERIAL_SOURCE_BINDING_SCHEMA = "agent-harness.v2.reviewed-material-source-binding.v1" as const
 const BINDING_BODY = "Reviewed material source bound."
 
+type SourceBindingDiagnostic = "binding_event_written" | "handoff_outbox_written" | "tenant_context_missing"
+  | "owner_registration_started" | "owner_registration_accepted"
+  | "owner_registration_rejected_tenant_context" | "owner_registration_rejected_active_user"
+  | "owner_registration_rejected_outbox_payload_read" | "owner_registration_rejected_outbox_payload_shape"
+  | "owner_registration_rejected_identity_shape" | "owner_registration_rejected_approval_id"
+  | "owner_registration_rejected_outbox_rebind" | "owner_registration_rejected_approval"
+  | "owner_registration_rejected_task" | "owner_registration_rejected_binding_event"
+  | "owner_registration_rejected_owner_row" | "owner_registration_rejected_sql_permission"
+  | "owner_registration_rejected_sql_missing_column" | "owner_registration_rejected_sql_missing_table"
+  | "owner_registration_rejected_sql_missing_function" | "owner_registration_rejected_sql_constraint"
+  | "owner_registration_rejected_sql_name_or_syntax" | "owner_registration_rejected_sql_other"
+  | "owner_registration_rejected_sql_plpgsql_exception" | "owner_registration_rejected_sql_invalid_parameter"
+  | "owner_registration_rejected_sql_data_exception"
+  | "owner_registration_rejected_sql_transaction_state" | "owner_registration_rejected_sql_authorization"
+  | "owner_registration_rejected_sql_transaction_rollback" | "owner_registration_rejected_sql_resource_error"
+  | "owner_registration_rejected_sql_object_state" | "owner_registration_rejected_sql_operator_intervention"
+  | "owner_registration_rejected_sql_system_error" | "owner_registration_rejected_sql_feature_not_supported"
+  | "owner_registration_rejected_sql_internal_error"
+
+function diagnoseSourceBinding(category: SourceBindingDiagnostic): void {
+  if (process.env.NODE_ENV === "test" && process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS === "1") {
+    console.info(`reviewed_approval_binding=${category}`)
+  }
+}
 type Tx = Prisma.TransactionClient
 type VerifiedSource = Extract<Awaited<ReturnType<typeof readReviewedApplicationReviewDecision>>, { status: "reviewed_approved" }>
 type LockPrefixInput = Readonly<{ approvalId: string; userId: string; sessionId: string }>
@@ -146,6 +171,7 @@ export async function appendReviewedFillSourceBindingInTransaction(
       data: binding as Prisma.InputJsonValue,
     },
   })
+  diagnoseSourceBinding("binding_event_written")
   const handoff = buildReviewedFillHandoffOutboxData({
     userId: approval.userId,
     sessionId: approval.sessionId,
@@ -154,7 +180,41 @@ export async function appendReviewedFillSourceBindingInTransaction(
     predecessorTurnId: approval.turnId,
   })
   if (!handoff) throw new ApprovalStoreError("approval_integrity_error", "Reviewed application handoff is incomplete")
-  await tx.agentOutbox.create({ data: { ...handoff, payload: handoff.payload as Prisma.InputJsonValue } })
+  const outbox = await tx.agentOutbox.create({
+    data: { ...handoff, payload: handoff.payload as Prisma.InputJsonValue }, select: { id: true },
+  })
+  diagnoseSourceBinding("handoff_outbox_written")
+  if (tenantRlsEnabled()) {
+    if (!isTenantContextAuthenticated(approval.userId)) {
+      diagnoseSourceBinding("tenant_context_missing")
+      throw new ApprovalStoreError("approval_integrity_error", "Reviewed application handoff owner is unavailable")
+    }
+    diagnoseSourceBinding("owner_registration_started")
+    const diagnostics = process.env.NODE_ENV === "test" && process.env.AGENT_REVIEWED_APPROVAL_DIAGNOSTICS === "1"
+    if (diagnostics) await tx.$executeRaw`SELECT set_config('app.reviewed_approval_diagnostics', '1', true)`
+    const registered = await tx.$queryRaw<Array<{ registered: boolean; stage: string | null }>>`
+      SELECT app_private.register_reviewed_fill_handoff_owner(${outbox.id}) AS registered,
+        current_setting('app.reviewed_fill_handoff_registration_stage', true) AS stage
+    `
+    if (registered.length !== 1 || registered[0]?.registered !== true) {
+      if (diagnostics) {
+        const categories = new Set(["tenant_context", "active_user", "outbox_payload_read", "outbox_payload_shape",
+          "identity_shape", "approval_id", "outbox_rebind", "approval", "task", "binding_event", "owner_row",
+          "sql_permission", "sql_missing_column", "sql_missing_table", "sql_missing_function", "sql_constraint",
+          "sql_name_or_syntax", "sql_other", "sql_plpgsql_exception", "sql_invalid_parameter", "sql_data_exception", "sql_transaction_state",
+          "sql_authorization", "sql_transaction_rollback", "sql_resource_error", "sql_object_state",
+          "sql_operator_intervention", "sql_system_error", "sql_feature_not_supported", "sql_internal_error"])
+        const category = registered[0]?.stage
+        if (typeof category === "string" && categories.has(category)) {
+          diagnoseSourceBinding(`owner_registration_rejected_${category}` as SourceBindingDiagnostic)
+        } else if (typeof category === "string" && /^sqlstate_[0-9A-Z]{5}_after_(tenant_context|input_identity|active_user|outbox_payload_read|outbox_payload_shape|identity_shape|outbox_rebind|approval_read|task_read|binding_event_read|owner_row_write|owner_row_verify)$/.test(category)) {
+          diagnoseSourceBinding(`owner_registration_${category}` as SourceBindingDiagnostic)
+        }
+      }
+      throw new ApprovalStoreError("approval_integrity_error", "Reviewed application handoff owner is unavailable")
+    }
+    diagnoseSourceBinding("owner_registration_accepted")
+  }
 }
 
 function safeId(value: unknown): value is string {

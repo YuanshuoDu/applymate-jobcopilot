@@ -72,10 +72,11 @@ export function validateCompletedFillBrowserOptions(context: ApplyJobRunContext,
   return Object.freeze({ ...options, scope: bound })
 }
 
-export async function readReviewedSubmissionRequirement(context: ApplyJobRunContext): Promise<"absent" | "selected" | "required"> {
-  const identity = context.submissionIdentity; if (!identity) return "required";
+export async function readReviewedSubmissionRequirement(context: ApplyJobRunContext, completedFillOnly = false): Promise<"absent" | "selected" | "required"> {
+  const identity = context.submissionIdentity, pool = completedFillOnly ? context.completedFillPool : getPool();
+  if (!identity || !pool || (completedFillOnly && !context.completedFillLedger)) return "required";
   try {
-    const client = await getPool().connect();
+    const client = await pool.connect();
     try {
       await client.query("BEGIN READ ONLY"); await client.query("SELECT set_config($1, $2, true)", ["app.user_id", identity.userId]);
       const selection = await readReviewedApplicationSubmitSelection(client, identity);
@@ -83,13 +84,11 @@ export async function readReviewedSubmissionRequirement(context: ApplyJobRunCont
     } finally { try { await client.query("ROLLBACK"); } catch {} client.release(); }
   } catch { return "required"; }
 }
-
 export async function readProtectedReviewedForm(page: Page) {
   const form = await prepareReviewedGreenhouseSubmitForm(page)
   return form && new URL(form.intent.url).origin === new URL(page.url()).origin
     && !await page.evaluate(() => Boolean(navigator.serviceWorker?.controller)) ? form : null
 }
-
 export function isReviewedSubmissionReceipt(value: unknown, attemptToken: string): value is ReviewedSubmissionReceipt {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   const record = value as Record<string, unknown>
@@ -97,13 +96,15 @@ export function isReviewedSubmissionReceipt(value: unknown, attemptToken: string
     && typeof record.status === "string" && ["received", "unavailable", "uncertain"].includes(record.status)
     && attemptToken.length > 0 && attemptToken.length <= 64 && typeof record.attemptToken === "string" && record.attemptToken.length <= 64 && record.attemptToken === attemptToken
 }
-
 export async function executeBrowserSubmitTool(
   context: ApplyJobRunContext, scope: Readonly<ApplicationSubmissionStartScope>, identity: ApplicationSubmitIdentity,
   ports: Omit<Parameters<typeof createPgApplicationSubmitTool>[0], "pool" | "identity">,
+  completedFillOnly = false,
 ): Promise<ApplicationSubmitOutput> {
   const { userId, jobId, applicationTaskId, receiptId, constraintHash } = context.payload
-  const tool = createPgApplicationSubmitTool({ pool: getPool(), identity, ...ports })
+  const pool = completedFillOnly ? context.completedFillLedger && context.completedFillPool : getPool()
+  if (!pool || (completedFillOnly && ports.completedFillBinding === undefined)) throw new Error("completed_fill_private_pool_unavailable")
+  const tool = createPgApplicationSubmitTool({ pool, identity, ...ports })
   const linkedSignal = linkAbortSignals([AbortSignal.timeout(APPLY_TIMEOUT_MS), context.state.stopController.signal])
   try {
     return await tool.execute({
@@ -113,7 +114,6 @@ export async function executeBrowserSubmitTool(
     }, { applicationTargetId: jobId, receiptId: receiptId!, constraintHash: constraintHash! }) as ApplicationSubmitOutput
   } finally { linkedSignal.dispose() }
 }
-
 const unavailable: HarnessResult = { status: "manual", durationMs: 0, error: "Reviewed submission is unavailable.", log: [] }
 
 export async function prepareCompletedFillReviewedBrowser(

@@ -73,6 +73,15 @@ function createSqlFixture(ids: { turnId: string; sessionId: string; userId: stri
     async query(sql: string, values: unknown[] = []) {
       const none = { rows: [] as Array<Record<string, unknown>>, rowCount: 0 }
       if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql)) return none
+      if (sql.includes("pg_catalog.to_regprocedure($1) IS NOT NULL")
+        && sql.includes("pg_catalog.has_function_privilege(current_user")) {
+        const supportedFunctions = [
+          "public.agent_turn_dispatch_private_source_page_v1(integer)",
+          "public.agent_turn_dispatch_set_claim_context_v1(text,text,text)",
+        ]
+        if (!supportedFunctions.includes(String(values[0]))) throw new Error("Unexpected Turn dispatch capability probe")
+        return { rows: [{ installed: false, enabled: false }], rowCount: 1 }
+      }
       if (sql.includes("SELECT set_config('app.user_id'")) return { rows: [], rowCount: 1 }
       const sessionControlSql = sql.toLowerCase()
       const isSessionControlRecoveryScan =

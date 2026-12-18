@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 
-import { COGNITIVE_AGENDA_RESUME_FENCE_INVALID, classifyTurnFailure, recordTurnDlq } from "./dlq.js"
+import { COGNITIVE_AGENDA_RESUME_FENCE_INVALID, classifyTurnFailure, recordTurnDlq, recordTurnDlqInTransaction } from "./dlq.js"
 import { TurnLeaseError } from "./lease.js"
 
 function fakePool() {
@@ -38,6 +38,15 @@ describe("Turn DLQ classification", () => {
     expect(JSON.stringify(insert?.[1])).toContain("schema_invalid_payload")
   })
 
+  it("uses the owned Session aggregate when DLQ insertion shares a restricted owner transaction", async () => {
+    const fake = fakePool()
+    const client = (await fake.pool.connect()) as unknown as Parameters<typeof recordTurnDlqInTransaction>[0]
+    await recordTurnDlqInTransaction(client, { turnId: "turn_1", sessionId: "foreign-session" }, 1, "schema_invalid_payload", new Error("bad payload"), "session_1")
+    const insert = fake.calls.find(([sql]) => sql.includes('INSERT INTO "agent_outbox"'))
+    expect(insert?.[1]?.[2]).toBe("session_1")
+    expect(String(insert?.[1]?.[4])).toContain('"sessionId":"session_1"')
+    expect(fake.calls.some(([sql]) => sql === "BEGIN" || sql === "COMMIT")).toBe(false)
+  })
   it("preserves the stable fence error code in the existing DLQ envelope", async () => {
     const fake = fakePool()
     await recordTurnDlq(fake.pool, { turnId: "turn_1", sessionId: "session_1" }, 4, "max_retries_exhausted", new Error(COGNITIVE_AGENDA_RESUME_FENCE_INVALID))

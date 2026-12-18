@@ -490,6 +490,52 @@ model SubmissionAttempt {
   @@map("submission_attempt")
 }
 
+// Private execution fence for the explicitly protected completed-Fill lane.
+// The old SubmissionAttempt remains the business reservation/receipt ledger.
+model SubmissionExecution {
+  id                String   @id
+  version           Int
+  userId            String
+  sessionId         String
+  fillTurnId        String
+  sourceTurnId      String
+  applicationTaskId String
+  jobId             String
+  approvalId        String   @unique
+  workerTaskId      String   @unique
+  executionId       String?  @unique
+  attemptId         String?  @unique
+  queueLeaseHash    String?
+  constraintHash    String
+  artifactHash      String
+  generation        Int
+  state             String
+  claimedAt         DateTime? @db.Timestamp(3)
+  deadlineAt        DateTime? @db.Timestamp(3)
+  createdAt         DateTime @default(now()) @db.Timestamp(3)
+  updatedAt         DateTime @default(now()) @db.Timestamp(3)
+  outbox            SubmissionExecutionOutbox[]
+
+  @@unique([id, generation])
+  @@map("submission_execution")
+}
+
+// No application material or user profile is stored in this dispatch record.
+model SubmissionExecutionOutbox {
+  id             String   @id
+  executionId    String
+  generation     Int
+  dispatchKey    String   @unique
+  queueJobId     String   @unique
+  state          String
+  createdAt      DateTime @default(now()) @db.Timestamp(3)
+  updatedAt      DateTime @default(now()) @db.Timestamp(3)
+  execution      SubmissionExecution @relation(fields: [executionId, generation], references: [id, generation], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([executionId, generation])
+  @@map("submission_execution_outbox")
+}
+
 model Resume {
   id              String   @id @default(cuid())
   userId          String

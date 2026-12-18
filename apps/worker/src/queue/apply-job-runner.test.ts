@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol";
 import { REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskPayload } from "@jobcopilot/shared";
 import { DelayedError, type Job } from "bullmq";
@@ -58,7 +59,7 @@ describe("apply job runner", () => {
 const identity = { applicationTaskId: "task", userId: "owner", jobId: "job", sessionId: "session", fillTurnId: "fill",
   approvalId: "approval", constraintHash: "a".repeat(64) };
 const applyUrl = "https://example.invalid/application";
-const workerTaskId = "queued-submission";
+const workerTaskId = `apply-submit-${createHash("sha256").update(JSON.stringify([identity.applicationTaskId, identity.fillTurnId, identity.approvalId])).digest("hex")}`;
 const job = { id: workerTaskId, data: {
   ...identity, receiptId: identity.approvalId, operation: "submit", applyUrl, personaId: "server-side", resumePath: "",
 } } as never;

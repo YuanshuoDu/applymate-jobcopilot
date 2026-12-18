@@ -2,7 +2,6 @@ import { unlinkSync } from "node:fs"
 import { matchesApplyTaskSubmitPayload } from "@jobcopilot/shared"
 import type { PoolClient } from "pg"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
-import { getPool } from "../db/apply-results.js"
 import { loadTaskContext, type TaskContext } from "../db/load-task-context.js"
 import { readCompletedFillSubmitReservationScope } from "../db/reviewed-application-submit-material.js"
 import { inspectApprovedReviewedSubmissionStart } from "../db/reviewed-application-submit-pre-arm.js"
@@ -55,8 +54,9 @@ export async function prepareCompletedFillWorkerContext(
     return { kind: "pre_claim_unavailable" }
   }
   const unavailable = { kind: "post_claim_unavailable",
-    claim: Object.freeze({ scope: claim.scope, completedFillBinding: claim.completedFillBinding }) } as const
-  const { scope, job, submitPayload, completedFillBinding, isQueuePaused, workerSignal, isCurrent } = claim
+    claim: Object.freeze({ scope: claim.scope, completedFillBinding: claim.completedFillBinding,
+      completedFillLedger: claim.completedFillLedger, pool: claim.pool }) } as const
+  const { scope, job, pool, completedFillLedger, submitPayload, completedFillBinding, isQueuePaused, workerSignal, isCurrent } = claim
   let task: TaskContext | null = null
   let handedOff = false
   try {
@@ -67,7 +67,6 @@ export async function prepareCompletedFillWorkerContext(
       || !isCurrent() || await isQueuePaused() || !isCurrent()) return unavailable
     observeCompletedFillMilestone(observeMilestone, "binding_and_queue_checked")
 
-    const pool = getPool()
     task = await loadTaskContext(pool, scope.userId, scope.jobId, submitPayload.applyUrl, scope.applicationTaskId, scope)
     if (!isCurrent() || task.applyUrl !== submitPayload.applyUrl || !task.resumeTempPath?.trim()) return unavailable
     observeCompletedFillMilestone(observeMilestone, "materials_loaded")
@@ -76,12 +75,15 @@ export async function prepareCompletedFillWorkerContext(
     observeCompletedFillMilestone(observeMilestone, "policy_allowed")
 
     const postClaim = await turnEngineTenantTransaction(pool, scope.userId, client =>
-      isCurrent() ? inspectApprovedReviewedSubmissionStart(pool, client as PoolClient, scope, completedFillBinding) : Promise.resolve(null))
+      isCurrent() ? inspectApprovedReviewedSubmissionStart(pool, client as PoolClient, scope, completedFillBinding,
+        completedFillLedger ? { privateDispatch: true } : undefined) : Promise.resolve(null))
     if (!isCurrent() || postClaim?.kind !== "approved_reviewed_unreserved") return unavailable
 
     const context = createApplyJobRunContext({
       job, payload: submitPayload, workerTaskId: scope.workerTaskId, executionId: scope.executionId, isQueuePaused,
     })
+    context.completedFillPool = pool
+    if (completedFillLedger) context.completedFillLedger = completedFillLedger
     context.taskContext = task
     context.state.submissionClaimed = true
     context.state.approvedTurnScope = scope

@@ -16,7 +16,7 @@ const counts = (requests: number, accepts = requests, receipts = accepts) => ({
 const applies = { state: "submitted", authenticatedStop: "too_late", dispatchAcknowledged: true, receiverReceipts: 1 }
 const stops = { state: "stopped", authenticatedStop: "stop_requested", dispatchAcknowledged: false, receiverReceipts: 0 }
 
-async function fixture(order: Options["order"] = "stop-first") {
+async function fixture(order: Options["order"] = "stop-first", privateDispatch = false) {
   const dispatched = order === "grant-first"
   const identity = {
     userId: "full-loop-user-synthetic", sessionId: "original-session", fillTurnId: "original-fill", applicationTaskId: "original-task", jobId: "original-job",
@@ -80,7 +80,7 @@ async function fixture(order: Options["order"] = "stop-first") {
     errorCode: dispatched ? null : "browser_manual",
   }
   const outbox = {
-    id: `application-submit-outbox-${digest}`, topic: "application.submit.dispatch", aggregateId: identity.sessionId,
+    id: `application-submit-outbox-${digest}`, topic: privateDispatch ? "application.completed-fill.dispatch.v1" : "application.submit.dispatch", aggregateId: identity.sessionId,
     idempotencyKey: `application-submit:${digest}`, publishedAt: new Date("2026-12-01T10:01:00Z"), lastError: null,
     attemptCount: 1, payload: intent,
   }
@@ -128,7 +128,7 @@ async function fixture(order: Options["order"] = "stop-first") {
   const options: Options = {
     assertGuarded, db: { $transaction } as unknown as Options["db"], queue: { getJob }, intent, originalFill, order,
     web: { outcome: dispatched ? "too_late" : "stop_requested", waitedForWorker: dispatched },
-    receiverBaseline: counts(3), readReceiver, readWorker, signal: controller.signal,
+    receiverBaseline: counts(3), readReceiver, readWorker, signal: controller.signal, ...(privateDispatch ? { privateDispatch: true as const } : {}),
   }
   return {
     options, tx, $transaction, $queryRaw, job, getJob, readReceiver, readWorker, controller, assertGuarded,
@@ -172,6 +172,20 @@ describe("durable completed Fill Stop results", () => {
     const submitted = await fixture("grant-first")
     submitted.tx.applicationTaskEvent.findMany.mockResolvedValueOnce(submitted.events.filter(event => event !== submitted.evidence))
     await expect(submitted.run()).resolves.toEqual(applies)
+  })
+
+  it("accepts the exact private source topic only when the guarded lane is selected", async () => {
+    const privateLane = await fixture("stop-first", true)
+    await expect(privateLane.run()).resolves.toEqual(stops)
+    expect(privateLane.tx.agentOutbox.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ topic: { in: ["application.submit.dispatch", "application.completed-fill.dispatch.v1"] } }),
+    }))
+    const legacyLane = await fixture("stop-first")
+    legacyLane.tx.agentOutbox.findMany.mockResolvedValueOnce([{ ...legacyLane.outbox, topic: "application.completed-fill.dispatch.v1" }])
+    await expect(legacyLane.run()).rejects.toThrow(failure("outbox"))
+    const mismatchedPrivate = await fixture("stop-first", true)
+    mismatchedPrivate.tx.agentOutbox.findMany.mockResolvedValueOnce([{ ...mismatchedPrivate.outbox, topic: "application.submit.dispatch" }])
+    await expect(mismatchedPrivate.run()).rejects.toThrow(failure("outbox"))
   })
 
   it("keeps a durable uncertain checkpoint distinct from either successful order", async () => {

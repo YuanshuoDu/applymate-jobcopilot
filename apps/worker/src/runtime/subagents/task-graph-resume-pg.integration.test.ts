@@ -1168,6 +1168,9 @@ const PROCESS_FIXTURE_FAILURE_CATEGORIES = new Set([
   "coordination_invalid_input", "coordination_task_not_found", "coordination_scope_error",
   "coordination_wait_unavailable", "wait_handoff_state", "turn_lease_state", "generic_tool_execution_failed",
   "task_graph_failure", "plan_ledger_projection_invalid", "business_precondition_failed", "turn_output_invalid", "turn_budget_exhausted",
+  "discovery_restored_scout_not_completed", "discovery_replan_tool_missing", "discovery_analyst_plan_task_mismatch",
+  "discovery_analyst_wait_tool_missing", "discovery_analyst_task_missing", "discovery_analyst_wait_receipt_invalid",
+  "discovery_wait_result_missing", "discovery_analyst_verification_not_restored", "discovery_final_graph_incomplete",
 ])
 const ARCHIVED_WAIT_PROGRESS_PREFIX = "P3_ARCHIVED_WAIT_PROGRESS "
 const ARCHIVED_WAIT_PROGRESS_PHASES = new Set([

@@ -19,7 +19,7 @@ export function getApprovedFillTerminalClaim(lease: TurnLease): CanonicalApprove
   return claims.get(lease)
 }
 
-/** Claims a derived waiting Session's queued Fill only after proving its approved wake. */
+/** Claims a queued Fill only after proving its exact approved wake. */
 export async function claimApprovedFillTerminalLease(input: Readonly<{
   pool: LeasePool; payload: TurnJobPayload; now: Date; leaseMs: number; dispatchGeneration?: number
 }>): Promise<TurnLease | null> {
@@ -36,7 +36,7 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
       // Discover the server-owned scope without taking any row lock before the source fence.
       const owner = await client.query<Row>(`SELECT session."userId", turn."rootTaskId" FROM "agent_sessions" AS session
         JOIN "agent_turns" AS turn ON turn."sessionId"=session."id" AND turn."userId"=session."userId"
-        WHERE session."id"=$1 AND turn."id"=$2 AND session."status"='waiting_for_user'
+        WHERE session."id"=$1 AND turn."id"=$2 AND session."status"='running'
           AND turn."status"='queued' AND turn."source"='user' LIMIT 2`, [payload.sessionId, payload.turnId])
       const { userId, rootTaskId } = owner.rows[0] ?? {}
       if (owner.rows.length !== 1 || !validId(userId) || !validId(rootTaskId)) throw new LeaseUnavailable()
@@ -44,7 +44,7 @@ export async function claimApprovedFillTerminalLease(input: Readonly<{
       await acquireSourceMaterialFence(client, [userId])
 
       const session = await client.query<{ id: string }>(`SELECT "id" FROM "agent_sessions"
-        WHERE "id"=$1 AND "userId"=$2 AND "status"='waiting_for_user' FOR UPDATE`, [payload.sessionId, userId])
+        WHERE "id"=$1 AND "userId"=$2 AND "status"='running' FOR UPDATE`, [payload.sessionId, userId])
       if (session.rows.length !== 1 || session.rows[0]?.id !== payload.sessionId) throw new LeaseUnavailable()
 
       const updated = await client.query<Row>(`UPDATE "agent_turns" AS turn

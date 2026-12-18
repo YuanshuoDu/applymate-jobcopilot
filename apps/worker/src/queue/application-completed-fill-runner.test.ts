@@ -1,5 +1,7 @@
 import type { ApplyTaskPayload } from "@jobcopilot/shared"
 import type { Job } from "bullmq"
+import type { Pool } from "pg"
+import { createHash } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js"
 import type { TaskContext } from "../db/load-task-context.js"
@@ -11,7 +13,7 @@ const mocks = vi.hoisted(() => {
   const client = { query: vi.fn(), release: vi.fn() }
   const pool = { connect: vi.fn(async () => client) }
   return {
-    client, pool, getPool: vi.fn(() => pool), queued: vi.fn(), postClaim: vi.fn(), claim: vi.fn(), load: vi.fn(),
+    client, pool, getPool: vi.fn(() => pool), queued: vi.fn(), postClaim: vi.fn(), claim: vi.fn(), fence: vi.fn(), load: vi.fn(),
     control: vi.fn(), lifecycle: vi.fn(), finalize: vi.fn(), failure: vi.fn(), unlink: vi.fn(), stopProbe: vi.fn(),
   }
 })
@@ -22,7 +24,9 @@ vi.mock("../db/reviewed-application-submit-pre-arm.js", () => ({
   inspectQueuedReviewedSubmissionReadiness: mocks.queued,
   inspectApprovedReviewedSubmissionStart: mocks.postClaim,
 }))
-vi.mock("../db/submission-guard.js", () => ({ claimUnattendedSubmissionWithClient: mocks.claim }))
+vi.mock("../db/submission-guard.js", () => ({
+  claimUnattendedSubmissionWithClient: mocks.claim, withExactSubmissionClientWrite: mocks.fence,
+}))
 vi.mock("../rate-limit.js", () => ({ checkRateLimit: vi.fn(async () => ({ allowed: true })) }))
 vi.mock("./unattended-apply-control.js", () => ({ evaluateUnattendedApplyControl: mocks.control }))
 vi.mock("./apply-job-finalization.js", () => ({
@@ -35,9 +39,10 @@ const identity = {
   userId: "owner", jobId: "job", applicationTaskId: "application", sessionId: "session", fillTurnId: "fill", receiptId: "approval",
   constraintHash: "a".repeat(64),
 }
+const workerTaskId = `apply-submit-${createHash("sha256").update(JSON.stringify([identity.applicationTaskId, identity.fillTurnId, identity.receiptId])).digest("hex")}`
 const applyUrl = "https://boards.greenhouse.io/example-fixture/jobs/1"
 const target: SubmitOutboxIntent = {
-  ...identity, workerTaskId: "exact-worker-job",
+  ...identity, workerTaskId,
   submitPayload: { ...identity, operation: "submit", applyUrl, resumePath: "", personaId: "stored-persona" },
 }
 const reviewedTask: TaskContext = {
@@ -59,7 +64,7 @@ function bind(
   const job = { id: target.workerTaskId, data } as unknown as Job<ApplyTaskPayload>
   let outcome: CompletedFillWorkerPreparation | undefined
   let originalScope: Readonly<ApplicationSubmissionStartScope> | undefined
-  const admission = createCompletedFillAdmission({ target, async onReady(scope) {
+  const admission = createCompletedFillAdmission({ target, pool: mocks.pool as unknown as Pool, async onReady(scope) {
     originalScope = scope
     if (onReady) await onReady(scope)
     else outcome = await prepareCompletedFillWorkerContext(scope, undefined, observeMilestone)
@@ -76,6 +81,7 @@ beforeEach(() => {
   mocks.queued.mockReset().mockResolvedValue({ kind: "ready" })
   mocks.postClaim.mockReset().mockResolvedValue(approved)
   mocks.claim.mockReset().mockResolvedValue("claimed")
+  mocks.fence.mockReset().mockImplementation(async (_client, _scope, _phase, write) => ({ kind: "current", value: await write() }))
   mocks.load.mockReset().mockResolvedValue(reviewedTask)
   mocks.control.mockReset().mockResolvedValue(allowed)
   mocks.lifecycle.mockReset().mockReturnValue(lifecycle)
@@ -102,41 +108,47 @@ describe("private completed Fill Worker preparation", () => {
   })
 
   it("builds the canonical context from the real one-use queue handoff", async () => {
+    let unregisteredAttempt: CompletedFillWorkerPreparation | undefined
+    let preparation: CompletedFillWorkerPreparation | undefined
+    let repeatedAttempt: CompletedFillWorkerPreparation | undefined
+    let cancellation: Error | undefined
     const test = bind(async scope => {
-      await expect(prepareCompletedFillWorkerContext({ ...scope })).resolves.toEqual(preClaimUnavailable)
-      const result = await prepareCompletedFillWorkerContext(scope)
-      expect(result.kind).toBe("ready")
-      if (result.kind !== "ready") return
-      const { context, claim } = result
-      expect(claim.scope).toBe(scope)
-      expect(context.job).toBe(test.job)
-      expect(context.isQueuePaused).toBe(test.isQueuePaused)
-      expect(context.payload).toBe(claim.submitPayload)
-      expect(context.payload).not.toBe(test.job.data)
-      expect(Object.isFrozen(context.payload)).toBe(true)
-      expect(context.workerTaskId).toBe(scope.workerTaskId)
-      expect(context.executionId).toBe(scope.executionId)
-      expect(context.submissionIdentity).toEqual({
-        applicationTaskId: scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId, sessionId: scope.sessionId,
-        fillTurnId: scope.fillTurnId, approvalId: scope.approvalId, constraintHash: scope.constraintHash,
-      })
-      expect(context.taskContext).toBe(reviewedTask)
-      expect(context.lifecycle).toBe(lifecycle)
-      expect(context.state).toMatchObject({ approvedTurnScope: scope, submissionClaimed: true, flow: "greenhouse",
-        browserAttemptStarted: false, stopProbe: null })
-      expect(context.state.approvedTurnScope).toBe(scope)
-      expect(mocks.load).toHaveBeenCalledExactlyOnceWith(mocks.pool, scope.userId, scope.jobId, applyUrl, scope.applicationTaskId, scope)
-      expect(mocks.postClaim).toHaveBeenNthCalledWith(1, mocks.pool, mocks.client, scope, claim.completedFillBinding)
-      expect(mocks.postClaim).toHaveBeenNthCalledWith(2, mocks.pool, mocks.client, scope, claim.completedFillBinding)
-      await expect(prepareCompletedFillWorkerContext(scope)).resolves.toEqual(preClaimUnavailable)
-
-      const cancel = new Error("fixture worker cancelled")
-      test.worker.abort(cancel)
-      expect(context.state.stopController.signal.reason).toBe(cancel)
-      result.dispose()
-      result.dispose()
+      unregisteredAttempt = await prepareCompletedFillWorkerContext({ ...scope })
+      preparation = await prepareCompletedFillWorkerContext(scope)
+      if (preparation.kind !== "ready") return
+      repeatedAttempt = await prepareCompletedFillWorkerContext(scope)
+      cancellation = new Error("fixture worker cancelled")
+      test.worker.abort(cancellation)
+      preparation.dispose()
+      preparation.dispose()
     })
     await expect(test.run()).resolves.toBeUndefined()
+    expect(unregisteredAttempt).toEqual(preClaimUnavailable)
+    expect(preparation?.kind).toBe("ready")
+    if (preparation?.kind !== "ready") return
+    const { context, claim } = preparation
+    expect(claim.scope).toBe(test.scope())
+    expect(context.job).toBe(test.job)
+    expect(context.isQueuePaused).toBe(test.isQueuePaused)
+    expect(context.payload).toBe(claim.submitPayload)
+    expect(context.payload).not.toBe(test.job.data)
+    expect(Object.isFrozen(context.payload)).toBe(true)
+    expect(context.workerTaskId).toBe(claim.scope.workerTaskId)
+    expect(context.executionId).toBe(claim.scope.executionId)
+    expect(context.submissionIdentity).toEqual({
+      applicationTaskId: claim.scope.applicationTaskId, userId: claim.scope.userId, jobId: claim.scope.jobId, sessionId: claim.scope.sessionId,
+      fillTurnId: claim.scope.fillTurnId, approvalId: claim.scope.approvalId, constraintHash: claim.scope.constraintHash,
+    })
+    expect(context.taskContext).toBe(reviewedTask)
+    expect(context.lifecycle).toBe(lifecycle)
+    expect(context.state).toMatchObject({ approvedTurnScope: claim.scope, submissionClaimed: true, flow: "greenhouse",
+      browserAttemptStarted: false, stopProbe: null })
+    expect(context.state.approvedTurnScope).toBe(claim.scope)
+    expect(mocks.load).toHaveBeenCalledExactlyOnceWith(mocks.pool, claim.scope.userId, claim.scope.jobId, applyUrl, claim.scope.applicationTaskId, claim.scope)
+    expect(mocks.postClaim).toHaveBeenNthCalledWith(1, mocks.pool, mocks.client, claim.scope, claim.completedFillBinding)
+    expect(mocks.postClaim).toHaveBeenNthCalledWith(2, mocks.pool, mocks.client, claim.scope, claim.completedFillBinding, undefined)
+    expect(repeatedAttempt).toEqual(preClaimUnavailable)
+    expect(context.state.stopController.signal.reason).toBe(cancellation)
     expect(mocks.claim).toHaveBeenCalledOnce()
     expect(mocks.control).toHaveBeenCalledTimes(2)
     expect(mocks.unlink).toHaveBeenCalledExactlyOnceWith(reviewedTask.resumeTempPath)
@@ -175,7 +187,7 @@ describe("private completed Fill Worker preparation", () => {
     const scope = test.scope()
     const result = test.outcome()
     expect(result).toEqual({ kind: "post_claim_unavailable", claim: {
-      scope, completedFillBinding: mocks.postClaim.mock.calls[0]?.[3],
+      scope, completedFillBinding: mocks.postClaim.mock.calls[0]?.[3], completedFillLedger: null, pool: mocks.pool,
     } })
     if (result?.kind === "post_claim_unavailable") {
       expect(result.claim.scope).toBe(scope)
@@ -209,7 +221,7 @@ describe("private completed Fill Worker preparation", () => {
       if (result?.kind !== "post_claim_unavailable") return
       expect(result.claim.scope).toBe(test.scope())
       expect(result.claim.completedFillBinding).toBe(mocks.postClaim.mock.calls[0]?.[3])
-      expect(Object.keys(result.claim).sort()).toEqual(["completedFillBinding", "scope"])
+      expect(Object.keys(result.claim).sort()).toEqual(["completedFillBinding", "completedFillLedger", "pool", "scope"])
       expect(result).not.toHaveProperty("context")
       expect(mocks.claim).toHaveBeenCalledOnce()
       expect(mocks.lifecycle).not.toHaveBeenCalled()

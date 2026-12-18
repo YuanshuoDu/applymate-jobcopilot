@@ -1,11 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-const mocks = vi.hoisted(() => ({ db: {}, receive: vi.fn(), launch: vi.fn() }))
+const mocks = vi.hoisted(() => ({
+  db: {}, receive: vi.fn(), launch: vi.fn(), resolveOwner: vi.fn(), tenantRls: false,
+  runWithTenantContext: vi.fn(async (_userId: string, callback: () => Promise<unknown>) => callback()),
+  markAuthenticated: vi.fn(),
+}))
 vi.mock("@/lib/db", () => ({ db: mocks.db }))
+vi.mock("@/lib/db/tenant-store", () => ({
+  tenantRlsEnabled: () => mocks.tenantRls,
+  isTenantContextAuthenticated: (userId: string) => userId === "persisted-owner" && mocks.markAuthenticated.mock.calls.length > 0,
+  runWithTenantContext: mocks.runWithTenantContext,
+  markTenantContextAuthenticated: mocks.markAuthenticated,
+}))
 vi.mock("@/lib/agent/control-plane/commands/application-fill-command", () => ({ startReviewedApplicationFillForReview: mocks.launch }))
 vi.mock("@/lib/agent/approval/reviewed-fill-handoff-receiver", async importOriginal => ({
   ...await importOriginal<typeof import("@/lib/agent/approval/reviewed-fill-handoff-receiver")>(),
   receiveReviewedFillHandoff: mocks.receive,
+  resolveReviewedFillHandoffOwner: mocks.resolveOwner,
 }))
 
 import { ReviewedFillHandoffNotFoundError } from "@/lib/agent/approval/reviewed-fill-handoff-receiver"
@@ -24,6 +35,10 @@ describe("reviewed fill Worker bridge", () => {
     vi.stubEnv("AGENT_WORKER_SECRET", secret)
     mocks.receive.mockReset().mockResolvedValue("queued")
     mocks.launch.mockReset().mockResolvedValue("queued")
+    mocks.resolveOwner.mockReset().mockResolvedValue({ userId: "persisted-owner", authVersion: 4 })
+    mocks.tenantRls = false
+    mocks.runWithTenantContext.mockClear()
+    mocks.markAuthenticated.mockClear()
   })
   afterEach(() => vi.unstubAllEnvs())
 
@@ -74,6 +89,27 @@ describe("reviewed fill Worker bridge", () => {
     const response = await POST(request('{"outboxId":"handoff"}'))
     expect(await response.json()).toEqual({ status: "queued" })
     expect(mocks.launch).toHaveBeenCalledExactlyOnceWith(mocks.db, delivery)
+  })
+
+  it("sets tenant authority only from the persisted owner resolver when RLS is enabled", async () => {
+    mocks.tenantRls = true
+    const response = await POST(request('{"outboxId":"handoff"}'))
+    expect(response.status).toBe(200)
+    expect(mocks.resolveOwner).toHaveBeenCalledExactlyOnceWith(mocks.db, "handoff")
+    expect(mocks.runWithTenantContext).toHaveBeenCalledOnce()
+    expect(mocks.runWithTenantContext.mock.calls[0]?.[0]).toBe("persisted-owner")
+    expect(mocks.markAuthenticated).toHaveBeenCalledExactlyOnceWith("persisted-owner", 4)
+    expect(mocks.receive).toHaveBeenCalledExactlyOnceWith(mocks.db, "handoff", expect.any(Function))
+  })
+
+  it("does not dispatch or trust request identity when persisted owner resolution fails", async () => {
+    mocks.tenantRls = true
+    mocks.resolveOwner.mockResolvedValueOnce(null)
+    const response = await POST(request('{"outboxId":"handoff"}'))
+    expect(response.status).toBe(503)
+    expect(await response.json()).toEqual({ error: "Handoff unavailable" })
+    expect(mocks.receive).not.toHaveBeenCalled()
+    expect(mocks.markAuthenticated).not.toHaveBeenCalled()
   })
 
   it("keeps temporary and unexpected dispatcher results retryable with a bounded response", async () => {

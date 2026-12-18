@@ -2,8 +2,13 @@ import type { Prisma } from "@prisma/client"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const fence = vi.hoisted(() => ({ acquire: vi.fn(async (_tx: unknown, _users: readonly string[]) => undefined) }))
+const tenant = vi.hoisted(() => ({ rls: false, authenticated: false }))
 
 vi.mock("../source-material-fence", () => ({ acquireSourceMaterialFence: fence.acquire }))
+vi.mock("@/lib/db/tenant-store", () => ({
+  tenantRlsEnabled: () => tenant.rls,
+  isTenantContextAuthenticated: (userId: string) => tenant.authenticated && userId === "user_1",
+}))
 
 import { buildReviewedFillHandoffOutboxData } from "@jobcopilot/shared"
 import { acquireSourceMaterialFence } from "../source-material-fence"
@@ -30,7 +35,8 @@ function transaction(type = "review_application") {
       create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => data),
       findMany: vi.fn(async () => [] as Record<string, unknown>[]),
     },
-    agentOutbox: { create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => data) },
+    agentOutbox: { create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: "outbox_1", ...data })) },
+    $queryRaw: vi.fn(async (_query?: unknown, _value?: unknown) => [{ registered: true }]),
   }
   return { tx: tx as unknown as Tx, raw: tx, order }
 }
@@ -43,7 +49,11 @@ const approval: ResolvedApprovalRow = {
 const source: VerifiedSource = { status: "reviewed_approved", jobId: "job_1", sourceTurnId: "source_turn_1" }
 
 describe("reviewed fill source binding", () => {
-  beforeEach(() => fence.acquire.mockClear())
+  beforeEach(() => {
+    fence.acquire.mockClear()
+    tenant.rls = false
+    tenant.authenticated = false
+  })
 
   it("takes the owner source fence before the caller locks the Session for review receipts", async () => {
     const fake = transaction()
@@ -85,7 +95,9 @@ describe("reviewed fill source binding", () => {
       userId: "user_1", sessionId: "session_1", applicationTaskId: "application_task_1",
       approvalId: "approval_1", predecessorTurnId: "review_turn_1",
     })
-    expect(fake.raw.agentOutbox.create).toHaveBeenCalledWith({ data: expect.objectContaining(expected!) })
+    expect(fake.raw.agentOutbox.create).toHaveBeenCalledWith({
+      data: expect.objectContaining(expected!), select: { id: true },
+    })
     const stored = JSON.stringify({ event: fake.raw.applicationTaskEvent.create.mock.calls[0]?.[0], outbox: fake.raw.agentOutbox.create.mock.calls[0]?.[0] })
     expect(stored).not.toContain("cover letter")
     expect(stored).not.toContain("nonce")
@@ -185,5 +197,30 @@ describe("reviewed fill source binding", () => {
     })).rejects.toMatchObject({ code: "approval_integrity_error" })
     expect(fake.raw.applicationTaskEvent.create).not.toHaveBeenCalled()
     expect(fake.raw.agentOutbox.create).not.toHaveBeenCalled()
+  })
+
+  it("registers the persisted outbox owner only inside an authenticated RLS transaction", async () => {
+    const fake = transaction()
+    tenant.rls = true
+    tenant.authenticated = true
+    await appendReviewedFillSourceBindingInTransaction(fake.tx, approval, source)
+
+    expect(fake.raw.$queryRaw).toHaveBeenCalledOnce()
+    expect(String(fake.raw.$queryRaw.mock.calls[0]?.[0])).toContain("register_reviewed_fill_handoff_owner")
+    expect(fake.raw.$queryRaw.mock.calls[0]?.[1]).toBe("outbox_1")
+  })
+
+  it("rolls back rather than registering without authenticated tenant proof or a positive owner receipt", async () => {
+    const unauthenticated = transaction()
+    tenant.rls = true
+    await expect(appendReviewedFillSourceBindingInTransaction(unauthenticated.tx, approval, source))
+      .rejects.toMatchObject({ code: "approval_integrity_error" })
+    expect(unauthenticated.raw.$queryRaw).not.toHaveBeenCalled()
+
+    const unavailable = transaction()
+    tenant.authenticated = true
+    unavailable.raw.$queryRaw.mockResolvedValueOnce([{ registered: false }])
+    await expect(appendReviewedFillSourceBindingInTransaction(unavailable.tx, approval, source))
+      .rejects.toMatchObject({ code: "approval_integrity_error" })
   })
 })
