@@ -13,7 +13,8 @@ const ui = vi.hoisted(() => ({
 vi.mock('@/lib/hooks', () => ({
   useApi: (url: string, options: { enabled?: boolean; cache?: boolean } = {}) => {
     ui.calls.push({ url, enabled: options.enabled !== false, cache: options.cache !== false })
-    return ui.responses.get(url) ?? { data: null, loading: true, error: null, refetch: () => undefined }
+    return ui.responses.get(url)
+      ?? { data: null, loading: true, error: null, refetch: () => undefined }
   },
 }))
 vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ lang: ui.lang }) }))
@@ -72,18 +73,17 @@ function progress(overrides: Record<string, unknown> = {}) {
   }
 }
 
-function renderAndCaptureQueryKey(
+function renderAndCaptureQueryElement(
   lifecycleRevision: number,
   progressRequest: ObjectiveTailorProgressRequest = request,
-): string | null {
-  let key: string | null = null
+): React.ReactElement | null {
+  let queryElement: React.ReactElement | null = null
   function Capture() {
-    const query = ObjectiveTailorProgress({ request: progressRequest, lifecycleRevision })
-    key = query.key
-    return query
+    queryElement = ObjectiveTailorProgress({ request: progressRequest, lifecycleRevision })
+    return queryElement
   }
   renderToStaticMarkup(<Capture />)
-  return key
+  return queryElement
 }
 
 describe('ObjectiveTailorProgress', () => {
@@ -124,21 +124,27 @@ describe('ObjectiveTailorProgress', () => {
     expect(shouldRefetchObjectiveTailorProgress(-1, 5, true)).toBe(false)
   })
 
-  it('keys the actual query child by lifecycle revision and authenticated identity', () => {
+  it('returns a distinct keyed query child for each lifecycle revision and authenticated identity', () => {
     const url = buildObjectiveTailorProgressUrl(identity)
-    const firstLifecycle = renderAndCaptureQueryKey(41)
-    const nextLifecycle = renderAndCaptureQueryKey(42)
+    const firstLifecycle = renderAndCaptureQueryElement(41)
+    const nextLifecycle = renderAndCaptureQueryElement(42)
+    if (!firstLifecycle || !nextLifecycle) throw new Error('expected Objective Tailor progress query elements')
     const expectedLifecycle = objectiveTailorProgressQueryKey(url, 42, 'authenticated', 'user-1')
-    expect(nextLifecycle).toBe(expectedLifecycle)
-    expect(nextLifecycle).not.toBe(firstLifecycle)
+    expect(nextLifecycle.key).toBe(expectedLifecycle)
+    expect(nextLifecycle.key).not.toBe(firstLifecycle.key)
 
     const nextRequest = { ...request, identity: { ...identity, graphItemId: 'graph-two' } }
-    const switchedUrl = renderAndCaptureQueryKey(42, nextRequest)
+    const switchedUrl = renderAndCaptureQueryElement(42, nextRequest)
     ui.userId = 'user-2'
-    const switchedUser = renderAndCaptureQueryKey(42)
-    expect(switchedUrl).not.toBe(nextLifecycle)
-    expect(switchedUser).not.toBe(nextLifecycle)
-    expect(objectiveTailorProgressQueryKey(url, 42, 'loading', null)).not.toBe(switchedUser)
+    const switchedUser = renderAndCaptureQueryElement(42)
+    if (!switchedUrl || !switchedUser) throw new Error('expected Objective Tailor progress query elements')
+    expect(switchedUrl.key).not.toBe(nextLifecycle.key)
+    expect(switchedUser.key).not.toBe(nextLifecycle.key)
+    expect(objectiveTailorProgressQueryKey(url, 42, 'loading', null)).not.toBe(switchedUser.key)
+
+    // This Node-only test asserts the actual React child key, which React uses
+    // as the remount boundary. It does not mount DOM output or prove an
+    // out-of-order network response race; that needs a DOM-backed hook test.
   })
 
   it('renders only bounded source and slot statuses for the exact response identity', () => {

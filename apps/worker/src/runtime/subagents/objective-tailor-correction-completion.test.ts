@@ -8,9 +8,10 @@ import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
 import type { TurnLease } from "../turns/lease.js"
 import type { PoolClient } from "pg"
 
-const mocks = vi.hoisted(() => ({ source: vi.fn(), material: vi.fn(), head: vi.fn(), receipt: vi.fn(), gate: vi.fn(), project: vi.fn() }))
+const mocks = vi.hoisted(() => ({ source: vi.fn(), analystProof: vi.fn(), material: vi.fn(), head: vi.fn(), receipt: vi.fn(), gate: vi.fn(), project: vi.fn() }))
 vi.mock("../../db/agent-artifact-repo.js", () => ({ findCurrentDraftHeadWithClient: mocks.head, findReviewReceiptWithClient: mocks.receipt }))
 vi.mock("./selected-job-artifact-context.js", () => ({ readSelectedJobSourceDigestWithClient: mocks.source }))
+vi.mock("./objective-tailor-analyst-material.js", () => ({ readObjectiveTailorAnalystMaterialProofByNode: mocks.analystProof }))
 vi.mock("./scheduled-draft-job-material.js", () => ({ readCurrentScheduledDraftJobMaterialDigest: mocks.material }))
 vi.mock("../selected-job-completion-gate.js", () => ({ selectedJobArtifactCompletionGateWithWitness: mocks.gate }))
 vi.mock("./task-graph-result-projection.js", () => ({ projectTaskGraphResult: mocks.project }))
@@ -66,7 +67,7 @@ function fixture(writerStatus = "completed", reviewerStatus = "completed", revie
     schemaVersion: "agent-harness.v2.task-graph.result-projection", trust: "untrusted", availability: "available", role, status,
     artifactRef: ref, ...(role === "reviewer" ? { reviewStatus, reviewHash: nextHash } : {}),
   }))
-  mocks.source.mockResolvedValue(hash); mocks.material.mockResolvedValue(hash)
+  mocks.source.mockResolvedValue(hash); mocks.analystProof.mockResolvedValue({ materialDigest: "4".repeat(64), analystProofDigest: "3".repeat(64) }); mocks.material.mockResolvedValue(hash)
   mocks.head.mockResolvedValue(ref)
   mocks.receipt.mockResolvedValue(receipt)
   mocks.gate.mockImplementation(async (input: { readCurrentReviewReceipt: (value: unknown) => Promise<unknown> }) => {
@@ -92,6 +93,10 @@ describe("objective tailor correction completion", () => {
       correction: { proof: value.proof, writerTaskId: "writer-correction", reviewerTaskId: "reviewer-correction" } })
     expect(value.client.query).toHaveBeenCalledWith(expect.stringContaining('FROM "agent_artifact_version"'),
       [scope.userId, scope.sessionId, jobId, value.ref.artifactId, value.ref.version, "writer-correction"])
+    expect(value.slot.witness.candidate.materialDigest).toBe(hash)
+    await expect(mocks.analystProof.mock.results[0]?.value as Promise<unknown>).resolves.toEqual({
+      materialDigest: "4".repeat(64), analystProofDigest: "3".repeat(64),
+    })
     expect(mocks.gate).toHaveBeenCalledOnce()
   })
 
@@ -121,6 +126,20 @@ describe("objective tailor correction completion", () => {
     const outcome = await readObjectiveTailorCorrectionCompletion({ client: value.client, lease, root: { id: "root-1", attemptCount: 1 },
       loaded: value.loaded, scope, slot: value.slot })
     expect(outcome).toMatchObject({ status: "stale", writerTaskId: "writer-correction", reviewerTaskId: "reviewer-correction" })
+    expect(mocks.gate).not.toHaveBeenCalled()
+  })
+
+  it.each(["unavailable", "changed"] as const)("keeps correction stale when a redaction-colliding raw Job proof is %s", async failure => {
+    const value = fixture()
+    mocks.analystProof.mockResolvedValueOnce(failure === "unavailable" ? undefined
+      : { materialDigest: "5".repeat(64), analystProofDigest: "6".repeat(64) })
+    const outcome = await readObjectiveTailorCorrectionCompletion({ client: value.client, lease, root: { id: "root-1", attemptCount: 1 },
+      loaded: value.loaded, scope, slot: value.slot })
+    expect(outcome).toMatchObject({ status: "stale", artifactRef: value.ref, reviewReceipt: { status: "passed" } })
+    expect(mocks.analystProof).toHaveBeenCalledWith(value.client, scope, value.loaded.snapshot,
+      value.loaded.tasks, "analyst-1", jobId, true)
+    await expect(mocks.material.mock.results[0]?.value as Promise<string>).resolves.toBe(hash)
+    expect(mocks.source.mock.invocationCallOrder[0]).toBeLessThan(mocks.analystProof.mock.invocationCallOrder[0]!)
     expect(mocks.gate).not.toHaveBeenCalled()
   })
 

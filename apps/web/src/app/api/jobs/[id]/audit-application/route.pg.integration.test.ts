@@ -3,6 +3,8 @@ import { randomBytes } from 'node:crypto'
 import { PrismaClient } from '@prisma/client'
 import { NextRequest } from 'next/server'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { buildAgentSourceMaterialFenceKey } from '@jobcopilot/shared'
+import { acquireSourceMaterialFence } from '@/lib/agent/source-material-fence'
 import { AUDIT_LIMIT_MESSAGES } from '@/lib/application-audit-limits'
 
 // Refuse all but an explicitly opted-in, separately named loopback database.
@@ -21,7 +23,7 @@ if (enabled) {
 }
 
 type LockEvidence = { pid?: number; startedAt?: Date; started: () => void; issued: () => void; beforeQuery?: Promise<void>; rawErrors?: unknown[] }
-type RequestScope = { client: PrismaClient; userId: string; summary?: string; gate?: ReturnType<typeof gate>; repair?: boolean; review?: boolean; tailor?: boolean; tailorModelDone?: boolean; updateGate?: ReturnType<typeof gate>; proposedValue?: string; letterId?: string; auditOperationId?: string; auditAttemptId?: string; expectedOperationId?: string; evidence?: LockEvidence }
+type RequestScope = { client: PrismaClient; userId: string; jobId?: string; resumeId?: string; summary?: string; gate?: ReturnType<typeof gate>; repair?: boolean; review?: boolean; tailor?: boolean; tailorModelDone?: boolean; updateGate?: ReturnType<typeof gate>; proposedValue?: string; letterId?: string; auditOperationId?: string; auditAttemptId?: string; expectedOperationId?: string; evidence?: LockEvidence }
 const requestScope = new AsyncLocalStorage<RequestScope>()
 function current(): RequestScope {
   const scope = requestScope.getStore()
@@ -56,6 +58,18 @@ integration('application audit ordering with disposable PostgreSQL', () => {
   let postTailor: typeof import('../tailor-resume/route').POST
   let signedAuditActivityText: typeof import('@/lib/application-audit-receipt').signedAuditActivityText
   let registerAuditOperation: typeof import('@/lib/application-audit-operation').registerAuditOperation
+
+  async function waitForBlockingPid(waiterPid: number, blockerPid: number): Promise<boolean> {
+    const deadline = Date.now() + 8_000
+    while (Date.now() < deadline) {
+      const rows = await admin.$queryRawUnsafe<Array<{ blocked: boolean }>>(
+        'SELECT $1::int = ANY(pg_blocking_pids($2::int)) AS blocked', blockerPid, waiterPid,
+      )
+      if (rows[0]?.blocked === true) return true
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+    return false
+  }
 
   beforeAll(async () => {
     admin = new PrismaClient({ datasources: { db: { url: testUrl! } } })
@@ -233,6 +247,18 @@ integration('application audit ordering with disposable PostgreSQL', () => {
       ] }),
     })
     const response = await requestScope.run({ ...scope, tailor: true }, () => postTailor(request, { params: Promise.resolve({ id: 'job-1' }) }))
+    if (!(response instanceof Response)) throw new Error('Tailor route did not return a response')
+    return response
+  }
+
+  async function invokeOrdinaryTailor(scope: RequestScope): Promise<Response> {
+    const jobId = scope.jobId ?? 'job-1'
+    const resumeId = scope.resumeId ?? 'resume-1'
+    const request = new NextRequest('http://localhost/api/jobs/' + jobId + '/tailor-resume', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resumeId, forceRetailor: false }),
+    })
+    const response = await requestScope.run({ ...scope, tailor: true }, () => postTailor(request, { params: Promise.resolve({ id: jobId }) }))
     if (!(response instanceof Response)) throw new Error('Tailor route did not return a response')
     return response
   }
@@ -888,5 +914,204 @@ integration('application audit ordering with disposable PostgreSQL', () => {
       expect(after.updatedAt).toEqual(before.updatedAt)
       expect(await clientB.resumeVersion.count({ where: { resumeId: before.id, userId: 'owner-a' } })).toBe(0)
     } finally { await clientA.$executeRawUnsafe(`ALTER TABLE "${schema}"."ResumeVersion" DROP CONSTRAINT reject_tailor_history`) }
+  }, 30_000)
+
+  it('creates one ordinary tailored Resume when two first requests both reach model work', async () => {
+    const foreignSource = await clientA.resume.create({ data: {
+      id: 'foreign-source', userId: 'owner-b', name: 'Other tenant source',
+      content: { summary: 'Other tenant material', experience: [], skills: [] },
+    } })
+    const foreignAdapted = await clientA.resume.create({ data: {
+      id: 'foreign-adapted', userId: 'owner-b', name: 'Other tenant adaptation',
+      content: { summary: 'Other tenant adaptation', experience: [], skills: [] },
+      kind: 'adapted', origin: 'ai-adapted', parentResumeId: foreignSource.id, targetJobId: 'job-1',
+    } })
+    const firstModel = gate(), secondModel = gate()
+    const first = invokeOrdinaryTailor({ client: clientA, userId: 'owner-a', gate: firstModel })
+    const second = invokeOrdinaryTailor({ client: clientB, userId: 'owner-a', gate: secondModel })
+    try {
+      await within(Promise.all([firstModel.reached, secondModel.reached]))
+      expect(await clientA.resume.count({ where: { userId: 'owner-a', targetJobId: 'job-1', kind: 'adapted', origin: 'ai-adapted' } })).toBe(0)
+      expect(await clientA.resume.findUniqueOrThrow({ where: { id: foreignAdapted.id } })).toEqual(foreignAdapted)
+
+      firstModel.release()
+      secondModel.release()
+      const responses = await Promise.all([within(first), within(second)])
+      const outcomes = await Promise.all(responses.map(async response => ({
+        status: response.status,
+        body: await response.json() as Record<string, unknown>,
+      })))
+      const created = outcomes.filter(outcome => outcome.status === 200 && outcome.body.reused !== true)
+      expect(created).toHaveLength(1)
+      const createdId = created[0]?.body.adaptedResumeId
+      if (typeof createdId !== 'string') throw new Error('Ordinary tailoring did not return the created Resume ID')
+
+      const other = outcomes.find(outcome => outcome !== created[0])
+      if (!other) throw new Error('Concurrent tailoring result is missing')
+      if (other.status === 200) {
+        expect(other.body.reused).toBe(true)
+        expect(other.body.adaptedResumeId).toBe(createdId)
+      } else {
+        expect(other.status).toBe(409)
+        expect(other.body.error).toBe('The job or source resume changed while tailoring. Run tailoring again.')
+      }
+
+      const adapted = await clientB.resume.findMany({ where: { userId: 'owner-a', targetJobId: 'job-1', kind: 'adapted', origin: 'ai-adapted' } })
+      expect(adapted.map(resume => resume.id)).toEqual([createdId])
+      expect(await clientB.resumeVersion.count({ where: { userId: 'owner-a', resumeId: createdId } })).toBe(0)
+      expect(await clientB.activity.count({ where: { userId: 'owner-a', jobId: 'job-1', type: 'resume_tailored' } })).toBe(1)
+      expect(await clientB.resume.findUniqueOrThrow({ where: { id: foreignAdapted.id } })).toEqual(foreignAdapted)
+
+      const foreignRequest = await invokeOrdinaryTailor({ client: clientB, userId: 'owner-b', jobId: 'job-1', resumeId: foreignSource.id })
+      expect(foreignRequest.status).toBe(404)
+      expect(await clientB.resume.findUniqueOrThrow({ where: { id: foreignAdapted.id } })).toEqual(foreignAdapted)
+      expect(await clientB.activity.count({ where: { userId: 'owner-b', type: 'resume_tailored' } })).toBe(0)
+    } finally {
+      firstModel.release()
+      secondModel.release()
+      await within(Promise.allSettled([first, second]))
+    }
+  }, 30_000)
+
+  it('takes the tenant fence before the Job lock during ordinary tailoring', async () => {
+    const fenceHeld = gate(), releaseFence = gate(), model = gate(), issued = gate(), started = gate()
+    let holderPid = 0
+    let holder: Promise<unknown> | undefined
+    let pending: Promise<Response> | undefined
+    const evidence: LockEvidence = { started: started.entered, issued: issued.entered }
+    try {
+      holder = clientB.$transaction(async tx => {
+        const rows = await tx.$queryRawUnsafe<Array<{ pid: number }>>('SELECT pg_backend_pid() AS pid')
+        if (!rows[0]) throw new Error('Source fence holder PID is unavailable')
+        holderPid = rows[0].pid
+        await acquireSourceMaterialFence(tx, ['owner-a'])
+        fenceHeld.entered()
+        await releaseFence.waiting
+      }, { timeout: 15_000 })
+      await within(fenceHeld.reached)
+      pending = invokeOrdinaryTailor({ client: clientA, userId: 'owner-a', gate: model, evidence })
+      await within(model.reached)
+      model.release()
+      await within(started.reached)
+      await within(issued.reached)
+      const waiterPid = evidence.pid
+      if (waiterPid === undefined) throw new Error('Ordinary tailoring transaction PID is unavailable')
+      expect(await waitForBlockingPid(waiterPid, holderPid)).toBe(true)
+
+      const jobRows = await clientA.$transaction(tx => tx.$queryRawUnsafe<Array<{ id: string }>>(
+        'SELECT "id" FROM "Job" WHERE "id" = $1 AND "userId" = $2 FOR UPDATE NOWAIT', 'job-1', 'owner-a',
+      ))
+      expect(jobRows).toHaveLength(1)
+      expect(await clientA.resume.count({ where: { userId: 'owner-a', targetJobId: 'job-1', kind: 'adapted' } })).toBe(0)
+      expect(await clientA.activity.count({ where: { userId: 'owner-a', jobId: 'job-1', type: 'resume_tailored' } })).toBe(0)
+
+      releaseFence.release()
+      await within(holder)
+      expect((await within(pending)).status).toBe(200)
+      expect(await clientA.resume.count({ where: { userId: 'owner-a', targetJobId: 'job-1', kind: 'adapted' } })).toBe(1)
+      expect(await clientA.activity.count({ where: { userId: 'owner-a', jobId: 'job-1', type: 'resume_tailored' } })).toBe(1)
+    } finally {
+      model.release()
+      releaseFence.release()
+      await within(Promise.allSettled([...(holder ? [holder] : []), ...(pending ? [pending] : [])]))
+    }
+  }, 30_000)
+
+  it('holds the tenant fence while an ordinary tailoring writer waits for the Job lock', async () => {
+    const jobHeld = gate(), releaseJob = gate(), model = gate(), issued = gate(), started = gate()
+    let holderPid = 0
+    let holder: Promise<unknown> | undefined
+    let pending: Promise<Response> | undefined
+    const evidence: LockEvidence = { started: started.entered, issued: issued.entered }
+    try {
+      holder = clientB.$transaction(async tx => {
+        const rows = await tx.$queryRawUnsafe<Array<{ pid: number }>>('SELECT pg_backend_pid() AS pid')
+        if (!rows[0]) throw new Error('Job lock holder PID is unavailable')
+        holderPid = rows[0].pid
+        await tx.$queryRawUnsafe<Array<{ id: string }>>(
+          'SELECT "id" FROM "Job" WHERE "id" = $1 AND "userId" = $2 FOR UPDATE', 'job-1', 'owner-a',
+        )
+        jobHeld.entered()
+        await releaseJob.waiting
+      }, { timeout: 15_000 })
+      await within(jobHeld.reached)
+      pending = invokeOrdinaryTailor({ client: clientA, userId: 'owner-a', gate: model, evidence })
+      await within(model.reached)
+      model.release()
+      await within(started.reached)
+      await within(issued.reached)
+      const waiterPid = evidence.pid
+      if (waiterPid === undefined) throw new Error('Ordinary tailoring transaction PID is unavailable')
+      expect(await waitForBlockingPid(waiterPid, holderPid)).toBe(true)
+
+      const lockKey = buildAgentSourceMaterialFenceKey('owner-a')
+      const sourceFence = await admin.$queryRawUnsafe<Array<{ acquired: boolean }>>(
+        'SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 0)) AS acquired', lockKey,
+      )
+      expect(sourceFence[0]?.acquired).toBe(false)
+      expect(await clientA.resume.count({ where: { userId: 'owner-a', targetJobId: 'job-1', kind: 'adapted' } })).toBe(0)
+      expect(await clientA.activity.count({ where: { userId: 'owner-a', jobId: 'job-1', type: 'resume_tailored' } })).toBe(0)
+
+      releaseJob.release()
+      await within(holder)
+      expect((await within(pending)).status).toBe(200)
+      expect(await clientA.resume.count({ where: { userId: 'owner-a', targetJobId: 'job-1', kind: 'adapted' } })).toBe(1)
+      expect(await clientA.activity.count({ where: { userId: 'owner-a', jobId: 'job-1', type: 'resume_tailored' } })).toBe(1)
+    } finally {
+      model.release()
+      releaseJob.release()
+      await within(Promise.allSettled([...(holder ? [holder] : []), ...(pending ? [pending] : [])]))
+    }
+  }, 30_000)
+
+  it.each(['job prompt', 'source Resume'] as const)('does not persist ordinary tailoring after %s drifts during model work', async material => {
+    const source = await clientA.resume.findUniqueOrThrow({ where: { id: 'resume-1' } })
+    const model = gate()
+    const pending = invokeOrdinaryTailor({ client: clientA, userId: 'owner-a', gate: model })
+    try {
+      await within(model.reached)
+      if (material === 'job prompt') {
+        await clientB.job.update({ where: { id: 'job-1' }, data: { description: 'Changed synthetic role after model start' } })
+      } else {
+        await clientB.resume.update({ where: { id: source.id }, data: {
+          content: { ...(source.content as object), summary: 'Changed synthetic source after model start' }, updatedAt: source.updatedAt,
+        } })
+        const changed = await clientB.resume.findUniqueOrThrow({ where: { id: source.id } })
+        expect(changed.updatedAt).toEqual(source.updatedAt)
+        expect(changed.content).not.toEqual(source.content)
+      }
+      model.release()
+      expect((await within(pending)).status).toBe(409)
+      expect(await clientB.resume.count({ where: { userId: 'owner-a', targetJobId: 'job-1', kind: 'adapted' } })).toBe(0)
+      expect(await clientB.resumeVersion.count({ where: { userId: 'owner-a' } })).toBe(0)
+      expect(await clientB.activity.count({ where: { userId: 'owner-a', jobId: 'job-1', type: 'resume_tailored' } })).toBe(0)
+    } finally {
+      model.release()
+      await within(Promise.allSettled([pending]))
+    }
+  }, 30_000)
+
+  it('does not publish an ordinary tailored Resume when its transaction insert fails', async () => {
+    await clientA.$executeRawUnsafe(`ALTER TABLE "${schema}"."Resume" ADD CONSTRAINT reject_ordinary_tailoring CHECK ("kind" <> 'adapted')`)
+    const model = gate()
+    const pending = invokeOrdinaryTailor({ client: clientA, userId: 'owner-a', gate: model })
+    try {
+      await within(model.reached)
+      model.release()
+      let failed = false
+      let response: Response | null = null
+      try { response = await within(pending) } catch (error: unknown) {
+        if (error instanceof Error && error.message === 'Application-audit test timed out') throw error
+        failed = true
+      }
+      expect(failed || response?.ok === false).toBe(true)
+      expect(await clientB.resume.count({ where: { userId: 'owner-a', targetJobId: 'job-1', kind: 'adapted' } })).toBe(0)
+      expect(await clientB.resumeVersion.count({ where: { userId: 'owner-a' } })).toBe(0)
+      expect(await clientB.activity.count({ where: { userId: 'owner-a', jobId: 'job-1', type: 'resume_tailored' } })).toBe(0)
+    } finally {
+      model.release()
+      await within(Promise.allSettled([pending]))
+      await clientA.$executeRawUnsafe(`ALTER TABLE "${schema}"."Resume" DROP CONSTRAINT reject_ordinary_tailoring`)
+    }
   }, 30_000)
 })

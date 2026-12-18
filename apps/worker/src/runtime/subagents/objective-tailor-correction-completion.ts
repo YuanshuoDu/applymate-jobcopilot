@@ -2,6 +2,7 @@ import type { PoolClient } from "pg"
 import type { AgentArtifactReviewReceipt } from "../../db/agent-artifact-repo.js"
 import { findCurrentDraftHeadWithClient, findReviewReceiptWithClient } from "../../db/agent-artifact-repo.js"
 import { readSelectedJobSourceDigestWithClient } from "./selected-job-artifact-context.js"
+import { readObjectiveTailorAnalystMaterialProofByNode } from "./objective-tailor-analyst-material.js"
 import { readCurrentScheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.js"
 import { selectedJobArtifactCompletionGateWithWitness } from "../selected-job-completion-gate.js"
 import { projectTaskGraphResult } from "./task-graph-result-projection.js"
@@ -14,6 +15,7 @@ import type { TurnLease } from "../turns/lease.js"
 import type { SubagentTaskRecord } from "./types.js"
 
 const SHA256 = /^sha256:[a-f0-9]{64}$/
+const RAW_SHA256 = /^[a-f0-9]{64}$/
 const FAILED = new Set(["failed", "interrupted", "cancelled", "closed"])
 type Version = Readonly<{ artifactId: string; artifactType: "cover_letter"; taskId: string; version: number; contentHash: string; sourceDigest: string; previousHash: string | null }>
 
@@ -68,6 +70,13 @@ export async function readObjectiveTailorCorrectionCompletion(input: Readonly<{
       sourceDigest: ref.sourceDigest, currentSourceDigest: ref.sourceDigest, status: review.reviewStatus,
       taskId: correction.reviewerTaskId, reviewHash: review.reviewHash })
   if (!receipt || !matchesReceipt(receipt, input.scope, input.slot.jobId, correction.reviewerTaskId, ref, review.reviewHash, review.reviewStatus)) return undefined
+  const analystProof = await readObjectiveTailorAnalystMaterialProofByNode(input.client, input.scope, input.loaded.snapshot!,
+    input.loaded.tasks, input.slot.sourceAnalystNodeKey, input.slot.jobId, true)
+  if (!analystProof || !RAW_SHA256.test(analystProof.materialDigest)
+    || analystProof.analystProofDigest !== input.slot.witness.analystProofDigest) {
+    return { ...base, status: "stale", artifactRef: ref, artifactVersion: version,
+      reviewReceipt: receiptIdentity(receipt), currentSourceDigest }
+  }
   if (currentSourceDigest !== ref.sourceDigest || materialDigest !== input.slot.witness.candidate.materialDigest
     || review.reviewStatus === "stale") return { ...base, status: "stale", artifactRef: ref, artifactVersion: version,
       reviewReceipt: receiptIdentity(receipt), currentSourceDigest }

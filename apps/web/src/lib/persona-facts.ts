@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client'
 import type { PersonaField } from '@/lib/persona'
 
 export type PersonaAllowedUse = 'form_fill' | 'tailor' | 'cover_letter'
+type PersonaConsentPurpose = 'discovery' | 'objective_planning'
 export type DiscoveryPersonaFact = {
   id: string
   key: string
@@ -24,6 +25,9 @@ export type DiscoveryPersonaFactConsentResult =
   | { kind: 'updated'; fact: DiscoveryPersonaFact }
   | { kind: 'stale' }
   | { kind: 'not_found' }
+export type ObjectivePlanningPersonaFact = DiscoveryPersonaFact
+export type ObjectivePlanningPersonaFactConsentInput = DiscoveryPersonaFactConsentInput
+export type ObjectivePlanningPersonaFactConsentResult = DiscoveryPersonaFactConsentResult
 
 type FactTransaction = Prisma.TransactionClient
 
@@ -89,6 +93,12 @@ export async function listDiscoveryPersonaFacts(userId: string, client: typeof d
   return facts.map(toDiscoveryFact)
 }
 
+export async function listObjectivePlanningPersonaFacts(
+  userId: string, client: typeof db = db,
+): Promise<ObjectivePlanningPersonaFact[]> {
+  return listDiscoveryPersonaFacts(userId, client)
+}
+
 export async function confirmPersonaFacts(userId: string, fields: PersonaField[], client: typeof db = db): Promise<PersonaField[]> {
   await client.$transaction(async tx => {
     await acquireSourceMaterialFence(tx, [userId])
@@ -112,7 +122,7 @@ export async function confirmPersonaFacts(userId: string, fields: PersonaField[]
         previous.value === field.value.trim() && previous.normalizedValue === normalizedValue &&
         (!previous.expiresAt || previous.expiresAt > now)
       const allowedUses = previous
-        ? previous.allowedUses.filter(use => use !== 'discovery' || previousIsActive)
+        ? previous.allowedUses.filter(use => (use !== 'discovery' && use !== 'objective_planning') || previousIsActive)
         : undefined
       await tx.personaFact.upsert({
         where,
@@ -134,8 +144,9 @@ export async function confirmPersonaFacts(userId: string, fields: PersonaField[]
   return listConfirmedPersonaFacts(userId, undefined, client)
 }
 
-export async function setDiscoveryPersonaFactConsent(
+async function setPersonaFactConsent(
   userId: string, input: DiscoveryPersonaFactConsentInput,
+  purpose: PersonaConsentPurpose,
   client: typeof db = db,
 ): Promise<DiscoveryPersonaFactConsentResult> {
   return client.$transaction(async tx => {
@@ -155,8 +166,8 @@ export async function setDiscoveryPersonaFactConsent(
       return { kind: 'stale' }
     }
     const allowedUses = input.enabled
-      ? [...new Set([...row.allowedUses, 'discovery'])]
-      : row.allowedUses.filter(use => use !== 'discovery')
+      ? [...new Set([...row.allowedUses, purpose])]
+      : row.allowedUses.filter(use => use !== purpose)
     if (allowedUses.length === row.allowedUses.length && allowedUses.every((use, index) => use === row.allowedUses[index])) {
       return { kind: 'updated', fact: toDiscoveryFact(row) }
     }
@@ -175,6 +186,18 @@ export async function setDiscoveryPersonaFactConsent(
   }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted })
 }
 
+export function setDiscoveryPersonaFactConsent(
+  userId: string, input: DiscoveryPersonaFactConsentInput, client: typeof db = db,
+) {
+  return setPersonaFactConsent(userId, input, 'discovery', client)
+}
+
+export function setObjectivePlanningPersonaFactConsent(
+  userId: string, input: ObjectivePlanningPersonaFactConsentInput, client: typeof db = db,
+): Promise<ObjectivePlanningPersonaFactConsentResult> {
+  return setPersonaFactConsent(userId, input, 'objective_planning', client)
+}
+
 export async function revokePersonaFact(userId: string, key: string, client: typeof db = db) {
   await client.$transaction(async tx => {
     await acquireSourceMaterialFence(tx, [userId])
@@ -186,7 +209,8 @@ export async function revokePersonaFact(userId: string, key: string, client: typ
     for (const row of rows) await tx.personaFact.updateMany({
       where: { id: row.id, userId, key, status: 'confirmed', updatedAt: row.updatedAt },
       data: {
-        status: 'revoked', revokedAt: now, allowedUses: row.allowedUses.filter(use => use !== 'discovery'),
+        status: 'revoked', revokedAt: now,
+        allowedUses: row.allowedUses.filter(use => use !== 'discovery' && use !== 'objective_planning'),
         updatedAt: nextVersion(row.updatedAt, now),
       },
     })

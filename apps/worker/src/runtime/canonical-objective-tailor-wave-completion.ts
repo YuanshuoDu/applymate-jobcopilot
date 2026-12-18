@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import type { AgentArtifactReviewReceipt } from "../db/agent-artifact-repo.js"
 import { findCurrentDraftHeadWithClient, findReviewReceiptWithClient } from "../db/agent-artifact-repo.js"
 import { readSelectedJobSourceDigestWithClient } from "./subagents/selected-job-artifact-context.js"
+import { readObjectiveTailorAnalystMaterialProofByNode } from "./subagents/objective-tailor-analyst-material.js"
 import { readCurrentScheduledDraftJobMaterialDigest } from "./subagents/scheduled-draft-job-material.js"
 import { selectedJobArtifactCompletionGateWithWitness } from "./selected-job-completion-gate.js"
 import type { SelectedJobBatchArtifactVersion, SelectedJobBatchArtifactVersionScope } from "./multi-selected-job-correction-evidence.js"
@@ -18,6 +19,7 @@ import type { SubagentTaskRecord } from "./subagents/types.js"
 import type { TurnLease } from "./turns/lease.js"
 
 const SHA256 = /^sha256:[a-f0-9]{64}$/
+const RAW_SHA256 = /^[a-f0-9]{64}$/
 const FAILED = new Set(["failed", "interrupted", "cancelled", "closed"])
 export type ObjectiveTailorWaveSlotStatus = "ready" | "needs_revision" | "rejected" | "stale" | "failed" | "pending"
 export type ObjectiveTailorWaveSlotOutcome = Readonly<{
@@ -103,6 +105,13 @@ async function verifyCompletion(input: Input): Promise<ObjectiveTailorWaveComple
       || receipt.reviewHash !== reviewerProjection.reviewHash) return blocked(outcomes)
     const currentSourceDigest = await readSelectedJobSourceDigestWithClient(input.client, scope.userId, slot.jobId)
     if (typeof currentSourceDigest !== "string" || !SHA256.test(currentSourceDigest)) return blocked(outcomes)
+    const analystProof = await readObjectiveTailorAnalystMaterialProofByNode(input.client, scope, inventory.sourceSnapshot,
+      input.loaded.tasks, slot.sourceAnalystNodeKey, slot.jobId, true)
+    if (!analystProof || !RAW_SHA256.test(analystProof.materialDigest)
+      || analystProof.analystProofDigest !== slot.witness.analystProofDigest) {
+      outcomes.push({ ...outcome(slot, "stale"), artifactRef, artifactVersion: version,
+        reviewReceipt: receiptIdentity(receipt), currentSourceDigest }); continue
+    }
     const materialDigest = await readCurrentScheduledDraftJobMaterialDigest(input.client, scope.userId, slot.jobId)
     if (typeof materialDigest !== "string" || !SHA256.test(materialDigest)) return blocked(outcomes)
     if (currentSourceDigest !== artifactRef.sourceDigest || materialDigest !== slot.witness.candidate.materialDigest

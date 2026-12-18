@@ -25,6 +25,7 @@ import { taskGraphDenialCheckpointFromDecision } from "./turns/task-graph-termin
 import type { TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
 import { registerTaskGraphPlanningTool } from "./tools/planning-executors.js"
 import { registerCanonicalObjectiveTailorTool, type ObjectiveTailorToolVersion } from "./canonical-turn-objective-tailor-mode.js"
+import { takeRepairRepetitionPrior } from "./turns/task-graph-repair-repetition-resume.js"
 import { registerTaskGraphSupersededScoutRetirementTool } from "./tools/task-graph-retire-superseded-scout.js"
 import { assertCanonicalCoordinationSurface, assertCanonicalQuestionSurface, isNativeQuestionWaitEnabled } from "./turns/canonical-runtime-tool-recovery.js"
 import { failInteractiveDiscoveryUnavailable, failObjectiveTaskGraphUnavailable, objectiveTaskGraphRootToolAllowed, withInteractiveDiscoveryFinalResponse } from "./interactive-discovery-runtime.js"
@@ -158,11 +159,14 @@ export async function prepareCanonicalTurnSetup(input: {
   const toolRuntime = options.toolRuntimeFactory?.({ pool, policy: selectedPolicy, manager, state })
     ?? createWorkerToolRuntime(pool, { sink: sinkProxy, resolveOwner }, selectedPolicy, coordination,
       undefined, undefined, undefined, undefined, undefined, recordPolicyDecision)
+  const repairRepetitionPrior = takeRepairRepetitionPrior(state)
   registerTaskGraphPlanningTool(toolRuntime.registry, graph.enabled, { commandPort: options.taskGraphCommandPort,
     templates: turnTaskGraphTemplates, verificationRequirements,
     turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion, parentLeaseOwner: lease.ownerId,
     parentAttemptCount: () => lifecycle.taskGraphParentAttemptCount, rootInputId: state.rootInputId ?? null,
-    ...(selectedJobBatch ? { selectedJobBatchSlots: selectedJobBatch.slots } : {}) })
+    ...(repairRepetitionPrior ? { repairRepetitionPrior } : {}),
+    ...(selectedJobBatch ? { selectedJobBatchSlots: selectedJobBatch.slots } : {}),
+  })
   const objectiveTailorToolVersion = registerCanonicalObjectiveTailorTool({ registry: toolRuntime.registry,
     commandPort: options.taskGraphCommandPort, budgetSnapshot: state.budgetSnapshot,
     rootEligible: objectiveTaskGraphMode && state.source === "user" && state.automationRunMode !== "scheduled" && graph.enabled
