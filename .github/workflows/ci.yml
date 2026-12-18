@@ -1121,6 +1121,7 @@ jobs:
           test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
           test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism src/runtime/context/discovery-persona-facts-pg.integration.test.ts
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism src/runtime/context/objective-planning-persona-memory-pg.integration.test.ts
       - name: Verify AgentRun mode pinning on disposable PostgreSQL
         env:
           CI: "true"
