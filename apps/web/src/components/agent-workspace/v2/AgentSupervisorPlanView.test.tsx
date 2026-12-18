@@ -15,7 +15,10 @@ vi.mock('@/lib/hooks', () => ({
   },
 }))
 
-vi.mock('next-auth/react', () => ({ useSession: () => ({ data: null, status: 'unauthenticated' }) }))
+vi.mock('next-auth/react', () => ({
+  useSession: () => ({ data: null, status: 'unauthenticated' }),
+  SessionProvider: ({ children }: { children?: React.ReactNode }) => children ?? null,
+}))
 
 import { AgentSupervisorPlanView, shouldRefetchSelectedPlan, supervisorPlanSelectionControls } from './AgentSupervisorPlanView'
 import type { TimelineItem } from './timeline-reducer'
