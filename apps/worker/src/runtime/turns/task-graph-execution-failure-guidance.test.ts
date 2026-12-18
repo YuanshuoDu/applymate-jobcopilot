@@ -218,6 +218,22 @@ describe("TaskGraph execution failure inspection guidance", () => {
     for (const node of rejected) expect(buildTaskGraphExecutionFailureInstruction(context([node]), [])).toBeNull()
   })
 
+  it("allows setup advice with a report only for a canonical typed unverified Scout or Analyst failure", () => {
+    const valid = { ...resumeFailedNode(), executionFailureCategory: "execution_setup_unavailable" }
+    expect(text(buildTaskGraphExecutionFailureInstruction(context([valid]), [])))
+      .toContain("For execution-setup cues, inspect the existing execution prerequisites for the child.")
+    const report = valid.verificationReport
+    const rejected = [
+      { ...valid, templateId: "writer" },
+      { ...valid, verificationReport: { ...report, reasonCode: "contract_invalid" } },
+      { ...valid, verificationReport: { ...report, evidenceDigest: "a".repeat(64) } },
+      { ...valid, verificationReport: { ...report, criteria: [{ ...report.criteria[0]!, status: "failed" }] } },
+      { ...valid, native: {} },
+      { ...valid, nativeResult: {} },
+    ]
+    for (const node of rejected) expect(buildTaskGraphExecutionFailureInstruction(context([node]), [])).toBeNull()
+  })
+
   it("allows deadline advice for unverified typed and untyped failures but not verified or native nodes", () => {
     for (const role of ["scout", "analyst"] as const) {
       expect(text(buildTaskGraphExecutionFailureInstruction(context([deadlineFailedNode(role)]), [])))
