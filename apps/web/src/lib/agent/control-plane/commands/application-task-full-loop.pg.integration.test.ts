@@ -4322,7 +4322,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         return parkedCalls > 0 ? true : null
       }, 30_000)
       await assertReviewedPreIntent(fill, browserBefore)
-      const originalFill = await assertReviewedPreIntentTerminal(fill, rootTaskId, pending.leaseVersion, before)
+      const originalFill = await assertReviewedApprovedFillTerminal(fill, rootTaskId, pending.leaseVersion, before)
       await assertReviewedPreIntent(fill, browserBefore)
       if (parkedCalls !== 1 || status !== undefined || !await queue.isPaused()) {
         throw new Error("completed_fill_fixture_submit_entry_unverified")
