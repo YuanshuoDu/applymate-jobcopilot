@@ -181,7 +181,9 @@ function fixture(options: Options = {}) {
   const consent = { id: userId, agentTaskHistoryMemoryEnabled: true, agentTaskHistoryMemoryConsentVersion: 4 }
   const release = vi.fn()
   let certificateReads = 0, stampReads = 0, sequence = 70, checkpoint = 12n
+  let localLockTimeout = "23ms"
   let startingPosition: { events: number; outboxes: number; sequence: number; checkpoint: bigint } | undefined
+  const savepointLockTimeouts = new Map<string, string>()
   function rollback() {
     if (!startingPosition) return
     events.length = startingPosition.events
@@ -213,16 +215,23 @@ function fixture(options: Options = {}) {
     if (sql === "ROLLBACK") { rollback(); return reply([], "ROLLBACK") }
     if (sql.startsWith("SELECT pg_advisory_xact_lock")) return reply([])
     if (sql.startsWith("SELECT pg_current_xact_id()")) return reply([{ xid8: options.txXid ?? "18446744073709551615" }])
-    if (sql.startsWith("SAVEPOINT")) return reply([], "SAVEPOINT")
+    if (sql.startsWith("SAVEPOINT ")) {
+      savepointLockTimeouts.set(sql.slice("SAVEPOINT ".length), localLockTimeout)
+      return reply([], "SAVEPOINT")
+    }
     if (sql.startsWith("ROLLBACK TO SAVEPOINT")) {
       if (sql.endsWith("root_task_history_certified_candidates")) {
         if (options.failRollbackTo === "throw") throw new Error("untrusted detail")
         if (options.failRollbackTo === "wrong-command") return reply([], "SELECT")
       }
+      const name = sql.slice("ROLLBACK TO SAVEPOINT ".length)
+      const savedTimeout = savepointLockTimeouts.get(name)
+      if (savedTimeout !== undefined) localLockTimeout = savedTimeout
       return reply([], "ROLLBACK")
     }
     if (sql.startsWith("RELEASE SAVEPOINT")) {
       if (options.failRelease && sql.endsWith("root_task_history_certified_candidates")) throw new Error("untrusted detail")
+      savepointLockTimeouts.delete(sql.slice("RELEASE SAVEPOINT ".length))
       return reply([], "RELEASE")
     }
     if (sql.startsWith('SELECT "id" FROM "agent_sessions"')) {
@@ -232,6 +241,11 @@ function fixture(options: Options = {}) {
     if (sql.startsWith('SELECT session."id" FROM "agent_sessions"') || sql.includes('SELECT "id"\n     FROM "agent_sessions"')) {
       return reply([{ id: currentSession }])
     }
+    if (sql.startsWith("SELECT set_config('lock_timeout'")) {
+      localLockTimeout = String(args[0])
+      return reply([{ lockTimeout: localLockTimeout }])
+    }
+    if (sql.includes("current_setting('lock_timeout')")) return reply([{ lockTimeout: localLockTimeout }])
     if (sql.startsWith("SELECT set_config")) return reply([])
     if (sql.startsWith("SELECT current_setting")) return reply([{ userId }])
     if (sql.startsWith('SELECT "id","agentTaskHistoryMemoryEnabled"')) return reply([consent])
@@ -404,6 +418,7 @@ function fixture(options: Options = {}) {
   const lock = () => acquireRootTaskHistoryChronologyLock(client, userId)
   return {
     client, calls, trace, lock, release, consent, events, outboxes,
+    get lockTimeout() { return localLockTimeout },
     read: async () => readRootTaskHistoryCertifiedCandidates(client, input, await lock()),
     build: (optIn: boolean | "certified-explicit" = true, gate = true) => buildCanonicalRootTaskHistoryContext({
       ...input, reader: createPgDirectRootTaskHistoryStore(pool, optIn ? { certifiedObjectiveSnapshot: optIn } : undefined),
@@ -437,6 +452,9 @@ describe("certified root history candidate materialization", () => {
       .toEqual([userId, semanticsVersion, certificate.sourceGeneration, scopeKey, startXid8])
     expect(fixtureDb.calls.find(call => call.sql.includes('AS "boundTerminalEventId"'))?.args)
       .toEqual([prior.sessionId, userId, currentTurn, prior.turnId, prior.rootTaskId, prior.terminalEventId, prior.witnessEventId, prior.xid8])
+    expect(fixtureDb.calls.filter(call => call.sql.startsWith("SELECT set_config('lock_timeout'"))
+      .map(call => call.args[0])).toEqual(["1ms", "23ms"])
+    expect(fixtureDb.lockTimeout).toBe("23ms")
     expect(fixtureDb.calls.at(-1)?.sql).toBe("RELEASE SAVEPOINT root_task_history_certified_candidates")
     expect(fixtureDb.calls.some(call => call.sql.includes("WITH eligible_candidates AS"))).toBe(false)
   })
@@ -514,6 +532,14 @@ describe("certified root history candidate materialization", () => {
       ? { status: "proved", source } : { status: "ineligible" } })
     await expect(db.read()).resolves.toEqual({ status: "unavailable" })
     expect(db.trace.filter(value => value === "projection")).toHaveLength(1)
+  })
+
+  it("returns unavailable with no partial packet after a certified source lock timeout", async () => {
+    const db = fixture({ proof: () => { throw Object.assign(new Error("lock wait exceeded"), { code: "55P03" }) } })
+    await expect(db.read()).resolves.toEqual({ status: "unavailable" })
+    expect(db.calls.map(call => call.sql)).toContain("ROLLBACK TO SAVEPOINT root_task_history_certified_source_lock")
+    expect(db.calls.map(call => call.sql)).toContain("ROLLBACK TO SAVEPOINT root_task_history_certified_candidates")
+    expect(db.lockTimeout).toBe("23ms")
   })
 
   it.each<Partial<RootTaskHistoryEligibleCoverageCertificate>>([

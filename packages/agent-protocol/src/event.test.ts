@@ -25,6 +25,7 @@ describe('AgentEvent envelopes', () => {
     expect(validate(AgentEventEnvelopeSchema, unknown)).toBe(true)
     expect(JSON.parse(JSON.stringify(unknown))).toEqual(unknown)
     expect(isKnownAgentEventType('item.completed')).toBe(true)
+    expect(isKnownAgentEventType('input.cancelled')).toBe(true)
     expect(isKnownAgentEventType('policy.decision')).toBe(true)
     expect(isKnownAgentEventType('approval.consumed')).toBe(true)
     expect(isKnownAgentEventType('external_action.reserved')).toBe(true)
