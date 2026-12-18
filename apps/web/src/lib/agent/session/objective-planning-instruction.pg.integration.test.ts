@@ -226,9 +226,10 @@ describePg("objective planning instruction source and consent", () => {
     const revoked = await revokeObjectivePlanningInstruction(client, userId, { instructionId: original.id, expectedVersion: original.version })
     const baseIds: string[] = []
     for (let index = 0; index < OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT; index += 1) {
-      const id = `reauthorize-capacity-${randomUUID()}`, value = `capacity-${index}`
+      // Keep fixture keys compact so this case exercises the fact limit, not the byte limit.
+      const id = `base-${randomUUID()}`, value = `capacity-${index}`
       baseIds.push(id)
-      await client.personaFact.create({ data: { id, userId, key: id, category: "preference", value,
+      await client.personaFact.create({ data: { id, userId, key: value, category: "preference", value,
         normalizedValue: value, source: "manual", evidence: { label: value }, status: "confirmed", allowedUses: ["objective_planning"] } })
     }
     const requestId = randomUUID(), reauthorization = { sourceKind: "agent_input" as const, sourceId: source.inputId,
