@@ -140,7 +140,7 @@ export function createPgTaskGraphCommandPort(pool: PgSubagentPool): ObjectiveTai
 }
 async function readCurrentWithClient(client: Pick<PoolClient, "query">, scope: TaskGraphReadScope): Promise<TaskGraphCurrentState> {
   const loaded = await loadCurrentWithClient(client, scope)
-  const current = currentTaskGraph(loaded)
+  const current = currentTaskGraph(loaded, scope)
   const planningFacts = buildTaskGraphPlanningFacts(loaded)
   return { ...current, ...(loaded.rootSuccessCriteria ? { rootSuccessCriteria: loaded.rootSuccessCriteria } : {}), ...(planningFacts ? { planningFacts } : {}) }
 }
@@ -148,7 +148,7 @@ async function readCurrentForPlanningWithClient(
   client: Pick<PoolClient, "query">, scope: TaskGraphReadScope,
 ): Promise<TaskGraphPlanningCurrentState> {
   const loaded = await loadCurrentWithClient(client, scope, { includeSourceProvenance: true, discoverCurrentStep: true, includeActiveChildDeadlines: true })
-  const current = currentTaskGraph(loaded), planningFacts = buildTaskGraphPlanningFacts(loaded)
+  const current = currentTaskGraph(loaded, scope), planningFacts = buildTaskGraphPlanningFacts(loaded)
   const sourceIntent = current.nodes.map(node => ({ nodeKey: node.key, goal: node.goal, successCriteria: node.successCriteria,
     inputRelation: loaded.sourceInputRelationByNodeKey?.get(node.key) ?? "unknown" as const }))
   const planning = { ...current, ...(loaded.rootSuccessCriteria ? { rootSuccessCriteria: loaded.rootSuccessCriteria } : {}), ...(planningFacts ? { planningFacts } : {}), sourceIntent }

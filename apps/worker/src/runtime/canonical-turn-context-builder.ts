@@ -30,9 +30,9 @@ import {
 import { appendCanonicalRootTaskHistory, buildCanonicalRootTaskHistoryContext, withoutCallerSearchFootprints,
   type DirectRootTaskHistoryReader } from "./canonical-turn-root-task-history.js"
 import { rootTaskHistoryObjectiveDigest } from "./context/root-task-history-fence.js"
-import { canonicalJson } from "./context/context-snapshot-json.js"
 import { loadOrCreateDiscoveryPersonaSnapshot } from "./context/discovery-persona-facts-pg.js"
 import { discoveryPersonaContextBlocks } from "./context/discovery-persona-context-blocks.js"
+import { appendCanonicalPersonaContextBlocks, objectivePlanningPersonaBlocksForStep, preflightObjectivePlanningPersonaReplay } from "./canonical-turn-objective-persona-memory.js"
 import { TurnEngineError } from "./turns/turn-engine-output.js"
 import { TurnLeaseError } from "./turns/lease.js"
 import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
@@ -61,6 +61,7 @@ type Input = Readonly<{
   readObjectiveTailorCatalog?: (scope: TaskGraphReadScope) => Promise<ObjectiveTailorCandidateCatalog | undefined>
   readObjectiveTailorWaveCatalog?: (scope: TaskGraphReadScope) => Promise<ObjectiveTailorWaveCandidateCatalog | undefined>
   discoveryPersonaMemoryEnabled?: boolean
+  objectivePlanningPersonaMemoryEnabled?: boolean
   selectedJobMemories?: readonly SelectedJobMemoryRecord[]
   selectedJobId?: string
   selectedJobDirectHistoryReader?: DirectSelectedJobHistoryReader
@@ -97,6 +98,8 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
     && hasObjectiveTaskGraphIntent(input.turnInput) ? input.readObjectiveTailorWaveCatalog : undefined
   const reconciliationScope = canonicalSteeringHydrationScope(input)
   const discoveryMemoryEnabled = input.discoveryPersonaMemoryEnabled === true && input.planningEnabled && !input.selectedJobMode
+  const objectiveMemoryEnabled = input.objectivePlanningPersonaMemoryEnabled === true && input.planningEnabled
+    && input.objectiveTaskGraphMode === true && !input.selectedJobMode
   const loadDiscoveryPersonaMemory = async (stepId: string) => {
     let memory: Awaited<ReturnType<typeof loadOrCreateDiscoveryPersonaSnapshot>>
     try {
@@ -218,22 +221,18 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
             now: request.now ?? new Date(), crossSessionRootTaskHistoryEnabled: false } })
         built = await base.build({ ...request, snapshot, taskId: input.rootTaskId })
       }
+      if (objectiveMemoryEnabled) return appendCanonicalPersonaContextBlocks(built,
+        await objectivePlanningPersonaBlocksForStep({ ...input, stepId: request.stepId }),
+        "Objective-planning memory could not be verified; start a new Turn.", "before_pending_input")
       if (!discoveryMemoryEnabled) return built
       const memory = await loadDiscoveryPersonaMemory(request.stepId)
-      const blocks = [...built.blocks, ...discoveryPersonaContextBlocks(memory.projection)]
-      const context = { ...built, blocks }
-      let canonical: string
-      try {
-        canonical = canonicalJson({ schemaVersion: context.schemaVersion, sessionId: context.sessionId, turnId: context.turnId,
-          stepId: context.stepId, inputThroughSequence: context.inputThroughSequence.toString(), consumedInputIds: context.consumedInputIds, blocks })
-      } catch {
-        throw new TurnEngineError("persistence_conflict", "Discovery memory could not be verified; start a new Turn.")
-      }
-      return { ...context, canonicalJson: canonical }
+      return appendCanonicalPersonaContextBlocks(built, discoveryPersonaContextBlocks(memory.projection),
+        "Discovery memory could not be verified; start a new Turn.")
     },
-    ...(discoveryMemoryEnabled ? {
+    ...(discoveryMemoryEnabled || objectiveMemoryEnabled ? {
       preflightDiscoveryPersonaMemory: async (stepIds: readonly string[]) => {
-        for (const stepId of new Set(stepIds)) await loadDiscoveryPersonaMemory(stepId)
+        if (discoveryMemoryEnabled) for (const stepId of new Set(stepIds)) await loadDiscoveryPersonaMemory(stepId)
+        if (objectiveMemoryEnabled) await preflightObjectivePlanningPersonaReplay(input, stepIds)
       },
     } : {}),
   }

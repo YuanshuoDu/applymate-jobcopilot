@@ -5,6 +5,8 @@ import { loadWorkerAiConfig, type AiConfig } from "@jobcopilot/shared/llm"
 import { createHarnessModelRuntime, type HarnessModelRuntime } from "./harness-model.js"
 import { createPgInputClaimStore } from "./context/input-claim-store.js"
 import { createCanonicalTurnContextBuilder } from "./canonical-turn-context-builder.js"
+import { withObjectiveLastSlotRepairContext } from "./turns/task-graph-last-slot-repair-guidance.js"
+import { shouldLoadObjectivePlanningPersonaMemory } from "./canonical-turn-objective-persona-memory.js"
 import { type ToolLifecycleSink, type ToolRouter } from "./tools/index.js"
 import type { ObjectiveTailorWaveCommandPort, TaskGraphTaskTemplate } from "./subagents/task-graph-command-port.js"
 import type { RuntimeToolDefinition, ToolIdempotency } from "./tools/types.js"
@@ -176,8 +178,8 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     const modelRuntime = await (options.modelRuntimeFactory?.({ userId: lease.userId, config, state: modelState }) ?? createHarnessModelRuntime({ primary: config, fallbacks: [], allowEnvironmentFallbacks: false }))
     const authorize = options.authorizeUsage ?? defaultAuthorization
     const model = modelWithUsage(modelRuntime, lease, authorize)
-    const discoveryPersonaMemoryEnabled = state.source === "user" && state.automationRunMode !== "scheduled"
-      && interactiveDiscoveryMode && taskGraphPlanningEnabled && !selectedJobRootMode
+    const discoveryPersonaMemoryEnabled = state.source === "user" && state.automationRunMode !== "scheduled" && interactiveDiscoveryMode && taskGraphPlanningEnabled && !selectedJobRootMode
+    const objectivePlanningPersonaMemoryEnabled = shouldLoadObjectivePlanningPersonaMemory({ ordinaryObjectiveContextBinding: state.ordinaryObjectiveContextBinding === true, source: state.source, automationRunMode: state.automationRunMode, taskGraphPlanningEnabled, objectiveTaskGraphMode, interactiveDiscoveryMode, selectedJobMode: selectedJobRootMode, scheduledDraftMode })
     const preparedContext = await prepareNativeVerificationRootContext({
       state, selectedJobMode: selectedJobRootMode, taskGraphPlanningEnabled, ...nativeRootContext,
       ...(recoveredScheduledCandidate === undefined ? {} : { nativeRecovery: { ...nativeRootContext.nativeRecovery, candidateText: recoveredScheduledCandidate?.candidateText } }),
@@ -185,23 +187,22 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       preflight: createTurnBoundaryMemoryPreflight({
         enabled: productionFlags?.turnBoundaryCompactionEnabled === true && !state.recoveredWaitControl, signal,
         pool, scope: state.scope, owner, lease, rootTaskId: root.id, rootAttemptCount: root.attemptCount,
-        taskGraphCommandPort: options.taskGraphCommandPort, discoveryPersonaMemoryEnabled, model,
+        taskGraphCommandPort: options.taskGraphCommandPort, discoveryPersonaMemoryEnabled, objectivePlanningPersonaMemoryEnabled, model,
         runner: options.turnBoundaryCompactionRunner,
         reload: async () => { const loaded = await (options.stateLoader?.(pool, lease, now(), { consumeWaitOutcomes: false, durableWaitControlReader: durableWaitPort }) ?? loadCanonicalTurnState(pool, lease, now(), { consumeWaitOutcomes: false, durableWaitControlReader: durableWaitPort })); return selectedJobBatch ? scopeSelectedJobBatchRootState(loaded, selectedJobBatch.binding.selectedJobIds) : loaded },
       }),
     })
     state = preparedContext.state
-    const nativeRecovery = preparedContext.nativeRecovery, recoveredFinalCandidate = recoveredScheduledCandidate === null
-      ? undefined : recoveredScheduledCandidate?.candidateText ?? nativeRecovery.candidateText
+    const nativeRecovery = preparedContext.nativeRecovery, recoveredFinalCandidate = recoveredScheduledCandidate === null ? undefined : recoveredScheduledCandidate?.candidateText ?? nativeRecovery.candidateText
     const modelSnapshot = preparedContext.modelSnapshot
     const routeTool = createToolRouterExecutor(toolRuntime.router)
     const rootToolGuards = createCanonicalRootToolGuards({ interactiveDiscoveryMode, selectedJobMode: selectedJobRootMode, objectiveTaskGraphMode: objectiveTaskGraphMode || Boolean(selectedJobBatch), objectiveRootTools: rootTools, routeTool, validateArguments: (name, args, version) => toolRuntime.registry.validateArguments(name, args, version) })
-    const contextBuilder = createCanonicalTurnContextBuilder({
+    const contextBuilder = withObjectiveLastSlotRepairContext(createCanonicalTurnContextBuilder({
       pool, store: createPgInputClaimStore(pool, state.scope), baseBuilder: contextBuilderFactory?.call(options, { pool, scope: state.scope }), scope: state.scope, lease,
       rootTaskId: root.id, rootAttemptCount: root.attemptCount, rootInputId: state.rootInputId,
       turnInput: state.turnInput, rootTaskObjective: { goal: root.goal, successCriteria: root.successCriteria },
       taskGraphTemplateRoles: setup.taskGraphTemplateRoles,
-      planningEnabled: taskGraphPlanningEnabled, selectedJobMode: selectedJobRootMode, objectiveTaskGraphMode, discoveryPersonaMemoryEnabled,
+      planningEnabled: taskGraphPlanningEnabled, selectedJobMode: selectedJobRootMode, objectiveTaskGraphMode, discoveryPersonaMemoryEnabled, objectivePlanningPersonaMemoryEnabled,
       readObjectiveTailorCatalog: productionFlags?.objectiveTailorEnabled === true ? options.taskGraphCommandPort?.readObjectiveTailorCatalog?.bind(options.taskGraphCommandPort) : undefined,
       readObjectiveTailorWaveCatalog: productionFlags?.objectiveTailorWavesEnabled === true ? options.taskGraphCommandPort?.readObjectiveTailorWaveCatalog?.bind(options.taskGraphCommandPort) : undefined,
       objectiveTailorToolVersion,
@@ -209,7 +210,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
       crossSessionRootTaskHistoryEnabled: crossSessionRootTaskHistoryEnabled && taskGraphPlanningEnabled && !selectedJobRootMode,
       objectiveHistoryIndexEnabled: productionFlags?.objectiveHistoryIndexEnabled === true && taskGraphPlanningEnabled && !selectedJobRootMode,
       selectedJobMemories: state.selectedJobMemories, selectedJobId: selectedJobPreparation?.jobId,
-    })
+    }), objectiveTaskGraphMode && taskGraphPlanningEnabled && state.source === "user" && state.automationRunMode === undefined && !selectedJobRootMode && !scheduledDraftMode ? root.id : undefined)
     const actorRole = (record(state.toolPolicySnapshot).role as PolicyRole | undefined) ?? "orchestrator"
     let webOwnsExecution = false
     const rootCompletionGate = scheduledPipeline.attachCompletion({ gate: createCanonicalRootCompletionGate({
