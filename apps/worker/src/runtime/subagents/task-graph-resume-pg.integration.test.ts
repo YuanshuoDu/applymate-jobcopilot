@@ -18524,6 +18524,36 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         status: "completed", inputThroughSequence: heldStep.inputThroughSequence,
         consumedInputIds: consumedIds, rootStepCount: 3, rootAgendaCount: 3, agendaEventId: heldStep.agendaEventId,
         stepStarted: 1, agendas: 1, modelStarted: 1, modelCompleted: 1, modelFailed: 0 })
+      const reconciliation = await pool!.query<{
+        callCount: number; completedCallCount: number; resultCount: number; acceptedResultCount: number
+      }>(`WITH scoped_items AS (
+           SELECT item."type", item."status", item."content"
+             FROM "agent_items" AS item
+             JOIN "agent_steps" AS step ON step."id"=item."stepId" AND step."sessionId"=item."sessionId"
+               AND step."turnId"=item."turnId" AND step."taskId"=item."taskId"
+             JOIN "agent_turns" AS turn ON turn."id"=step."turnId" AND turn."sessionId"=step."sessionId"
+               AND turn."rootTaskId"=step."taskId" AND turn."userId"=$5
+             JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+            WHERE item."sessionId"=$2 AND item."turnId"=$3
+              AND item."taskId"=$4 AND item."stepId"=$1 AND item."type" IN ('tool_call','tool_result')
+         ), calls AS (
+           SELECT "content"->>'toolCallId' AS "toolCallId", "status", "content"
+             FROM scoped_items WHERE "type"='tool_call' AND "content"->>'toolName'='agent.reconcile'
+         ), results AS (
+           SELECT result."status", result."content", call."content" AS "callContent"
+             FROM calls AS call JOIN scoped_items AS result
+               ON result."type"='tool_result' AND result."content"->>'toolCallId'=call."toolCallId"
+         )
+         SELECT (SELECT COUNT(*)::int FROM calls) AS "callCount",
+           (SELECT COUNT(*)::int FROM calls WHERE "status"='completed') AS "completedCallCount",
+           (SELECT COUNT(*)::int FROM results) AS "resultCount",
+           (SELECT COUNT(*)::int FROM results WHERE "status"='completed'
+             AND "content"->>'errorCode' IS NULL
+             AND "content"->'output'->>'decision'='keep'
+             AND ("content"->'output'->>'revision')=("callContent"->'input'->>'expectedRevision')
+             AND "content"->'output'->>'reconciledInputCount'='72') AS "acceptedResultCount"`,
+      [heldStep.id, value.sessionId, value.turnId, rootTaskId, value.userId])
+      expect(reconciliation.rows).toEqual([{ callCount: 1, completedCallCount: 1, resultCount: 1, acceptedResultCount: 1 }])
       const completedTurn = await pool!.query<{ status: string; finalResponse: string | null }>(
         `SELECT "status", "finalResponse" FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`,
         [value.turnId, value.sessionId, value.userId],
@@ -18571,7 +18601,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(workerThree.output.filter(line => line === "P3_BOUNDED_V1_OBJECTIVE_FINAL_CANDIDATE")).toHaveLength(1)
       const rounds = workerThree.output.filter(line => line.startsWith("P3_OBJECTIVE_ROOT_MODEL_STREAM "))
         .map(line => record(JSON.parse(line.slice("P3_OBJECTIVE_ROOT_MODEL_STREAM ".length)))?.round)
-      expect(rounds).toEqual([1])
+      expect(rounds).toEqual([1, 2])
       await stopProcessFixture(workerThree)
       workerThree = undefined
     } finally {

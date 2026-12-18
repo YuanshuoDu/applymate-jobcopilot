@@ -38,6 +38,7 @@ const discoveryRecoveryWaitCallId = "p3-process-restart-discovery-recovery-wait-
 const discoveryRecoveryWaitKey = "p3-process-restart-discovery-recovery-wait"
 const discoveryAnalystPlanCallId = "p3-process-restart-discovery-analyst-plan"
 const discoveryAnalystWaitCallId = "p3-process-restart-discovery-analyst-wait"
+const boundedV1ObjectiveReconcileCallId = "p3-process-restart-bounded-v1-steering-reconcile"
 const discoveryFinalMarker = "p3-process-restart-discovery-shortlist-ready"
 const processRestartSearchInput = Object.freeze({ target: "Software Engineer", location: "Dublin", limit: 10 })
 const successiveSeattleKey = "scout-seattle", successiveDublinKey = "scout-dublin-replacement", successiveBerlinKey = "scout-berlin-final"
@@ -3478,6 +3479,23 @@ async function startDiscoveryRuntime(workerOwnerId, resume, workerLeaseOwnerIds 
                 && record(outcome.tasks[0])?.role === "scout" && record(outcome.tasks[0])?.status === "completed")
             } finally { checkingArchivedScoutWait = false }
             assertPassedVerificationReport(record(archivedScoutWait.tasks[0])?.verificationReport, "candidate-count")
+            if (!request.tools.some(tool => record(tool)?.name === "agent.reconcile")) {
+              throw new Error("p3_bounded_v1_objective_reconcile_tool_missing")
+            }
+            if (!Number.isSafeInteger(graph.revision) || graph.revision < 0) {
+              throw new Error("p3_bounded_v1_objective_graph_revision_invalid")
+            }
+            const reconciliation = record(latestToolResult(request, boundedV1ObjectiveReconcileCallId))
+            if (reconciliation === null && modelRounds === 1) {
+              yield toolCall(boundedV1ObjectiveReconcileCallId, "agent.reconcile", {
+                decision: "keep", expectedRevision: graph.revision,
+              })
+              yield { type: "completed", finishReason: "tool_calls" }; return
+            }
+            if (modelRounds !== 2 || reconciliation?.decision !== "keep"
+              || reconciliation.revision !== graph.revision || reconciliation.reconciledInputCount !== 72) {
+              throw new Error("p3_bounded_v1_objective_reconcile_receipt_invalid")
+            }
             say("P3_BOUNDED_V1_OBJECTIVE_FINAL_CANDIDATE")
             yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.final", response: "p3-process-restart-bounded-v1-witness" }) }
             yield { type: "completed", finishReason: "stop" }; return
