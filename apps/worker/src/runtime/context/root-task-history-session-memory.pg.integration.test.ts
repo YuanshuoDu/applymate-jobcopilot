@@ -1226,7 +1226,8 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       expect(firstDispatch.dispatched).toBe(1)
       const firstJob = await queue.getJob(turnJobId(fixture.turnId, 0))
       if (!firstJob) throw new Error("Initial canonical dispatch was not queued")
-      expect(await firstJob.waitUntilFinished(events, WAIT_TIMEOUT_MS)).toEqual({ status: "skipped", reasonCode: "lease_not_available" })
+      await expect(firstJob.waitUntilFinished(events, WAIT_TIMEOUT_MS))
+        .rejects.toThrow("TurnEngine persistence conflict: root terminal chronology receipt")
       expect(maintenanceRejectCount).toBe(1)
       expect(await readReleaseLocatorState(fixture)).toMatchObject({ status: "in_progress", leaseOwnerId: `history-initial-${suffix}`,
         terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null })
