@@ -132,6 +132,70 @@ function resumedFailureCategory(error: unknown): string {
   if (typeof value.code === "string") return "coded_error"
   return "other"
 }
+async function agendaStartProofDiagnostic(pool: Pool, facts: QueueFailureFacts): Promise<string> {
+  try {
+    const result = await pool.query<{ stepStatus: unknown; stepAttempt: unknown; stepUnfinished: unknown; stepUnstartedEffects: unknown;
+      profileValid: unknown; candidateCount: unknown; ownerCount: unknown; payloadCount: unknown; positiveSequenceCount: unknown;
+      beforeAgendaCount: unknown; agendaCount: unknown; otherSteps: unknown; itemCount: unknown; waitCount: unknown; startSequence: unknown }>(`
+      SELECT step."status" AS "stepStatus", step."attempt" AS "stepAttempt",
+        (step."completedAt" IS NULL AND step."errorCode" IS NULL AND step."finishReason" IS NULL) AS "stepUnfinished",
+        (step."providerResponseId" IS NULL AND step."providerConversationId" IS NULL AND step."inputTokens" = 0
+          AND step."outputTokens" = 0 AND step."estimatedCostUsd" = 0) AS "stepUnstartedEffects",
+        (jsonb_typeof(step."modelProfileSnapshot") = 'object'
+          AND jsonb_typeof(step."modelProfileSnapshot"->'provider') = 'string'
+          AND jsonb_typeof(step."modelProfileSnapshot"->'model') = 'string') AS "profileValid",
+        COUNT(started."id")::int AS "candidateCount",
+        COUNT(started."id") FILTER (WHERE started."actor" = 'orchestrator' AND started."taskId" = step."taskId"
+          AND started."itemId" IS NULL AND started."correlationId" = step."id"
+          AND started."idempotencyKey" = 'turn:' || step."turnId" || ':event:step-started:' || step."id")::int AS "ownerCount",
+        COUNT(started."id") FILTER (WHERE started."payload" - ARRAY['ordinal','stepId','taskId'] = '{}'::jsonb
+          AND started."payload"->>'stepId' = step."id" AND started."payload"->>'taskId' = step."taskId"
+          AND started."payload"->'ordinal' = to_jsonb(step."ordinal"))::int AS "payloadCount",
+        COUNT(started."id") FILTER (WHERE started."sequence" > 0)::int AS "positiveSequenceCount",
+        COUNT(started."id") FILTER (WHERE started."sequence" < (
+          SELECT MIN(agenda."sequence") FROM "agent_events" AS agenda
+          WHERE agenda."sessionId" = step."sessionId" AND agenda."turnId" = step."turnId"
+            AND agenda."type" = 'cognitive.agenda' AND (agenda."correlationId" = step."id"
+              OR agenda."payload"->>'stepId' = step."id" OR agenda."payload"->'payload'->>'stepId' = step."id"
+              OR agenda."idempotencyKey" = 'turn:' || step."turnId" || ':event:cognitive-agenda:' || step."id")))::int AS "beforeAgendaCount",
+        (SELECT COUNT(*)::int FROM "agent_events" AS agenda WHERE agenda."sessionId" = step."sessionId"
+          AND agenda."turnId" = step."turnId" AND agenda."type" = 'cognitive.agenda'
+          AND (agenda."correlationId" = step."id" OR agenda."payload"->>'stepId' = step."id"
+            OR agenda."payload"->'payload'->>'stepId' = step."id")) AS "agendaCount",
+        (SELECT COUNT(*)::int FROM "agent_steps" AS other WHERE other."sessionId" = step."sessionId"
+          AND other."turnId" = step."turnId" AND (other."taskId" IS NULL OR other."taskId" = step."taskId")
+          AND other."id" <> step."id" AND (other."ordinal" >= step."ordinal" OR other."status" = 'streaming')) AS "otherSteps",
+        (SELECT COUNT(*)::int FROM "agent_items" AS item WHERE item."sessionId" = step."sessionId"
+          AND item."turnId" = step."turnId" AND item."stepId" = step."id") AS "itemCount",
+        (SELECT COUNT(*)::int FROM "agent_wait_conditions" AS wait WHERE wait."sessionId" = step."sessionId"
+          AND wait."turnId" = step."turnId" AND wait."stepId" = step."id") AS "waitCount",
+        MIN(started."sequence") AS "startSequence"
+      FROM "agent_steps" AS step JOIN "agent_sessions" AS session
+        ON session."id" = step."sessionId" AND session."userId" = $1
+      LEFT JOIN "agent_events" AS started ON started."sessionId" = step."sessionId" AND started."turnId" = step."turnId"
+        AND started."type" = 'step.started' AND (started."correlationId" = step."id"
+          OR started."idempotencyKey" = 'turn:' || step."turnId" || ':event:step-started:' || step."id")
+      WHERE step."sessionId" = $2 AND step."turnId" = $3 AND step."taskId" = $4 AND step."id" = $5
+      GROUP BY step."sessionId", step."turnId", step."taskId", step."id", step."ordinal", step."status", step."attempt",
+        step."completedAt", step."errorCode", step."finishReason", step."providerResponseId", step."providerConversationId",
+        step."inputTokens", step."outputTokens", step."estimatedCostUsd", step."modelProfileSnapshot"`,
+    [facts.userId, facts.sessionId, facts.turnId, facts.rootTaskId, facts.oldStepId])
+    const row = result.rows[0]
+    if (result.rows.length !== 1 || !row) return "row_missing_or_ambiguous"
+    const laterTypes = row.startSequence == null ? [] : (await pool.query<{ eventType: unknown; count: unknown }>(`
+      SELECT event."type" AS "eventType", COUNT(*)::int AS "count" FROM "agent_events" AS event
+      WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."sequence" > $3
+      GROUP BY event."type" ORDER BY event."type" LIMIT 12`, [facts.sessionId, facts.turnId, row.startSequence])).rows
+    const allowed = ["turn.started", "input.accepted", "step.started", "step.completed", "cognitive.agenda", "model.started",
+      "model.completed", "model.usage", "tool.call", "tool.result", "tool_call.completed", "tool_result.completed"]
+    const events = laterTypes.map(item => `${safeCategory(item.eventType, allowed)}:${safeCount(item.count)}`).join(",") || "none"
+    return `step_${safeCategory(row.stepStatus, STEP_STATES)}_attempt_one_${yesNo(row.stepAttempt === 1)}_unfinished_${yesNo(row.stepUnfinished)}`
+      + `_effects_clear_${yesNo(row.stepUnstartedEffects)}_profile_${yesNo(row.profileValid)}_starts_${safeCount(row.candidateCount)}`
+      + `_start_owner_${safeCount(row.ownerCount)}_payload_${safeCount(row.payloadCount)}_positive_seq_${safeCount(row.positiveSequenceCount)}`
+      + `_before_agenda_${safeCount(row.beforeAgendaCount)}_agendas_${safeCount(row.agendaCount)}_other_steps_${safeCount(row.otherSteps)}`
+      + `_items_${safeCount(row.itemCount)}_waits_${safeCount(row.waitCount)}_later_types_${events}`
+  } catch { return "projection_unavailable" }
+}
 
 /** Execute the real COMMIT, then simulate losing only its acknowledgement. */
 function loseCommitAcknowledgement(pool: Pool): { pool: Pick<Pool, "connect">; discarded: () => boolean } {
@@ -403,6 +467,7 @@ async function queueFailureDiagnostic(pool: Pool, facts: QueueFailureFacts, resu
       + `_old_model_starts_${safeCount(event?.oldModelStarts)}_retirement_receipts_${safeCount(event?.retirementReceipts)}`
       + `_old_tool_items_${safeCount(item?.oldToolItems)}`
   } catch { durable = "projection_unavailable" }
+  const agendaStartProof = await agendaStartProofDiagnostic(pool, facts)
   const updates = facts.retirementUpdates === 1 ? "updated" : facts.retirementUpdates === 0 ? "not_updated" : "unexpected_count"
   const ack = facts.lostAcknowledgements === 1 ? "lost" : facts.lostAcknowledgements === 0 ? "not_lost" : "unexpected_count"
   const count = (value: number) => safeCount(value)
@@ -419,6 +484,7 @@ async function queueFailureDiagnostic(pool: Pool, facts: QueueFailureFacts, resu
     + `_runtime_stage_${safeCategory(facts.runtimeFailureStage, [...RUNTIME_FAILURE_MODULES, "none", "missing", "other"])}_result_${result ? safeQueueResultCategory(result) : "rejected"}_${durable}`
     + `_runtime_location_${facts.runtimeFailureLocation}`
     + `_agenda_rejection_${safeCategory(facts.agendaResumeReject, AGENDA_RESUME_REJECTIONS)}`
+    + `_start_proof_${agendaStartProof}`
 }
 async function expireSyntheticAgendaLeases(
   pool: Pool,
