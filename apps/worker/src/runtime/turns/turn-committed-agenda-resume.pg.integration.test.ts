@@ -590,7 +590,11 @@ async function scoutFailureProjection(pool: Pool, input: Readonly<{
       + `_task_created_${safeCount(row.taskCreated)}_task_started_${safeCount(row.taskStarted)}`
       + `_task_completed_${safeCount(row.taskCompleted)}_task_failed_${safeCount(row.taskFailed)}`
       + `_task_cancelled_${safeCount(row.taskCancelled)}_task_interrupted_${safeCount(row.taskInterrupted)}`
-  } catch { return `scout_capture_unavailable_manager_${managerStatus}_manager_failure_${managerFailure}` }
+  } catch (error: unknown) {
+    const databaseCode = record(error)?.code == null ? "missing" : safeCategory(record(error)?.code,
+      ["42601", "42703", "42P01", "42804", "42883", "22P02", "23505", "40001", "40P01", "08006"])
+    return `scout_capture_unavailable_manager_${managerStatus}_manager_failure_${managerFailure}_db_${databaseCode}`
+  }
 }
 
 /** Failure-only projection. It emits closed statuses and booleans, never row identifiers or stored content. */
