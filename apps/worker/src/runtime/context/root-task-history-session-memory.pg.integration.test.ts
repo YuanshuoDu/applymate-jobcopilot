@@ -1234,7 +1234,7 @@ describePg("root task history Session authorization PostgreSQL serialization", (
         ? "terminal_chronology_conflict" : "other_rejected")
       const terminalProofPreflight = await pool!.query<{ rootRows: string; rootFailed: boolean; rootLeaseFree: boolean;
         rootFirstAttempt: boolean; rootCompleted: boolean; rootOpen: boolean; rootNoNextAttempt: boolean;
-        failedEvents: string; exactFailedEvent: boolean }>(`WITH owned_turn AS (
+        failedEvents: string; exactFailedEvent: boolean; failedEventErrorCode: string | null }>(`WITH owned_turn AS (
           SELECT turn."id", turn."sessionId", turn."rootTaskId" FROM "agent_turns" AS turn
           JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
           WHERE turn."id"=$3 AND turn."sessionId"=$2 AND turn."userId"=$1 AND turn."rootTaskId"=$4
@@ -1258,7 +1258,11 @@ describePg("root task history Session authorization PostgreSQL serialization", (
           (SELECT COUNT(*)::text FROM failure_event) AS "failedEvents",
           EXISTS (SELECT 1 FROM failure_event WHERE "actor"='orchestrator' AND "correlationId"=$3
             AND left("idempotencyKey",char_length($5))=$5
-            AND "payload"->>'turnId'=$3 AND "payload"->>'taskId'=$4) AS "exactFailedEvent"`,
+            AND "payload"->>'turnId'=$3 AND "payload"->>'taskId'=$4) AS "exactFailedEvent",
+          (SELECT CASE event."payload"->>'errorCode' WHEN 'no_progress' THEN 'no_progress'
+              WHEN 'provider_result_unknown' THEN 'provider_result_unknown' WHEN 'budget_exhausted' THEN 'budget_exhausted'
+              WHEN 'final_unverified' THEN 'final_unverified' WHEN 'turn_execution_error' THEN 'turn_execution_error'
+              ELSE 'other' END FROM failure_event AS event ORDER BY event."sequence" DESC LIMIT 1) AS "failedEventErrorCode"`,
       [userId, sessionId, fixture.turnId, fixture.rootTaskId, `turn:${fixture.turnId}:event:turn-failed:`])
       const terminalProofState = terminalProofPreflight.rows[0]
       const locatorAfterRejectedSettlement = await readReleaseLocatorState(fixture)
@@ -1285,7 +1289,7 @@ describePg("root task history Session authorization PostgreSQL serialization", (
         firstJobOutcome: "lease_not_available",
         maintenanceRejectCount: 1, terminalProofState: { rootRows: "1", rootFailed: true, rootLeaseFree: true,
           rootFirstAttempt: true, rootCompleted: true, rootOpen: true, rootNoNextAttempt: true,
-          failedEvents: "1", exactFailedEvent: true },
+        failedEvents: "1", exactFailedEvent: true, failedEventErrorCode: "no_progress" },
         turnStatus: "in_progress", rootStatus: "failed", turnEvents: "1", toolCalls: "1",
         sourceGeneration: "1", candidateRows: "0", runRows: "0", leaseOwnedByInitialWorker: true,
         terminalEventAbsent: true, terminalWitnessAbsent: true, chronologyEvents: "0", chronologyOutboxes: "0",
