@@ -121,20 +121,6 @@ export async function startProductionAgentRuntime(
   }
 }
 
-/** Close every owned resource and report the first failure after cleanup. */
-async function closeAll(resources: ReadonlyArray<(() => Promise<void>) | undefined>): Promise<void> {
-  let firstError: unknown
-  for (const close of resources) {
-    if (!close) continue
-    try {
-      await close()
-    } catch (error: unknown) {
-      if (firstError === undefined) firstError = error
-    }
-  }
-  if (firstError !== undefined) throw firstError
-}
-
 function assertCanonicalWiring(options: ProductionBootstrapOptions): void {
   if (options.runtime.childExecutionEnabled && !options.subagents) {
     throw new Error("canonical_child_execution_unconfigured")
@@ -161,16 +147,23 @@ export async function createProductionWorkerBootstrap(
   let subagentConsumer: SubagentConsumer | null = null
   let subagentRecovery: SubagentRecovery | null = null
   let ownerHistoryBuild: { close(): Promise<void> } | undefined
-  const closeOwned = (reason: "worker_close" | "bootstrap_failure") => closeAll([
-    ownerHistoryBuild ? () => ownerHistoryBuild!.close() : undefined,
-    subagentConsumer ? async () => { await subagentConsumer!.worker.pause?.(true) } : undefined,
-    subagentRecovery ? () => subagentRecovery!.close() : undefined,
-    waitResolver ? () => waitResolver!.close() : undefined,
-    turnShutdown ? () => turnShutdown!.shutdown(reason) : undefined,
-    turns ? () => options.runtime.manager.shutdown() : undefined,
-    subagentConsumer ? () => subagentConsumer!.close() : undefined,
-    () => options.runtime.close(),
-  ])
+  const closeOwned = async (reason: "worker_close" | "bootstrap_failure") => {
+    const failures: Array<{ reason: unknown } | undefined> = []
+    const close = async (index: number, operation?: () => Promise<void>): Promise<void> => {
+      try { await operation?.() } catch (error: unknown) { failures[index] = { reason: error } }
+    }
+    const ownerHistoryClose = close(0, ownerHistoryBuild ? () => ownerHistoryBuild!.close() : undefined)
+    await close(1, subagentConsumer ? async () => { await subagentConsumer!.worker.pause?.(true) } : undefined)
+    await close(2, subagentRecovery ? () => subagentRecovery!.close() : undefined)
+    await close(3, waitResolver ? () => waitResolver!.close() : undefined)
+    const turnClose = close(4, turnShutdown ? () => turnShutdown!.shutdown(reason) : undefined)
+    await Promise.all([ownerHistoryClose, turnClose])
+    await close(5, turns ? () => options.runtime.manager.shutdown() : undefined)
+    await close(6, subagentConsumer ? () => subagentConsumer!.close() : undefined)
+    await close(7, () => options.runtime.close())
+    const firstFailure = failures.find(failure => failure !== undefined)
+    if (firstFailure) throw firstFailure.reason
+  }
   try {
     assertCanonicalWiring(options)
     if (!turnFactory) turnFactory = (await import("../runtime/turns/turn-queue.js")).createTurnQueue
