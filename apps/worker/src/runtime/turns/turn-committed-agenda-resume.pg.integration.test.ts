@@ -1403,6 +1403,7 @@ describeWithPostgres("committed Objective Step on disposable PostgreSQL", () => 
       expect(counts.rows[0]).toEqual({ steps: "1", starts: scenario === "steer" ? "0" : "1", exactStep: true, exactStart: scenario === "model_started" })
       expect(originalStream).not.toHaveBeenCalled()
       await queueRetirementWitness(pool, commands, scenario === "steer" ? "before_reopen" : "after_context_before_model_start")
+      if (scenario === "steer") await queueRetirementWitness(pool, commands, "process_restart_cuts")
     } finally {
       originalAbort.abort(); resumedAbort.abort(); holdOriginal.resolve(); holdModel.resolve()
       try { await bounded(Promise.allSettled([originalRun, resumedRun].filter((run): run is Promise<unknown> => !!run)), "fixture_join_timeout"); joined = true }
@@ -1414,12 +1415,6 @@ describeWithPostgres("committed Objective Step on disposable PostgreSQL", () => 
         }
       }
     }
-  }, 45_000)
-
-  it("recovers after real Worker loss at retirement and successor-agenda cuts", async () => {
-    const commands = await webCommands()
-    try { await queueRetirementWitness(pool, commands, "process_restart_cuts") }
-    finally { await commands.prisma.$disconnect() }
   }, 120_000)
 
   it("rejects an older streaming Root in the real historical successor query", async () => {
