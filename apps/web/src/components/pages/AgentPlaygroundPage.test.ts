@@ -60,6 +60,13 @@ describe('Agent workspace responsive layout', () => {
     expect(source).not.toContain('liveSessionId')
   })
 
+  it('shows only the current read-only recovery projection and refreshes it on lifecycle changes', () => {
+    expect(source).toContain('scheduledPipelineRecoveryReason, turnStateReadiness')
+    expect(source).toContain('<ScheduledSourceChangeRecoveryNotice reason={scheduledPipelineRecoveryReason} turnStatus={activeTurn?.status} />')
+    expect(source).toMatch(/refetchTurnState\(\)\n\s*\}, \[refetchTurnState, selectedSessionId, timeline\.lifecycleRevision\]\)/)
+    expect(source).toContain('shouldRefetchTurnStateAfterAutomationRun(selectedSessionId, sessionId)')
+  })
+
   it('shows only the canonical active Turn goal while preserving the conversation title', () => {
     expect(source).toContain('<AgentCurrentObjective goal={activeTurn?.goal} />')
     expect(source).toContain('conversationTitle={conversationTitle}')
