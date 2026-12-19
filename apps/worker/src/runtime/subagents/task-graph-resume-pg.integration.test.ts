@@ -343,8 +343,14 @@ const SELECTED_JOB_REVIEW_READ_CALL_ID = "ac6-selected-job-review-read"
 const SELECTED_JOB_REVIEW_CALL_ID = "ac6-selected-job-review-receipt"
 const SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS = Object.freeze({
   commandReceived: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_COMMAND_RECEIVED",
+  managerRunInvoked: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_MANAGER_RUN_INVOKED",
+  fixtureLeaseAccepted: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_FIXTURE_LEASE_ACCEPTED",
+  childExecutorInvoked: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_CHILD_EXECUTOR_INVOKED",
+  childExecutorRejected: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_CHILD_EXECUTOR_REJECTED",
+  childExecutorSettled: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_CHILD_EXECUTOR_SETTLED",
   round1Entered: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_ROUND_1_ENTERED",
   artifactVersionReadYieldReached: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_ARTIFACT_VERSION_READ_YIELD_REACHED",
+  artifactVersionReadResultVerified: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_ARTIFACT_VERSION_READ_RESULT_VERIFIED",
   round2Entered: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_ROUND_2_ENTERED",
   readyEmissionReached: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_READY_EMISSION_REACHED",
 })
@@ -4361,8 +4367,14 @@ async function reviewSelectedJobThroughRestartedWorker(
     }
     const phaseEvidence = {
       commandReceived: stopReviewPhaseLines.has(SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS.commandReceived),
+      managerRunInvoked: stopReviewPhaseLines.has(SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS.managerRunInvoked),
+      fixtureLeaseAccepted: stopReviewPhaseLines.has(SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS.fixtureLeaseAccepted),
+      childExecutorInvoked: stopReviewPhaseLines.has(SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS.childExecutorInvoked),
+      childExecutorRejected: stopReviewPhaseLines.has(SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS.childExecutorRejected),
+      childExecutorSettled: stopReviewPhaseLines.has(SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS.childExecutorSettled),
       round1Entered: stopReviewPhaseLines.has(SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS.round1Entered),
       artifactVersionReadYieldReached: stopReviewPhaseLines.has(SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS.artifactVersionReadYieldReached),
+      artifactVersionReadResultVerified: stopReviewPhaseLines.has(SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS.artifactVersionReadResultVerified),
       round2Entered: stopReviewPhaseLines.has(SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS.round2Entered),
       readyEmissionReached: stopReviewPhaseLines.has(SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS.readyEmissionReached),
     }
@@ -15825,9 +15837,10 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     let rootRuntimeExecutions = 0
     let descendantExecuted = false
     let resumedAfterFailure = false
-    let failedResumeRootStage: "not_started" | "initial_plan" | "initial_wait" | "resumed_root" | "graph_status" | "hydrated_wait" | "resumed" = "not_started"
+    let failedResumeRootStage: "not_started" | "initial_plan" | "initial_wait" | "resumed_root" | "graph_status" | "hydrated_wait" | "resumed" | "repeat_denial" = "not_started"
     let failedResumeGraphStatusReached = false
     let failedResumeGraphStatuses: Array<{ key: "prerequisite" | "dependent"; status: string }> = []
+    let failedResumeGraphRevision: number | null = null
     let failedResumeWaitStatus: string | null = null
     let failedResumeWaitTaskCount: number | null = null
     const failedResumeDiagnostic = () => JSON.stringify({
@@ -15975,6 +15988,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               const graph = currentGraphFromRequest(request)
               const nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
               failedResumeGraphStatusReached = graph?.kind === "task_graph_current" && nodes.length > 0
+              failedResumeGraphRevision = typeof graph?.revision === "number" ? graph.revision : null
               failedResumeGraphStatuses = nodes.flatMap(node => {
                 const key = node?.key
                 const status = diagnosticEnum(node?.status, TASK_DIAGNOSTIC_STATUSES)
@@ -16019,6 +16033,30 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               expect(prematureCancellation.rowCount).toBe(0)
               resumedAfterFailure = true
               failedResumeRootStage = "resumed"
+              yield { type: "text_delta", text: FAILURE_FINAL_MARKER }
+              yield { type: "completed", finishReason: "stop" }
+              return
+            }
+            if (execution === 2 && modelRounds === 2) {
+              failedResumeRootStage = "repeat_denial"
+              const graph = currentGraphFromRequest(request)
+              const nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
+              expect(graph?.kind).toBe("task_graph_current")
+              expect(Number.isSafeInteger(failedResumeGraphRevision)).toBe(true)
+              expect(graph?.revision).toBe(failedResumeGraphRevision)
+              expect(nodes.map(node => [node?.key, node?.status])).toEqual([
+                ["prerequisite", "failed"], ["dependent", "waiting"],
+              ])
+              const outcome = waitOutcomeFromRequest(request, 1)
+              expect(outcome.status).toBe("ready")
+              expect(outcome.tasks.map(task => record(task)?.status)).toEqual(["failed"])
+              const priorRejection = await pool!.query<{ payload: unknown }>(
+                `SELECT "payload" FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2
+                 AND "type" = 'final.rejected' AND "payload"->>'blocker' = 'task_graph_verification_unverified'`,
+                [failureOwner.sessionId, failureOwner.turnId],
+              )
+              expect(priorRejection.rows).toHaveLength(1)
+              expect(record(priorRejection.rows[0]?.payload)).toMatchObject({ blocker: "task_graph_verification_unverified" })
               yield { type: "text_delta", text: FAILURE_FINAL_MARKER }
               yield { type: "completed", finishReason: "stop" }
               return
@@ -16091,12 +16129,25 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     expect(descendantExecuted).toBe(false)
     expect(turn.rows[0]?.status).toBe("failed")
     expect(turn.rows[0]?.finalResponse ?? "").not.toContain(FAILURE_FINAL_MARKER)
-    const finalRejection = await pool!.query<{ payload: unknown }>(
+    expect(record(JSON.parse(turn.rows[0]?.finalResponse ?? "null"))).toMatchObject({
+      completed: false, terminalReason: "no_progress",
+    })
+    const finalRejections = await pool!.query<{ payload: unknown }>(
       `SELECT "payload" FROM "agent_events" WHERE "turnId" = $1 AND "sessionId" = $2 AND "type" = 'final.rejected'
-       AND "payload"->>'blocker' = 'task_graph_verification_unverified' ORDER BY "sequence" DESC LIMIT 1`,
+       AND "payload"->>'blocker' = 'task_graph_verification_unverified' ORDER BY "sequence"`,
       [failureOwner.turnId, failureOwner.sessionId],
     )
-    expect(record(finalRejection.rows[0]?.payload)).toMatchObject({ blocker: "task_graph_verification_unverified" })
+    expect(finalRejections.rows).toHaveLength(2)
+    for (const rejection of finalRejections.rows) {
+      expect(record(rejection.payload)).toMatchObject({ blocker: "task_graph_verification_unverified" })
+    }
+    const noProgressFailure = await pool!.query<{ payload: unknown }>(
+      `SELECT "payload" FROM "agent_events" WHERE "turnId" = $1 AND "sessionId" = $2
+       AND "type" = 'turn.failed' AND "payload"->>'errorCode' = 'no_progress'`,
+      [failureOwner.turnId, failureOwner.sessionId],
+    )
+    expect(noProgressFailure.rows).toHaveLength(1)
+    expect(record(noProgressFailure.rows[0]?.payload)?.final).toMatchObject({ completed: false, terminalReason: "no_progress" })
 
     const children = await pool!.query<{ id: string; goal: string; status: string }>(
       `SELECT "id", "goal", "status" FROM "sub_agent_tasks"
