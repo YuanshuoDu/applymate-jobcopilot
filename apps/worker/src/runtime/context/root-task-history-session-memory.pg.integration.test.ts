@@ -1146,6 +1146,35 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       },
       query: pool!.query.bind(pool!),
     } as unknown as Pool
+    let rootFinishCalls = 0
+    let rootFinishOutcome: "not_called" | "committed" | "root_session_fenced" | "root_turn_fenced" | "root_task_fenced"
+      | "root_task_terminal" | "root_task_terminal_receipt_conflict" | "task_graph_session_fenced" | "task_graph_turn_fenced"
+      | "task_graph_failed_root_fenced" | "task_graph_failed_root_scope_invalid" | "task_graph_failed_root_membership_invalid"
+      | "task_graph_failed_root_transition_invalid" | "task_graph_failed_root_child_scope_invalid"
+      | "task_graph_failed_root_child_fenced" | "root_objective_history_projection_failed" | "other_error" = "not_called"
+    const rootTaskStore = createPgRootTaskStore(guardedPool as never)
+    const observedRootTaskStore: NonNullable<CanonicalTurnRuntimeOptions["rootTaskStore"]> = {
+      ...rootTaskStore,
+      async finish(input) {
+        rootFinishCalls += 1
+        try {
+          await rootTaskStore.finish(input)
+          rootFinishOutcome = "committed"
+        } catch (error: unknown) {
+          const category = error instanceof Error ? error.message : ""
+          const known = new Set([
+            "root_session_fenced", "root_turn_fenced", "root_task_fenced", "root_task_terminal",
+            "root_task_terminal_receipt_conflict", "task_graph_session_fenced", "task_graph_turn_fenced",
+            "task_graph_failed_root_fenced", "task_graph_failed_root_scope_invalid",
+            "task_graph_failed_root_membership_invalid", "task_graph_failed_root_transition_invalid",
+            "task_graph_failed_root_child_scope_invalid", "task_graph_failed_root_child_fenced",
+            "root_objective_history_projection_failed",
+          ])
+          rootFinishOutcome = known.has(category) ? category as typeof rootFinishOutcome : "other_error"
+          throw error
+        }
+      },
+    }
     const searchDefinition: RuntimeToolDefinition = {
       schemaVersion, name: "jobs.search", version: "1", description: "Read the local job fixture",
       capabilities: ["read"], inputSchema: Type.Object({}),
@@ -1193,6 +1222,7 @@ describePg("root task history Session authorization PostgreSQL serialization", (
     const { createCanonicalTurnRuntime } = await import("../canonical-turn-runtime.js")
     const runtime = await createCanonicalTurnRuntime(guardedPool, {
       workerId: `history-terminal-${suffix}`, privateTerminalHistoryMaintenance: true,
+      rootTaskStore: observedRootTaskStore,
       executionProjection: createCanonicalExecutionProjection(guardedPool), sessionProjection: createCanonicalSessionProjection(guardedPool),
       selectedJobPreparationLoader: async () => undefined, applicationFillPreparationLoader: async () => undefined,
       toolRuntimeFactory,
@@ -1271,6 +1301,8 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       expect({
         firstJobOutcome,
         maintenanceRejectCount,
+        rootFinishCalls,
+        rootFinishOutcome,
         terminalProofState,
         turnStatus: factsAfterRejectedSettlement.turnStatus,
         rootStatus: factsAfterRejectedSettlement.rootStatus,
@@ -1287,7 +1319,8 @@ describePg("root task history Session authorization PostgreSQL serialization", (
         chronologyOutboxes: chronologyAfterRejectedSettlement.outboxes,
       }).toEqual({
         firstJobOutcome: "lease_not_available",
-        maintenanceRejectCount: 1, terminalProofState: { rootRows: "1", rootFailed: true, rootLeaseFree: true,
+        maintenanceRejectCount: 1, rootFinishCalls: 1, rootFinishOutcome: "committed",
+        terminalProofState: { rootRows: "1", rootFailed: true, rootLeaseFree: true,
           rootFirstAttempt: true, rootCompleted: true, rootOpen: true, rootNoNextAttempt: true,
         failedEvents: "1", exactFailedEvent: true, failedEventErrorCode: "no_progress" },
         turnStatus: "in_progress", rootStatus: "failed", turnEvents: "1", toolCalls: "1",
