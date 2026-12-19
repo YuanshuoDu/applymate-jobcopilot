@@ -984,7 +984,6 @@ describeWithPostgres("committed Objective Step on disposable PostgreSQL", () => 
       try { await bounded(Promise.allSettled([originalRun, resumedRun].filter((run): run is Promise<unknown> => !!run)), "fixture_join_timeout"); joined = true }
       finally {
         await commands.prisma.$disconnect()
-        await originalRuntime?.close()
         if (joined) {
           await pool.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [sessionId])
           await pool.query(`DELETE FROM "User" WHERE "id" = $1`, [userId])
