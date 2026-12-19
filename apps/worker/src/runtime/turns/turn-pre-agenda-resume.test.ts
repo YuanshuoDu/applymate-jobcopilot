@@ -69,6 +69,7 @@ describe("private pre-agenda successor proof", () => {
     const sql = query.mock.calls[0]?.[0] ?? ""
     expect(sql).toContain(`later."type" = 'agent.steering.marker' AND later."actor" = 'system'`)
     expect(sql).toContain("later.\"id\" = 'steering-marker-event:' || later.\"idempotencyKey'")
+    expect(sql).toContain("'steering-marker:' || $1 || ':' || $2 || ':' || (later.\"payload\"->>'inputId')")
     expect(sql).toContain(`jsonb_object_length(later."payload") = 13`)
     expect(sql).toContain(`later."payload"->>'idempotencyKey' = later."idempotencyKey"`)
     expect(sql).toContain(`marker_input."delivery" = 'steer' AND marker_input."status" = 'consumed' AND marker_input."consumedByStepId" = $4`)
