@@ -147,21 +147,15 @@ function hasUnseparatedUuidComponent(value: string): boolean {
     return !isIdentityDelimiter(value[start - 1]) || !isIdentityDelimiter(value[end])
   })
 }
-function isIdentityDelimiter(value: string | undefined): boolean {
-  return value === undefined || !/[A-Za-z0-9]/u.test(value)
-}
-
+function isIdentityDelimiter(value: string | undefined): boolean { return value === undefined || !/[A-Za-z0-9]/u.test(value) }
 function hasPhoneShapedUnderscoreIdComponent(value: string): boolean {
   const withoutStableId = value.replace(STABLE_ID_COMPONENT, '$1opaque')
   return Array.from(withoutStableId.matchAll(PHONE_SHAPED_UNDERSCORE_ID_COMPONENT))
     .some(([, component]) => !!component && component.replace(/\D/g, '').length >= 10)
 }
-
 function isSafeTerminalIdentity(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0 && value.length <= MAX_TERMINAL_ID_LENGTH
-    && value.trim() === value && !/[\u0000-\u001f\u007f]/u.test(value)
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_TERMINAL_ID_LENGTH && value.trim() === value && !/[\u0000-\u001f\u007f]/u.test(value)
 }
-
 function projectCompletedFinalContent(eventType: string, payload: unknown, identity: StreamItemIdentity): unknown | null {
   if (eventType !== 'item.completed' || !identity.itemId || !isExactRecord(payload, ['itemId', 'status', 'content'])
     || payload.itemId !== identity.itemId || payload.status !== 'completed' || !isRecord(payload.content)) return null
@@ -239,25 +233,18 @@ function redactTaskGraphSnapshot(snapshot: TaskGraphSnapshot, preserveGeneratedT
 }
 
 function isGeneratedRootTaskId(taskId: unknown, turnId: unknown): boolean {
-  const boundedTaskId = boundedText(taskId, TASK_GRAPH_MAX_IDENTIFIER_LENGTH)
-  const boundedTurnId = boundedText(turnId, TASK_GRAPH_MAX_IDENTIFIER_LENGTH)
+  const boundedTaskId = boundedText(taskId, TASK_GRAPH_MAX_IDENTIFIER_LENGTH), boundedTurnId = boundedText(turnId, TASK_GRAPH_MAX_IDENTIFIER_LENGTH)
   if (boundedTaskId === null) return false
   if (SUBAGENT_TASK_ID.test(boundedTaskId)) return true
   return boundedTurnId !== null && boundedTaskId === `root-${boundedTurnId}`
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const prototype = Object.getPrototypeOf(value)
-  return prototype === Object.prototype || prototype === null
+  return !!value && typeof value === 'object' && !Array.isArray(value) && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
 }
-
 function isExactRecord(value: unknown, expectedKeys: readonly string[]): value is Record<string, unknown> {
   if (!isRecord(value)) return false
   const keys = Reflect.ownKeys(value)
   return keys.length === expectedKeys.length && keys.every((key): key is string => typeof key === 'string' && expectedKeys.includes(key))
 }
-
-function boundedText(value: unknown, maximum: number): string | null {
-  return typeof value === 'string' && value.trim().length > 0 && value.length <= maximum ? value : null
-}
+function boundedText(value: unknown, maximum: number): string | null { return typeof value === 'string' && value.trim().length > 0 && value.length <= maximum ? value : null }
