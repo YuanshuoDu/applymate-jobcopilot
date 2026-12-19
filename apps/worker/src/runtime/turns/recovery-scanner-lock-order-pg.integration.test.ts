@@ -971,6 +971,57 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
         expect(candidateAccess.rows[0]).toEqual({ tableAccess: false, lockFunctionAccess: false, writeFunctionAccess: false, authFunctionAccess: false })
       }
 
+      process.env.APPLYMATE_DURABLE_RECOVERY_SCANNER_ENABLED = "true"
+      process.env.AGENT_WORKER_SECRET = scheduledRecoverySecret
+
+      // Hold the oldest stale candidate with a real PostgreSQL row lock. The durable scan must skip it,
+      // advance through the later candidate, finish that fixed sweep, then revisit the released row.
+      await insertOrdinaryCandidate(ordinary, "2031-01-30 00:00:00.001")
+      await insertOrdinaryCandidate(ordinaryTie, "2031-01-30 00:00:00.002")
+      const staleLaneIndex = RECOVERY_SCAN_LANES.indexOf("stale_in_progress")
+      await pool.query(`UPDATE public."agent_recovery_scanner_scheduler" SET "nextLane"=$1 WHERE "id"=1`, [staleLaneIndex])
+      const candidateLockClient = await pool.connect()
+      try {
+        await candidateLockClient.query(`SET search_path TO "${schema}"`)
+        await candidateLockClient.query("BEGIN")
+        const heldCandidate = await candidateLockClient.query<{ id: string }>(
+          `SELECT "id" FROM "${schema}"."agent_turns" WHERE "id"=$1 FOR UPDATE`, [ordinary.turnId])
+        expect(heldCandidate.rows).toEqual([{ id: ordinary.turnId }])
+
+        await expect(scanFresh()).resolves.toEqual([
+          { turnId: ordinaryTie.turnId, sessionId: ordinaryTie.sessionId, previousLeaseVersion: 2 },
+        ])
+        expect(await laneState("stale_in_progress")).toMatchObject({
+          cursorUpdatedAt: "2031-01-30T00:00:00.002", cursorTurnId: ordinaryTie.turnId,
+          throughUpdatedAt: "2031-01-30T00:00:00.002", throughTurnId: ordinaryTie.turnId,
+        })
+        expect((await pool.query(`SELECT "status" FROM "${schema}"."agent_turns" WHERE "id"=$1`,
+          [ordinary.turnId])).rows).toEqual([{ status: "in_progress" }])
+
+        await expect(scanFresh()).resolves.toEqual([])
+        expect(await laneState("stale_in_progress")).toMatchObject({
+          cursorUpdatedAt: null, cursorTurnId: null, throughUpdatedAt: null, throughTurnId: null,
+        })
+      } finally {
+        await candidateLockClient.query("ROLLBACK").catch(() => undefined)
+        candidateLockClient.release()
+      }
+
+      await expect(scanFresh()).resolves.toEqual([
+        { turnId: ordinary.turnId, sessionId: ordinary.sessionId, previousLeaseVersion: 2 },
+      ])
+      await expect(scanFresh()).resolves.toEqual([])
+      expect((await pool.query(`SELECT "status","leaseVersion","revision" FROM "${schema}"."agent_turns"
+        WHERE "id"=ANY($1::text[]) ORDER BY "id"`, [[ordinary.turnId, ordinaryTie.turnId]])).rows).toEqual([
+        { status: "queued", leaseVersion: 3, revision: 4 },
+        { status: "queued", leaseVersion: 3, revision: 4 },
+      ])
+      await pool.query(`TRUNCATE TABLE "${schema}"."agent_turns","${schema}"."agent_sessions",
+        "${schema}"."agent_outbox","${schema}"."application_tasks","${schema}"."application_task_events",
+        "${schema}"."Job","${schema}"."sub_agent_tasks","${schema}"."agent_executions",
+        "${schema}"."agent_approvals","${schema}"."agent_items","${schema}"."submission_attempt"`)
+      await resetCursor()
+
       await insertTerminalCandidate(invalidTerminal, terminalTime, true)
       await insertTerminalCandidate(conflictTerminal, terminalTime)
       await insertTerminalCandidate(validTerminal, terminalTime)
@@ -989,8 +1040,6 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
         .replaceAll("'", "''")
       await pool.query(`CREATE TRIGGER "${companionTriggerName}" BEFORE UPDATE ON "${schema}"."agent_outbox"
         FOR EACH ROW EXECUTE FUNCTION "${schema}"."${companionFunctionName}"('${conflictRecoveryKey}')`)
-      process.env.APPLYMATE_DURABLE_RECOVERY_SCANNER_ENABLED = "true"
-      process.env.AGENT_WORKER_SECRET = scheduledRecoverySecret
 
       // Each bounded round uses a new Pool but the same restricted Worker LOGIN; persisted rows carry progress.
       await expect(scanFresh()).resolves.toEqual([])
