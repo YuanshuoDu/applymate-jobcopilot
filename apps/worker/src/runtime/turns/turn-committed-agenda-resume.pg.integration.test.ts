@@ -535,7 +535,7 @@ async function scoutFailureProjection(pool: Pool, input: Readonly<{
           ORDER BY step."ordinal", step."attempt") FROM "agent_steps" AS step
           WHERE step."sessionId" = task."sessionId" AND step."turnId" = task."turnId" AND step."taskId" = task."id") AS "childSteps",
         (SELECT jsonb_agg(jsonb_build_object('type', item."type", 'toolName', item."content"->>'toolName',
-          'status', COALESCE(item."content"->>'status', item."status'), 'errorCode', item."content"->>'errorCode')
+          'status', COALESCE(item."content"->>'status', item."status"), 'errorCode', item."content"->>'errorCode')
           ORDER BY item."createdAt") FROM "agent_items" AS item
           WHERE item."sessionId" = task."sessionId" AND item."turnId" = task."turnId" AND item."taskId" = task."id"
             AND item."type" IN ('tool_call', 'tool_result')) AS "toolSummary"
