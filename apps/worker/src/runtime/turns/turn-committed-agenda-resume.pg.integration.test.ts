@@ -497,6 +497,7 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
   const originalAgendaCommitted = gate(), holdOriginal = gate(), modelStartAdmission = gate(), releaseModelStart = gate()
   const originalAbort = new AbortController(), active = new TurnExecutionRegistry()
   let turnId: string | undefined, oldRun: Promise<unknown> | undefined, queueRun: Promise<QueueRetirementResult> | undefined
+  let originalRuntime: Awaited<ReturnType<typeof createCanonicalTurnRuntime>> | undefined
   let runtime: Awaited<ReturnType<typeof createCanonicalTurnRuntime>> | undefined, joined = false
   try {
     await pool.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
@@ -522,23 +523,27 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     const root = await createPgRootTaskStore(pool).ensure({ lease: oldLease, goal: objective, modelProfileSnapshot: toRepositoryJson(profile) })
     const oldState = await loadCanonicalTurnState(pool, oldLease)
     if (!oldState.ordinaryObjectiveContextBinding) throw new Error("fixture_queue_objective_binding_missing")
-    const baseStore = createPgTurnEngineStore(pool)
-    const heldStore: TurnEngineStore = { ...baseStore, async appendEvent(input, proof) {
-      const event = await baseStore.appendEvent(input, proof)
-      if (input.type === COGNITIVE_AGENDA_EVENT_TYPE) {
-        originalAgendaCommitted.resolve()
-        await holdOriginal.promise
-        if (originalAbort.signal.aborted) throw new Error("fixture_queue_old_worker_stopped")
-      }
-      return event
-    } }
-    const contextBuilder = () => new StepContextBuilder(createPgInputClaimStore(pool, { userId }), createPgContextOwnerFence(pool))
     const originalStream = vi.fn(async function* () { throw new Error("fixture_queue_old_model_unexpected") })
-    oldRun = new TurnEngine({ lease: oldLease, rootTaskId: root.id, scope: { userId }, goal: objective, snapshot: oldState.snapshot,
-      ordinaryObjectiveContextBinding: oldState.ordinaryObjectiveContextBinding, contextBuilder: contextBuilder(), store: heldStore,
-      model: { id: "fixture-queue-old", profile, stream: originalStream }, tools: [],
-      executeTool: async () => { throw new Error("fixture_queue_old_tool_unexpected") }, rootInputId: oldState.rootInputId ?? started.inputId,
-      signal: originalAbort.signal, maxSteps: 4 }).run()
+    originalRuntime = await createCanonicalTurnRuntime(pool, { workerId: oldLease.ownerId,
+      productionFlags: { taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true,
+        consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false },
+      taskGraphCommandPort: createPgTaskGraphCommandPort(pool), taskGraphTemplates: TASK_GRAPH_TEMPLATES,
+      modelRuntimeFactory: () => ({ adapter: { id: "fixture-queue-old", profile, stream: originalStream }, registry: {} as never, candidates: [] }),
+      authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
+        settleUnknown: async () => undefined, settle: async () => undefined }),
+      turnEngineStoreFactory: (runtimePool, terminalGuard) => {
+        const baseStore = createPgTurnEngineStore(runtimePool, terminalGuard)
+        return { ...baseStore, async appendEvent(input, proof) {
+          const event = await baseStore.appendEvent(input, proof)
+          if (input.type === COGNITIVE_AGENDA_EVENT_TYPE) {
+            originalAgendaCommitted.resolve()
+            await holdOriginal.promise
+            if (originalAbort.signal.aborted) throw new Error("fixture_queue_old_worker_stopped")
+          }
+          return event
+        } }
+      } })
+    oldRun = originalRuntime.execute({ lease: oldLease, signal: originalAbort.signal })
     void oldRun.catch(() => undefined)
     await bounded(Promise.race([originalAgendaCommitted.promise,
       oldRun.then(() => { throw new Error("fixture_queue_old_worker_finished_early") }, () => { throw new Error("fixture_queue_old_worker_failed_early") })]),
@@ -781,8 +786,10 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
       (SELECT COUNT(*) FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2 AND "stepId" = $3
         AND "type" IN ('tool_call', 'tool_result'))::text AS "oldToolItems",
       (SELECT COUNT(*) FROM "agent_outbox" WHERE "topic" = 'agent.turn.dlq' AND "aggregateId" = $2)::text AS "dlq",
-      (SELECT COUNT(*) FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'model.started'
-        AND "correlationId" <> $3)::text AS "successorStarts"`, [sessionId, turnId, oldStep.stepId])
+      (SELECT COUNT(*) FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $4
+        AND "type" = 'model.started' AND "actor" = 'orchestrator' AND "itemId" IS NULL
+        AND "correlationId" = $5 AND "idempotencyKey" = $6)::text AS "successorStarts"`,
+    [sessionId, turnId, oldStep.stepId, root.id, successor?.id ?? "", `turn:${turnId}:event:model-started:${successor?.id ?? ""}`])
     const oldUsageZero = oldRow !== undefined && Number(oldRow.inputTokens) === 0 && Number(oldRow.outputTokens) === 0
       && Number(oldRow.estimatedCostUsd) === 0
     const steerConsumedBySuccessor = Boolean(input && successor && input.status === "consumed"
@@ -977,6 +984,7 @@ describeWithPostgres("committed Objective Step on disposable PostgreSQL", () => 
       try { await bounded(Promise.allSettled([originalRun, resumedRun].filter((run): run is Promise<unknown> => !!run)), "fixture_join_timeout"); joined = true }
       finally {
         await commands.prisma.$disconnect()
+        await originalRuntime?.close()
         if (joined) {
           await pool.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" = $1`, [sessionId])
           await pool.query(`DELETE FROM "User" WHERE "id" = $1`, [userId])
