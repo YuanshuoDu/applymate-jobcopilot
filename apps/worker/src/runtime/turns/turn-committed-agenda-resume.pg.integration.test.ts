@@ -303,7 +303,7 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
   const verificationRequirements = { schemaVersion: "agent-harness.v2.objective-requirements.v1" as const,
     requirements: [{ id: "candidate-count", check: { kind: "candidate_count_gte" as const, minimum: 1 } }] }
   const searchInput = { target: "Software Engineer", location: "Dublin", page: 1, limit: 10 }
-  const jobId = `agenda-queue-job-${suffix}`
+  const jobId = randomUUID()
   const planCallId = `plan:agenda-queue:${suffix}`, waitCallId = `wait:agenda-queue:${suffix}`
   const originalAgendaCommitted = gate(), holdOriginal = gate(), modelStartAdmission = gate(), releaseModelStart = gate()
   const originalAbort = new AbortController(), active = new TurnExecutionRegistry()
