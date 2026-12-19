@@ -69,7 +69,12 @@ function runner(sessionId: string) {
     for (const effect of effects) { cleanups[effect.index]?.(); const result = effect.setup(); if (typeof result === 'function') cleanups[effect.index] = result }
     return tree
   }
-  return { render }
+  function expand() {
+    const tree = render()
+    call(elements(tree, 'details')[0]!, 'onToggle', { currentTarget: { open: true } })
+    return render()
+  }
+  return { render, expand }
 }
 
 function elements(node: React.ReactNode, type: string): React.ReactElement<Record<string, unknown>>[] {
@@ -82,7 +87,7 @@ function button(tree: React.ReactNode, label: string) {
   if (!found.length) throw new Error(`Missing button ${label}`)
   return found[found.length - 1]!
 }
-function call(element: React.ReactElement<Record<string, unknown>>, key: 'onClick' | 'onChange', event?: unknown): unknown {
+function call(element: React.ReactElement<Record<string, unknown>>, key: 'onClick' | 'onChange' | 'onToggle', event?: unknown): unknown {
   const handler = element.props[key]
   if (typeof handler !== 'function') throw new Error(`Missing ${key}`)
   return (handler as (value?: unknown) => unknown)(event)
@@ -119,6 +124,19 @@ describe('SessionObjectivePlanningInstructions', () => {
     expect(fence.isCurrent(current, 'session-b')).toBe(true)
   })
 
+  it('does not read until the disclosure opens, then reads the selected Session', async () => {
+    const request = vi.fn<typeof fetch>().mockResolvedValue(Response.json(snapshot()))
+    vi.stubGlobal('fetch', request)
+    const view = runner('session_1')
+    const tree = view.render()
+    await settle()
+    expect(request).not.toHaveBeenCalled()
+    expect(elements(tree, 'details')[0]?.props.open).toBe(false)
+    view.expand(); await settle()
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(String(request.mock.calls[0]?.[0])).toContain('/session_1/planning-instructions')
+  })
+
   it('requires source selection and explicit confirmation before posting, then reads the saved value back', async () => {
     const request = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json(snapshot()))
@@ -126,7 +144,7 @@ describe('SessionObjectivePlanningInstructions', () => {
       .mockResolvedValueOnce(Response.json(snapshot([instruction])))
     vi.stubGlobal('fetch', request)
     const view = runner('session_1')
-    view.render(); await settle(); let tree = view.render()
+    view.expand(); await settle(); let tree = view.render()
     expect(request).toHaveBeenCalledTimes(1)
     expect(elements(tree, 'button').some(button => button.props.children === 'Confirm and save')).toBe(false)
     const select = elements(tree, 'select')[0]
@@ -160,7 +178,7 @@ describe('SessionObjectivePlanningInstructions', () => {
       .mockResolvedValueOnce(Response.json(snapshot([mailboxInstruction], [source, mailboxSource])))
     vi.stubGlobal('fetch', request)
     const view = runner('session_1')
-    view.render(); await settle(); let tree = view.render()
+    view.expand(); await settle(); let tree = view.render()
     expect(request).toHaveBeenCalledTimes(1)
     const mailboxValue = sourceValue(mailboxSource.sourceKind, mailboxSource.sourceId)
     const mailboxOption = elements(tree, 'option').find(option => option.props.value === mailboxValue)!
@@ -191,7 +209,7 @@ describe('SessionObjectivePlanningInstructions', () => {
       .mockResolvedValueOnce(Response.json({ sources: [], instructions: [] }))
     vi.stubGlobal('fetch', request)
     const view = runner('session_1')
-    view.render(); await settle(); let tree = view.render()
+    view.expand(); await settle(); let tree = view.render()
     call(elements(tree, 'select')[0], 'onChange', { target: { value: sourceValue(source.sourceKind, source.sourceId) } }); tree = view.render()
     call(elements(tree, 'input').find(input => input.props.type === 'checkbox')!, 'onChange', { target: { checked: true } }); tree = view.render()
     await call(elements(tree, 'button').find(button => button.props.children === 'Confirm and save')!, 'onClick')
@@ -209,7 +227,7 @@ describe('SessionObjectivePlanningInstructions', () => {
       .mockResolvedValueOnce(Response.json(snapshot()))
     vi.stubGlobal('fetch', request)
     const view = runner('session_1')
-    view.render(); await settle(); let tree = view.render()
+    view.expand(); await settle(); let tree = view.render()
     call(elements(tree, 'select')[0]!, 'onChange', { target: { value: sourceValue(source.sourceKind, source.sourceId) } }); tree = view.render()
     const draft = 'A focused planning preference.'
     call(elements(tree, 'textarea')[0]!, 'onChange', { target: { value: draft } }); tree = view.render()
@@ -234,7 +252,7 @@ describe('SessionObjectivePlanningInstructions', () => {
       .mockResolvedValueOnce(Response.json(snapshot([revoked])))
     vi.stubGlobal('fetch', request)
     const view = runner('session_1')
-    view.render(); await settle(); let tree = view.render()
+    view.expand(); await settle(); let tree = view.render()
     call(button(tree, 'Edit'), 'onClick'); tree = view.render()
     call(elements(tree, 'textarea')[0]!, 'onChange', { target: { value: edited.text } }); tree = view.render()
     call(elements(tree, 'input').find(input => input.props.type === 'checkbox')!, 'onChange', { target: { checked: true } }); tree = view.render()
@@ -259,7 +277,7 @@ describe('SessionObjectivePlanningInstructions', () => {
       .mockResolvedValueOnce(Response.json(snapshot([reauthorized])))
     vi.stubGlobal('fetch', request)
     const view = runner('session_1')
-    view.render(); await settle(); let tree = view.render()
+    view.expand(); await settle(); let tree = view.render()
     const selector = sourceValue(source.sourceKind, source.sourceId)
     const option = elements(tree, 'option').find(item => item.props.value === selector)
     expect(option?.props.disabled).not.toBe(true)

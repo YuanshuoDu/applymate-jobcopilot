@@ -104,11 +104,11 @@ export function SessionObjectivePlanningInstructions({ sessionId }: { sessionId:
   const [editText, setEditText] = useState('')
   const [editConfirmed, setEditConfirmed] = useState(false)
   const [revokeId, setRevokeId] = useState<string | null>(null)
-  const [attempt, setAttempt] = useState(0)
+  const [attempt, setAttempt] = useState(0), [expanded, setExpanded] = useState(false)
   const pendingSave = useRef<{ sourceKind: Source['sourceKind']; sourceId: string; text: string; requestId: string } | null>(null)
 
   useEffect(() => {
-    if (!sessionId) { fence.cancel(); setSnapshot(null); setSnapshotSessionId(null); setPhase('loading'); return }
+    if (!sessionId || !expanded) { fence.cancel(); setSnapshot(null); setSnapshotSessionId(sessionId); setPhase('loading'); if (!sessionId) setFeedback(null); return }
     const ticket = fence.begin(sessionId)
     setSnapshot(null); setSnapshotSessionId(sessionId); setPhase('loading'); setFeedback(null); setSourceSelector(''); setDraft(''); setConfirmed(false)
     setEditingId(null); setEditText(''); setEditConfirmed(false); setRevokeId(null); setBusy(false); pendingSave.current = null
@@ -120,7 +120,7 @@ export function SessionObjectivePlanningInstructions({ sessionId }: { sessionId:
       setSnapshotSessionId(sessionId); setPhase('unavailable'); setFeedback('loadInstructionsFailed')
     })
     return () => fence.cancel(ticket)
-  }, [sessionId, attempt, fence])
+  }, [sessionId, attempt, expanded, fence])
 
   async function refresh(ticket: number, currentSession: string): Promise<Snapshot | null> {
     const value = await readSnapshot(currentSession).catch(() => null)
@@ -196,7 +196,7 @@ export function SessionObjectivePlanningInstructions({ sessionId }: { sessionId:
   }
 
   return <section aria-label={copy('instructionTitle')} style={sectionStyle} data-session-objective-planning-instructions="true">
-    <details>
+    <details open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>
       <summary style={summaryStyle}>{copy('instructionTitle')}</summary>
       <p>{copy('instructionDisclosure')}</p>
       {visiblePhase === 'loading' && <p role="status">{copy('loadingInstructions')}</p>}
