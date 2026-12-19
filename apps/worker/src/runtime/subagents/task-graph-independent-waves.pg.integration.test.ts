@@ -183,6 +183,16 @@ const ROOT_DIAGNOSTIC_TERMINAL_ERRORS = new Map([
   ["Initial Scout did not durably fail", "scripted_initial_wait_invalid"],
   ["Root model request escaped its exact synthetic Turn scope", "synthetic_scope_mismatch"],
 ])
+const FRESH_WAIT_DIAGNOSTIC_STAGES = new Set([
+  "read_wait", "inspect_wait", "read_graph", "validate_wait", "verify_scout", "verify_analyst",
+  "verify_projected_graph", "complete",
+])
+const FRESH_WAIT_DIAGNOSTIC_STATUSES = new Set([
+  "queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed",
+])
+const FRESH_WAIT_DIAGNOSTIC_ROLES = new Set(["scout", "analyst"])
+const FRESH_WAIT_DIAGNOSTIC_RECEIPT_STATUSES = new Set(["ready", "waiting", "timed_out", "failed", "error"])
+const FRESH_WAIT_DIAGNOSTIC_GRAPH_KINDS = new Set(["task_graph_current"])
 
 function safeDiagnosticEnum(value: unknown, allowed: ReadonlySet<string>): string {
   return typeof value === "string" && allowed.has(value) ? value : value == null ? "missing" : "other"
@@ -336,6 +346,72 @@ function expectPassedVerification(value: unknown, criteria: readonly string[]): 
   expect(report?.evidenceDigest).toMatch(/^[a-f0-9]{64}$/)
   expect(report?.resultDigest).toMatch(/^[a-f0-9]{64}$/)
 }
+function passedVerificationIsValid(value: unknown, criteria: readonly string[]): boolean {
+  const task = record(value)
+  const report = record(task?.taskGraphVerificationReport ?? task?.verificationReport)
+  const rows = Array.isArray(report?.criteria) ? report.criteria.map(record) : []
+  return report?.status === "passed" && report.reasonCode === "criteria_met"
+    && rows.length === criteria.length
+    && rows.every((row, index) => row?.criterionId === criteria[index]
+      && row.status === "passed" && row.reasonCode === "criteria_met")
+    && typeof report.evidenceDigest === "string" && /^[a-f0-9]{64}$/.test(report.evidenceDigest)
+    && typeof report.resultDigest === "string" && /^[a-f0-9]{64}$/.test(report.resultDigest)
+}
+function freshWaitFailureProjection(request: HarnessModelRequest, callId: string, stage: unknown): Readonly<Record<string, unknown>> {
+  const waitPair = latestPair(request, callId)
+  const waitReceipt = record(waitPair?.result)
+  const waitIdPresent = typeof waitReceipt?.waitId === "string"
+  const resolverPair = waitIdPresent ? latestPair(request, `wait:${waitReceipt.waitId as string}`) : null
+  const resolverReceipt = record(resolverPair?.result)
+  const effectiveWait = waitReceipt?.status === "ready" ? waitReceipt : resolverReceipt
+  const tasksRaw = Array.isArray(effectiveWait?.tasks) ? effectiveWait.tasks : []
+  const tasks = tasksRaw.slice(0, 3).map(record)
+  const graph = graphFromRequest(request)
+  const graphNodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record).filter((node): node is Row => node !== null) : []
+  const nodeFor = (key: string) => graphNodes.find(node => node.key === key)
+  const taskProjection = tasks.map(task => {
+    const role = safeDiagnosticEnum(task?.role, FRESH_WAIT_DIAGNOSTIC_ROLES)
+    const expectedNodeKey = role === "scout" ? "independent-scout" : role === "analyst" ? "independent-analyst" : null
+    const graphNode = expectedNodeKey ? nodeFor(expectedNodeKey) : undefined
+    const expectedCriteria = role === "scout" ? ["independent-candidate-count"]
+      : role === "analyst" ? ["finding-count", "findings-from-scout"] : null
+    const report = record(task?.taskGraphVerificationReport ?? task?.verificationReport)
+    return {
+      role,
+      status: safeDiagnosticEnum(task?.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
+      taskIdPresent: typeof task?.taskId === "string",
+      matchesProjectedNode: typeof task?.taskId === "string" && typeof graphNode?.taskId === "string"
+        ? task.taskId === graphNode.taskId : null,
+      verificationValid: expectedCriteria ? passedVerificationIsValid(task, expectedCriteria) : null,
+      verificationCriteriaCount: Array.isArray(report?.criteria) ? Math.min(8, report.criteria.length) : 0,
+    }
+  })
+  const original = nodeFor("original-scout")
+  const analyst = nodeFor("independent-analyst")
+  return {
+    stage: safeDiagnosticEnum(stage, FRESH_WAIT_DIAGNOSTIC_STAGES),
+    waitPairPresent: waitPair !== null,
+    waitPairName: safeDiagnosticEnum(waitPair?.name, new Set(["agent.wait"])),
+    waitPairErrored: waitPair ? waitPair.isError : null,
+    waitReceiptStatus: safeDiagnosticEnum(waitReceipt?.status, FRESH_WAIT_DIAGNOSTIC_RECEIPT_STATUSES),
+    waitIdPresent,
+    resolverPairPresent: resolverPair !== null,
+    resolverPairErrored: resolverPair ? resolverPair.isError : null,
+    resolverStatus: safeDiagnosticEnum(resolverReceipt?.status, FRESH_WAIT_DIAGNOSTIC_RECEIPT_STATUSES),
+    effectiveWaitStatus: safeDiagnosticEnum(effectiveWait?.status, FRESH_WAIT_DIAGNOSTIC_RECEIPT_STATUSES),
+    taskCount: Math.min(16, tasksRaw.length),
+    reportedTaskCount: taskProjection.length,
+    tasks: taskProjection,
+    graphPresent: graph !== null,
+    graphKind: safeDiagnosticEnum(graph?.kind, FRESH_WAIT_DIAGNOSTIC_GRAPH_KINDS),
+    graphRevision: safeDiagnosticInteger(graph?.revision),
+    graphNodeCount: Math.min(16, graphNodes.length),
+    originalScoutStatus: safeDiagnosticEnum(original?.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
+    independentAnalystStatus: safeDiagnosticEnum(analyst?.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
+    originalScoutStillFailed: original?.status === "failed",
+    independentAnalystCompleted: analyst?.status === "completed",
+  }
+}
 
 describeWithServices("independent TaskGraph waves through production child Workers", () => {
   it("executes only the fresh Scout-to-Analyst branch after durable repair exhaustion", async () => {
@@ -361,6 +437,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
     let selectedWaveKeys: string[] = []
     const acceptedPlanRevisions: number[] = []
     let rootWaitRead = false
+    let freshWaitFailure: Readonly<Record<string, unknown>> | undefined
     let childToolsSeen = new Set<string>()
     let rootStage: RootStage = "initial_plan"
     let phase: AcceptancePhase = "service_probe"
@@ -385,7 +462,8 @@ describeWithServices("independent TaskGraph waves through production child Worke
       diagnosticKinds.add(kind)
       console.error("INDEPENDENT_WAVES_DIAGNOSTIC " + JSON.stringify({ kind, phase, rootStage,
         rootTaskObserved: rootTaskId !== undefined, deniedPlanReadback: deniedBefore !== undefined && deniedAfter !== undefined,
-        selectedWaveCount: selectedWaveKeys.length, childToolCount: childToolsSeen.size, rootWaitRead, runtimeImports }))
+        selectedWaveCount: selectedWaveKeys.length, childToolCount: childToolsSeen.size, rootWaitRead, runtimeImports,
+        ...(kind === "failure" && freshWaitFailure ? { freshWait: freshWaitFailure } : {}) }))
     }
     const diagnosticTimer = setTimeout(() => emitDiagnostic("watchdog"), 150_000)
     let testFailureObserved = false
@@ -628,22 +706,37 @@ describeWithServices("independent TaskGraph waves through production child Worke
                 yield { type: "completed", finishReason: "tool_calls" }; return
               }
               if (rootStage === "after_fresh_wait" || rootStage === "final_repeat") {
-                const wait = waitResult(request, rootCall("fresh-wait")), tasks = Array.isArray(wait.tasks) ? wait.tasks.map(record) : []
-                const graph = graphFromRequest(request), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
-                if (wait.status !== "ready" || tasks.length !== 2
-                  || !tasks.some(task => task?.role === "scout" && task.status === "completed")
-                  || !tasks.some(task => task?.role === "analyst" && task.status === "completed")) {
-                  throw new Error("Root did not receive both production verified child results through agent.wait")
+                let checkStage = "read_wait"
+                try {
+                  const wait = waitResult(request, rootCall("fresh-wait"))
+                  checkStage = "inspect_wait"
+                  const tasks = Array.isArray(wait.tasks) ? wait.tasks.map(record) : []
+                  checkStage = "read_graph"
+                  const graph = graphFromRequest(request), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
+                  checkStage = "validate_wait"
+                  if (wait.status !== "ready" || tasks.length !== 2
+                    || !tasks.some(task => task?.role === "scout" && task.status === "completed")
+                    || !tasks.some(task => task?.role === "analyst" && task.status === "completed")) {
+                    throw new Error("Root did not receive both production verified child results through agent.wait")
+                  }
+                  checkStage = "verify_scout"
+                  expectPassedVerification(tasks.find(task => task?.role === "scout"), ["independent-candidate-count"])
+                  checkStage = "verify_analyst"
+                  expectPassedVerification(tasks.find(task => task?.role === "analyst"), ["finding-count", "findings-from-scout"])
+                  checkStage = "verify_projected_graph"
+                  const original = nodes.find(node => node?.key === "original-scout")
+                  const analyst = nodes.find(node => node?.key === "independent-analyst")
+                  if (original?.status !== "failed" || analyst?.status !== "completed") throw new Error("Root current graph lost the unresolved original criterion or completed Analyst")
+                  checkStage = "complete"
+                  rootWaitRead = true
+                  rootStage = "final_repeat"
+                  yield { type: "text_delta", text: "The independent Scout and Analyst completed, but the original candidate-count criterion remains failed; the Objective is unresolved." }
+                  yield { type: "completed", finishReason: "stop" }; return
+                } catch (error) {
+                  try { freshWaitFailure = freshWaitFailureProjection(request, rootCall("fresh-wait"), checkStage) }
+                  catch { freshWaitFailure = { available: false, stage: safeDiagnosticEnum(checkStage, FRESH_WAIT_DIAGNOSTIC_STAGES) } }
+                  throw error
                 }
-                expectPassedVerification(tasks.find(task => task?.role === "scout"), ["independent-candidate-count"])
-                expectPassedVerification(tasks.find(task => task?.role === "analyst"), ["finding-count", "findings-from-scout"])
-                const original = nodes.find(node => node?.key === "original-scout")
-                const analyst = nodes.find(node => node?.key === "independent-analyst")
-                if (original?.status !== "failed" || analyst?.status !== "completed") throw new Error("Root current graph lost the unresolved original criterion or completed Analyst")
-                rootWaitRead = true
-                rootStage = "final_repeat"
-                yield { type: "text_delta", text: "The independent Scout and Analyst completed, but the original candidate-count criterion remains failed; the Objective is unresolved." }
-                yield { type: "completed", finishReason: "stop" }; return
               }
               throw new Error("Independent-wave Root reached an unexpected scripted stage")
             },
