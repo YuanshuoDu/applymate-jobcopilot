@@ -563,17 +563,23 @@ describe("private owner-history bootstrap registration", () => {
     expect(options.pool.connect).not.toHaveBeenCalled()
   })
 
-  it("registers exactly one opted-in consumer before the router and awaits its graceful close", async () => {
+  it("starts ordinary Turn shutdown while the opted-in owner build is still draining", async () => {
     const events: string[] = []
     const { pool, runtime: canonical, ...factories } = fixture(events)
     let finishClose!: () => void
+    let markTurnClose!: () => void
     const draining = new Promise<void>(resolve => { finishClose = resolve })
+    const turnCloseReached = new Promise<void>(resolve => { markTurnClose = resolve })
     const close = vi.fn(async () => { events.push("owner.close"); await draining })
+    const turnQueueFactory = vi.fn(() => ({
+      queue: {}, worker: { pause: async () => { events.push("turn.pause") } },
+      active: { size: 0, values: () => [] }, close: async () => { events.push("turn.close"); markTurnClose() },
+    }) as never)
     ownerBuildStarter.mockImplementation(async () => { events.push("owner.start"); return { close } })
     const rootTaskHistoryOwnerBuild = { nominationPool: { connect: vi.fn() } }
     const bootstrap = await startProductionAgentRuntime({
       pool, createRuntime: async () => canonical,
-      bootstrapOptions: { ...factories, rootTaskHistoryOwnerBuild },
+      bootstrapOptions: { ...factories, turnQueueFactory, rootTaskHistoryOwnerBuild },
       onBootstrapReady: () => { events.push("bootstrap.ready") },
       startAgentRunWorker: () => { events.push("router.start") },
     })
@@ -582,13 +588,135 @@ describe("private owner-history bootstrap registration", () => {
     expect(events).toEqual(["owner.start", "bootstrap.ready", "router.start"])
     const closing = bootstrap.close()
     expect(bootstrap.close()).toBe(closing)
-    expect(events).toEqual(["owner.start", "bootstrap.ready", "router.start", "owner.close"])
+    await turnCloseReached
+    expect(events).toEqual([
+      "owner.start", "bootstrap.ready", "router.start", "owner.close", "turn.pause", "turn.recovery.close", "turn.close",
+    ])
     finishClose()
     await closing
     expect(events.slice(3)).toEqual(["owner.close", "turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
     expect(close).toHaveBeenCalledOnce()
   })
 
+  it("waits for the ordinary Turn drain before shared teardown when owner close finishes first", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    let finishTurnClose!: () => void
+    let markTurnClose!: () => void
+    const draining = new Promise<void>(resolve => { finishTurnClose = resolve })
+    const turnCloseReached = new Promise<void>(resolve => { markTurnClose = resolve })
+    const close = vi.fn(async () => { events.push("owner.close") })
+    const turnQueueFactory = vi.fn(() => ({
+      queue: {}, worker: { pause: async () => { events.push("turn.pause") } },
+      active: { size: 0, values: () => [] },
+      close: async () => { events.push("turn.close"); markTurnClose(); await draining },
+    }) as never)
+    ownerBuildStarter.mockResolvedValueOnce({ close })
+    const bootstrap = await createProductionWorkerBootstrap({
+      pool, runtime: canonical, ...factories, turnQueueFactory,
+      rootTaskHistoryOwnerBuild: { nominationPool: { connect: vi.fn() } },
+    })
+
+    const closing = bootstrap.close()
+    await turnCloseReached
+    expect(close).toHaveBeenCalledOnce()
+    expect(events).not.toContain("manager.shutdown")
+    expect(events).not.toContain("runtime.close")
+    finishTurnClose()
+    await closing
+    expect(events).toEqual(["owner.close", "turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
+  })
+
+  it("settles both drains after sync owner failure and async Turn rejection", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    const ownerFailure = new Error("owner close failed")
+    const turnFailure = new Error("turn close failed")
+    const close = vi.fn(() => { events.push("owner.close"); throw ownerFailure })
+    const turnQueueFactory = vi.fn(() => ({
+      queue: {}, worker: { pause: async () => { events.push("turn.pause") } },
+      active: { size: 0, values: () => [] },
+      close: vi.fn(async () => { events.push("turn.close"); throw turnFailure }),
+    }) as never)
+    ownerBuildStarter.mockResolvedValueOnce({ close })
+    const bootstrap = await createProductionWorkerBootstrap({
+      pool, runtime: canonical, ...factories, turnQueueFactory,
+      rootTaskHistoryOwnerBuild: { nominationPool: { connect: vi.fn() } },
+    })
+
+    await expect(bootstrap.close()).rejects.toBe(ownerFailure)
+    expect(events).toEqual(["owner.close", "turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
+  })
+
+  it("settles both drains after owner rejection and a synchronous Turn failure", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    const ownerFailure = new Error("owner close failed")
+    const turnFailure = new Error("turn close failed")
+    const close = vi.fn(async () => { events.push("owner.close"); throw ownerFailure })
+    const turnQueueFactory = vi.fn(() => ({
+      queue: {}, worker: { pause: async () => { events.push("turn.pause") } },
+      active: { size: 0, values: () => [] },
+      close: vi.fn(() => { events.push("turn.close"); throw turnFailure }),
+    }) as never)
+    ownerBuildStarter.mockResolvedValueOnce({ close })
+    const bootstrap = await createProductionWorkerBootstrap({
+      pool, runtime: canonical, ...factories, turnQueueFactory,
+      rootTaskHistoryOwnerBuild: { nominationPool: { connect: vi.fn() } },
+    })
+
+    await expect(bootstrap.close()).rejects.toBe(ownerFailure)
+    expect(events).toEqual(["owner.close", "turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
+  })
+
+  it("preserves an undefined owner-close rejection while awaiting Turn cleanup", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    let finishTurnClose!: () => void
+    let markTurnClose!: () => void
+    const draining = new Promise<void>(resolve => { finishTurnClose = resolve })
+    const turnCloseReached = new Promise<void>(resolve => { markTurnClose = resolve })
+    const close = vi.fn(() => { events.push("owner.close"); return Promise.reject() })
+    const turnQueueFactory = vi.fn(() => ({
+      queue: {}, worker: { pause: async () => { events.push("turn.pause") } },
+      active: { size: 0, values: () => [] },
+      close: vi.fn(async () => { events.push("turn.close"); markTurnClose(); await draining; throw new Error("turn close failed") }),
+    }) as never)
+    ownerBuildStarter.mockResolvedValueOnce({ close })
+    const bootstrap = await createProductionWorkerBootstrap({
+      pool, runtime: canonical, ...factories, turnQueueFactory,
+      rootTaskHistoryOwnerBuild: { nominationPool: { connect: vi.fn() } },
+    })
+
+    const closing = bootstrap.close()
+    expect(bootstrap.close()).toBe(closing)
+    await turnCloseReached
+    expect(events).not.toContain("manager.shutdown")
+    expect(events).not.toContain("runtime.close")
+    finishTurnClose()
+    await expect(closing).rejects.toBeUndefined()
+    expect(events).toEqual(["owner.close", "turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
+  })
+
+  it("reports the ordinary Turn failure after the owner build closes", async () => {
+    const events: string[] = []
+    const { pool, runtime: canonical, ...factories } = fixture(events)
+    const turnFailure = new Error("turn close failed")
+    const close = vi.fn(async () => { events.push("owner.close") })
+    const turnQueueFactory = vi.fn(() => ({
+      queue: {}, worker: { pause: async () => { events.push("turn.pause") } },
+      active: { size: 0, values: () => [] },
+      close: vi.fn(() => { events.push("turn.close"); throw turnFailure }),
+    }) as never)
+    ownerBuildStarter.mockResolvedValueOnce({ close })
+    const bootstrap = await createProductionWorkerBootstrap({
+      pool, runtime: canonical, ...factories, turnQueueFactory,
+      rootTaskHistoryOwnerBuild: { nominationPool: { connect: vi.fn() } },
+    })
+
+    await expect(bootstrap.close()).rejects.toBe(turnFailure)
+    expect(events).toEqual(["owner.close", "turn.pause", "turn.recovery.close", "turn.close", "manager.shutdown", "runtime.close"])
+  })
   it("preserves the explicit consumer-only owner build opt-in", async () => {
     const events: string[] = []
     const { pool, runtime: canonical, ...factories } = fixture(events)

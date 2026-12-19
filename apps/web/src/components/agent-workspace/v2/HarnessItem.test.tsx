@@ -105,6 +105,19 @@ describe('HarnessItem renderers', () => {
     expect(commentary).not.toContain('data-agent-related-task-sources')
   })
 
+  it('shows Objective Tailor outcomes only on completed final answers', () => {
+    const content = { text: 'Answer', objectiveTailorFinalOutcomes: {
+      schemaVersion: 'agent-harness.v2.objective-tailor-final-outcomes.v1', slots: [{ ordinal: 1, status: 'ready' }],
+    } }
+    const final = renderToStaticMarkup(<I18nProvider><HarnessItem item={item({ phase: 'final_answer', content })} /></I18nProvider>)
+    const running = renderToStaticMarkup(<I18nProvider><HarnessItem item={item({ phase: 'final_answer', status: 'running', content })} /></I18nProvider>)
+    const commentary = renderToStaticMarkup(<I18nProvider><HarnessItem item={item({ phase: 'commentary', content })} /></I18nProvider>)
+    expect(final).toContain('data-agent-objective-tailor-final-outcomes="true"')
+    expect(final).toContain('Job 1: Ready')
+    expect(running).not.toContain('data-agent-objective-tailor-final-outcomes')
+    expect(commentary).not.toContain('data-agent-objective-tailor-final-outcomes')
+  })
+
   it('does not render summaries for non-final, non-message, malformed, or oversized content', () => {
     const invalidItems = [
       item({ phase: 'commentary', content: { text: 'unchanged', final: { summary: 'not final' } } }),
@@ -261,6 +274,24 @@ describe('HarnessItem renderers', () => {
     expect(html).toContain('ACTION: submit_application')
     expect(html).toContain('<strong>review first</strong>')
     expect(html).not.toContain('data-suggested-action')
+  })
+
+  it('shows neutral cancellation on the original follow-up even when it may have reached a Step', () => {
+    const queued = 'The queued message text remains on its original item.'
+    const html = renderToStaticMarkup(<I18nProvider><HarnessItem item={item({ type: 'user_message', status: 'completed', content: {
+      parts: [{ type: 'text', text: queued }], source: 'user', disposition: 'queued_follow_up', delivery: 'follow_up',
+      inputId: 'input-1', clientMessageId: 'message-1',
+      deliveryStatus: 'cancelled', deliveryCancellationReason: 'no_progress',
+    } })} /></I18nProvider>)
+    expect(html).toContain(queued)
+    expect(html).toContain('data-agent-input-cancelled="no_progress"')
+    expect(html).toContain('The run has ended. This follow-up will not be processed further.')
+    expect(html).not.toContain('before the queued follow-up was used')
+    expect(html).not.toContain('will not be sent automatically')
+    expect(html).toContain('Status: Done')
+    expect(translate('zh', 'agent.followUpCancelled')).toBe('本次运行已结束，这条追加指令不会继续处理。')
+    const ordinary = renderToStaticMarkup(<I18nProvider><HarnessItem item={item({ type: 'user_message', status: 'completed' })} /></I18nProvider>)
+    expect(ordinary).not.toContain('data-agent-input-cancelled')
   })
 
   it('has localized renderer labels in English and Chinese', () => {
