@@ -77,6 +77,27 @@ describe('FinalTaskGraphSources', () => {
     expect(parseFinalTaskGraphSourceDetailResponse({ task: { ...task, verification: { status: 'passed', taskId: 'PRIVATE' } } })).toBeNull()
   })
 
+  it('requires an exact v2 marker and a safe Scout location verification node', () => {
+    const check = { kind: 'candidate_location_in', status: 'failed', displayReason: 'criterion_unmet' }
+    const verification = { status: 'failed', totalCount: 1, passedCount: 0, failedCount: 1, unverifiedCount: 0, checks: [check] }
+    const task = { goal: 'Find roles', role: 'scout', taskStatus: 'failed', resultState: 'valid',
+      roleResultStatus: 'completed', verification, verificationSummaryVersion: 2 }
+    expect(parseFinalTaskGraphSourceDetailResponse({ task })).toEqual(task)
+    const { verificationSummaryVersion: _version, ...legacy } = task
+    expect(parseFinalTaskGraphSourceDetailResponse({ task: legacy })).toBeNull()
+    for (const version of [1, 3, '2', null, undefined]) {
+      expect(parseFinalTaskGraphSourceDetailResponse({ task: { ...task, verificationSummaryVersion: version } })).toBeNull()
+    }
+    for (const checkFields of [{ locations: ['dublin'] }, { criterionId: 'private' }, { evidenceDigest: 'private' }]) {
+      expect(parseFinalTaskGraphSourceDetailResponse({ task: { ...task, verification: { ...verification, checks: [{ ...check, ...checkFields }] } } })).toBeNull()
+    }
+    expect(parseFinalTaskGraphSourceDetailResponse({ task: { ...task, role: 'analyst' } })).toBeNull()
+    expect(parseFinalTaskGraphSourceDetailResponse({ task: { ...task, verification: { status: 'unavailable' } } })).toBeNull()
+    expect(parseFinalTaskGraphSourceDetailResponse({ task: { ...task, verification: { ...verification,
+      checks: [{ kind: 'candidate_count_gte', minimum: 1, status: 'failed' }],
+    } } })).toBeNull()
+  })
+
   it('accepts a closed owner-verified artifact ref and rejects malformed or widened refs', () => {
     const task = {
       goal: 'Write a cover letter', role: 'writer', taskStatus: 'completed', resultState: 'valid',

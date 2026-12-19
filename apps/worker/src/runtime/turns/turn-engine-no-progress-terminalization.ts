@@ -14,13 +14,16 @@ import { isPreparedQuestionRetryError, isTurnStateRefreshRetryError, PreparedQue
 import { canPersistFinalResponse, totalTurnUsage, turnErrorCode, updateExecutionStep } from "./turn-engine-helpers.js"
 import { executionId, READ_TASK_GRAPH_DENIAL_CHECKPOINT, type TurnExecutionOptions } from "./turn-execution-types.js"
 import { publishFinalResponse, type TurnExecutionEventWriter } from "./turn-execution-events.js"
-import { parseTaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
+import { parseTaskGraphDenialCheckpoint, taskGraphScoutPartialProgress } from "./task-graph-terminal-assessment.js"
+import { projectNoProgressScoutResponse } from "./turn-engine-no-progress-partial-response.js"
 import { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, sameCheckpoint, sameInputIds, terminalEntries, validDenial, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
 import { lockLinkedRootTerminalGraph } from "../context/root-task-history-chronology-locator.js"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness, readRootTaskHistoryChronologyWitness } from "../context/root-task-history-chronology-witness.js"
 import { insertRootTaskHistoryEligibleCandidate } from "../context/root-task-history-eligible-window-insert.js"
 import { prepareSuccessfulRootTerminalMaintenance, type TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 import { ProviderResultUnknownTerminalError } from "./turn-provider-result-unknown-terminal.js"
+import { cancelNoProgressFollowUps } from "./turn-engine-no-progress-follow-up-cancellation.js"
+
 export { isTaskGraphTerminalDenial, matchedTaskGraphDenialCheckpoint, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminal-contract.js"
 
 const json = (value: unknown) => JSON.stringify(toRepositoryJson(value))
@@ -72,9 +75,8 @@ export async function commitTurnNoProgress(
   const checkpoint = parseTaskGraphDenialCheckpoint(denial.taskGraphDenialCheckpoint, owner.rootTaskId)
   const readCheckpoint = denial.readTaskGraphDenialCheckpoint
   if (!checkpoint || !readCheckpoint) return { status: "input_changed" }
-  const final = JSON.parse(response) as RepositoryJsonValue
+  const fallback = { denial, response, final: JSON.parse(response) as RepositoryJsonValue }
   const result = { status: "failed", stepCount: denial.stepCount, toolCallCount: denial.toolCallCount, finalItemId: denial.finalItemId, waitId: null }
-
   return turnEngineTenantTransaction(pool, owner.userId, async client => {
     const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, owner.userId)
     const maintenance = locatorOptions?.maintainEligibleDirectory === true ? await prepareSuccessfulRootTerminalMaintenance(client,
@@ -90,15 +92,14 @@ export async function commitTurnNoProgress(
     if (!stepRow || stepRow.status !== "streaming") throw conflict(`no-progress Step ${denial.stepId} fence`)
     if (String(stepRow.inputThroughSequence) !== denial.inputThroughSequence.toString()
       || !sameInputIds(stepRow.consumedInputIds, denial.consumedInputIds)) return { status: "input_changed" }
-
     const pending = await client.query<TurnEngineRow>(`SELECT "id" FROM "agent_inputs" WHERE "sessionId"=$1 AND "userId"=$2 AND "targetTurnId"=$3
       AND "delivery"='steer' AND "status" IN ('accepted','queued','consumed') AND "cancelledAt" IS NULL
       AND "acceptedSequence">$4 FOR UPDATE`,
     [owner.sessionId, owner.userId, owner.turnId, denial.inputThroughSequence.toString()])
     if (pending.rows.length > 0) return { status: "input_changed" }
-
     const current = parseTaskGraphDenialCheckpoint(await readCheckpoint(client), owner.rootTaskId)
     if (!sameCheckpoint(checkpoint, current)) return { status: "input_changed" }
+    const terminal = projectNoProgressScoutResponse(taskGraphScoutPartialProgress(current), fallback)
 
     const prefix = `turn:${owner.turnId}:event:`
     const start = await client.query<TurnEngineRow>(`SELECT "id" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "idempotencyKey"=$3`,
@@ -107,7 +108,7 @@ export async function commitTurnNoProgress(
 
     const item = await client.query(`INSERT INTO "agent_items" ("id","sessionId","turnId","stepId","taskId","type","status","phase","revision","content","startedAt","completedAt","updatedAt")
       VALUES ($1,$2,$3,$4,$5,'agent_message','completed','final_answer',1,$6::jsonb,$7,$7,$7) ON CONFLICT ("id") DO NOTHING RETURNING "id"`,
-    [denial.finalItemId, owner.sessionId, owner.turnId, denial.stepId, owner.taskId, json(denial.finalContent), now])
+    [denial.finalItemId, owner.sessionId, owner.turnId, denial.stepId, owner.taskId, json(terminal.denial.finalContent), now])
     if (item.rowCount !== 1) throw conflict(`no-progress final item ${denial.finalItemId}`)
 
     const closed = await client.query(`UPDATE "agent_steps" SET "status"='failed',"finishReason"=NULL,"errorCode"='no_progress',
@@ -116,18 +117,19 @@ export async function commitTurnNoProgress(
     [now, denial.stepId, owner.sessionId, owner.turnId, owner.taskId])
     if (closed.rowCount !== 1) throw conflict(`no-progress Step ${denial.stepId} close`)
 
-    const entries = terminalEntries(owner, denial, final)
+    const entries = terminalEntries(owner, terminal.denial, terminal.final)
     const inputs = entries.map((entry, index): TurnEngineEventInput => ({ owner, id: `${prefix}${entry.suffix}`, itemId: entry.itemId,
       type: entry.type, correlationId: entry.correlationId, causationId: index ? entry.causationId : String(start.rows[0]!.id),
       idempotencyKey: `${prefix}${entry.suffix}`, payload: toRepositoryJson(entry.payload) }))
     const saved = await appendEvents(pool, inputs, client)
     if (saved.length !== entries.length) throw conflict(`no-progress terminal events ${owner.turnId}`)
+    const cancellationEvents = await cancelNoProgressFollowUps({ pool, client, owner, now, appendEvents })
 
     const turn = await client.query(`UPDATE "agent_turns" SET "status"='failed',"leaseOwnerId"=NULL,"leaseExpiresAt"=NULL,
       "leaseStartedAt"=NULL,"completedAt"=$7,"finalResponse"=$8,"error"='no_progress',"revision"="revision"+1,"updatedAt"=$7
       WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 AND "rootTaskId"=$4 AND "leaseOwnerId"=$5 AND "leaseVersion"=$6
         AND "leaseExpiresAt">$7 AND "status"='in_progress'`,
-    [owner.turnId, owner.sessionId, owner.userId, owner.taskId, owner.ownerId, owner.leaseVersion, now, response])
+    [owner.turnId, owner.sessionId, owner.userId, owner.taskId, owner.ownerId, owner.leaseVersion, now, terminal.response])
     if (turn.rowCount !== 1) throw conflict(`no-progress Turn ${owner.turnId}`)
 
     const root = await client.query(`UPDATE "sub_agent_tasks" SET "status"='failed',"result"=$6::jsonb,"failureReason"='no_progress',
@@ -138,10 +140,6 @@ export async function commitTurnNoProgress(
     [owner.taskId, owner.sessionId, owner.turnId, owner.ownerId, owner.userId, json(result), now])
     if (root.rowCount !== 1) throw conflict(`no-progress root task ${owner.taskId}`)
 
-    await client.query(`UPDATE "agent_inputs" SET "status"='cancelled',"cancelledAt"=$4
-      WHERE "sessionId"=$1 AND "userId"=$2 AND "targetTurnId"=$3 AND "delivery"='follow_up'
-        AND "status" IN ('accepted','queued','consumed') AND "cancelledAt" IS NULL`,
-    [owner.sessionId, owner.userId, owner.turnId, now])
     await cleanupFailedRootTaskGraph(client, { id: owner.taskId, userId: owner.userId, sessionId: owner.sessionId,
       turnId: owner.turnId, rootTaskId: owner.taskId, parentTaskId: null, taskType: "root" }, { kind: "terminal-failed-turn-recovery" }, now)
     const terminalEvent = saved[entries.length - 1]
@@ -153,10 +151,10 @@ export async function commitTurnNoProgress(
     await appendRootTaskHistoryChronologyWitness(client, witnessInput, chronologyLock, locator)
     if (locatorOptions?.persistEligibleCandidate === true && (await insertRootTaskHistoryEligibleCandidate(client, owner, chronologyLock)).status === "incompatible") throw conflict(`no-progress eligible candidate ${owner.turnId}`)
     else if (maintenance?.status === "prepared") await maintenance.maintain()
-    return { status: "no_progress", finalItemId: denial.finalItemId, events: entries.map((entry, index) => ({
+    return { status: "no_progress", finalItemId: denial.finalItemId, events: [...entries.map((entry, index) => ({
       id: saved[index]!.id, type: entry.type, itemId: entry.itemId, correlationId: entry.correlationId,
       causationId: index ? saved[index - 1]!.id : String(start.rows[0]!.id), payload: toRepositoryJson(entry.payload),
-    })) }
+    })), ...cancellationEvents] }
   })
 }
 

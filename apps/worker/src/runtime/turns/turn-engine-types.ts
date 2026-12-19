@@ -31,7 +31,7 @@ export type TurnEngineItem = {
 }
 /** Private Scout jobs.get proof carried only to the result-item database write. */
 export type JobSourceProofCompletion = Readonly<{
-  readonly schemaVersion: "agent-harness.v2.scout-job-source-proof.v1"
+  readonly schemaVersion: "agent-harness.v2.scout-job-source-proof.v1" | "agent-harness.v2.analyst-job-source-proof.v1"
   readonly jobId: string
   readonly materialDigest: string
   readonly callItemId: string
@@ -80,7 +80,6 @@ export type AtomicTurnNoProgressInput = Readonly<{
 export type AtomicTurnNoProgressResult = { readonly status: "input_changed" } | { readonly status: "no_progress"; readonly finalItemId: string; readonly events: readonly TurnEngineEvent[] }
 
 export type { PersistedToolCallRecovery, ToolCallRecovery, TurnEngineToolCall, TurnEngineToolResult } from "./turn-engine-tool-types.js"
-
 export type TurnEngineStore = {
   retirePreAgendaStep?(input: { owner: ExecutionOwnerFence; proof: NonNullable<TurnResumeState["preAgendaStep"]> }): Promise<Error | undefined>
   startStep(input: {
@@ -211,7 +210,7 @@ export type TurnEngineOptions = {
   /** Server-classified restart repair for persisted tool calls, applied before another model request. */
   readonly toolCallRecovery?: readonly ToolCallRecovery[]
   readonly steeringMarkerState?: { readonly active: readonly SteeringMarkerPayload[] }
-} & Pick<TurnExecutionOptions, "ordinaryObjectiveContextBinding" | "refreshTaskGraphBeforeStep" | "refreshTaskGraphAfterReadyWait" | "refreshTaskGraphAfterPlan" | "recoveredFinalCandidate" | "nativeSemanticProgressMode" | "durableWaitControlReader" | "recoveredWaitControl">
+} & Pick<TurnExecutionOptions, "ordinaryObjectiveContextBinding" | "refreshTaskGraphBeforeStep" | "refreshTaskGraphAfterReadyWait" | "refreshTaskGraphAfterPlan" | "recoveredFinalCandidate" | "nativeSemanticProgressMode" | "durableWaitControlReader" | "recoveredWaitControl" | "toolVersionForCall">
 
 export type TurnResumeState = {
   readonly nextOrdinal: number
@@ -219,6 +218,7 @@ export type TurnResumeState = {
   readonly toolCallCount: number
   readonly finalEvidenceRecoveryUsed?: boolean
   readonly taskGraphDenialProgress?: TaskGraphDenialProgress
+  readonly taskGraphRepairRecovery?: import("./task-graph-recovery-resume.js").TaskGraphRecoveryResume
   readonly inputThroughSequence: bigint
   readonly consumedInputIds: readonly string[]
   /** Latest validated same-Turn agenda receipt; private recovery input, never model context. */
