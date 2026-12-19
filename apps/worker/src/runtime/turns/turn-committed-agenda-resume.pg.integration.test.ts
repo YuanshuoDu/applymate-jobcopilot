@@ -195,10 +195,12 @@ async function agendaStartProofDiagnostic(pool: Pool, facts: QueueFailureFacts):
     const eventTypeCategory = (value: unknown) => {
       const exact = safeCategory(value, allowed)
       if (exact !== "other" || typeof value !== "string") return exact
-      const prefix = ["turn.", "session.", "step.", "item.", "input.", "task.", "tool_call.", "tool_result.",
-        "tool.", "model.", "cognitive.", "approval.", "question.", "external_action."]
-        .find(candidate => value.startsWith(candidate))
-      return prefix ? `${prefix.slice(0, -1).replaceAll(".", "_")}_other` : "other"
+      const prefix = ["turn", "session", "step", "item", "input", "task", "tool_call", "tool_result", "tool", "model", "cognitive",
+        "approval", "question", "external_action", "agent", "subagent", "objective", "task_graph", "job", "user", "assistant", "provider",
+        "message", "response", "usage", "dispatch", "outbox", "execution", "runtime", "worker", "event", "history", "control", "browser",
+        "root", "planning", "scout", "plan", "write", "review", "system"]
+        .find(candidate => value === candidate || value.startsWith(`${candidate}.`))
+      return prefix ? `${prefix}_other` : "other"
     }
     const events = laterTypes.map(item => `${eventTypeCategory(item.eventType)}:${safeCount(item.count)}`).join(",") || "none"
     return `step_${safeCategory(row.stepStatus, STEP_STATES)}_attempt_one_${yesNo(row.stepAttempt === 1)}_unfinished_${yesNo(row.stepUnfinished)}`
@@ -416,7 +418,8 @@ async function scoutFailureProjection(pool: Pool, input: Readonly<{
 }
 
 /** Failure-only projection. It emits closed statuses and booleans, never row identifiers or stored content. */
-async function queueFailureDiagnostic(pool: Pool, facts: QueueFailureFacts, result?: QueueRetirementResult): Promise<string> {
+async function queueFailureDiagnostic(pool: Pool, facts: QueueFailureFacts, result?: QueueRetirementResult,
+  startProofAtReject?: Promise<string>): Promise<string> {
   let durable = "projection_unavailable"
   try {
     const [turnResult, rootResult, stepsResult, inputResult, childResult, eventResult, itemResult] = await Promise.all([
@@ -480,6 +483,7 @@ async function queueFailureDiagnostic(pool: Pool, facts: QueueFailureFacts, resu
       + `_old_tool_items_${safeCount(item?.oldToolItems)}`
   } catch { durable = "projection_unavailable" }
   const agendaStartProof = await agendaStartProofDiagnostic(pool, facts)
+  const firstAgendaStartProof = startProofAtReject ? await startProofAtReject : agendaStartProof
   const updates = facts.retirementUpdates === 1 ? "updated" : facts.retirementUpdates === 0 ? "not_updated" : "unexpected_count"
   const ack = facts.lostAcknowledgements === 1 ? "lost" : facts.lostAcknowledgements === 0 ? "not_lost" : "unexpected_count"
   const count = (value: number) => safeCount(value)
@@ -496,7 +500,7 @@ async function queueFailureDiagnostic(pool: Pool, facts: QueueFailureFacts, resu
     + `_runtime_stage_${safeCategory(facts.runtimeFailureStage, [...RUNTIME_FAILURE_MODULES, "none", "missing", "other"])}_result_${result ? safeQueueResultCategory(result) : "rejected"}_${durable}`
     + `_runtime_location_${facts.runtimeFailureLocation}`
     + `_agenda_rejection_${safeCategory(facts.agendaResumeReject, AGENDA_RESUME_REJECTIONS)}`
-    + `_start_proof_${agendaStartProof}`
+    + `_start_proof_at_reject_${firstAgendaStartProof}_final_${agendaStartProof}`
 }
 async function expireSyntheticAgendaLeases(
   pool: Pool,
@@ -682,7 +686,7 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     let modelCalls = 0, childModelCalls = 0, oldStepModelCalls = 0, successorSawSteer = false
     let scoutVerified = false, waitReady = false
     let queueStateLoad = "not_called", queueRuntimeFailure = "none", queueRuntimeFailureStage = "none", queueRuntimeFailureLocation = "none"
-    let queueAgendaResumeReject = "not_observed"
+    let queueAgendaResumeReject = "not_observed", queueAgendaStartProofAtReject: Promise<string> | undefined
     let queueRuntimeHelperFailure = "none", scoutProgress = "not_captured", modelStartGateReached = false
     let rootStage: "plan" | "execute_child" | "final" | "done" = "plan"
     let plannedTaskId: string | undefined
@@ -808,7 +812,10 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
       stateLoader: async (statePool, stateLease, stateNow, stateOptions) => {
         try {
           const state = await loadCanonicalTurnState(statePool, stateLease, stateNow, { ...stateOptions,
-            onAgendaResumeRejected: reason => { queueAgendaResumeReject = reason } })
+            onAgendaResumeRejected: reason => {
+              queueAgendaResumeReject = reason
+              if (reason === "successor_start_missing") queueAgendaStartProofAtReject ??= agendaStartProofDiagnostic(pool, failureFacts())
+            } })
           queueStateLoad = "loaded"
           return state
         } catch (error: unknown) {
@@ -848,8 +855,8 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     void queueRun.catch(() => undefined)
     if (mode === "after_context_before_model_start") {
       await bounded(Promise.race([modelStartAdmission.promise,
-        queueRun.then(async result => { throw new Error(await queueFailureDiagnostic(pool, failureFacts(), result)) }, async error => {
-          const diagnostic = await queueFailureDiagnostic(pool, failureFacts())
+        queueRun.then(async result => { throw new Error(await queueFailureDiagnostic(pool, failureFacts(), result, queueAgendaStartProofAtReject)) }, async error => {
+          const diagnostic = await queueFailureDiagnostic(pool, failureFacts(), undefined, queueAgendaStartProofAtReject)
           throw new Error(`fixture_queue_failed_before_model_start_${resumedFailureCategory(error)}_${diagnostic}`)
         })]), "fixture_queue_model_start_timeout")
       const accepted = await commands.steer.steer({ sessionId, userId, clientMessageId: steerClientMessageId,
@@ -859,7 +866,7 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
       releaseModelStart.resolve()
     }
     const result = await bounded(queueRun, "fixture_queue_run_timeout")
-    const resultDiagnostic = result.status === "completed" ? "" : await queueFailureDiagnostic(pool, failureFacts(), result)
+    const resultDiagnostic = result.status === "completed" ? "" : await queueFailureDiagnostic(pool, failureFacts(), result, queueAgendaStartProofAtReject)
     expect(result.status, resultDiagnostic).toBe("completed")
     expect(ack.updates()).toBe(1)
     expect(ack.realCommits()).toBe(1)
