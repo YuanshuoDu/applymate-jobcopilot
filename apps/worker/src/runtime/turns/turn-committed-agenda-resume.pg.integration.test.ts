@@ -208,6 +208,7 @@ function safeQueueResultCategory(result: QueueRetirementResult): string {
 type QueueFailureFacts = Readonly<{
   sessionId: string; turnId: string; userId: string; rootTaskId: string; oldStepId: string; workerId: string
   steerClientMessageId: string; stateLoad: string; runtimeFailure: string; rootStage: "plan" | "execute_child" | "final" | "done"
+  runtimeFailureStage: string
   modelCalls: number; childModelCalls: number; oldStepModelCalls: number; modelStartGateReached: boolean
   retirementUpdates: number; lostAcknowledgements: number; steerAccepted: boolean; plannedTask: boolean
   scoutVerified: boolean; waitReady: boolean; successorSawSteer: boolean
@@ -223,6 +224,16 @@ function safeFailureCategory(value: unknown): string {
   return value == null ? "none" : safeCategory(value, ["persistence_conflict", "agenda_superseded_by_steer", "agenda_supersession_fenced",
     "agenda_supersession_commit_unconfirmed", "agenda_supersession_rollback_unconfirmed", "execution_failed", "lease_lost",
     "max_retries_exhausted", "provider_result_unknown_unconfirmed"])
+}
+const RUNTIME_FAILURE_MODULES = ["canonical-turn-runtime", "canonical-turn-state", "canonical-turn-agenda-resume", "turn-engine",
+  "turn-execution-loop", "turn-pre-agenda-resume", "turn-committed-agenda-resume", "turn-committed-agenda-supersession",
+  "turn-committed-agenda-retirement-readback", "turn-engine-store", "root-task-store", "turn-queue", "lease-release"] as const
+function safeRuntimeFailureStage(error: unknown): string {
+  const stack = error instanceof Error ? error.stack : undefined
+  if (typeof stack !== "string") return "missing"
+  const frame = stack.split("\n").find(line => /[/\\]src[/\\]runtime[/\\]/.test(line) && !line.includes(".test."))
+  const module = frame && /[/\\]([a-z0-9-]+)\.ts(?::\d+)?/i.exec(frame)?.[1]
+  return module && (RUNTIME_FAILURE_MODULES as readonly string[]).includes(module) ? module : frame ? "other" : "missing"
 }
 function safeCount(value: unknown): number {
   const parsed = Number(value)
@@ -304,7 +315,7 @@ async function queueFailureDiagnostic(pool: Pool, facts: QueueFailureFacts, resu
     + `_planned_${yesNo(facts.plannedTask)}_scout_verified_${yesNo(facts.scoutVerified)}_wait_ready_${yesNo(facts.waitReady)}`
     + `_steer_seen_${yesNo(facts.successorSawSteer)}_steer_accepted_${yesNo(facts.steerAccepted)}`
     + `_model_start_gate_${facts.modelStartGateReached ? "reached" : "not_reached"}_retirement_${updates}_ack_${ack}`
-    + `_result_${result ? safeQueueResultCategory(result) : "rejected"}_${durable}`
+    + `_runtime_stage_${safeCategory(facts.runtimeFailureStage, [...RUNTIME_FAILURE_MODULES, "none", "missing", "other"])}_result_${result ? safeQueueResultCategory(result) : "rejected"}_${durable}`
 }
 async function expireSyntheticAgendaLeases(
   pool: Pool,
@@ -467,12 +478,12 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     const ack = loseRetirementCommitAcknowledgement(pool, oldStep.stepId)
     let modelCalls = 0, childModelCalls = 0, oldStepModelCalls = 0, successorSawSteer = false
     let scoutVerified = false, waitReady = false
-    let queueStateLoad = "not_called", queueRuntimeFailure = "none", modelStartGateReached = false
+    let queueStateLoad = "not_called", queueRuntimeFailure = "none", queueRuntimeFailureStage = "none", modelStartGateReached = false
     let rootStage: "plan" | "execute_child" | "final" | "done" = "plan"
     let plannedTaskId: string | undefined
     const workerId = `agenda-queue-new-${suffix}`
     const failureFacts = (): QueueFailureFacts => ({ sessionId, turnId: turnId!, userId, rootTaskId: root.id, oldStepId: oldStep.stepId,
-      workerId, steerClientMessageId, stateLoad: queueStateLoad, runtimeFailure: queueRuntimeFailure, rootStage,
+      workerId, steerClientMessageId, stateLoad: queueStateLoad, runtimeFailure: queueRuntimeFailure, runtimeFailureStage: queueRuntimeFailureStage, rootStage,
       modelCalls, childModelCalls, oldStepModelCalls, modelStartGateReached, retirementUpdates: ack.updates(),
       lostAcknowledgements: ack.lostAcknowledgements(), steerAccepted, plannedTask: plannedTaskId !== undefined,
       scoutVerified, waitReady, successorSawSteer })
@@ -608,7 +619,7 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     queueRun = runTurnJob({ data: { turnId, sessionId, ownerId: workerId }, attemptsMade: TURN_MAX_ATTEMPTS - 1 },
       { pool, execute: async input => {
         try { return await runtime!.execute(input) }
-        catch (error: unknown) { queueRuntimeFailure = resumedFailureCategory(error); throw error }
+        catch (error: unknown) { queueRuntimeFailure = resumedFailureCategory(error); queueRuntimeFailureStage = safeRuntimeFailureStage(error); throw error }
       }, now: () => recoveryNow,
         leaseMs: 300_000, heartbeatMs: 60_000, active })
     void queueRun.catch(() => undefined)
@@ -653,13 +664,13 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     const closes = await pool.query<{ id: string; exact: boolean }>(`SELECT event."id",
        event."actor" = 'orchestrator' AND event."itemId" IS NULL AND event."causationId" = $4
        AND event."idempotencyKey" = $6
-       AND event."payload" = jsonb_build_object('stepId', $1, 'taskId', $2, 'status', 'interrupted', 'errorCode', 'agenda_superseded_by_steer') AS "exact"
+       AND event."payload" = jsonb_build_object('stepId', $1::text, 'taskId', $2::text, 'status', 'interrupted', 'errorCode', 'agenda_superseded_by_steer') AS "exact"
       FROM "agent_events" AS event WHERE event."sessionId" = $5 AND event."turnId" = $3 AND event."taskId" = $2
         AND event."type" = 'step.completed' AND event."correlationId" = $1`,
     [oldStep.stepId, root.id, turnId, input?.eventId ?? "", sessionId, `turn:${turnId}:event:step-agenda-superseded:${oldStep.stepId}`])
     const starts = successor && closes.rows[0] ? await pool.query<{ exact: boolean }>(`SELECT
        event."actor" = 'orchestrator' AND event."itemId" IS NULL AND event."causationId" = $4
-       AND event."idempotencyKey" = $7 AND event."payload" = jsonb_build_object('stepId', $1, 'ordinal', $2, 'taskId', $3) AS "exact"
+       AND event."idempotencyKey" = $7 AND event."payload" = jsonb_build_object('stepId', $1::text, 'ordinal', $2::integer, 'taskId', $3::text) AS "exact"
       FROM "agent_events" AS event WHERE event."sessionId" = $5 AND event."turnId" = $6 AND event."taskId" = $3
         AND event."type" = 'step.started' AND event."correlationId" = $1`,
     [successor.id, successor.ordinal, root.id, closes.rows[0].id, sessionId, turnId, `turn:${turnId}:event:step-started:${successor.id}`]) : { rows: [] }
