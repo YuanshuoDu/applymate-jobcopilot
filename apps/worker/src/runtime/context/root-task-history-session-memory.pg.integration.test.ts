@@ -1232,12 +1232,42 @@ describePg("root task history Session authorization PostgreSQL serialization", (
           : result?.status === "dead_lettered" ? "dead_lettered" : "other_resolved",
       error => error instanceof Error && error.message === "TurnEngine persistence conflict: root terminal chronology receipt"
         ? "terminal_chronology_conflict" : "other_rejected")
+      const terminalProofPreflight = await pool!.query<{ rootRows: string; rootFailed: boolean; rootLeaseFree: boolean;
+        rootFirstAttempt: boolean; rootCompleted: boolean; rootOpen: boolean; rootNoNextAttempt: boolean;
+        failedEvents: string; exactFailedEvent: boolean }>(`WITH owned_turn AS (
+          SELECT turn."id", turn."sessionId", turn."rootTaskId" FROM "agent_turns" AS turn
+          JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
+          WHERE turn."id"=$3 AND turn."sessionId"=$2 AND turn."userId"=$1 AND turn."rootTaskId"=$4
+        ), root_fact AS (
+          SELECT root.* FROM "sub_agent_tasks" AS root JOIN owned_turn AS turn
+            ON turn."sessionId"=root."sessionId" AND turn."id"=root."turnId" AND turn."rootTaskId"=root."id"
+          WHERE root."id"=$4 AND root."rootTaskId"=$4 AND root."parentTaskId" IS NULL
+            AND root."role"='orchestrator' AND root."taskType"='root'
+        ), failure_event AS (
+          SELECT event.* FROM "agent_events" AS event JOIN owned_turn AS turn
+            ON turn."sessionId"=event."sessionId" AND turn."id"=event."turnId"
+          WHERE event."taskId"=$4 AND event."type"='turn.failed'
+        )
+        SELECT (SELECT COUNT(*)::text FROM root_fact) AS "rootRows",
+          EXISTS (SELECT 1 FROM root_fact WHERE "status"='failed') AS "rootFailed",
+          EXISTS (SELECT 1 FROM root_fact WHERE "leaseOwner" IS NULL AND "leaseExpiresAt" IS NULL) AS "rootLeaseFree",
+          EXISTS (SELECT 1 FROM root_fact WHERE "attemptCount"=1) AS "rootFirstAttempt",
+          EXISTS (SELECT 1 FROM root_fact WHERE "completedAt" IS NOT NULL) AS "rootCompleted",
+          EXISTS (SELECT 1 FROM root_fact WHERE "closedAt" IS NULL) AS "rootOpen",
+          EXISTS (SELECT 1 FROM root_fact WHERE "nextAttemptAt" IS NULL) AS "rootNoNextAttempt",
+          (SELECT COUNT(*)::text FROM failure_event) AS "failedEvents",
+          EXISTS (SELECT 1 FROM failure_event WHERE "actor"='orchestrator' AND "correlationId"=$3
+            AND left("idempotencyKey",char_length($5))=$5
+            AND "payload"->>'turnId'=$3 AND "payload"->>'taskId'=$4) AS "exactFailedEvent"`,
+      [userId, sessionId, fixture.turnId, fixture.rootTaskId, `turn:${fixture.turnId}:event:turn-failed:`])
+      const terminalProofState = terminalProofPreflight.rows[0]
       const locatorAfterRejectedSettlement = await readReleaseLocatorState(fixture)
       const chronologyAfterRejectedSettlement = await chronologyState(sessionId)
       const factsAfterRejectedSettlement = await readSingleTerminalFacts(fixture)
       expect({
         firstJobOutcome,
         maintenanceRejectCount,
+        terminalProofState,
         turnStatus: factsAfterRejectedSettlement.turnStatus,
         rootStatus: factsAfterRejectedSettlement.rootStatus,
         turnEvents: factsAfterRejectedSettlement.turnEvents,
@@ -1253,7 +1283,10 @@ describePg("root task history Session authorization PostgreSQL serialization", (
         chronologyOutboxes: chronologyAfterRejectedSettlement.outboxes,
       }).toEqual({
         firstJobOutcome: "lease_not_available",
-        maintenanceRejectCount: 1, turnStatus: "in_progress", rootStatus: "failed", turnEvents: "1", toolCalls: "1",
+        maintenanceRejectCount: 1, terminalProofState: { rootRows: "1", rootFailed: true, rootLeaseFree: true,
+          rootFirstAttempt: true, rootCompleted: true, rootOpen: true, rootNoNextAttempt: true,
+          failedEvents: "1", exactFailedEvent: true },
+        turnStatus: "in_progress", rootStatus: "failed", turnEvents: "1", toolCalls: "1",
         sourceGeneration: "1", candidateRows: "0", runRows: "0", leaseOwnedByInitialWorker: true,
         terminalEventAbsent: true, terminalWitnessAbsent: true, chronologyEvents: "0", chronologyOutboxes: "0",
       })
