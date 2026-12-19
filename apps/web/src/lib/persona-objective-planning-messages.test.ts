@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Lang } from '@/lib/i18n'
-import { isObjectivePlanningFactEnabled, personaObjectivePlanningMessage } from './persona-objective-planning-messages'
+import { isObjectivePlanningFactEnabled, personaObjectivePlanningInstructionMessage, personaObjectivePlanningMessage } from './persona-objective-planning-messages'
 
 const languages: Lang[] = ['en', 'de', 'fr', 'es', 'nl', 'zh']
 
@@ -59,5 +59,35 @@ describe('objective planning consent messages', () => {
     expect(enabled[3]).toContain('próxima instantánea de planificación de objetivos')
     expect(enabled[4]).toContain('volgende Objective-planningssnapshot')
     expect(enabled[5]).toContain('下次创建目标规划快照时使用')
+  })
+
+  it.each(languages)('explains explicit user confirmation, advisory use and future-only revocation in %s', lang => {
+    const disclosure = personaObjectivePlanningInstructionMessage(lang, 'instructionDisclosure')
+    expect(disclosure.length).toBeGreaterThan(150)
+    expect(personaObjectivePlanningInstructionMessage(lang, 'sourceMessage').length).toBeGreaterThan(4)
+    expect(personaObjectivePlanningInstructionMessage(lang, 'instructionText').length).toBeGreaterThan(8)
+    expect(personaObjectivePlanningInstructionMessage(lang, 'saveConfirmation').length).toBeGreaterThan(20)
+    expect(personaObjectivePlanningInstructionMessage(lang, 'confirmSave').length).toBeGreaterThan(4)
+    expect(personaObjectivePlanningInstructionMessage(lang, 'instructionRevoked').length).toBeGreaterThan(8)
+    expect(personaObjectivePlanningInstructionMessage(lang, 'instructionInactive').length).toBeGreaterThan(8)
+  })
+
+  it.each(languages)('explains capacity recovery without automatic retry in %s', lang => {
+    const capacity = personaObjectivePlanningInstructionMessage(lang, 'instructionCapacityExceeded')
+    expect(capacity.length).toBeGreaterThan(30)
+    expect(capacity).not.toContain('{')
+  })
+
+  it.each(languages)('labels task mailbox follow-ups distinctly in %s', lang => {
+    expect(personaObjectivePlanningInstructionMessage(lang, 'sourceMailbox').length).toBeGreaterThan(4)
+    expect(personaObjectivePlanningInstructionMessage(lang, 'sourceAttempt').length).toBeGreaterThan(1)
+  })
+
+  it('distinguishes the original user message from the confirmed editable instruction', () => {
+    expect(personaObjectivePlanningInstructionMessage('en', 'sourceMessage')).toContain('you wrote')
+    expect(personaObjectivePlanningInstructionMessage('en', 'savedFrom')).toBe('Original message')
+    expect(personaObjectivePlanningInstructionMessage('en', 'savedText')).toBe('Confirmed instruction')
+    expect(personaObjectivePlanningInstructionMessage('zh', 'sourceMessage')).toContain('原始消息')
+    expect(personaObjectivePlanningInstructionMessage('zh', 'savedText')).toContain('已确认')
   })
 })
