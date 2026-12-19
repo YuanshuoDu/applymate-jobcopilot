@@ -53,6 +53,7 @@ export {
 export { normalizeExternalApiErrorCode, sharedExternalApiErrorCode, type ExternalApiErrorCode, type SharedExternalApiUsage, recordSharedExternalApiUsage } from "./external-api-usage.js";
 export { getAzureManagementToken, type AzureManagementTokenCredential } from "./azure-management.js";
 export { canonicalJson, CanonicalJsonError, hashContent } from "./canonical-json.js";
+export { AGENT_TURN_DISPATCH_AUTHORITY_AUDIENCE, AGENT_TURN_DISPATCH_AUTHORITY_ISSUER, AGENT_TURN_DISPATCH_AUTHORITY_MAX_TTL_MS, AGENT_TURN_DISPATCH_AUTHORITY_SCHEMA, agentTurnDispatchInputDigest, parseAgentTurnDispatchAuthority, type AgentTurnDispatchAuthority } from "./agent-turn-dispatch-authority.js";
 export {
   SELECTED_JOB_BATCH_REVIEWED_PROOF_SCHEMA,
   hashSelectedJobBatchReviewedProof,

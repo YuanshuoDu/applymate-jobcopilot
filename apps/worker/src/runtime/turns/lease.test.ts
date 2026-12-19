@@ -8,6 +8,7 @@ import {
   renewTurnLease,
   TurnLeaseError,
   TURN_MAX_LEASE_MS,
+  parseTurnJobPayload,
   type LeasePool,
   type TurnLease,
 } from "./lease.js"
@@ -97,6 +98,17 @@ function noProgressReceiptPool(overrides: Partial<PersistedFailure> = {}) {
 }
 
 const payload = { turnId: "turn_1", sessionId: "session_1", ownerId: "owner_1" }
+
+describe("Turn queue payload parser", () => {
+  it("keeps legacy identity payloads closed and accepts only a bounded server authority field", () => {
+    expect(parseTurnJobPayload(payload)).toEqual(payload)
+    expect(parseTurnJobPayload({ ...payload, webOwnerAuthority: "signed.server.grant.payload" }))
+      .toEqual({ ...payload, webOwnerAuthority: "signed.server.grant.payload" })
+    expect(parseTurnJobPayload({ ...payload, webOwnerAuthority: "short" })).toBeNull()
+    expect(parseTurnJobPayload({ ...payload, webOwnerAuthority: "x".repeat(8_193) })).toBeNull()
+    expect(parseTurnJobPayload({ ...payload, callerProof: "unsigned" })).toBeNull()
+  })
+})
 
 describe("database Turn lease", () => {
   it("claims through one conditional UPDATE and returns a fencing token", async () => {
