@@ -86,8 +86,7 @@ async function main() {
           if (typeof store.retirePreAgendaStep !== "function") throw new Error("fixture_process_retirement_unavailable")
           const result = await store.retirePreAgendaStep(input)
           process.stdout.write("PROCESS_RETIREMENT_RETURNED\\n")
-          if (result !== undefined) return result
-          if (fixture.cut === "after_retirement") await barrier("RETIREMENT_BARRIER_REACHED")
+          if (result !== undefined && fixture.cut === "after_retirement") await barrier("RETIREMENT_BARRIER_REACHED")
           return result
         },
         async appendEvent(input, proof) {
@@ -1184,8 +1183,10 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     const steerConsumedBySuccessor = Boolean(input && successor && input.status === "consumed"
       && input.consumedByStepId === successor.id && String(successor.inputThroughSequence) === String(input.acceptedSequence)
       && Array.isArray(successor.consumedInputIds) && successor.consumedInputIds.includes(input.id))
+    const completedSuccessorSteps = steps.rows.length > 1 && steps.rows.every(step =>
+      step.id === oldStep.stepId ? step.status === "interrupted" : step.status === "completed")
     const witness = {
-      twoSteps: steps.rows.length === 2,
+      successorStepsCompleted: completedSuccessorSteps,
       originalStepRetired: oldRow?.status === "interrupted" && oldRow.errorCode === "agenda_superseded_by_steer",
       originalUsageZero: oldUsageZero,
       successorCompleted: successor?.ordinal === 1 && successor.status === "completed",
