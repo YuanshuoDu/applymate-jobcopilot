@@ -26,6 +26,8 @@ type RuntimeImportName = "canonical_turn_runtime" | "pg_task_graph_command_port"
 type RuntimeImportStatus = "not_started" | "loading" | "loaded" | "rejected"
 const scoutVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
   criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } as const
+const independentScoutVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
+  criteria: [{ id: "independent-candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } as const
 const initialAnalystVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",
   criteria: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }] } as const
 const analystVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",
@@ -301,6 +303,8 @@ function expectPassedVerification(value: unknown, criteria: readonly string[]): 
 
 describeWithServices("independent TaskGraph waves through production child Workers", () => {
   it("executes only the fresh Scout-to-Analyst branch after durable repair exhaustion", async () => {
+    expect(independentScoutVerification.criteria[0]?.id).not.toBe(scoutVerification.criteria[0]?.id)
+    expect(independentScoutVerification.criteria[0]?.check).toEqual(scoutVerification.criteria[0]?.check)
     const suffix = randomUUID()
     const userId = `p3-1854-user-${suffix}`
     const sessionId = `p3-1854-session-${suffix}`
@@ -535,7 +539,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
                       successCriteria: ["Return one evidence-bound candidate"], dependsOn: [], verification: scoutVerification,
                       repairOf: { nodeKey: "original-scout", taskId: original.taskId, criterionIds: ["candidate-count"] } },
                     { key: "independent-scout", templateId: "scout", goal: "Search synthetic Dublin roles independently",
-                      successCriteria: ["Return one evidence-bound candidate"], dependsOn: [], verification: scoutVerification },
+                      successCriteria: ["Return one evidence-bound candidate"], dependsOn: [], verification: independentScoutVerification },
                     { key: "independent-analyst", templateId: "analyst", goal: "Analyze the independent Scout evidence",
                       successCriteria: ["Return one evidence-bound finding from the Scout"], dependsOn: ["independent-scout"],
                       verification: analystVerification },
@@ -595,7 +599,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
                   || !tasks.some(task => task?.role === "analyst" && task.status === "completed")) {
                   throw new Error("Root did not receive both production verified child results through agent.wait")
                 }
-                expectPassedVerification(tasks.find(task => task?.role === "scout"), ["candidate-count"])
+                expectPassedVerification(tasks.find(task => task?.role === "scout"), ["independent-candidate-count"])
                 expectPassedVerification(tasks.find(task => task?.role === "analyst"), ["finding-count", "findings-from-scout"])
                 const original = nodes.find(node => node?.key === "original-scout")
                 const analyst = nodes.find(node => node?.key === "independent-analyst")
@@ -664,7 +668,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
                 const result = record(source?.result), candidates = Array.isArray(result?.candidates) ? result.candidates.map(record) : []
                 if (source?.role !== "scout" || source.taskStatus !== "completed" || candidates.length !== 1
                   || candidates[0]?.jobId !== jobId) throw new Error("Analyst did not receive the persisted Scout result")
-                expectPassedVerification({ taskGraphVerificationReport: source.verification }, ["candidate-count"])
+                expectPassedVerification({ taskGraphVerificationReport: source.verification }, ["independent-candidate-count"])
                 expect(request.tools.map(tool => record(tool)?.name)).toContain("jobs.get")
                 childToolsSeen.add(`jobs.get:${task.id}`)
                 yield { type: "tool_call_completed", callId, name: "jobs.get", arguments: { jobId } }
@@ -785,7 +789,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
         expectFailedVerification(row?.result, "candidate-count")
       }
       for (const [key, role, criteria] of [
-        ["independent-scout", "scout", ["candidate-count"]],
+        ["independent-scout", "scout", ["independent-candidate-count"]],
         ["independent-analyst", "analyst", ["finding-count", "findings-from-scout"]],
       ] as const) {
         const row = byId.get(taskIds.get(key) ?? "")
