@@ -767,19 +767,19 @@ describeWithServices("independent TaskGraph waves through production child Worke
       const planEvents = persistedEvents.filter(event => event.body?.kind === "proposal")
       const lifecycleEvents = persistedEvents.filter(event => event.body?.kind === "lifecycle")
       try {
-        expect(persistedEvents).toHaveLength(15)
+        expect(persistedEvents).toHaveLength(16)
         expect(planEvents).toHaveLength(4)
         expect(planEvents.every(event => event.taskId === rootTaskId)).toBe(true)
         expect(planEvents[0]?.type).toBe("item.started")
         expect(planEvents.slice(1).every(event => event.type === "item.delta")).toBe(true)
         expect(planEvents.map(event => event.body?.revision)).toEqual(acceptedPlanRevisions)
         expect(acceptedPlanRevisions).toHaveLength(4)
-        expect(lifecycleEvents).toHaveLength(11)
+        expect(lifecycleEvents).toHaveLength(12)
         expect(persistedEvents.every(event => record(event.body?.item)?.revision === event.body?.revision)).toBe(true)
         expect(lifecycleEvents.every(event => record(event.body?.event)?.expectedRevision === Number(event.body?.revision) - 1)).toBe(true)
         const expectedLifecycle: ReadonlyArray<readonly [string, readonly string[]]> = [
           ["original-scout", ["task.started", "task.failed"]],
-          ["original-analyst", []],
+          ["original-analyst", ["task.cancelled"]],
           ["repair-one", ["task.started", "task.failed"]],
           ["repair-two", ["task.started", "task.failed"]],
           ["independent-scout", ["task.started", "task.completed"]],
@@ -792,8 +792,13 @@ describeWithServices("independent TaskGraph waves through production child Worke
           expect(transitions).toEqual(types)
         }
         const graphRevisions = persistedEvents.map(event => event.body?.revision)
-        expect(graphRevisions).toEqual(Array.from({ length: 15 }, (_, index) => index + 1))
+        expect(graphRevisions).toEqual(Array.from({ length: 16 }, (_, index) => index + 1))
         expect(graphRevisions.at(-1)).toBe(graphRead.rows[0]?.revision)
+        expect(lifecycleEvents.at(-1)).toMatchObject({
+          type: "item.delta", taskId: taskIds.get("original-analyst"),
+          body: { kind: "lifecycle", revision: 16,
+            event: { type: "task.cancelled", nodeKey: "original-analyst", expectedRevision: 15 } },
+        })
       } catch (error) {
         try {
           console.error("INDEPENDENT_WAVES_GRAPH_EVENT_SHAPE " + JSON.stringify({
@@ -809,7 +814,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
         "original-scout", "original-analyst", "repair-one", "repair-two", "independent-scout", "independent-analyst",
       ])
       expect(nodes.find(node => node?.key === "original-analyst")?.dependsOn).toEqual(["original-scout"])
-      expect(nodes.find(node => node?.key === "original-analyst")?.status).toBe("waiting")
+      expect(nodes.find(node => node?.key === "original-analyst")?.status).toBe("cancelled")
       expect(nodes.find(node => node?.key === "independent-analyst")?.dependsOn).toEqual(["independent-scout"])
       expect(nodes.find(node => node?.key === "original-scout")?.status).toBe("failed")
       expect(nodes.find(node => node?.key === "repair-one")?.status).toBe("failed")
@@ -817,6 +822,8 @@ describeWithServices("independent TaskGraph waves through production child Worke
       expect(nodes.find(node => node?.key === "independent-scout")?.status).toBe("completed")
       expect(nodes.find(node => node?.key === "independent-analyst")?.status).toBe("completed")
       expect(nodes.some(node => node?.key === "repair-three")).toBe(false)
+      const originalAnalystTaskId = taskIds.get("original-analyst")
+      if (!originalAnalystTaskId) throw new Error("Original Analyst task identity is missing")
 
       phase = "read_children"
       const childRows = await db.query<{ id: string; role: string; status: string; result: unknown; failureReason: string | null }>(
@@ -830,7 +837,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
       expect(childRows.rows).toHaveLength(6)
       const byId = new Map(childRows.rows.map(row => [row.id, row] as const))
       const originalAnalyst = byId.get(taskIds.get("original-analyst") ?? "")
-      expect(originalAnalyst).toMatchObject({ role: "analyst", status: "waiting", result: null, failureReason: null })
+      expect(originalAnalyst).toMatchObject({ role: "analyst", status: "cancelled", result: null, failureReason: "Root task failed." })
       for (const key of ["original-scout", "repair-one", "repair-two"]) {
         const row = byId.get(taskIds.get(key) ?? "")
         expect(row).toMatchObject({ role: "scout", status: "failed", failureReason: "task_graph_verification_failed" })
@@ -868,6 +875,11 @@ describeWithServices("independent TaskGraph waves through production child Worke
            AND outbox."idempotencyKey" = ANY($2::text[])`,
         [sessionId, [...taskIds.values()].map(id => `subagent-dispatch:${id}`)])
       expect(dispatches.rows[0]?.count).toBe(5)
+      const originalAnalystDispatches = await db.query(
+        `SELECT "id" FROM "agent_outbox" WHERE "aggregateId" = $1 AND "topic" = 'agent.subagent.dispatch'
+           AND "idempotencyKey" = $2`,
+        [sessionId, `subagent-dispatch:${originalAnalystTaskId}`])
+      expect(originalAnalystDispatches.rowCount).toBe(0)
 
       const finalResponse = record(typeof terminal.finalResponse === "string"
         ? JSON.parse(terminal.finalResponse) as unknown : terminal.finalResponse)
