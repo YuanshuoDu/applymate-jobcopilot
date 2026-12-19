@@ -15,6 +15,8 @@ import { createPgContextSnapshotCompactionPort } from "./context-snapshot-compac
 import type { TaskGraphCommandPort } from "../subagents/task-graph-command-port.js"
 import { estimateMaximumDiscoveryPersonaContextTokens } from "./discovery-persona-context-blocks.js"
 import { readDiscoveryPersonaSnapshotForCompaction } from "./discovery-persona-facts-pg.js"
+import { estimateMaximumObjectivePlanningPersonaContextTokens } from "./objective-planning-persona-memory.js"
+import { readObjectivePlanningPersonaSnapshotForCompaction } from "./objective-planning-persona-memory-pg.js"
 
 export type TurnBoundaryState = {
   readonly goal: string
@@ -60,9 +62,11 @@ export function createTurnBoundaryMemoryPreflight<State>(input: {
   readonly rootAttemptCount: number
   readonly taskGraphCommandPort?: TaskGraphCommandPort
   readonly discoveryPersonaMemoryEnabled: boolean
+  readonly objectivePlanningPersonaMemoryEnabled?: boolean
   readonly model: ModelAdapter
   readonly runner: ((input: Parameters<typeof runTurnBoundaryContextCompaction>[0]) => Promise<{ readonly status: string }>) | undefined
   readonly readMemory?: typeof readDiscoveryPersonaSnapshotForCompaction
+  readonly readObjectiveMemory?: typeof readObjectivePlanningPersonaSnapshotForCompaction
   readonly reload: () => Promise<State>
 }): {
   readonly enabled: boolean
@@ -83,10 +87,18 @@ export function createTurnBoundaryMemoryPreflight<State>(input: {
         if (memory.kind === "overflow") return { status: "skipped" }
         additionalInputTokens = memory.kind === "accepted" ? memory.estimatedTokens : estimateMaximumDiscoveryPersonaContextTokens()
       }
+      if (input.objectivePlanningPersonaMemoryEnabled) {
+        const memory = await (input.readObjectiveMemory ?? readObjectivePlanningPersonaSnapshotForCompaction)(input.pool, {
+          scope: input.scope, lease: input.lease, rootTaskId: input.rootTaskId, rootAttemptCount: input.rootAttemptCount,
+        })
+        if (memory.kind === "overflow") return { status: "skipped" }
+        additionalInputTokens += memory.kind === "accepted" ? memory.estimatedTokens : estimateMaximumObjectivePlanningPersonaContextTokens()
+      }
+      if (!Number.isSafeInteger(additionalInputTokens)) return { status: "skipped" }
       return (input.runner ?? runTurnBoundaryContextCompaction)({
         pool: input.pool, scope: input.scope, owner: input.owner, lease: input.lease,
         taskGraphCommandPort: input.taskGraphCommandPort, model: input.model, signal: input.signal,
-        ...(input.discoveryPersonaMemoryEnabled ? { additionalInputTokens } : {}),
+        ...(input.discoveryPersonaMemoryEnabled || input.objectivePlanningPersonaMemoryEnabled ? { additionalInputTokens } : {}),
       })
     },
   }
