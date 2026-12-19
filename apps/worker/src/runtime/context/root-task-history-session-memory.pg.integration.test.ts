@@ -2,8 +2,11 @@ import { createHash, randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import { Pool, type PoolClient } from "pg"
-import { DelayedError } from "bullmq"
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
+import { DelayedError, Queue, QueueEvents, Worker } from "bullmq"
+import { Redis } from "ioredis"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, schemaVersion } from "@jobcopilot/agent-protocol"
+import { Type } from "@sinclair/typebox"
+import type { ModelAdapter } from "@jobcopilot/agent-model"
 import { redactAgentEvent, redactSensitiveText } from "@jobcopilot/shared"
 // @ts-expect-error Worker Vitest supplies the Web alias for this cross-workspace race proof.
 import { setAgentTaskHistoryMemoryConsent } from "@/lib/agent-task-history-memory-consent"
@@ -71,6 +74,8 @@ import { STEERING_RECONCILIATION_EVENT_TYPE, parseSteeringReconciliationReceipt 
 import type { TaskGraphReadScope, TaskGraphScheduleInput } from "../subagents/task-graph-command-port.js"
 import type { SteeringReconciliationOperation } from "../subagents/steering-reconciliation-contract.js"
 import type { StepContext } from "./step-context-builder.js"
+import type { CanonicalTurnRuntimeOptions } from "../canonical-turn-runtime.js"
+import type { RuntimeToolDefinition, ToolCallRequest, ToolRouterContext } from "../tools/types.js"
 import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION } from "./root-task-history-origin.js"
 
 type WebPrisma = {
@@ -107,6 +112,9 @@ function disposableUrl(): string | null {
 }
 
 const databaseUrl = disposableUrl(), describePg = databaseUrl ? describe : describe.skip
+const protectedPgRedis = process.env.CI === "true" && process.env.GITHUB_ACTIONS === "true"
+  && process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE === "true"
+const itProtectedPgRedis = protectedPgRedis ? it : it.skip
 const suffix = randomUUID(), prismaApplication = `history-consent-web-${suffix}`, workerApplication = `history-consent-worker-${suffix}`
 let prisma: WebPrisma | undefined, pool: Pool | undefined
 const users = new Set<string>(), sessions = new Set<string>()
@@ -173,6 +181,32 @@ async function createTurn(userId: string, sessionId: string, writerPool: Pick<Po
   return { userId, sessionId, turnId, rootTaskId, stepId, lease: {
     userId, sessionId, turnId, ownerId, leaseVersion: 1, leaseStartedAt: now, leaseExpiresAt: expires,
   } }
+}
+
+async function createQueuedHistoryTurn(userId: string, sessionId: string): Promise<Fixture> {
+  const turnId = `history-maintenance-turn-${randomUUID()}`, rootTaskId = `root-${turnId}`
+  const stepId = `history-maintenance-step-${randomUUID()}`, now = new Date()
+  const ownerId = `history-maintenance-owner-${randomUUID()}`, expires = new Date(now.getTime() + 300_000)
+  await pool!.query(`INSERT INTO "agent_turns" ("id","sessionId","userId","status","source","input","modelProfileSnapshot",
+    "toolPolicySnapshot","budgetSnapshot","rootTaskId","updatedAt")
+    VALUES ($1,$2,$3,'queued','user',$4::jsonb,$5::jsonb,$6::jsonb,$7::jsonb,$8,$9)`,
+  [turnId, sessionId, userId, JSON.stringify({ goal: "Find roles matching the candidate's engineering experience" }),
+    JSON.stringify({ provider: "fixture", model: "fixture" }), JSON.stringify({ capabilities: ["read"], role: "orchestrator" }),
+    JSON.stringify({ limits: { maxSteps: 4, maxToolCalls: 4 } }), rootTaskId, now])
+  await pool!.query(`INSERT INTO "sub_agent_tasks" ("id","sessionId","turnId","rootTaskId","parentTaskId","path","depth","role","taskType","status","goal",
+    "constraints","successCriteria","allowedActions","context","expectedOutputSchema","modelProfileSnapshot","toolPolicySnapshot","budgetSnapshot",
+    "attemptCount","maxAttempts","updatedAt")
+    VALUES ($1,$2,$3,$1,NULL,$4,0,'orchestrator','root','queued',$5,'[]'::jsonb,'[]'::jsonb,'["jobs.search"]'::jsonb,
+      '{}'::jsonb,'{}'::jsonb,$6::jsonb,$7::jsonb,$8::jsonb,1,1,$9)`,
+  [rootTaskId, sessionId, turnId, `/${rootTaskId}`, "Find roles matching the candidate's engineering experience",
+    JSON.stringify({ provider: "fixture", model: "fixture" }), JSON.stringify({ capabilities: ["read"], role: "orchestrator" }),
+    JSON.stringify({ limits: { maxSteps: 4, maxToolCalls: 4 } }), now])
+  const fixture: Fixture = { userId, sessionId, turnId, rootTaskId, stepId, lease: {
+    userId, sessionId, turnId, ownerId, leaseVersion: 0, leaseStartedAt: now, leaseExpiresAt: expires,
+  } }
+  await addCanonicalTaskGraph(fixture)
+  await setMatchingHistoryObjective(fixture)
+  return fixture
 }
 
 async function addCanonicalTaskGraph(fixture: Fixture): Promise<void> {
@@ -1028,6 +1062,31 @@ async function chronologyState(sessionId: string) {
   return result.rows[0]
 }
 
+async function readSingleTerminalFacts(fixture: Fixture) {
+  const result = await pool!.query<{
+    turnEvents: string; toolCalls: string; rootStatus: string; turnStatus: string; leaseOwnerId: string | null
+    leaseExpiresAt: Date | null; sourceGeneration: string | null; candidateRows: string; runRows: string; dlqRows: string
+  }>(`SELECT
+    (SELECT COUNT(*)::text FROM "agent_events" WHERE "turnId"=$1 AND "sessionId"=$2 AND "taskId"=$3
+      AND "type"='turn.failed' AND "payload"->>'taskId'=$3) AS "turnEvents",
+    (SELECT COUNT(*)::text FROM "agent_events" WHERE "turnId"=$1 AND "sessionId"=$2 AND "taskId"=$3
+      AND "type"='tool_call.completed') AS "toolCalls",
+    (SELECT "status" FROM "sub_agent_tasks" WHERE "id"=$3 AND "sessionId"=$2 AND "turnId"=$1) AS "rootStatus",
+    turn."status" AS "turnStatus", turn."leaseOwnerId", turn."leaseExpiresAt",
+    (SELECT "generation"::text FROM "agent_root_history_eligible_source_generations"
+      WHERE "userId"=$4 AND "semanticsVersion"=$5) AS "sourceGeneration",
+    (SELECT COUNT(*)::text FROM "agent_root_history_eligible_candidates" WHERE "userId"=$4 AND "sessionId"=$2
+      AND "sourceGeneration"=1) AS "candidateRows",
+    (SELECT COUNT(*)::text FROM "agent_root_history_session_runs" WHERE "userId"=$4 AND "sessionId"=$2
+      AND "sourceGeneration"=1) AS "runRows",
+    (SELECT COUNT(*)::text FROM "agent_outbox" WHERE "aggregateId"=$2 AND "topic"='agent.turn.dlq'
+      AND "payload"->>'turnId'=$1) AS "dlqRows"
+    FROM "agent_turns" AS turn WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$4`,
+  [fixture.turnId, fixture.sessionId, fixture.rootTaskId, fixture.userId, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION])
+  if (result.rows.length !== 1) throw new Error("Exact canonical terminal state is unavailable")
+  return result.rows[0]!
+}
+
 async function countMarkers(sessionId: string) {
   const rows = await pool!.query<{ events: string; outboxes: string; eventSequence: string }>(`SELECT
     (SELECT COUNT(*)::text FROM "agent_events" WHERE "sessionId"=$1 AND "type"='agent.plan.root_task_history_session_authorization') AS events,
@@ -1050,6 +1109,171 @@ describePg("root task history Session authorization PostgreSQL serialization", (
     users.clear(); sessions.clear()
   })
   afterAll(async () => { await prisma?.$disconnect(); await pool?.end() })
+
+  itProtectedPgRedis("recovers a rejected failed settlement once without replaying the canonical tool action", async () => {
+    const userId = await createUser(), sessionId = await createSession(userId)
+    const fixture = await createQueuedHistoryTurn(userId, sessionId)
+    const generation = await inLocatorHistoryTransaction(userId, (client, lock) => bumpRootTaskHistoryEligibleSourceGeneration(client,
+      { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock))
+    expect(generation).toEqual({ status: "exact", generation: "1" })
+
+    const redisUrl = "redis://127.0.0.1:6379/15"
+    if (process.env.AGENT_TURN_REDIS_TEST_URL && process.env.AGENT_TURN_REDIS_TEST_URL !== redisUrl) {
+      throw new Error("Protected terminal recovery requires the disposable Redis database")
+    }
+    const priorRedisUrl = process.env.REDIS_URL
+    process.env.REDIS_URL = redisUrl
+    let maintenanceFailureArmed = true, maintenanceRejectCount = 0
+    let modelFactoryCount = 0, modelStreamCount = 0, toolActionCount = 0
+    const guardedPool = {
+      connect: async () => {
+        const client = await pool!.connect()
+        return new Proxy(client, { get(target, property) {
+          if (property === "query") return async (query: unknown, values?: readonly unknown[]) => {
+            if (maintenanceFailureArmed && typeof query === "string"
+              && query.includes('UPDATE "agent_root_history_eligible_source_generations"')) {
+              maintenanceFailureArmed = false
+              maintenanceRejectCount += 1
+              throw new Error("synthetic_generation_write_rejection")
+            }
+            return target.query(query as never, values as never)
+          }
+          const value = Reflect.get(target, property, target) as unknown
+          return typeof value === "function" ? value.bind(target) : value
+        } })
+      },
+      query: pool!.query.bind(pool!),
+    } as unknown as Pool
+    const searchDefinition: RuntimeToolDefinition = {
+      schemaVersion, name: "jobs.search", version: "1", description: "Read the local job fixture",
+      capabilities: ["read"], inputSchema: Type.Object({}),
+      outputSchema: Type.Object({ jobs: Type.Array(Type.Object({ id: Type.String() })) }),
+      risk: "read", domain: "jobs", idempotency: "read_only", timeoutMs: 1_000,
+      requiredCapabilities: ["read"], execute: async () => ({ jobs: [] }),
+    }
+    const definitions: RuntimeToolDefinition[] = [searchDefinition]
+    const toolRuntimeFactory: NonNullable<CanonicalTurnRuntimeOptions["toolRuntimeFactory"]> = () => ({
+      registry: {
+        list: capabilities => definitions.filter(definition => !capabilities
+          || definition.requiredCapabilities.every(capability => capabilities.includes(capability))),
+        resolve: (name, version) => {
+          const definition = definitions.find(value => value.name === name && value.version === version)
+          if (!definition) throw new Error("fixture_tool_not_found")
+          return definition
+        },
+        validateArguments: () => true,
+        register: definition => { definitions.push(definition) },
+      },
+      router: { execute: async (_context: ToolRouterContext, request: ToolCallRequest) => {
+        if (request.toolName === "jobs.search") toolActionCount += 1
+        return { ...request, status: "completed", output: { jobs: [] }, errorCode: null }
+      } } as never,
+    })
+    const modelProfile = {
+      provider: "fixture", model: "fixture", nativeTools: true, structuredOutput: true, streaming: true,
+      continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false,
+      supportsReasoningSummary: false, supportsResponseContinuation: false, supportsProviderConversation: false,
+      supportsBackgroundResponse: false, maxContextTokens: null, maxOutputTokens: null, costClass: "low" as const,
+    }
+    const adapter: ModelAdapter = {
+      id: "history-terminal-fixture", profile: modelProfile,
+      async *stream() {
+        modelStreamCount += 1
+        if (modelStreamCount === 1) {
+          yield { type: "tool_call_completed", callId: "history-search-once", name: "jobs.search", arguments: {} }
+          yield { type: "completed", finishReason: "tool_calls" }
+          return
+        }
+        throw new Error("synthetic_model_failure_after_tool")
+      },
+    }
+    const { createCanonicalTurnRuntime } = await import("../canonical-turn-runtime.js")
+    const runtime = await createCanonicalTurnRuntime(guardedPool, {
+      workerId: `history-terminal-${suffix}`, privateTerminalHistoryMaintenance: true,
+      selectedJobPreparationLoader: async () => undefined, applicationFillPreparationLoader: async () => undefined,
+      toolRuntimeFactory,
+      stateLoader: async (_runtimePool, lease) => ({
+        scope: { userId: lease.userId }, source: "user", goal: "Find roles matching the candidate's engineering experience",
+        turnInput: { goal: "Find roles matching the candidate's engineering experience" },
+        rootTaskId: fixture.rootTaskId, modelProfileSnapshot: { provider: "fixture", model: "fixture" },
+        toolPolicySnapshot: { capabilities: ["read"], role: "orchestrator" },
+        budgetSnapshot: { limits: { maxSteps: 4, maxToolCalls: 4 } },
+        snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
+      }),
+      modelRuntimeFactory: async () => {
+        modelFactoryCount += 1
+        return { adapter, registry: {} as never, candidates: [] }
+      },
+      authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
+        settleUnknown: async () => undefined, settle: async () => undefined }),
+    })
+    if (!runtime.terminalLocatorOptions) throw new Error("Canonical runtime did not expose its private terminal-maintenance capability")
+    const queueName = `history-terminal-${suffix}`
+    const queueConnection = new Redis(redisUrl, { maxRetriesPerRequest: null, enableReadyCheck: false })
+    const workerConnection = new Redis(redisUrl, { maxRetriesPerRequest: null, enableReadyCheck: false })
+    const eventsConnection = new Redis(redisUrl, { maxRetriesPerRequest: null, enableReadyCheck: false })
+    const queue = new Queue(queueName, { connection: queueConnection, skipVersionCheck: true })
+    const events = new QueueEvents(queueName, { connection: eventsConnection, skipVersionCheck: true })
+    const { runTurnJob } = await import("../turns/turn-queue.js")
+    const worker = new Worker(queueName, job => runTurnJob(job, {
+      pool: guardedPool, execute: runtime.execute, requireCanonicalAutomationMode: true,
+      terminalLocatorOptions: runtime.terminalLocatorOptions,
+    }), { connection: workerConnection, concurrency: 1, skipVersionCheck: true })
+    try {
+      await Promise.all([queue.waitUntilReady(), events.waitUntilReady(), worker.waitUntilReady()])
+      const { recoverTurnQueue, turnJobId } = await import("../turns/recovery-scanner.js")
+      const firstDispatch = await recoverTurnQueue(guardedPool, queue, `history-initial-${suffix}`)
+      expect(firstDispatch.dispatched).toBe(1)
+      const firstJob = await queue.getJob(turnJobId(fixture.turnId, 0))
+      if (!firstJob) throw new Error("Initial canonical dispatch was not queued")
+      expect(await firstJob.waitUntilFinished(events, WAIT_TIMEOUT_MS)).toEqual({ status: "skipped", reasonCode: "lease_not_available" })
+      expect(maintenanceRejectCount).toBe(1)
+      expect(await readReleaseLocatorState(fixture)).toMatchObject({ status: "in_progress", leaseOwnerId: `history-initial-${suffix}`,
+        terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null })
+      expect(await chronologyState(sessionId)).toMatchObject({ events: "0", outboxes: "0" })
+      expect(await readSingleTerminalFacts(fixture)).toMatchObject({ turnEvents: "1", toolCalls: "1", rootStatus: "failed",
+        turnStatus: "in_progress", sourceGeneration: "1", candidateRows: "0", runRows: "0" })
+      const countsAfterRejectedSettlement = { modelFactoryCount, modelStreamCount, toolActionCount }
+      expect(countsAfterRejectedSettlement.modelFactoryCount).toBe(1)
+      expect(countsAfterRejectedSettlement.modelStreamCount).toBeGreaterThanOrEqual(2)
+      expect(countsAfterRejectedSettlement.toolActionCount).toBe(1)
+
+      const expired = await pool!.query(`UPDATE "agent_turns" SET "leaseExpiresAt"=$1,"updatedAt"=$1
+        WHERE "id"=$2 AND "sessionId"=$3 AND "userId"=$4 AND "leaseOwnerId"=$5 AND "status"='in_progress'`,
+      [new Date(Date.now() - 10_000), fixture.turnId, sessionId, userId, `history-initial-${suffix}`])
+      expect(expired.rowCount).toBe(1)
+      const resumed = await recoverTurnQueue(guardedPool, queue, `history-recovery-${suffix}`)
+      expect(resumed).toMatchObject({ reclaimed: 1, dispatched: 1 })
+      const recoveryJob = await queue.getJob(turnJobId(fixture.turnId, 2))
+      if (!recoveryJob) throw new Error("Recovery scanner did not publish the successor generation")
+      expect(await recoveryJob.waitUntilFinished(events, WAIT_TIMEOUT_MS)).toMatchObject({ status: "failed" })
+
+      const terminal = await readSingleTerminalFacts(fixture)
+      expect(terminal).toMatchObject({ turnEvents: "1", toolCalls: "1", rootStatus: "failed",
+        turnStatus: "failed", leaseOwnerId: null, leaseExpiresAt: null, sourceGeneration: "2",
+        candidateRows: "0", runRows: "0", dlqRows: "0" })
+      expect(await chronologyState(sessionId)).toMatchObject({ events: "1", outboxes: "1" })
+      const event = await pool!.query<{ id: string }>(`SELECT "id" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2
+        AND "taskId"=$3 AND "type"='turn.failed' AND "actor"='orchestrator' AND "payload"->>'taskId'=$3`,
+      [sessionId, fixture.turnId, fixture.rootTaskId])
+      expect(event.rows).toHaveLength(1)
+      expect(await readChronologyWitness({ userId, sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId,
+        boundary: "root_terminal", boundaryEventId: event.rows[0]!.id })).toMatchObject({ eventId: expect.any(String), xid8: expect.any(String) })
+      expect(maintenanceRejectCount).toBe(1)
+      expect({ modelFactoryCount, modelStreamCount, toolActionCount }).toEqual(countsAfterRejectedSettlement)
+    } finally {
+      await worker.close().catch(() => undefined)
+      await events.close().catch(() => undefined)
+      await queue.obliterate({ force: true }).catch(() => undefined)
+      await queue.close().catch(() => undefined)
+      await Promise.all([queueConnection.quit().catch(() => undefined), workerConnection.quit().catch(() => undefined), eventsConnection.quit().catch(() => undefined)])
+      const { closeSharedRedisConnections } = await import("../../redis.js")
+      await closeSharedRedisConnections()
+      if (priorRedisUrl === undefined) delete process.env.REDIS_URL
+      else process.env.REDIS_URL = priorRedisUrl
+      await runtime.close()
+    }
+  })
 
   it("serializes revocation-first authorization and keeps failed marker writes atomic", async () => {
     const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
