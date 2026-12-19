@@ -13,7 +13,7 @@ import { commitTurnNoProgress } from "./turn-engine-no-progress-terminalization.
 import { appendTurnEngineEventBatch } from "./turn-engine-event-batch.js"
 import { hasAgendaContextBinding, assertAgendaContextModelStart } from "./turn-agenda-context-binding.js"
 import type { ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
-import { updateItemWithJobSourceProofWithClient } from "../tools/job-source-proof-repo.js"
+import { updateItemWithTaskJobSourceProofWithClient } from "../tools/job-source-proof-repo.js"
 import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
 import { admitCommittedAgendaModelStart, admitPreAgendaStep } from "./turn-committed-agenda-resume.js"
 import { commitAgendaRetirement } from "./turn-committed-agenda-supersession.js"
@@ -190,14 +190,10 @@ export function createPgTurnEngineStore(pool: TurnEnginePool, terminalGuard?: Tu
           if (!result.rows[0]) throw conflict(`item ${input.itemId} revision ${input.expectedRevision}`)
           return result.rows[0]
         }
-        if (enableJobSourceProofWrites && input.jobSourceProof) {
-          if (input.status !== "completed" || input.phase !== null || input.completedAt === null) throw conflict(`item ${input.itemId} source proof state`)
-          return updateItemWithJobSourceProofWithClient(client, {
-            owner: input.owner, proof: input.jobSourceProof, resultItemId: input.itemId,
-            expectedRevision: input.expectedRevision, now: input.now,
-          }, updateResultItem)
-        }
-        return updateResultItem()
+        return updateItemWithTaskJobSourceProofWithClient(client, {
+          owner: input.owner, proof: input.jobSourceProof, resultItemId: input.itemId, expectedRevision: input.expectedRevision,
+          now: input.now, status: input.status, phase: input.phase, completedAt: input.completedAt, content: input.content,
+        }, enableJobSourceProofWrites, updateResultItem)
       })
     },
     async appendEvent(input, proof): Promise<{ id: string }> {
