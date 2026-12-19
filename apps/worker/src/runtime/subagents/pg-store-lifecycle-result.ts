@@ -1,7 +1,7 @@
 import { TASK_GRAPH_VERIFIER_VERSION, type TaskGraphVerificationReport } from "./task-graph-verification-report.js"
 import type { StoredTaskGraphNode } from "./task-graph-snapshot.js"
 
-const RESERVED_RESULT_KEYS = new Set(["taskGraphVerificationReport", "verificationReport", "taskGraphRepairReceipt", "taskGraphScheduledPrepareProofFacts"])
+const RESERVED_RESULT_KEYS = new Set(["taskGraphVerificationReport", "verificationReport", "taskGraphRepairReceipt", "taskGraphScheduledPrepareProofFacts", "taskGraphTerminalFailureCue"])
 export function unverifiedFailureReport(node: StoredTaskGraphNode): TaskGraphVerificationReport {
   const reasonCode = node.verificationDisposition === "typed" && node.verification ? "result_invalid" : "contract_invalid"
   return { verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "unverified", reasonCode, criteria: node.verification?.criteria.map(item => ({ criterionId: item.id, status: "unverified", reasonCode })) ?? [], evidenceDigest: null, resultDigest: null }

@@ -30,10 +30,12 @@ import { projectLoadedRootTaskHistoryGraph } from "./context/root-task-history-l
 import { ROOT_TASK_SPONSORSHIP_TARGET_COUNTRY_OBSERVATION_ID, ROOT_TASK_VERIFICATION_REQUIREMENTS_OBSERVATION_ID } from "./context/root-task-goal-criteria-context.js"
 import { TASK_GRAPH_OBJECTIVE_PROGRESS_OBSERVATION_ID } from "./context/task-graph-objective-progress.js"
 import { createCanonicalTurnContextBuilder } from "./canonical-turn-context-builder.js"
+import { OBJECTIVE_TAILOR_WAVE_CATALOG_OBSERVATION_ID } from "./canonical-turn-objective-tailor-wave-context.js"
 import { mergeTaskGraphCurrentObservation, OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID } from "./canonical-turn-task-graph-context.js"
 import { OBJECTIVE_TAILOR_CANDIDATE_CATALOG_SCHEMA } from "./subagents/objective-tailor-candidate.js"
 import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
 import { classifyTurnFailure } from "./turns/dlq.js"
+import { OBJECTIVE_TAILOR_WAVE_CATALOG_SCHEMA } from "./subagents/objective-tailor-candidate-v2.js"
 import type { DirectSelectedJobHistoryReader, SelectedJobHistoryReader } from "./canonical-turn-selected-job-history.js"
 import type { DirectRootTaskHistoryReader } from "./canonical-turn-root-task-history.js"
 import * as rootTaskHistoryDirectStore from "./context/root-task-history-direct-store.js"
@@ -58,6 +60,7 @@ type RootHistoryAuthorizedWork = (client: pg.PoolClient, authorization: RootTask
 const discoveryPersona = vi.hoisted(() => ({ load: vi.fn() }))
 const objectivePersona = vi.hoisted(() => ({ load: vi.fn() }))
 const retrySteering = vi.hoisted(() => ({ read: vi.fn() }))
+const certifiedReplayHarness = vi.hoisted(() => ({ revalidate: vi.fn() }))
 const rootHistoryHarness = vi.hoisted(() => ({
   createTransaction: vi.fn(), authorize: vi.fn(), readSteer: vi.fn(), readFence: vi.fn(), readLocationAnswer: vi.fn(),
   snapshot: vi.fn(), searchSnapshot: vi.fn(),
@@ -82,6 +85,9 @@ vi.mock("./context/retry-source-steering.js", () => ({
 vi.mock("./context/root-task-history-steer-evidence.js", () => ({ readRootTaskHistorySteerEvidence: rootHistoryHarness.readSteer }))
 vi.mock("./context/root-task-history-location-answer-evidence.js", () => ({
   readRootTaskHistoryLocationAnswerEvidence: rootHistoryHarness.readLocationAnswer,
+}))
+vi.mock("./context/root-task-history-certified-replay.js", () => ({
+  revalidateRootTaskHistoryCertifiedReplay: certifiedReplayHarness.revalidate,
 }))
 vi.mock("./context/root-task-history-fence.js", async () => ({
   ...(await vi.importActual<typeof import("./context/root-task-history-fence.js")>("./context/root-task-history-fence.js")),
@@ -425,6 +431,9 @@ describe("canonical Turn context builder", () => {
     const catalog = { schemaVersion: OBJECTIVE_TAILOR_CANDIDATE_CATALOG_SCHEMA, graphRevision: 7,
       candidates: [{ candidateRef: `otc1_${"b".repeat(64)}`, title: "Engineer", company: "Example", score: 8 }] }
     const reader = vi.fn(async (_scope: TaskGraphReadScope) => catalog as typeof catalog | undefined)
+    const waveCatalog = { schemaVersion: OBJECTIVE_TAILOR_WAVE_CATALOG_SCHEMA, graphRevision: 7,
+      candidates: [{ candidateRef: `otc2_${"c".repeat(64)}`, title: "Wave Engineer", company: "Example", score: 9 }] }
+    const waveReader = vi.fn(async (_scope: TaskGraphReadScope) => waveCatalog)
     let captured: StepContextRequest["snapshot"] | undefined
     const baseBuilder = { build: vi.fn(async request => {
       captured = request.snapshot
@@ -432,20 +441,22 @@ describe("canonical Turn context builder", () => {
         stepId: request.stepId, inputThroughSequence: 0n, consumedInputIds: [], blocks: [], canonicalJson: "{}" }
     }) }
     const turnInput = { goal: "Find roles", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
-    const build = async (objectiveTaskGraphMode: boolean, selectedJobMode: boolean, inputValue: unknown = turnInput) => {
+    const build = async (objectiveTaskGraphMode: boolean, selectedJobMode: boolean, inputValue: unknown = turnInput,
+      objectiveTailorToolVersion?: "1" | "2") => {
       const inputStore = store([])
       const builder = createCanonicalTurnContextBuilder({
         pool: { connect: async () => { throw new Error("injected catalog reader avoids database access") } } as unknown as Pick<pg.Pool, "connect">,
         store: inputStore, baseBuilder, scope, lease, rootTaskId: "root-a", rootAttemptCount: 2,
         turnInput: inputValue, rootTaskObjective: { goal: "Find roles", successCriteria: [] }, planningEnabled: true,
-        selectedJobMode, objectiveTaskGraphMode, readObjectiveTailorCatalog: reader,
+        selectedJobMode, objectiveTaskGraphMode, objectiveTailorToolVersion, readObjectiveTailorCatalog: reader,
+        readObjectiveTailorWaveCatalog: waveReader,
         rootTaskHistoryDirectReader: { load: async () => [] }, currentRootBudgetReader: async () => unavailableBudget,
       })
       return builder.build({ scope, sessionId: lease.sessionId, turnId: lease.turnId, stepId: "tailor-step",
         snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [], taskGraphRevision: 7 } })
     }
 
-    await build(true, false)
+    await build(true, false, turnInput, "1")
     const observation = captured?.toolObservations.find(item => item.id === OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID)
     expect(observation?.content).toEqual({ kind: "objective_tailor_candidate_catalog", catalog })
     expect(reader).toHaveBeenCalledOnce()
@@ -454,12 +465,12 @@ describe("canonical Turn context builder", () => {
       parentLeaseOwner: lease.ownerId, parentAttemptCount: 2 })
 
     reader.mockResolvedValueOnce(undefined)
-    await build(true, false)
+    await build(true, false, turnInput, "1")
     expect(captured?.toolObservations.some(item => item.id === OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID)).toBe(false)
 
     reader.mockRejectedValueOnce(new Error("PRIVATE_CATALOG_READ_FAILURE"))
     const beforeUnavailableRead = baseBuilder.build.mock.calls.length
-    const retryError = await build(true, false).then(() => undefined, error => error)
+    const retryError = await build(true, false, turnInput, "1").then(() => undefined, error => error)
     expect(retryError).toBeInstanceOf(TurnStateRefreshRetryError)
     expect(String(retryError)).not.toContain("PRIVATE_CATALOG_READ_FAILURE")
     expect(classifyTurnFailure(retryError, 0)).toEqual({ disposition: "retry", reasonCode: "execution_failed" })
@@ -468,10 +479,18 @@ describe("canonical Turn context builder", () => {
 
     reader.mockClear()
     await build(false, false)
-    await build(true, true)
-    await build(true, false, { goal: "Batch", intent: SELECTED_JOB_BATCH_PREPARATION_INTENT })
+    await build(true, false)
+    await build(true, true, turnInput, "1")
+    await build(true, false, { goal: "Batch", intent: SELECTED_JOB_BATCH_PREPARATION_INTENT }, "1")
     expect(reader).not.toHaveBeenCalled()
+    expect(waveReader).not.toHaveBeenCalled()
     expect(captured?.toolObservations.some(item => item.id === OBJECTIVE_TAILOR_CANDIDATE_CATALOG_OBSERVATION_ID)).toBe(false)
+
+    await build(true, false, turnInput, "2")
+    const waveObservation = captured?.toolObservations.find(item => item.id === OBJECTIVE_TAILOR_WAVE_CATALOG_OBSERVATION_ID)
+    expect(waveObservation?.content).toEqual({ kind: "objective_tailor_wave_candidate_catalog", catalog: waveCatalog })
+    expect(waveReader).toHaveBeenCalledOnce()
+    expect(reader).not.toHaveBeenCalled()
   })
 
   it("derives the private Root goal revision from the persisted Turn and matching Root objective", () => {
@@ -528,7 +547,12 @@ describe("canonical Turn context builder", () => {
       role: "instruction", trust: "system", source: "discovery_persona_context_policy" }))
     expect(context.blocks).toContainEqual(expect.objectContaining({ id: "confirmed-persona-facts", layer: "business",
       role: "data", trust: "external_untrusted", source: "confirmed_persona_facts", content: JSON.stringify(projection) }))
-    expect(context.blocks.slice(-2)).toEqual(discoveryPersonaContextBlocks(projection))
+    const policyIndex = context.blocks.findIndex(block => block.id === "discovery-persona-context-policy")
+    const goalIndex = context.blocks.findIndex(block => block.id === "base-goal")
+    const factsIndex = context.blocks.findIndex(block => block.id === "confirmed-persona-facts")
+    expect(policyIndex).toBeGreaterThanOrEqual(0)
+    expect(policyIndex).toBeLessThan(goalIndex)
+    expect(goalIndex).toBeLessThan(factsIndex)
     expect(context.canonicalJson).toContain("PRIVATE_EPHEMERAL_FACT_SENTINEL")
     expect(context.canonicalJson).not.toBe("base-context-json")
   })
@@ -1171,14 +1195,10 @@ describe("canonical Turn context builder", () => {
       verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v2",
         requirements: [{ id: "where", check: { kind: "candidate_location_in", locations: ["Berlin", "Dublin"] } }] } }
     const source = retainedLocationHistorySource(turnInput)
-    const replaySavepoint = "root_task_history_certified_replay_source"
     const snapshotEvents = new Map<unknown, Record<string, unknown>>(), outboxRows = new Map<unknown, Record<string, unknown>>()
     const database = checkedOutPool((sql, values) => {
       if (sql.startsWith("BEGIN")) return { command: "BEGIN", rows: [] }
       if (sql === "COMMIT") return { command: "COMMIT", rows: [] }
-      if (sql === `SAVEPOINT ${replaySavepoint}`) return { command: "SAVEPOINT", rows: [] }
-      if (sql === `RELEASE SAVEPOINT ${replaySavepoint}`) return { command: "RELEASE", rows: [] }
-      if (sql === "ROLLBACK" || sql === `ROLLBACK TO SAVEPOINT ${replaySavepoint}`) return { command: "ROLLBACK", rows: [] }
       const sourceRead = source.query(sql, values)
       if (sourceRead) return sourceRead
       if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "25" }] }
@@ -1258,14 +1278,39 @@ describe("canonical Turn context builder", () => {
       return { context, text: request.messages.flatMap(message => message.content).flatMap(part => part.type === "text" ? part.text : []).join("\n") }
     }
     if (stored) {
+      let expectedWitnessEventId = source.terminalWitnessEventId
+      certifiedReplayHarness.revalidate.mockImplementation(async (_client, _request, _fence, _chronology, outcomes) => {
+        const outcome = outcomes.length === 1 ? outcomes[0] : undefined
+        const lesson = outcome?.nodeLessons?.[0], passed = lesson?.passedCriteria?.[0], check = passed?.check
+        const exactSource = outcome?.sourceTurnId === source.sourceTurnId && outcome.sourceRootTaskId === source.sourceRootTaskId
+          && outcome.sourceSessionDiffers === true && outcome.terminalSequence === source.terminalSequence
+          && outcome.terminalXid8 === source.terminalXid8 && outcome.terminalWitnessEventId === expectedWitnessEventId
+          && JSON.stringify(outcome.sourceNodeOrdinals) === JSON.stringify([1])
+          && outcome.taskGraph.revision === 3 && outcome.taskGraph.nodes.length === 1
+          && outcome.taskGraph.nodes[0]?.templateId === "analyst" && outcome.taskGraph.nodes[0]?.status === "completed"
+          && lesson?.nodeOrdinal === 1 && lesson.ordinalScope === "source_graph_local"
+          && lesson.advisoryOnly === true && lesson.notCurrentEvidence === true && lesson.criterionFailures.length === 0
+          && lesson.passedCriteria?.length === 1 && passed?.criterionOrdinal === 1 && passed.status === "passed"
+          && check?.kind === "finding_count_gte" && check.role === "analyst" && check.minimum === 3
+        return exactSource ? outcomes : []
+      })
       const first = await modelContext("before-answer")
       expect(first.text).toContain('"kind":"finding_count_gte","minimum":3')
       const ordinary = await modelContext("after-ordinary-answer", "Plain answer mentioning Dublin")
       expect(ordinary.text).toContain('"kind":"finding_count_gte","minimum":3')
+      expect(certifiedReplayHarness.revalidate).toHaveBeenCalledExactlyOnceWith(database.client,
+        expect.objectContaining({ explicitObjectiveHistoryEnabled: true }),
+        expect.objectContaining({ currentOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN }), expect.anything(),
+        expect.arrayContaining([expect.objectContaining({ sourceTurnId: source.sourceTurnId,
+          sourceRootTaskId: source.sourceRootTaskId, sourceSessionDiffers: true, terminalSequence: source.terminalSequence,
+          terminalXid8: source.terminalXid8, terminalWitnessEventId: source.terminalWitnessEventId,
+          sourceNodeOrdinals: [1] })]))
       expect(ordinary.context.inputThroughSequence).toBe(first.context.inputThroughSequence)
-      expect(database.calls.find(({ sql }) => sql.includes('AS "retainedSourceSessionId"'))?.values).toEqual(source.lookup)
-      expect(database.calls.filter(({ sql }) => sql.includes(replaySavepoint)).map(({ sql }) => sql))
-        .toEqual([`SAVEPOINT ${replaySavepoint}`, `RELEASE SAVEPOINT ${replaySavepoint}`])
+      expectedWitnessEventId = "different-witness"
+      const mismatched = await modelContext("mismatched-source-replay")
+      expect(mismatched.text).not.toContain('"kind":"finding_count_gte","minimum":3')
+      expect(mismatched.text).toContain('"kind":"finding_count_gte","minimum":2')
+      expect(certifiedReplayHarness.revalidate).toHaveBeenCalledTimes(2)
       expect(loadCrossSession).toHaveBeenCalledOnce()
       expect(snapshotEvents.size).toBe(1)
       expect(outboxRows.size).toBe(1)

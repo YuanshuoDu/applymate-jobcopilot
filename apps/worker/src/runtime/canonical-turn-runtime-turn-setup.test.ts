@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 
 const setupMocks = vi.hoisted(() => ({
-  prepareBatch: vi.fn(), failBatch: vi.fn(), graph: vi.fn(), registerPlanning: vi.fn(), ensure: vi.fn(),
+  prepareBatch: vi.fn(), failBatch: vi.fn(), graph: vi.fn(), registerPlanning: vi.fn(), ensure: vi.fn(), takeRepairPrior: vi.fn(),
 }))
 vi.mock("./canonical-selected-job-batch-setup.js", () => ({
   canonicalSelectedJobBatchRuntimeAvailable: () => true,
@@ -24,6 +24,7 @@ vi.mock("./turns/canonical-runtime-tool-recovery.js", () => ({
   assertCanonicalCoordinationSurface: vi.fn(), assertCanonicalQuestionSurface: vi.fn(), isNativeQuestionWaitEnabled: () => false,
 }))
 vi.mock("./tools/planning-executors.js", () => ({ registerTaskGraphPlanningTool: setupMocks.registerPlanning }))
+vi.mock("./turns/task-graph-repair-repetition-resume.js", () => ({ takeRepairRepetitionPrior: setupMocks.takeRepairPrior }))
 
 import type { TurnEngineStore } from "./turns/turn-engine-types.js"
 import { addScheduledPrepareActions, prepareCanonicalTurnSetup, taskGraphDenialCheckpointReader, taskGraphTemplateRoleView, turnStoreForInteractiveDiscovery } from "./canonical-turn-runtime-turn-setup.js"
@@ -34,6 +35,8 @@ import type { TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
 import type { AgentTreeManager } from "./subagents/manager.js"
 import type { TaskGraphCommandPort } from "./subagents/task-graph-command-port.js"
 import { registerTaskGraphSupersededScoutRetirementTool } from "./tools/task-graph-retire-superseded-scout.js"
+import { sealRepairRepetitionPrior } from "./subagents/task-graph-repair-restart.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION as REPAIR_VERIFICATION_SCHEMA } from "./planning/task-graph-verification.js"
 
 const owner = {
   kind: "turn" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1",
@@ -257,5 +260,32 @@ describe("canonical batch production setup", () => {
     if ("earlyResult" in setup) return
     expect(setup.rootTools.map(tool => (tool as { name: string }).name)).not.toContain("agent.tailor")
     expect(setupMocks.ensure.mock.calls.at(-1)?.[0].allowedActions).not.toContain("agent.tailor")
+  })
+})
+
+describe("canonical Objective repair-repetition setup", () => {
+  it("consumes the exact recovered opaque prior once and forwards it only to planner registration", async () => {
+    const state = setupState(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
+    const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
+    const prior = sealRepairRepetitionPrior({ scope, stepId: "prior-step", inputThroughSequence: 9n,
+      proposal: { expectedRevision: 3, nodes: [{ key: "repair", templateId: "analyst", goal: "Repair evidence",
+        successCriteria: ["Find evidence another way"], dependsOn: [], verification: { schemaVersion: REPAIR_VERIFICATION_SCHEMA,
+          role: "analyst", criteria: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }] },
+        repairOf: { graphRootTaskId: "root-1", nodeKey: "target", taskId: "target-1", criterionIds: ["finding-count"] } }] },
+      blocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    if (!prior) throw new Error("fixture prior should seal")
+    setupMocks.takeRepairPrior.mockReset().mockReturnValueOnce(prior).mockReturnValue(undefined)
+    setupMocks.prepareBatch.mockResolvedValue({ status: "not_batch" })
+    setupMocks.graph.mockResolvedValue({ enabled: true, selectedJobMode: false, selectedJobPreparation: undefined,
+      scheduledDraftMode: false, templates: { analyst: { role: "analyst", taskType: "research", allowedActions: [] } } })
+    const setup = await prepareCanonicalTurnSetup(setupInput(state, undefined, {}, false) as never)
+
+    expect("earlyResult" in setup).toBe(false)
+    expect(setupMocks.takeRepairPrior).toHaveBeenCalledOnce()
+    expect(setupMocks.takeRepairPrior.mock.calls[0]?.[0]).toBe(state)
+    expect(setupMocks.registerPlanning).toHaveBeenCalledOnce()
+    expect(setupMocks.registerPlanning.mock.calls[0]?.[2].repairRepetitionPrior).toBe(prior)
+    expect(state).not.toHaveProperty("repairRepetitionPrior")
+    expect((state as { snapshot: Record<string, unknown> }).snapshot).not.toHaveProperty("repairRepetitionPrior")
   })
 })
