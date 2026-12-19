@@ -8,24 +8,30 @@ type Row = Record<string, unknown>
 export type PreAgendaScope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>
 export type PreAgendaStep = Readonly<{ id: string; ordinal: number; cursor: bigint; inputIds: readonly string[] }>
 export function exactPreAgendaOwner(scope: PreAgendaScope & { ownerId: string; leaseVersion: number }, owner: ExecutionOwnerFence): boolean {
-  return owner.kind === "turn" && owner.userId === scope.userId && owner.sessionId === scope.sessionId
-    && owner.turnId === scope.turnId && owner.rootTaskId === scope.rootTaskId && owner.taskId === scope.rootTaskId
-    && owner.ownerId === scope.ownerId && owner.leaseVersion === scope.leaseVersion
+  return owner.kind === "turn" && owner.userId === scope.userId && owner.sessionId === scope.sessionId && owner.turnId === scope.turnId
+    && owner.rootTaskId === scope.rootTaskId && owner.taskId === scope.rootTaskId && owner.ownerId === scope.ownerId && owner.leaseVersion === scope.leaseVersion
 }
 export const SUPERSEDED_AGENDA_STEP_REASON = "agenda_superseded_by_steer"
 type QueryClient = Pick<pg.PoolClient, "query">
+const PRE_AGENDA_CONTEXT_EVENT = `later."actor" = 'orchestrator' AND later."taskId" = $3 AND later."itemId" IS NULL AND later."correlationId" = $3 AND later."causationId" IS NULL AND ((
+  later."type" = 'agent.plan.root_task_history_session_authorization' AND later."idempotencyKey" = 'root-task-history-session-authorization:' || $1 || ':v1' AND later."id" = 'agent-root-task-history-' || encode(pg_catalog.sha256(pg_catalog.convert_to(later."idempotencyKey", 'UTF8')), 'hex')
+  AND CASE WHEN jsonb_typeof(later."payload") = 'object' THEN (SELECT COUNT(*) = 6 FROM jsonb_object_keys(later."payload")) ELSE FALSE END AND later."payload" - ARRAY['schemaVersion','sessionId','userId','consentVersion','consentEnabled','gateEnabledAtCapture'] = '{}'::jsonb
+  AND later."payload"->>'schemaVersion' = 'agent-harness.v2.root-task-history-session-authorization.v1' AND later."payload"->>'sessionId' = $1 AND later."payload"->>'userId' = $14 AND jsonb_typeof(later."payload"->'consentEnabled') = 'boolean' AND jsonb_typeof(later."payload"->'gateEnabledAtCapture') = 'boolean'
+  AND jsonb_typeof(later."payload"->'consentVersion') = 'number')
+  OR (later."type" = 'agent.plan.objective_planning_persona_snapshot' AND later."idempotencyKey" = 'objective-planning-persona-snapshot:' || $1 || ':v1' AND later."id" = 'agent-objective-planning-persona-' || encode(pg_catalog.sha256(pg_catalog.convert_to(later."idempotencyKey", 'UTF8')), 'hex')
+  AND CASE WHEN jsonb_typeof(later."payload") = 'object' THEN (SELECT COUNT(*) = 7 FROM jsonb_object_keys(later."payload")) ELSE FALSE END AND later."payload" - ARRAY['schemaVersion','status','purpose','factCount','canonicalUtf8Bytes','digest','projection'] = '{}'::jsonb
+  AND later."payload"->>'schemaVersion' = 'applymate.objective-planning-persona.v1' AND later."payload"->>'status' = 'accepted' AND later."payload"->>'purpose' = 'objective_planning'
+  AND jsonb_typeof(later."payload"->'factCount') = 'number' AND jsonb_typeof(later."payload"->'canonicalUtf8Bytes') = 'number' AND later."payload"->>'digest' ~ '^[a-f0-9]{64}$' AND jsonb_typeof(later."payload"->'projection') = 'object'))
+  AND EXISTS (SELECT 1 FROM "agent_outbox" AS context_outbox WHERE context_outbox."id" = 'agent-outbox-' || later."id" AND context_outbox."topic" = 'agent.events' AND context_outbox."aggregateId" = later."sessionId" AND context_outbox."idempotencyKey" = 'agent-event:' || later."id" AND context_outbox."payload" = jsonb_build_object('eventId',later."id",'sessionId',later."sessionId",'turnId',later."turnId",'taskId',later."taskId",'itemId',NULL,'sequence',later."sequence"::text,'type',later."type",'actor',later."actor",'correlationId',later."correlationId",'causationId',later."causationId",'idempotencyKey',later."idempotencyKey",'payload',later."payload'))`
 
 function object(value: unknown): Row { return value && typeof value === "object" && !Array.isArray(value) ? value as Row : {} }
-
 export function preAgendaProfileKey(value: unknown): string | null {
   const profile = object(value)
   if (!identifier(profile.provider) || !identifier(profile.model)) return null
   try { return canonicalJson(profile) } catch { return null }
 }
-
 function identifier(value: unknown): value is string {
-  return typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 256
-    && !/[\u0000-\u001f\u007f]/.test(value)
+  return typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value)
 }
 export function preAgendaSequence(value: unknown): bigint | null {
   if (typeof value !== "bigint" && (typeof value !== "string" || !/^(0|[1-9][0-9]{0,18})$/.test(value))) return null
@@ -39,13 +45,11 @@ export function parsePreAgendaStep(row: Row, rootTaskId: string): PreAgendaStep 
     || !Array.isArray(inputIds) || inputIds.length > 256 || !inputIds.every(identifier) || new Set(inputIds).size !== inputIds.length) return null
   return { id: row.id, ordinal: row.ordinal, cursor, inputIds }
 }
-
 export function ownedPreAgendaRootEvent(event: Row, scope: PreAgendaScope, stepId: string, key: string): boolean {
-  return identifier(event.id) && event.sessionId === scope.sessionId && event.turnId === scope.turnId
-    && event.taskId === scope.rootTaskId && event.actor === "orchestrator" && event.itemId === null
-    && event.correlationId === stepId && event.idempotencyKey === "turn:" + scope.turnId + ":event:" + key
+  return identifier(event.id) && event.sessionId === scope.sessionId && event.turnId === scope.turnId && event.taskId === scope.rootTaskId
+    && event.actor === "orchestrator" && event.itemId === null && event.correlationId === stepId
+    && event.idempotencyKey === "turn:" + scope.turnId + ":event:" + key
 }
-
 export type PreAgendaSuccessorRejection = "missing" | "ambiguous" | "root_event_invalid" | "payload_invalid"
 export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgendaScope, previous: PreAgendaStep | undefined,
   latest: PreAgendaStep, closed: bigint, committedAgendaId?: string, retirement?: { eventId: string; sequence: bigint },
@@ -115,7 +119,7 @@ export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgen
                   AND marker_input."delivery" = 'steer' AND marker_input."status" = 'consumed' AND marker_input."consumedByStepId" = $4
                   AND marker_input."consumedAt" IS NOT NULL AND marker_input."cancelledAt" IS NULL
                   AND marker_input."acceptedSequence"::text = later."payload"->>'acceptedSequence'
-                   AND marker_input."acceptedSequence" <= $6::bigint AND later."sequence" > marker_input."acceptedSequence"))) IS NOT TRUE)))
+                   AND marker_input."acceptedSequence" <= $6::bigint AND later."sequence" > marker_input."acceptedSequence")) OR (${PRE_AGENDA_CONTEXT_EVENT})) IS NOT TRUE)))
     LIMIT 2`, [
     scope.sessionId, scope.turnId, scope.rootTaskId, latest.id, latest.ordinal, latest.cursor.toString(),
     JSON.stringify(latest.inputIds), closed.toString(), "turn:" + scope.turnId + ":event:" + startKey,
@@ -133,7 +137,6 @@ export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgen
     || payload.ordinal !== latest.ordinal || payload.taskId !== scope.rootTaskId) { report?.("payload_invalid"); return null }
   return { eventId: start.id, sequence: startSequence, profileKey }
 }
-
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
 const INPUT_ACCEPTANCE = `
     SELECT input."id", input."userId", input."sessionId", input."targetTurnId", input."delivery", input."status",
@@ -166,7 +169,6 @@ const INPUT_ACCEPTANCE = `
     LEFT JOIN "agent_items" AS message ON message."id" = accepted."itemId"
       AND message."sessionId" = input."sessionId" AND message."turnId" = input."targetTurnId"
     WHERE input."sessionId" = $1 AND input."targetTurnId" = $2 AND input."userId" = $3`
-
 function isOwnedAcceptedUserInput(input: Row, scope: PreAgendaScope): boolean {
   const body = object(input.acceptedPayload)
   return identifier(input.id) && identifier(input.clientMessageId) && input.sessionId === scope.sessionId
@@ -176,7 +178,6 @@ function isOwnedAcceptedUserInput(input: Row, scope: PreAgendaScope): boolean {
     && body.clientMessageId === redactSensitiveText(input.clientMessageId)
     && (body.inputId === input.id || (UUID.test(input.id) && body.inputId === redactSensitiveText(input.id)))
 }
-
 export async function hasExactConsumedStepInputs(client: QueryClient, scope: PreAgendaScope, previous: PreAgendaStep | undefined,
   latest: PreAgendaStep, firstClientMessageId?: string): Promise<boolean> {
   const result = await client.query<Row>(`${INPUT_ACCEPTANCE}
@@ -208,7 +209,6 @@ export async function hasExactConsumedStepInputs(client: QueryClient, scope: Pre
 
 export type BoundAgendaSteer = Readonly<{ id: string; eventId: string; itemId: string; sequence: bigint }>
 type SteerScope = { eventId: string; closedBefore: bigint; successor?: PreAgendaStep }
-
 /** Reuse the same authenticated input/event/message join as the consumed checkpoint proof. */
 export async function readBoundAgendaSteer(client: QueryClient, scope: PreAgendaScope, cursor: bigint, replay?: SteerScope):
   Promise<BoundAgendaSteer | "none" | "conflict"> {

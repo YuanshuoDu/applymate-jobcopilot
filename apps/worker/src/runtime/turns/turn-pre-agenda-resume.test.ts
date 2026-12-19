@@ -68,13 +68,16 @@ describe("private pre-agenda successor proof", () => {
     await expect(readPreAgendaSuccessor(client, scope, previous, latest, 11n)).resolves.toMatchObject({ eventId: start.id })
     const sql = query.mock.calls[0]?.[0] ?? ""
     expect(sql).toContain(`later."type" = 'agent.steering.marker' AND later."actor" = 'system'`)
-    expect(sql).toContain("later.\"id\" = 'steering-marker-event:' || later.\"idempotencyKey'")
+    expect(sql).toContain(`later."id" = 'steering-marker-event:' || later."idempotencyKey"`)
     expect(sql).toContain("'steering-marker:' || $1 || ':' || $2 || ':' || (later.\"payload\"->>'inputId')")
     expect(sql).toContain(`CASE WHEN jsonb_typeof(later."payload") = 'object' THEN (SELECT COUNT(*) = 13 FROM jsonb_object_keys(later."payload")) ELSE FALSE END`)
     expect(sql).not.toContain("jsonb_object_length")
     expect(sql).toContain(`later."payload"->>'idempotencyKey' = later."idempotencyKey"`)
     expect(sql).toContain(`marker_input."delivery" = 'steer' AND marker_input."status" = 'consumed' AND marker_input."consumedByStepId" = $4`)
     expect(sql).toContain(`marker_input."acceptedSequence"::text = later."payload"->>'acceptedSequence'`)
+    expect(sql).toContain(`root-task-history-session-authorization:' || $1 || ':v1`)
+    expect(sql).toContain(`objective-planning-persona-snapshot:' || $1 || ':v1`)
+    expect(sql).toContain(`context_outbox."payload" = jsonb_build_object`)
     expect(query.mock.calls[0]?.[1]?.[6]).toBe(JSON.stringify(latest.inputIds))
   })
 
