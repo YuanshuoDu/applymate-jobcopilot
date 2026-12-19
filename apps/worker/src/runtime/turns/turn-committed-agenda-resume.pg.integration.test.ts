@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
 import { Pool } from "pg"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
-import type { ModelAdapter } from "@jobcopilot/agent-model"
+import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import { canonicalJson } from "@jobcopilot/shared"
 
 import { createCanonicalTurnRuntime } from "../canonical-turn-runtime.js"
@@ -12,6 +13,11 @@ import { executionOwnerFence } from "../execution-owner.js"
 import { loadCanonicalTurnState } from "../canonical-turn-state.js"
 import { readCanonicalAgendaReceipt, validateCanonicalAgendaResumeFence } from "../canonical-turn-agenda-resume.js"
 import { createPgRootTaskStore } from "../subagents/root-task-store.js"
+import { createPgTaskGraphCommandPort } from "../subagents/pg-task-graph-command-port.js"
+import { createProductionChildExecutor } from "../subagents/production-child-runtime.js"
+import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-templates.js"
+import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import type { HarnessModelRuntime } from "../harness-model.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE } from "./cognitive-agenda-receipt.js"
 import { TURN_MAX_ATTEMPTS } from "./dlq.js"
@@ -69,6 +75,20 @@ function gate() {
   let resolve!: () => void
   const promise = new Promise<void>(done => { resolve = done })
   return { promise, resolve }
+}
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
+}
+function latestToolResult(request: HarnessModelRequest, callId: string): unknown {
+  for (let messageIndex = request.messages.length - 1; messageIndex >= 0; messageIndex -= 1) {
+    const content = request.messages[messageIndex]!.content
+    for (let partIndex = content.length - 1; partIndex >= 0; partIndex -= 1) {
+      const part = content[partIndex]!
+      if (part.type !== "tool_result" || part.toolUseId !== callId || typeof part.content !== "string") continue
+      try { return JSON.parse(part.content) as unknown } catch { return null }
+    }
+  }
+  return null
 }
 async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -279,7 +299,12 @@ async function expireSyntheticAgendaLeases(
 }
 async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<typeof webCommands>>, mode: QueueRetirementMode): Promise<void> {
   const suffix = randomUUID(), userId = `agenda-queue-owner-${suffix}`, sessionId = `agenda-queue-session-${suffix}`
-  const objective = "Review the isolated queue recovery evidence", steerText = "Continue with the accepted bounded criterion"
+  const objective = "Find one software engineering role in Dublin", steerText = "Continue the bounded Dublin search under the accepted candidate-count criterion"
+  const verificationRequirements = { schemaVersion: "agent-harness.v2.objective-requirements.v1" as const,
+    requirements: [{ id: "candidate-count", check: { kind: "candidate_count_gte" as const, minimum: 1 } }] }
+  const searchInput = { target: "Software Engineer", location: "Dublin", page: 1, limit: 10 }
+  const jobId = `agenda-queue-job-${suffix}`
+  const planCallId = `plan:agenda-queue:${suffix}`, waitCallId = `wait:agenda-queue:${suffix}`
   const originalAgendaCommitted = gate(), holdOriginal = gate(), modelStartAdmission = gate(), releaseModelStart = gate()
   const originalAbort = new AbortController(), active = new TurnExecutionRegistry()
   let turnId: string | undefined, oldRun: Promise<unknown> | undefined, queueRun: Promise<QueueRetirementResult> | undefined
@@ -289,10 +314,21 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
       [userId, `${userId}@example.invalid`])
     await pool.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
       VALUES ($1, $2, $3, 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId, objective])
+    await pool.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "url", "description", "source", "updatedAt")
+      VALUES ($1, $2, 'Agenda Resume Fixture', 'Software Engineer', 'Dublin', 'saved',
+        'https://jobs.example.invalid/agenda-resume-fixture', 'Bounded local TaskGraph evidence', 'greenhouse', CURRENT_TIMESTAMP)`, [jobId, userId])
     const started = await commands.start.start({ sessionId, userId, clientMessageId: `agenda-queue-start-${suffix}`,
-      source: "user", objective, content: [{ type: "text", text: objective }] })
+      source: "user", objective, content: [{ type: "text", text: objective }], verificationRequirements })
     if (started.disposition !== "started") throw new Error("fixture_queue_objective_not_started")
     turnId = started.turnId
+    const persistedTurn = await pool.query<{ input: unknown; executionMode: string | null }>(`SELECT "input", "executionMode"
+      FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`, [turnId, sessionId, userId])
+    const persistedInput = record(persistedTurn.rows[0]?.input)
+    if (persistedTurn.rows.length !== 1 || persistedTurn.rows[0]?.executionMode !== "canonical_task_graph"
+      || canonicalJson(persistedInput?.intent ?? null) !== canonicalJson(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
+      || canonicalJson(persistedInput?.verificationRequirements ?? null) !== canonicalJson(verificationRequirements)) {
+      throw new Error("fixture_queue_objective_task_graph_prerequisite_missing")
+    }
     const oldLease = await claimTurnLease(pool, { turnId, sessionId, ownerId: `agenda-queue-old-${suffix}` }, new Date(), 300_000)
     const root = await createPgRootTaskStore(pool).ensure({ lease: oldLease, goal: objective, modelProfileSnapshot: toRepositoryJson(profile) })
     const oldState = await loadCanonicalTurnState(pool, oldLease)
@@ -333,14 +369,104 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
       throw new Error("fixture_queue_turn_not_reclaimed")
 
     const ack = loseRetirementCommitAcknowledgement(pool, oldStep.stepId)
-    let modelCalls = 0, oldStepModelCalls = 0, successorSawSteer = false
+    let modelCalls = 0, childModelCalls = 0, oldStepModelCalls = 0, successorSawSteer = false
     let queueStateLoad = "not_called", queueRuntimeFailure = "none", modelStartGateReached = false
+    let rootStage: "plan" | "execute_child" | "final" | "done" = "plan"
+    let plannedTaskId: string | undefined
+    const childExecutor = createProductionChildExecutor({ pool, authorizeUsage: async () => ({ outputReservationRequired: false,
+      maxOutputTokens: null, settleUnknown: async () => undefined, settle: async () => undefined }),
+      modelRuntimeFactory: ({ task }) => {
+        if (task.userId !== userId || task.sessionId !== sessionId || task.turnId !== turnId
+          || task.rootTaskId !== root.id || task.parentTaskId !== root.id || task.role !== "scout") {
+          throw new Error("fixture_queue_scout_scope_mismatch")
+        }
+        let scoutRound = 0
+        const searchCallId = `search:agenda-queue:${suffix}`
+        const scoutAdapter: ModelAdapter = { id: "fixture-agenda-queue-scout", profile, async *stream(request) {
+          childModelCalls += 1
+          if (request.metadata.userId !== userId || request.metadata.sessionId !== sessionId
+            || request.metadata.turnId !== turnId || request.metadata.taskId !== task.id) {
+            throw new Error("fixture_queue_scout_model_scope_mismatch")
+          }
+          scoutRound += 1
+          if (scoutRound === 1) {
+            if (!request.tools.some(tool => record(tool)?.name === "jobs.search")) throw new Error("fixture_queue_jobs_search_missing")
+            yield { type: "tool_call_completed", callId: searchCallId, name: "jobs.search", arguments: searchInput }
+            yield { type: "completed", finishReason: "tool_calls" }
+            return
+          }
+          if (scoutRound !== 2) throw new Error("fixture_queue_scout_unexpected_round")
+          const search = record(latestToolResult(request, searchCallId))
+          const jobs = Array.isArray(search?.jobs) ? search.jobs.map(record) : []
+          const job = jobs.find(candidate => candidate?.id === jobId)
+          if (!search || search.page !== 1 || search.hasMore !== false || !job || job.source !== "greenhouse") {
+            throw new Error("fixture_queue_search_evidence_missing")
+          }
+          const evidenceId = `read:job:${jobId}`
+          yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout",
+            status: "completed", candidates: [{ jobId, source: "greenhouse", url: null, evidenceIds: [evidenceId] }],
+            evidence: [{ id: evidenceId, kind: "job", ref: jobId, source: "greenhouse" }],
+            summary: "Found one owner-scoped engineering role" }) }
+          yield { type: "completed", finishReason: "stop" }
+        } }
+        return scoutAdapter
+      } })
+    const taskGraphCommandPort = createPgTaskGraphCommandPort(pool)
     const adapter: ModelAdapter = { id: "fixture-queue-recovery", profile, async *stream(request) {
       modelCalls += 1
       if (request.metadata.stepId === oldStep.stepId) oldStepModelCalls += 1
       if (request.metadata.stepId !== oldStep.stepId && JSON.stringify(request.messages).includes(steerText)) successorSawSteer = true
-      yield { type: "text_delta", text: "The accepted objective is complete." }
-      yield { type: "completed", finishReason: "stop" }
+      if (request.metadata.userId !== userId || request.metadata.sessionId !== sessionId || request.metadata.turnId !== turnId
+        || request.metadata.taskId !== root.id) throw new Error("fixture_queue_root_model_scope_mismatch")
+      if (rootStage === "plan") {
+        if (!request.tools.some(tool => record(tool)?.name === "agent.plan")) throw new Error("fixture_queue_agent_plan_missing")
+        rootStage = "execute_child"
+        yield { type: "tool_call_completed", callId: planCallId, name: "agent.plan", arguments: {
+          expectedRevision: 0,
+          nodes: [{ key: "agenda-scout", templateId: "scout", goal: "Search Dublin for one engineering role",
+            successCriteria: ["Return one evidence-bound candidate"], dependsOn: [],
+            verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
+              criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } }],
+        } }
+        yield { type: "completed", finishReason: "tool_calls" }
+        return
+      }
+      if (rootStage === "execute_child") {
+        const plan = record(latestToolResult(request, planCallId))
+        if (plan?.status !== "accepted" || plan.revision !== 1) throw new Error("fixture_queue_plan_not_accepted")
+        if (!request.tools.some(tool => record(tool)?.name === "agent.wait")) throw new Error("fixture_queue_agent_wait_missing")
+        const queued = await pool.query<{ id: string; status: string }>(`SELECT "id", "status" FROM "sub_agent_tasks"
+          WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4 AND "parentTaskId" = $4
+            AND "role" = 'scout' AND "taskType" = 'job_discovery' AND "goal" = 'Search Dublin for one engineering role'
+          ORDER BY "createdAt"`, [userId, sessionId, turnId, root.id])
+        if (queued.rows.length !== 1 || queued.rows[0]?.status !== "queued") throw new Error("fixture_queue_planned_scout_missing")
+        plannedTaskId = queued.rows[0]!.id
+        const child = await runtime!.manager.run({ taskId: plannedTaskId, sessionId, rootTaskId: root.id, ownerId: workerId }, childExecutor)
+        if (child.status !== "completed") throw new Error("fixture_queue_scout_not_completed")
+        const persisted = await pool.query<{ status: string; failureReason: string | null; result: unknown }>(`SELECT "status", "failureReason", "result"
+          FROM "sub_agent_tasks" WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4
+            AND "rootTaskId" = $5 AND "parentTaskId" = $5`, [plannedTaskId, userId, sessionId, turnId, root.id])
+        const report = record(record(persisted.rows[0]?.result)?.taskGraphVerificationReport)
+        if (persisted.rows.length !== 1 || persisted.rows[0]?.status !== "completed" || persisted.rows[0]?.failureReason !== null
+          || report?.status !== "passed") throw new Error("fixture_queue_scout_verification_missing")
+        rootStage = "final"
+        yield { type: "tool_call_completed", callId: waitCallId, name: "agent.wait", arguments: {
+          idempotencyKey: waitCallId, taskIds: [plannedTaskId], mode: "all", timeoutMs: 30_000,
+        } }
+        yield { type: "completed", finishReason: "tool_calls" }
+        return
+      }
+      if (rootStage === "final") {
+        const wait = record(latestToolResult(request, waitCallId))
+        const tasks = Array.isArray(wait?.tasks) ? wait.tasks.map(record) : []
+        if (wait?.status !== "ready" || tasks.length !== 1 || tasks[0]?.status !== "completed"
+          || tasks[0]?.taskId !== plannedTaskId || tasks[0]?.role !== "scout") throw new Error("fixture_queue_wait_result_invalid")
+        rootStage = "done"
+        yield { type: "text_delta", text: JSON.stringify({ schemaVersion: "agent-harness.v2.final", response: "The accepted objective is complete." }) }
+        yield { type: "completed", finishReason: "stop" }
+        return
+      }
+      throw new Error("fixture_queue_root_reached_unexpected_stage")
     } }
     const modelRuntime: HarnessModelRuntime = { adapter, registry: {} as never, candidates: [] }
     const workerId = `agenda-queue-new-${suffix}`
@@ -355,8 +481,9 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
           throw error
         }
       },
-      productionFlags: { taskGraphPlanningEnabled: false, childExecutionEnabled: false, coordinationEnabled: false,
-        consumeWaitOutcomes: false, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false },
+      productionFlags: { taskGraphPlanningEnabled: true, childExecutionEnabled: true, coordinationEnabled: true,
+        consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false },
+      taskGraphCommandPort, taskGraphTemplates: TASK_GRAPH_TEMPLATES,
       modelRuntimeFactory: () => modelRuntime,
       authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
         settleUnknown: async () => undefined, settle: async () => undefined }),
@@ -397,7 +524,8 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     expect(ack.realCommits()).toBe(1)
     expect(ack.lostAcknowledgements()).toBe(1)
     expect(ack.discardedClients()).toBe(1)
-    expect(modelCalls).toBe(1)
+    expect(modelCalls).toBe(3)
+    expect(childModelCalls).toBe(2)
     expect(oldStepModelCalls).toBe(0)
     expect(successorSawSteer).toBe(true)
 
@@ -462,6 +590,7 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
       await runtime?.close()
       if (joined) {
         await pool.query(`DELETE FROM "agent_outbox" WHERE "aggregateId" IN ($1, $2)`, [sessionId, turnId ?? ""])
+        await pool.query(`DELETE FROM "Job" WHERE "id" = $1 AND "userId" = $2`, [jobId, userId])
         await pool.query(`DELETE FROM "User" WHERE "id" = $1`, [userId])
       }
     }
