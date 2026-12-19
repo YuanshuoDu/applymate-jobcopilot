@@ -653,7 +653,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
                   if (!job || output.hasMore !== false) throw new Error("Independent Scout missed the synthetic owner job")
                   const evidence = { id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "greenhouse" }
                   yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
-                    candidates: [{ jobId, source: "greenhouse", url: null, evidenceIds: [evidence.id] }], evidence,
+                    candidates: [{ jobId, source: "greenhouse", url: null, evidenceIds: [evidence.id] }], evidence: [evidence],
                     summary: "Found one synthetic owner-scoped Dublin role" }) }
                 } else {
                   if (jobs.length !== 0 || output.hasMore !== false) throw new Error("Exhausted Scout unexpectedly found a candidate")
@@ -681,7 +681,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
               }
               const evidence = { id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "greenhouse" }
               yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed",
-                findings: [{ jobId, score: 8.5, evidenceIds: [evidence.id] }], evidence,
+                findings: [{ jobId, score: 8.5, evidenceIds: [evidence.id] }], evidence: [evidence],
                 summary: "Analyzed the synthetic Scout result using the job record" }) }
               yield { type: "completed", finishReason: "stop" }
             },
