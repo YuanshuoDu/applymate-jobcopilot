@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from "next/server"
-import { loadWorkerAiConfig } from "@jobcopilot/shared/llm"
-
 import { resolveAiAccess } from "@/lib/entitlements"
 import { db } from "@/lib/db"
 import {
-  admitAiUsage,
+  admitWorkerAiUsage,
   startAiUsage,
   settleAiUsage,
   UsageBrokerError,
@@ -147,16 +145,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const access = await resolveAiAccess(body.input.userId)
     if (access === "disabled") return NextResponse.json({ error: "ai_credits_disabled", code: "ai_credits_disabled" }, { status: 403 })
     if (access === "exhausted") return NextResponse.json({ error: "ai_credits_exhausted", code: "ai_credits_exhausted" }, { status: 429 })
-    const trusted = await loadWorkerAiConfig(body.input.userId)
-    if (trusted.provider !== body.input.provider || trusted.model !== body.input.model) {
-      return NextResponse.json({ error: "model_not_authorized", code: "model_not_authorized" }, { status: 403 })
-    }
-    const result = await admitAiUsage(db, {
-      ...body.input,
-      // loadWorkerAiConfig resolves whether the trusted route uses the
-      // platform credential or a user-owned key; never accept this from the Worker.
-      credentialSource: trusted.credentialSource ?? (trusted.apiKey ? "user" : "platform"),
-    })
+    const result = await admitWorkerAiUsage(db, body.input)
     return NextResponse.json({ status: "authorized", ...result,
       ...(body.input.outputBudgetClassificationVersion === OUTPUT_BUDGET_CLASSIFICATION_VERSION
         ? { outputBudgetClassificationVersion: OUTPUT_BUDGET_CLASSIFICATION_VERSION } : {}) })

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { ModelAdapter } from "@jobcopilot/agent-model"
 import type { AiConfig, WorkerAgentAiRoute } from "@jobcopilot/shared/llm"
 import type { HarnessModelRuntime, HarnessModelRuntimeOptions } from "./harness-model.js"
-import { bindModelProfileSnapshot, bindProductionModelFactories, createCanonicalAgentModelRouting } from "./canonical-agent-model-routing.js"
+import { bindProductionModelFactories, createCanonicalAgentModelRouting } from "./canonical-agent-model-routing.js"
 
 type ChildOptions = Parameters<typeof import("./subagents/production-child-runtime.js").createOptionalProductionChildExecutor>[0]
 type CanonicalFactory = typeof import("./canonical-turn-runtime.js").createCanonicalTurnRuntime
@@ -78,26 +78,12 @@ describe("canonical Agent model routing", () => {
     expect(loadAutoApplyRoute).not.toHaveBeenCalled()
   })
 
-  it("rejects cross-provider or credential-bearing snapshots before runtime construction", async () => {
+  it("rejects a root snapshot for another provider before runtime construction", async () => {
     const { routing, createRuntime } = fixture()
     await expect(routing.createRootRuntime({ userId: "user-1", state: {
       modelProfileSnapshot: { provider: "openai", model: "other-provider-model" },
     } })).rejects.toThrow("worker_model_profile_provider_mismatch")
-    expect(() => bindModelProfileSnapshot(agentConfig, { provider: "anthropic", model: "pinned", apiKey: "fixture-leak" }))
-      .toThrow("worker_model_profile_snapshot_invalid")
     expect(createRuntime).not.toHaveBeenCalled()
-  })
-
-  it("rejects malformed model snapshots instead of dropping the selected model", () => {
-    for (const snapshot of [[], "invalid", { provider: 2 }, { model: "   " }]) {
-      expect(() => bindModelProfileSnapshot(agentConfig, snapshot)).toThrow("worker_model_profile_snapshot_invalid")
-    }
-  })
-
-  it("accepts partial route hints only against the current provider", () => {
-    expect(bindModelProfileSnapshot(agentConfig, { model: "model-only-pin" })).toEqual({ ...agentConfig, model: "model-only-pin" })
-    expect(bindModelProfileSnapshot(agentConfig, { provider: "anthropic" })).toBe(agentConfig)
-    expect(bindModelProfileSnapshot(agentConfig, { nativeTools: true, label: "fixture" })).toBe(agentConfig)
   })
 
   it("rejects a scheduled Prepare snapshot from another provider", async () => {
