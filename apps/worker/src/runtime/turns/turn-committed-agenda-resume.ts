@@ -147,7 +147,7 @@ export async function lockCandidateAgendaSession(client: QueryClient, lease: Res
   return hinted
 }
 function sameStep(left: PreAgendaStep, right: PreAgendaStep): boolean { return left.id === right.id && left.ordinal === right.ordinal && left.cursor === right.cursor && canonicalJson(left.inputIds) === canonicalJson(right.inputIds) }
-export type CommittedAgendaResumeRejection = "step_snapshot_invalid" | "previous_step_invalid" | "previous_closure_invalid" | "previous_receipt_invalid" | "agenda_missing" | "agenda_mismatch" | "steer_conflict" | "successor_start_invalid" | "predecessor_changed" | "closure_without_predecessor" | "agenda_changed" | "active_work_present" | "model_start_present" | "steer_changed" | "inputs_changed" | "successor_start_changed"
+export type CommittedAgendaResumeRejection = "step_snapshot_invalid" | "previous_step_invalid" | "previous_closure_invalid" | "previous_receipt_invalid" | "agenda_missing" | "agenda_mismatch" | "steer_conflict" | "successor_start_missing" | "successor_start_ambiguous" | "successor_root_event_invalid" | "successor_start_payload_invalid" | "successor_start_event_changed" | "successor_start_order_invalid" | "predecessor_changed" | "closure_without_predecessor" | "agenda_changed" | "active_work_present" | "model_start_present" | "steer_changed" | "inputs_changed" | "successor_start_changed"
 function sameClosure(left: AgendaPredecessor, right: AgendaPredecessor): boolean { return left.agendaId === right.agendaId && left.closeId === right.closeId && left.agendaSequence === right.agendaSequence && left.closedSequence === right.closedSequence && left.receipt === right.receipt
   && left.steer?.id === right.steer?.id && left.steer?.eventId === right.steer?.eventId && left.steer?.itemId === right.steer?.itemId && left.steer?.sequence === right.steer?.sequence && left.wait?.id === right.wait?.id && left.wait?.receipt === right.wait?.receipt }
 async function recheckResume(client: QueryClient, data: ResumeData, expectedSteer?: BoundAgendaSteer, allowExpiredPriorRootLease = false): Promise<true | CommittedAgendaResumeRejection> {
@@ -197,9 +197,14 @@ export async function prepareCommittedAgendaStep(client: QueryClient, scope: Res
   if (!agenda) return reject("agenda_missing"); if (agenda.receiptJson !== canonicalJson(receipt)) return reject("agenda_mismatch")
   const preparationSteer = await readBoundAgendaSteer(client, scope, latest.cursor)
   const start = preparationSteer === "conflict" ? null : await readPreAgendaSuccessor(client, scope, previous || undefined, latest,
-    closure?.closedSequence ?? 0n, agenda.eventId, undefined, closure?.steer ? closure.closeId : undefined)
+    closure?.closedSequence ?? 0n, agenda.eventId, undefined, closure?.steer ? closure.closeId : undefined, reason => {
+      report?.(reason === "missing" ? "successor_start_missing" : reason === "ambiguous" ? "successor_start_ambiguous"
+        : reason === "root_event_invalid" ? "successor_root_event_invalid" : "successor_start_payload_invalid")
+    })
   if (preparationSteer === "conflict") return reject("steer_conflict")
-  if (!start || start.eventId !== agenda.startEventId || start.sequence >= agenda.sequence) return reject("successor_start_invalid")
+  if (!start) return reject("successor_start_missing")
+  if (start.eventId !== agenda.startEventId) return reject("successor_start_event_changed")
+  if (start.sequence >= agenda.sequence) return reject("successor_start_order_invalid")
   const data: ResumeData = { scope: Object.freeze({ ...scope }), latest: Object.freeze({ ...latest, inputIds: Object.freeze([...latest.inputIds]) }),
     ...(previous ? { previous: Object.freeze({ ...previous, inputIds: Object.freeze([...previous.inputIds]) }) } : {}), ...(closure ? { closure: freezeReceipt(closure) } : {}),
     ...(typeof preparationSteer === "object" ? { retirementSteer: preparationSteer } : {}),
@@ -207,12 +212,11 @@ export async function prepareCommittedAgendaStep(client: QueryClient, scope: Res
   const resumeCheck = await recheckResume(client, data, typeof preparationSteer === "object" ? preparationSteer : undefined, true)
   if (resumeCheck !== true) return reject(resumeCheck)
   const proof = Object.freeze({ stepId: latest.id, ordinal: latest.ordinal, attempt: 1 as const, inputThroughSequence: latest.cursor,
-    consumedInputIds: Object.freeze([...latest.inputIds]), priorConsumedInputIds: Object.freeze([...(previous?.inputIds ?? [])]),
-    startEventId: start.eventId, committedAgenda: agenda, ...(prior ? { previousReceipt: freezeReceipt(prior) } : {}) })
+    consumedInputIds: Object.freeze([...latest.inputIds]), priorConsumedInputIds: Object.freeze([...(previous?.inputIds ?? [])]), startEventId: start.eventId,
+    committedAgenda: agenda, ...(prior ? { previousReceipt: freezeReceipt(prior) } : {}) })
   pendingProofs.set(proof, data)
   return { proof, afterCommit: () => { const bound = pendingProofs.get(proof); pendingProofs.delete(proof); if (bound) { retirementProofs.set(proof, bound); if (!bound.retirementSteer) activeProofs.set(proof, bound) } } }
 }
-
 /** A later steer is only a nomination until the exact committed proof is rechecked under the same locks. */
 export async function resolveCommittedAgendaRetirement(client: QueryClient, proof: PreAgendaStepResume, owner: ExecutionOwnerFence) {
   const data = retirementProofs.get(proof)
@@ -221,11 +225,8 @@ export async function resolveCommittedAgendaRetirement(client: QueryClient, proo
   if (typeof steer !== "object" || await recheckResume(client, data, steer) !== true) return null
   return { step: data.latest, agenda: data.agenda, steer }
 }
-export function revokeCommittedAgendaProof(proof: PreAgendaStepResume): void {
-  retirementProofs.delete(proof); activeProofs.delete(proof); modelProofs.delete(proof)
-}
-export async function admitPreAgendaStep(client: QueryClient, proof: PreAgendaStepResume, owner: ExecutionOwnerFence,
-  profile: unknown): Promise<false | { afterCommit: () => void }> {
+export function revokeCommittedAgendaProof(proof: PreAgendaStepResume): void { retirementProofs.delete(proof); activeProofs.delete(proof); modelProofs.delete(proof) }
+export async function admitPreAgendaStep(client: QueryClient, proof: PreAgendaStepResume, owner: ExecutionOwnerFence, profile: unknown): Promise<false | { afterCommit: () => void }> {
   const data = activeProofs.get(proof)
   activeProofs.delete(proof)
   if (!data || !exactPreAgendaOwner(data.scope, owner) || preAgendaProfileKey(profile) !== data.profileKey) return false

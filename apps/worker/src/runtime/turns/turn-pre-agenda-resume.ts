@@ -45,8 +45,10 @@ export function ownedPreAgendaRootEvent(event: Row, scope: PreAgendaScope, stepI
     && event.correlationId === stepId && event.idempotencyKey === "turn:" + scope.turnId + ":event:" + key
 }
 
+export type PreAgendaSuccessorRejection = "missing" | "ambiguous" | "root_event_invalid" | "payload_invalid"
 export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgendaScope, previous: PreAgendaStep | undefined,
-  latest: PreAgendaStep, closed: bigint, committedAgendaId?: string, retirement?: { eventId: string; sequence: bigint }, startCause?: string) {
+  latest: PreAgendaStep, closed: bigint, committedAgendaId?: string, retirement?: { eventId: string; sequence: bigint },
+  startCause?: string, report?: (reason: PreAgendaSuccessorRejection) => void) {
   const startKey = "step-started:" + latest.id
   // Check the whole successor window, including effects whose correlation is a call or wait rather than the Step.
   const result = await client.query<Row>(`
@@ -111,11 +113,13 @@ export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgen
     retirement?.eventId ?? null, retirement?.sequence.toString() ?? null, startCause ?? null,
   ])
   const start = result.rows[0]
-  if (!start || result.rows.length !== 1 || !ownedPreAgendaRootEvent(start, scope, latest.id, startKey)) return null
+  if (!start) { report?.("missing"); return null }
+  if (result.rows.length !== 1) { report?.("ambiguous"); return null }
+  if (!ownedPreAgendaRootEvent(start, scope, latest.id, startKey)) { report?.("root_event_invalid"); return null }
   const startSequence = preAgendaSequence(start.sequence), payload = object(start.payload), profileKey = preAgendaProfileKey(start.modelProfileSnapshot)
   if (typeof start.id !== "string" || startSequence === null || startSequence <= closed || profileKey === null
     || Object.keys(payload).sort().join(",") !== "ordinal,stepId,taskId" || payload.stepId !== latest.id
-    || payload.ordinal !== latest.ordinal || payload.taskId !== scope.rootTaskId) return null
+    || payload.ordinal !== latest.ordinal || payload.taskId !== scope.rootTaskId) { report?.("payload_invalid"); return null }
   return { eventId: start.id, sequence: startSequence, profileKey }
 }
 

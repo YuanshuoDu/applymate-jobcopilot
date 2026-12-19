@@ -229,7 +229,9 @@ const RUNTIME_FAILURE_MODULES = ["canonical-turn-runtime", "canonical-turn-state
   "turn-engine-helpers", "turn-execution-loop", "turn-pre-agenda-resume", "turn-committed-agenda-resume", "turn-committed-agenda-supersession",
   "turn-committed-agenda-retirement-readback", "turn-engine-store", "root-task-store", "turn-queue", "lease-release"] as const
 const AGENDA_RESUME_REJECTIONS = ["not_observed", "step_snapshot_invalid", "previous_step_invalid", "previous_closure_invalid",
-  "previous_receipt_invalid", "agenda_missing", "agenda_mismatch", "steer_conflict", "successor_start_invalid",
+  "previous_receipt_invalid", "agenda_missing", "agenda_mismatch", "steer_conflict",
+  "successor_start_missing", "successor_start_ambiguous", "successor_root_event_invalid", "successor_start_payload_invalid",
+  "successor_start_event_changed", "successor_start_order_invalid",
   "predecessor_changed", "closure_without_predecessor", "agenda_changed", "active_work_present", "model_start_present",
   "steer_changed", "inputs_changed", "successor_start_changed"] as const
 function safeRuntimeFailureStage(error: unknown): string {

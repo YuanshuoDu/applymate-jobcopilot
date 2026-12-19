@@ -62,6 +62,16 @@ describe("private pre-agenda successor proof", () => {
     expect(query.mock.calls[0]?.[1]?.[14]).toBeNull()
   })
 
+  it.each([{ rows: [], reason: "missing" }, { rows: [start, start], reason: "ambiguous" }])(
+    "reports a closed reason for $reason successor rows", async ({ rows, reason }) => {
+      const report = vi.fn()
+      const client = { query: vi.fn(async () => ({ rows })) } as unknown as Pick<pg.PoolClient, "query">
+      await expect(readPreAgendaSuccessor(client, scope, previous, latest, 11n, undefined, undefined, undefined, report)).resolves.toBeNull()
+      expect(report).toHaveBeenCalledTimes(1)
+      expect(report).toHaveBeenCalledWith(reason)
+    },
+  )
+
   it("inherits only the exact original ObjectiveStart input already fenced by the prior Root Step", async () => {
     const { client, query } = inputClient([originalObjectiveInput])
     await expect(hasExactConsumedStepInputs(client, objectiveScope, priorObjectiveStep, freshObjectiveStep, "objective-start"))
