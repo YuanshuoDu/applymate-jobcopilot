@@ -14,7 +14,7 @@ import { claimTurnLease } from "./lease.js"
 import { ensureQueuedTurnDispatches } from "./recovery-scanner-queue-repair.js"
 import { TURN_DISPATCH_TOPIC, turnDispatchKey, type TurnDispatchQueue } from "./recovery-scanner-common.js"
 import { persistTurnDispatch, reclaimExpiredTurns } from "./recovery-scanner-storage.js"
-import { reclaimExpiredTurnsWithDurableCursor } from "./recovery-scanner-cursor-store.js"
+import { RECOVERY_SCAN_LANES, reclaimExpiredTurnsWithDurableCursor } from "./recovery-scanner-cursor-store.js"
 import {
   APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_SCHEMA,
   APPLICATION_FILL_TERMINAL_ONLY_RECOVERY_TOPIC,
@@ -1098,6 +1098,16 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
       const unknownCandidate = { userId: `cursor-unknown-user-${randomUUID()}`, sessionId: `cursor-unknown-session-${randomUUID()}`,
         turnId: `${tiePrefix}-stale-zz-unknown-write` }
       await insertOrdinaryCandidate(unknownCandidate, "2031-01-30 00:00:00.005")
+      // Spend the older reviewed-generation refusal first, then make the injected write the next stale-lane attempt.
+      const staleLaneIndex = RECOVERY_SCAN_LANES.indexOf("stale_in_progress")
+      let unknownWriteReady = false
+      for (let scan = 0; scan < 6 && !unknownWriteReady; scan++) {
+        const state = await scannerState()
+        const stale = state.find(row => row.lane === "stale_in_progress")
+        unknownWriteReady = stale?.nextLane === staleLaneIndex && stale.cursorTurnId === reviewedRefusal.turnId
+        if (!unknownWriteReady) await expect(scanFresh()).resolves.toEqual([])
+      }
+      expect(unknownWriteReady).toBe(true)
       const beforeUnknownWrite = await scannerState()
       const cursorTurnId = unknownCandidate.turnId.replaceAll("'", "''")
       await pool.query(`CREATE FUNCTION "${schema}"."${cursorFunctionName}"() RETURNS trigger LANGUAGE plpgsql AS $$
