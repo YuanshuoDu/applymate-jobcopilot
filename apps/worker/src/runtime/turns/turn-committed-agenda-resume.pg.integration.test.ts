@@ -296,7 +296,12 @@ async function agendaStartProofDiagnostic(pool: Pool, facts: QueueFailureFacts):
       "tool_call.started", "tool_call.completed", "tool_call.failed", "policy.decision", "approval.requested", "approval.resolved",
       "approval.consumed", "approval.expired", "question.answered", "question.cancelled", "external_action.reserved",
       "cognitive.agenda", "model.started", "model.completed", "model.usage", "tool.call", "tool.result", "tool_result.completed",
-      "agent.steering.marker"]
+      "agent.objective.locations_accepted", "agent.plan.clarification", "agent.plan.denial_checkpoint",
+      "agent.plan.objective_location_question", "agent.plan.objective_verified_shortlist", "agent.plan.provider_result_unknown_receipt",
+      "agent.plan.reconciliation", "agent.plan.root_task_history_chronology_witness", "agent.plan.root_task_history_memory_snapshot",
+      "agent.plan.root_task_history_search_footprint_snapshot", "agent.plan.root_task_history_session_authorization",
+      "agent.plan.scheduled_audit_binding", "agent.plan.scheduled_gate_binding", "agent.plan.scheduled_post_gate_handoff",
+      "agent.plan.scheduled_prepare_binding", "agent.steering.marker"]
     const eventTypeCategory = (value: unknown) => {
       const exact = safeCategory(value, allowed)
       if (exact !== "other" || typeof value !== "string") return exact
