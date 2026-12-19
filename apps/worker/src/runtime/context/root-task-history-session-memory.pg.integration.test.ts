@@ -1228,12 +1228,29 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       if (!firstJob) throw new Error("Initial canonical dispatch was not queued")
       await expect(firstJob.waitUntilFinished(events, WAIT_TIMEOUT_MS))
         .rejects.toThrow("TurnEngine persistence conflict: root terminal chronology receipt")
-      expect(maintenanceRejectCount).toBe(1)
-      expect(await readReleaseLocatorState(fixture)).toMatchObject({ status: "in_progress", leaseOwnerId: `history-initial-${suffix}`,
-        terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null })
-      expect(await chronologyState(sessionId)).toMatchObject({ events: "0", outboxes: "0" })
-      expect(await readSingleTerminalFacts(fixture)).toMatchObject({ turnEvents: "1", toolCalls: "1", rootStatus: "failed",
-        turnStatus: "in_progress", sourceGeneration: "1", candidateRows: "0", runRows: "0" })
+      const locatorAfterRejectedSettlement = await readReleaseLocatorState(fixture)
+      const chronologyAfterRejectedSettlement = await chronologyState(sessionId)
+      const factsAfterRejectedSettlement = await readSingleTerminalFacts(fixture)
+      expect({
+        maintenanceRejectCount,
+        turnStatus: factsAfterRejectedSettlement.turnStatus,
+        rootStatus: factsAfterRejectedSettlement.rootStatus,
+        turnEvents: factsAfterRejectedSettlement.turnEvents,
+        toolCalls: factsAfterRejectedSettlement.toolCalls,
+        sourceGeneration: factsAfterRejectedSettlement.sourceGeneration,
+        candidateRows: factsAfterRejectedSettlement.candidateRows,
+        runRows: factsAfterRejectedSettlement.runRows,
+        leaseOwnedByInitialWorker: locatorAfterRejectedSettlement?.leaseOwnerId === `history-initial-${suffix}`,
+        terminalEventAbsent: locatorAfterRejectedSettlement?.terminalEventId === null,
+        terminalWitnessAbsent: locatorAfterRejectedSettlement?.terminalWitnessEventId === null
+          && locatorAfterRejectedSettlement?.terminalWitnessXid8 === null,
+        chronologyEvents: chronologyAfterRejectedSettlement.events,
+        chronologyOutboxes: chronologyAfterRejectedSettlement.outboxes,
+      }).toEqual({
+        maintenanceRejectCount: 1, turnStatus: "in_progress", rootStatus: "failed", turnEvents: "1", toolCalls: "1",
+        sourceGeneration: "1", candidateRows: "0", runRows: "0", leaseOwnedByInitialWorker: true,
+        terminalEventAbsent: true, terminalWitnessAbsent: true, chronologyEvents: "0", chronologyOutboxes: "0",
+      })
       const countsAfterRejectedSettlement = { modelFactoryCount, modelStreamCount, toolActionCount }
       expect(countsAfterRejectedSettlement.modelFactoryCount).toBe(1)
       expect(countsAfterRejectedSettlement.modelStreamCount).toBeGreaterThanOrEqual(2)
