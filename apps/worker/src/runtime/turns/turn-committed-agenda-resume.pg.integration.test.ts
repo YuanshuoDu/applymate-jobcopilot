@@ -192,7 +192,15 @@ async function agendaStartProofDiagnostic(pool: Pool, facts: QueueFailureFacts):
       "tool_call.started", "tool_call.completed", "tool_call.failed", "policy.decision", "approval.requested", "approval.resolved",
       "approval.consumed", "approval.expired", "question.answered", "question.cancelled", "external_action.reserved",
       "cognitive.agenda", "model.started", "model.completed", "model.usage", "tool.call", "tool.result", "tool_result.completed"]
-    const events = laterTypes.map(item => `${safeCategory(item.eventType, allowed)}:${safeCount(item.count)}`).join(",") || "none"
+    const eventTypeCategory = (value: unknown) => {
+      const exact = safeCategory(value, allowed)
+      if (exact !== "other" || typeof value !== "string") return exact
+      const prefix = ["turn.", "session.", "step.", "item.", "input.", "task.", "tool_call.", "tool_result.",
+        "tool.", "model.", "cognitive.", "approval.", "question.", "external_action."]
+        .find(candidate => value.startsWith(candidate))
+      return prefix ? `${prefix.slice(0, -1).replaceAll(".", "_")}_other` : "other"
+    }
+    const events = laterTypes.map(item => `${eventTypeCategory(item.eventType)}:${safeCount(item.count)}`).join(",") || "none"
     return `step_${safeCategory(row.stepStatus, STEP_STATES)}_attempt_one_${yesNo(row.stepAttempt === 1)}_unfinished_${yesNo(row.stepUnfinished)}`
       + `_effects_clear_${yesNo(row.stepUnstartedEffects)}_profile_${yesNo(row.profileValid)}_starts_${safeCount(row.candidateCount)}`
       + `_start_owner_${safeCount(row.ownerCount)}_payload_${safeCount(row.payloadCount)}_positive_seq_${safeCount(row.positiveSequenceCount)}`
