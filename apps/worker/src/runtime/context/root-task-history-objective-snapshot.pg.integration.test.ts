@@ -41,8 +41,11 @@ import { matchesAgentOutboxIdentity } from "../outbox-identity.js"
 import { toRepositoryJson } from "../turns/turn-engine-output.js"
 import { readRootTaskHistoryEligibleCoverageCertificateStrict } from "./root-task-history-eligible-coverage-certificate.js"
 import { readRootTaskHistoryExplicitConsentGeneration } from "./root-task-history-explicit-consent-generation.js"
-import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, EXPLICIT_OBJECTIVE_HISTORY_ORIGIN,
-  type RootTaskHistoryCoverageSemanticsVersion } from "./root-task-history-origin.js"
+import {
+  EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION, EXPLICIT_OBJECTIVE_HISTORY_ORIGIN,
+  EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS,
+  type RootTaskHistoryCoverageSemanticsVersion,
+} from "./root-task-history-origin.js"
 import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
 import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC,
@@ -55,6 +58,7 @@ import {
   type RootTaskHistoryEligibleOwnerBuildJobData,
 } from "../../queue/root-task-history-eligible-owner-build-job.js"
 import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } from "../../queue/root-task-history-eligible-owner-build-job-wire.js"
+import { readRootTaskHistoryOwnerBuildStartAnchor } from "../../queue/root-task-history-owner-build-start-anchor.js"
 import { subagentDispatchJobId } from "../subagents/dispatch-identity.js"
 import { currentTaskGraph, loadTaskGraph } from "../subagents/task-graph-pg-state.js"
 import { parseTaskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId } from "../subagents/task-graph-snapshot.js"
@@ -1210,6 +1214,31 @@ describePg("root task history objective snapshot PostgreSQL durability", () => {
     it("automatically discovers a committed native v2 owner build intent", runOwnerBuildAutomaticDiscoveryWitness, 120_000)
     it("resumes one linked native v3 build and reuses certified history on an explicit Objective", runOwnerBuildRestartWitness, 150_000)
   })
+
+  it("revalidates only an exact explicit Objective native anchor for v3", async () => {
+    const fixture = await createScenario(pool!, false); scenarios.push(fixture)
+    const intent = OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT
+    const valid = { goal: OBJECTIVE, successCriteria: CRITERIA, intent }
+    const invalid = [
+      { ...valid, input: { intent } },
+      { ...valid, input: { intent: { ...intent, version: 2 } } },
+      { ...valid, input: [] },
+      ...EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS.map(key => ({ ...valid, [key]: null })),
+    ]
+    const read = async (input: unknown) => {
+      await pool!.query(`UPDATE "agent_turns" SET "executionMode"='canonical_task_graph',"input"=$2::jsonb
+        WHERE "id"=$1 AND "sessionId"=$3 AND "userId"=$4`, [fixture.turnId, JSON.stringify(input), fixture.sessionId, fixture.userId])
+      return buildWitnessTransaction(pool!, fixture.userId, async client => {
+        const lock = await acquireRootTaskHistoryChronologyLock(client, fixture.userId)
+        return !!await readRootTaskHistoryOwnerBuildStartAnchor(client, fixture.scope, {
+          sessionId: fixture.sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId,
+          nativeStartEventId: `objective-snapshot-current-start-${fixture.turnId}`,
+        }, lock, "explicit-objective-v3")
+      })
+    }
+    expect(await read(valid)).toBe(true)
+    for (const candidate of invalid) expect(await read(candidate)).toBe(false)
+  }, 30_000)
 })
 
 const ownerBuildFixturePath = fileURLToPath(new URL("./root-task-history-owner-build-process-restart.fixture.mjs", import.meta.url))

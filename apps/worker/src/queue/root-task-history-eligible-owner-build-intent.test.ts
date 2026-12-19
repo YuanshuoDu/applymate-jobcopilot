@@ -25,6 +25,7 @@ import {
 } from "./root-task-history-eligible-owner-build-job.js"
 import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } from "./root-task-history-eligible-owner-build-job-wire.js"
 import { readRootTaskHistoryOwnerBuildStartAnchor } from "./root-task-history-owner-build-start-anchor.js"
+import { EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS, rootTaskHistoryExplicitObjectiveTurnPredicate } from "../runtime/context/root-task-history-origin.js"
 
 const { runStep, makeQueue, makeWorker } = vi.hoisted(() => ({ runStep: vi.fn(), makeQueue: vi.fn(), makeWorker: vi.fn() }))
 vi.mock("../runtime/context/root-task-history-eligible-owner-build-step.js", () => ({
@@ -104,6 +105,10 @@ function database() {
     }
     if (sql.includes("pg_current_xact_id()")) return finish("xid", packet([{ xid8: state.xid.shift() ?? "17" }]))
     if (sql.includes('FOR SHARE OF session,turn,root')) {
+      if (sql.includes(rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6"))) {
+        expect(args).toEqual([expect.any(String), owner.userId, expect.any(String), expect.any(String),
+          JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS])
+      } else expect(args).toHaveLength(5)
       const [sessionId, userId, turnId, rootTaskId] = args
       const session = sessions.get(String(sessionId)), facts = sourceFacts.get(String(sessionId))
       const exact = session && facts && session.userId === userId && facts.turnId === turnId && facts.rootTaskId === rootTaskId
@@ -222,10 +227,11 @@ function database() {
 }
 
 async function trustedStartAnchor(db: ReturnType<typeof database>, sessionId: string, turnId: string,
-  rootTaskId: string, eventId: string) {
+  rootTaskId: string, eventId: string, explicitObjectiveV3 = false) {
   const source = db.seedStart(sessionId, turnId, rootTaskId, eventId)
   const lock = await acquireRootTaskHistoryChronologyLock(db.client, owner.userId)
-  const anchor = await readRootTaskHistoryOwnerBuildStartAnchor(db.client, owner, source, lock)
+  const anchor = await readRootTaskHistoryOwnerBuildStartAnchor(db.client, owner, source, lock,
+    explicitObjectiveV3 ? "explicit-objective-v3" : undefined)
   if (!anchor) throw new Error("test_start_anchor_missing")
   return anchor
 }
@@ -380,7 +386,7 @@ describe("private Session-anchored owner build intent", () => {
 
   it.each([advance, bootstrap])("persists and restores the explicit v3 $kind snapshot on the authorized client", async intent => {
     const db = database()
-    const native = await trustedStartAnchor(db, anchor, `v3-turn-${intent.kind}`, `v3-root-${intent.kind}`, `v3-start-${intent.kind}`)
+    const native = await trustedStartAnchor(db, anchor, `v3-turn-${intent.kind}`, `v3-root-${intent.kind}`, `v3-start-${intent.kind}`, true)
     const expected = bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(owner, intent, native)
     const staged = await persistV3(db.client, owner, anchor, intent, native)
     expect(staged).toEqual({ status: "exact", sessionId: anchor, jobId: expected.id, publication: "pending", replayed: false })
@@ -396,6 +402,9 @@ describe("private Session-anchored owner build intent", () => {
       } } })
     if (restored.status !== "exact") throw new Error("test_v3_snapshot_readback_missing")
     await expect(verifyLocked(db.client, owner, restored)).resolves.toBe(true)
+    const anchorQueries = db.query.mock.calls.filter(([sql]) => String(sql).includes('FOR SHARE OF session,turn,root'))
+    expect(anchorQueries.length).toBeGreaterThanOrEqual(2)
+    expect(anchorQueries.every(([sql]) => String(sql).includes(rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6")))).toBe(true)
     await expect(persistV3(db.client, owner, anchor, intent, native)).resolves.toEqual({
       status: "exact", sessionId: anchor, jobId: expected.id, publication: "pending", replayed: true,
     })
@@ -403,7 +412,7 @@ describe("private Session-anchored owner build intent", () => {
 
   it("rejects a v3 source that disagrees with an otherwise valid same-owner row aggregate", async () => {
     const db = database()
-    const native = await trustedStartAnchor(db, anchor, "v3-aggregate-turn", "v3-aggregate-root", "v3-aggregate-start")
+    const native = await trustedStartAnchor(db, anchor, "v3-aggregate-turn", "v3-aggregate-root", "v3-aggregate-start", true)
     const expected = bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(owner, advance, native)
     await expect(persistV3(db.client, owner, anchor, advance, native)).resolves.toMatchObject({ status: "exact" })
     const stored = db.outbox.get("agent-outbox-" + expected.id)
@@ -420,13 +429,21 @@ describe("private Session-anchored owner build intent", () => {
   it.each(["absent source", "ended source", "foreign owner"] as const)(
     "does not persist a v3 intent without %s authority", async failure => {
       const db = database()
-      const native = await trustedStartAnchor(db, anchor, "v3-authority-turn", "v3-authority-root", "v3-authority-start")
+      const native = await trustedStartAnchor(db, anchor, "v3-authority-turn", "v3-authority-root", "v3-authority-start", true)
       const scope = failure === "foreign owner" ? other : owner
       if (failure === "absent source") db.sessions.delete(anchor)
       if (failure === "ended source") db.sessions.set(anchor, openSession({ status: "archived" }))
       await expect(persistV3(db.client, scope, anchor, advance, native)).resolves.toEqual(unavailable)
       expect([...db.outbox.values()].filter(row => row.topic === TOPIC)).toHaveLength(0)
     })
+
+  it("refuses to stage v3 from a compatibility-only native anchor", async () => {
+    const db = database()
+    const native = await trustedStartAnchor(db, anchor, "compat-only-v3-turn", "compat-only-v3-root", "compat-only-v3-start")
+    await expect(persistV3(db.client, owner, anchor, advance, native)).resolves.toEqual(unavailable)
+    expect([...db.outbox.values()].filter(row => row.topic === TOPIC)).toHaveLength(0)
+    expect(db.stages).not.toContain("consent")
+  })
 
   it("does not persist an anchor proven on another client transaction", async () => {
     const source = database(), target = database()

@@ -6,6 +6,7 @@ import { DelayedError, UnrecoverableError } from "bullmq"
 import type pg from "pg"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { RootTaskHistoryEligibleOwnerBuildIntent } from "../runtime/context/root-task-history-eligible-owner-build-step.js"
+import { EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS, rootTaskHistoryExplicitObjectiveTurnPredicate } from "../runtime/context/root-task-history-origin.js"
 import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC as INTENT } from "./root-task-history-eligible-owner-build-intent.js"
 import { restoreRootTaskHistoryEligibleOwnerBuildJobBinding, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_LOCK_MS as LOCK_MS } from "./root-task-history-eligible-owner-build-job.js"
 import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 as SCHEMA } from "./root-task-history-eligible-owner-build-job-wire.js"
@@ -163,7 +164,9 @@ function fixture(intent: RootTaskHistoryEligibleOwnerBuildIntent = bootstrap, pr
         return response("SELECT", state.anchorOpen && row ? [row] : [])
       }
       if (sql.includes('JOIN "sub_agent_tasks" AS root')) {
-        expect(values).toEqual([sessionId, userId, turnId, rootTaskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])
+        expect(values).toEqual([sessionId, userId, turnId, rootTaskId,
+          JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS])
+        expect(sql).toContain(rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6"))
         expect(sql).toContain("FOR SHARE OF session,turn,root")
         trace.push("anchor.read")
         return response("SELECT", state.anchorOpen ? [nativeRow] : [])

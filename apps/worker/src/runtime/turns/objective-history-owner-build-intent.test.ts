@@ -8,6 +8,7 @@ import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2,
 } from "../../queue/root-task-history-eligible-owner-build-job.js"
 import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } from "../../queue/root-task-history-eligible-owner-build-job-wire.js"
+import { EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS, rootTaskHistoryExplicitObjectiveTurnPredicate } from "../context/root-task-history-origin.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { SESSION_WORK_ADMISSION } from "../session-gate.js"
 import { objectiveHistoryRuntimeOptions, prepareNativeRootStart, type ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
@@ -115,8 +116,10 @@ function database(settings: Settings = {}) {
     }
     if (sql.includes("pg_current_xact_id")) return record("xid", packet("SELECT", [{ xid8: "701" }]))
     if (sql.includes('FOR SHARE OF session,turn,root')) {
+      const explicitV3 = sql.includes(rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6"))
       expect(values).toEqual([currentOwner.sessionId, currentOwner.userId, currentOwner.turnId,
-        currentOwner.rootTaskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])
+        currentOwner.rootTaskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT),
+        ...(explicitV3 ? [EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS] : [])])
       return record("native-start-anchor", packet("SELECT", settings.missingNativeAnchor ? [] : [{ sessionId: currentOwner.sessionId, userId: currentOwner.userId,
         sessionStatus: sessionStatuses.get(currentOwner.sessionId) ?? "running", turnId: currentOwner.turnId, turnUserId: currentOwner.userId,
         turnSource: settings.source ?? "user", executionMode: settings.executionMode ?? "canonical_task_graph",
@@ -223,7 +226,7 @@ function database(settings: Settings = {}) {
     }).appendEvent(input)
   }
   const intents = () => [...outbox.values()].filter(row => row.topic === INTENT_TOPIC)
-  return { client, events, intents, sessionStatuses, trace, append }
+  return { client, query, events, intents, sessionStatuses, trace, append }
 }
 
 describe("first native Objective start build intent", () => {
@@ -276,6 +279,7 @@ describe("first native Objective start build intent", () => {
     expect(binding).toBeDefined()
     expect(db.intents()).toEqual([expect.objectContaining({ id: `agent-outbox-${binding?.id}`,
       aggregateId: owner.sessionId, payload: data })])
+    expect(db.query.mock.calls.some(([sql]) => String(sql).includes(rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6")))).toBe(true)
     const order = ["begin", "tenant", "chronology", "consent-lock", "native-session-lock", "native-turn-lock",
       "native-start", "native-witness", "objective-consent", "explicit-generation", "native-start-anchor", "intent-write", "intent-readback", "commit"]
     const observed = order.map(stage => db.trace.indexOf(stage))
@@ -329,6 +333,7 @@ describe("first native Objective start build intent", () => {
   it("uses the same transaction and stages one bootstrap after the persisted start and witness", async () => {
     const db = database()
     await expect(db.append(true)).resolves.toEqual({ id: "first-native-start" })
+    expect(db.query.mock.calls.some(([sql]) => String(sql).includes(rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6")))).toBe(false)
     const data = parseRootTaskHistoryEligibleOwnerBuildJobData(db.intents()[0]?.payload)
     expect(data?.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2)
     const job = data && restoreRootTaskHistoryEligibleOwnerBuildJobBinding(data)

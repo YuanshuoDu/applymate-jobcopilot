@@ -5,6 +5,7 @@ import {
   assertRootTaskHistoryChronologyTransaction, parseRootTaskHistoryChronologyXid8,
   readRootTaskHistoryChronologyWitness, type RootTaskHistoryChronologyLock,
 } from "../runtime/context/root-task-history-chronology-witness.js"
+import { EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS, rootTaskHistoryExplicitObjectiveTurnPredicate } from "../runtime/context/root-task-history-origin.js"
 import { isEligibleHistoryIdentifier } from "../runtime/context/root-task-history-eligible-run-insert.js"
 import { TurnEngineError } from "../runtime/turns/turn-engine-output.js"
 
@@ -12,7 +13,7 @@ const START_INTENT = JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
 const ANCHOR_BRAND: unique symbol = Symbol("rootTaskHistoryOwnerBuildStartAnchor")
 type Client = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
-const trustedAnchors = new WeakMap<object, Readonly<{ client: Client; userId: string; xid8: string }>>()
+const trustedAnchors = new WeakMap<object, Readonly<{ client: Client; userId: string; xid8: string; explicitObjectiveV3: boolean }>>()
 
 export type RootTaskHistoryOwnerBuildStartAnchorIdentity = Readonly<{
   sessionId: string
@@ -154,13 +155,24 @@ export function isTrustedRootTaskHistoryOwnerBuildStartAnchorFor(
   return proof?.client === client && proof.userId === userId && proof.xid8 === lock.xid8 && lock.userId === userId
 }
 
+export function isTrustedExplicitObjectiveV3RootTaskHistoryOwnerBuildStartAnchorFor(
+  client: Client, userId: string, value: unknown, lock: RootTaskHistoryChronologyLock,
+): value is RootTaskHistoryOwnerBuildStartAnchor {
+  return isTrustedRootTaskHistoryOwnerBuildStartAnchorFor(client, userId, value, lock)
+    && trustedAnchors.get(value)?.explicitObjectiveV3 === true
+}
+
 /** Lock and prove one exact user-sourced canonical Objective start and its durable broker receipt. */
 export async function readRootTaskHistoryOwnerBuildStartAnchor(
   client: Client, scope: TenantScope, sourceValue: unknown, lock: RootTaskHistoryChronologyLock,
+  eligibility?: "explicit-objective-v3",
 ): Promise<RootTaskHistoryOwnerBuildStartAnchor | undefined> {
   const userId = ownerId(scope), source = sourceOf(sourceValue)
-  if (!userId || !source) return
+  if (!userId || !source || eligibility !== undefined && eligibility !== "explicit-objective-v3") return
   await assertRootTaskHistoryChronologyTransaction(client, userId, lock)
+  const explicitObjectiveV3 = eligibility === "explicit-objective-v3"
+  const explicitObjectivePredicate = explicitObjectiveV3
+    ? `\n      AND ${rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6")}` : ""
   const result = await client.query<Row>(`SELECT session."id" AS "sessionId",session."userId",session."status" AS "sessionStatus",
       turn."id" AS "turnId",turn."userId" AS "turnUserId",turn."source" AS "turnSource",
       turn."executionMode",turn."input"->'intent' AS "intent",turn."rootTaskId",
@@ -173,9 +185,11 @@ export async function readRootTaskHistoryOwnerBuildStartAnchor(
     WHERE session."id"=$1 AND session."userId"=$2 AND session."userId"=NULLIF(current_setting('app.user_id',true),'')
       AND current_setting('transaction_isolation')='read committed' AND session."status" NOT IN ('aborted','archived')
       AND turn."id"=$3 AND turn."rootTaskId"=$4 AND turn."source"='user'
-      AND turn."executionMode"='canonical_task_graph' AND turn."input"->'intent'=$5::jsonb
+      AND turn."executionMode"='canonical_task_graph' AND turn."input"->'intent'=$5::jsonb${explicitObjectivePredicate}
       AND root."id"=$4 AND root."role"='orchestrator' AND root."taskType"='root'
-    FOR SHARE OF session,turn,root`, [source.sessionId, userId, source.turnId, source.rootTaskId, START_INTENT])
+    FOR SHARE OF session,turn,root`, explicitObjectiveV3
+    ? [source.sessionId, userId, source.turnId, source.rootTaskId, START_INTENT, EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS]
+    : [source.sessionId, userId, source.turnId, source.rootTaskId, START_INTENT])
   if (result.command !== "SELECT" || result.rowCount !== result.rows.length || result.rows.length > 1) throw conflict()
   const row = result.rows[0]
   if (!row || row.sessionId !== source.sessionId || row.userId !== userId || row.sessionStatus === "aborted"
@@ -195,6 +209,6 @@ export async function readRootTaskHistoryOwnerBuildStartAnchor(
     startWitnessEventId: witness.eventId, startWitnessXid8: witness.xid8 })
   if (!identity) throw conflict()
   const anchor = Object.freeze({ userId, ...identity, [ANCHOR_BRAND]: true as const })
-  trustedAnchors.set(anchor, { client, userId, xid8: lock.xid8 })
+  trustedAnchors.set(anchor, { client, userId, xid8: lock.xid8, explicitObjectiveV3 })
   return anchor
 }
