@@ -2,6 +2,7 @@ import type pg from "pg"
 import { OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_LOCATION_STEER_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 import { canonicalJson, redactSensitiveText } from "@jobcopilot/shared"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
+import { STEERING_MARKER_EVENT_TYPE, STEERING_MARKER_SCHEMA_VERSION } from "../context/steering-marker.js"
 
 type Row = Record<string, unknown>
 export type PreAgendaScope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>
@@ -85,7 +86,7 @@ export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgen
           (later."sequence" > CASE WHEN $15::text IS NULL THEN $8 ELSE started."sequence" END
             AND ($17::bigint IS NULL OR later."sequence" < $17)
             AND (later."taskId" IS NULL OR later."taskId" = $3) AND
-            (later."actor" = 'user' AND later."correlationId" = $2 AND
+            ((later."actor" = 'user' AND later."correlationId" = $2 AND
               ((later."type" = 'input.accepted' AND later."taskId" IS NULL AND later."itemId" IS NOT NULL
                 AND later."causationId" IS NULL AND starts_with(later."idempotencyKey", 'agent-command:')) OR
                (later."type" = $12 AND later."taskId" IS NOT DISTINCT FROM $3 AND later."itemId" IS NULL
@@ -104,7 +105,17 @@ export async function readPreAgendaSuccessor(client: QueryClient, scope: PreAgen
                    AND later."sequence" > accepted."sequence"
                    AND starts_with(later."idempotencyKey", 'agent-objective-locations:' || steer."clientMessageId" || ':')
                    AND substring(later."idempotencyKey", char_length('agent-objective-locations:' || steer."clientMessageId" || ':') + 1)
-                     ~ '^(0|[1-9][0-9]{0,9})$')))) IS NOT TRUE)))
+                      ~ '^(0|[1-9][0-9]{0,9})$')))) OR (later."type" = '${STEERING_MARKER_EVENT_TYPE}' AND later."actor" = 'system'
+              AND later."taskId" = $3 AND later."itemId" IS NULL AND later."correlationId" = $2 AND later."causationId" IS NULL AND later."id" = 'steering-marker-event:' || later."idempotencyKey" AND later."idempotencyKey" = 'steering-marker:' || $1 || ':' || $2 || ':' || later."payload"->>'inputId' AND later."payload"->>'idempotencyKey' = later."idempotencyKey" AND jsonb_typeof(later."payload"->'acceptedSequence') = 'string'
+              AND jsonb_typeof(later."payload") = 'object' AND jsonb_object_length(later."payload") = 13 AND later."payload" - ARRAY['schemaVersion','kind','status','sessionId','turnId','taskId','stepId','inputId','idempotencyKey','obligationId','goalRevision','planRevision','acceptedSequence'] = '{}'::jsonb
+              AND later."payload"->>'schemaVersion' = '${STEERING_MARKER_SCHEMA_VERSION}' AND later."payload"->>'kind' = 'observed' AND later."payload"->>'status' = 'observed' AND later."payload"->>'sessionId' = $1 AND later."payload"->>'turnId' = $2
+              AND later."payload"->>'taskId' = $3 AND later."payload"->>'stepId' = $4 AND ($7::jsonb @> jsonb_build_array(later."payload"->>'inputId')) AND EXISTS (
+                SELECT 1 FROM "agent_inputs" AS marker_input WHERE marker_input."id" = later."payload"->>'inputId' AND marker_input."sessionId" = $1
+                  AND marker_input."targetTurnId" = $2 AND marker_input."userId" = $14
+                  AND marker_input."delivery" = 'steer' AND marker_input."status" = 'consumed' AND marker_input."consumedByStepId" = $4
+                  AND marker_input."consumedAt" IS NOT NULL AND marker_input."cancelledAt" IS NULL
+                  AND marker_input."acceptedSequence"::text = later."payload"->>'acceptedSequence'
+                   AND marker_input."acceptedSequence" <= $6::bigint AND later."sequence" > marker_input."acceptedSequence"))) IS NOT TRUE)))
     LIMIT 2`, [
     scope.sessionId, scope.turnId, scope.rootTaskId, latest.id, latest.ordinal, latest.cursor.toString(),
     JSON.stringify(latest.inputIds), closed.toString(), "turn:" + scope.turnId + ":event:" + startKey,
