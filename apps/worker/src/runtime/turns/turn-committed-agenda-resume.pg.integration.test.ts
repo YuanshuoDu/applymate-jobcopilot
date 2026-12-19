@@ -226,7 +226,7 @@ function safeFailureCategory(value: unknown): string {
     "max_retries_exhausted", "provider_result_unknown_unconfirmed"])
 }
 const RUNTIME_FAILURE_MODULES = ["canonical-turn-runtime", "canonical-turn-state", "canonical-turn-agenda-resume", "turn-engine",
-  "turn-execution-loop", "turn-pre-agenda-resume", "turn-committed-agenda-resume", "turn-committed-agenda-supersession",
+  "turn-engine-helpers", "turn-execution-loop", "turn-pre-agenda-resume", "turn-committed-agenda-resume", "turn-committed-agenda-supersession",
   "turn-committed-agenda-retirement-readback", "turn-engine-store", "root-task-store", "turn-queue", "lease-release"] as const
 function safeRuntimeFailureStage(error: unknown): string {
   const stack = error instanceof Error ? error.stack : undefined
@@ -688,12 +688,21 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     const steerConsumedBySuccessor = Boolean(input && successor && input.status === "consumed"
       && input.consumedByStepId === successor.id && String(successor.inputThroughSequence) === String(input.acceptedSequence)
       && Array.isArray(successor.consumedInputIds) && successor.consumedInputIds.includes(input.id))
-    expect(steps.rows.length === 2 && oldRow?.status === "interrupted" && oldRow.errorCode === "agenda_superseded_by_steer"
-      && oldUsageZero && successor?.ordinal === 1 && successor.status === "completed" && steerConsumedBySuccessor
-      && inputs.rows.length === 1 && closes.rows.length === 1 && closes.rows[0]?.exact === true
-      && starts.rows.length === 1 && starts.rows[0]?.exact === true
-      && residual.rows[0]?.oldEffects === "0" && residual.rows[0]?.oldToolItems === "0"
-      && residual.rows[0]?.dlq === "0" && residual.rows[0]?.successorStarts === "1").toBe(true)
+    const witness = {
+      twoSteps: steps.rows.length === 2,
+      originalStepRetired: oldRow?.status === "interrupted" && oldRow.errorCode === "agenda_superseded_by_steer",
+      originalUsageZero: oldUsageZero,
+      successorCompleted: successor?.ordinal === 1 && successor.status === "completed",
+      steerConsumedBySuccessor,
+      singleAcceptedSteer: inputs.rows.length === 1,
+      singleExactRetirement: closes.rows.length === 1 && closes.rows[0]?.exact === true,
+      singleExactSuccessorStart: starts.rows.length === 1 && starts.rows[0]?.exact === true,
+      noOriginalEffects: residual.rows[0]?.oldEffects === "0" && residual.rows[0]?.oldToolItems === "0",
+      noDeadLetter: residual.rows[0]?.dlq === "0",
+      oneSuccessorModelStart: residual.rows[0]?.successorStarts === "1",
+    }
+    const witnessState = Object.entries(witness).map(([name, passed]) => `${name}_${yesNo(passed)}`).join("_")
+    expect(Object.values(witness).every(Boolean), `fixture_retirement_witness_${witnessState}`).toBe(true)
     expect(originalStream).not.toHaveBeenCalled()
   } finally {
     originalAbort.abort()
