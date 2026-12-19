@@ -160,11 +160,16 @@ export async function prepareCanonicalTurnSetup(input: {
     ?? createWorkerToolRuntime(pool, { sink: sinkProxy, resolveOwner }, selectedPolicy, coordination,
       undefined, undefined, undefined, undefined, undefined, recordPolicyDecision)
   const repairRepetitionPrior = takeRepairRepetitionPrior(state)
+  const allowIndependentWaves = state.ordinaryObjectiveContextBinding === true && state.source === "user"
+    && objectiveTaskGraphMode && state.automationRunMode !== "scheduled" && graph.enabled
+    && input.coordinationEnabled && input.childExecutionEnabled && input.consumeWaitOutcomes
+    && !selectedJobBatch && !graph.selectedJobMode && !graph.selectedJobPreparation && !graph.scheduledDraftMode
   registerTaskGraphPlanningTool(toolRuntime.registry, graph.enabled, { commandPort: options.taskGraphCommandPort,
     templates: turnTaskGraphTemplates, verificationRequirements,
     turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion, parentLeaseOwner: lease.ownerId,
     parentAttemptCount: () => lifecycle.taskGraphParentAttemptCount, rootInputId: state.rootInputId ?? null,
     ...(repairRepetitionPrior ? { repairRepetitionPrior } : {}),
+    ...(allowIndependentWaves ? { allowIndependentWaves: true as const } : {}),
     ...(selectedJobBatch ? { selectedJobBatchSlots: selectedJobBatch.slots } : {}),
   })
   const objectiveTailorToolVersion = registerCanonicalObjectiveTailorTool({ registry: toolRuntime.registry,
