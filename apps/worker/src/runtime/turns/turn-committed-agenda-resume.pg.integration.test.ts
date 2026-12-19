@@ -208,7 +208,7 @@ function safeQueueResultCategory(result: QueueRetirementResult): string {
 type QueueFailureFacts = Readonly<{
   sessionId: string; turnId: string; userId: string; rootTaskId: string; oldStepId: string; workerId: string
   steerClientMessageId: string; stateLoad: string; runtimeFailure: string; rootStage: "plan" | "execute_child" | "final" | "done"
-  runtimeFailureStage: string
+  runtimeFailureStage: string; runtimeHelperFailure: string; scoutProgress: string
   modelCalls: number; childModelCalls: number; oldStepModelCalls: number; modelStartGateReached: boolean
   retirementUpdates: number; lostAcknowledgements: number; steerAccepted: boolean; plannedTask: boolean
   scoutVerified: boolean; waitReady: boolean; successorSawSteer: boolean
@@ -235,11 +235,92 @@ function safeRuntimeFailureStage(error: unknown): string {
   const module = frame && /[/\\]([a-z0-9-]+)\.ts(?::\d+)?/i.exec(frame)?.[1]
   return module && (RUNTIME_FAILURE_MODULES as readonly string[]).includes(module) ? module : frame ? "other" : "missing"
 }
+const TURN_ENGINE_HELPER_FAILURES: Readonly<Record<string, string>> = {
+  "Pre-agenda retirement is inconsistent": "retirement_receipt_invalid",
+  "Pre-agenda Step recovery is inconsistent": "pre_agenda_proof_inconsistent",
+  "Pre-agenda Step was replaced": "pre_agenda_step_replaced",
+  "Committed agenda no longer matches the current goal or plan": "committed_agenda_binding_invalid",
+  "Pre-agenda Step context changed": "pre_agenda_context_binding_invalid",
+  "Retired agenda receipt is invalid": "retired_agenda_receipt_invalid",
+}
+function safeTurnEngineHelperFailure(error: unknown, stage: string): string {
+  if (stage !== "turn-engine-helpers") return "not_helper"
+  if (!(error instanceof Error)) return "missing"
+  return Object.hasOwn(TURN_ENGINE_HELPER_FAILURES, error.message) ? TURN_ENGINE_HELPER_FAILURES[error.message]! : "other"
+}
 function safeCount(value: unknown): number {
   const parsed = Number(value)
   return Number.isSafeInteger(parsed) ? Math.max(0, Math.min(99, parsed)) : 0
 }
 function yesNo(value: unknown): string { return value === true ? "yes" : value === false ? "no" : "unknown" }
+
+/** Read the exact Scout task before outer Root failure cleanup can rewrite it as cancelled. */
+async function scoutFailureProjection(pool: Pool, input: Readonly<{
+  userId: string; sessionId: string; turnId: string; rootTaskId: string; taskId: string; workerId: string; managerResult?: unknown
+}>): Promise<string> {
+  const manager = record(input.managerResult)
+  const managerStatus = safeCategory(manager?.status, TASK_STATES)
+  const managerFailure = manager?.failureReason == null ? "none" : safeCategory(manager.failureReason, [
+    "invalid_structured_result", "task_graph_verification_unverified", "task_graph_verification_failed",
+    "task_graph_verification_report_invalid", "turn_execution_failed", "budget_exhausted", "output_budget_exhausted",
+    "lease_lost", "no_progress", "step_limit", "final_unverified", "model_incomplete", "evidence_missing",
+    "evidence_conflict", "child_turn_missing", "child_resume_unavailable", "child_resume_evidence_unavailable",
+    "subagent_role_unknown",
+  ])
+  try {
+    const result = await pool.query<{
+      status: unknown; failureReason: unknown; taskResult: unknown; modelStarted: unknown; modelCompleted: unknown
+      modelUsage: unknown; toolEvents: unknown; taskCreated: unknown; taskStarted: unknown; taskCompleted: unknown
+      taskFailed: unknown; taskCancelled: unknown; taskInterrupted: unknown
+    }>(`SELECT task."status", task."failureReason", task."result" AS "taskResult",
+        COUNT(event."id") FILTER (WHERE event."type" = 'model.started')::int AS "modelStarted",
+        COUNT(event."id") FILTER (WHERE event."type" = 'model.completed')::int AS "modelCompleted",
+        COUNT(event."id") FILTER (WHERE event."type" = 'model.usage')::int AS "modelUsage",
+        COUNT(event."id") FILTER (WHERE event."type" LIKE 'tool.%' OR event."type" LIKE 'tool_call.%'
+          OR event."type" LIKE 'tool_result.%')::int AS "toolEvents",
+        COUNT(event."id") FILTER (WHERE event."type" = 'task.created')::int AS "taskCreated",
+        COUNT(event."id") FILTER (WHERE event."type" = 'task.started')::int AS "taskStarted",
+        COUNT(event."id") FILTER (WHERE event."type" = 'task.completed')::int AS "taskCompleted",
+        COUNT(event."id") FILTER (WHERE event."type" = 'task.failed')::int AS "taskFailed",
+        COUNT(event."id") FILTER (WHERE event."type" = 'task.cancelled')::int AS "taskCancelled",
+        COUNT(event."id") FILTER (WHERE event."type" = 'task.interrupted')::int AS "taskInterrupted"
+      FROM "sub_agent_tasks" AS task
+      JOIN "agent_sessions" AS session ON session."id" = task."sessionId" AND session."userId" = $5
+      JOIN "sub_agent_tasks" AS root ON root."id" = $4 AND root."sessionId" = task."sessionId"
+        AND root."turnId" = task."turnId" AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL
+        AND root."role" = 'orchestrator' AND root."taskType" = 'root' AND root."leaseOwner" = $6
+      LEFT JOIN "agent_events" AS event ON event."sessionId" = task."sessionId"
+        AND event."turnId" = task."turnId" AND event."taskId" = task."id"
+      WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4
+        AND task."parentTaskId" = $4 AND task."role" = 'scout' AND task."taskType" = 'job_discovery'
+      GROUP BY task."id", task."status", task."failureReason", task."result"`,
+    [input.taskId, input.sessionId, input.turnId, input.rootTaskId, input.userId, input.workerId])
+    if (result.rows.length !== 1) return `scout_capture_${result.rows.length === 0 ? "missing" : "ambiguous"}_manager_${managerStatus}_manager_failure_${managerFailure}`
+    const row = result.rows[0]!, taskResult = record(row.taskResult)
+    const report = record(taskResult?.taskGraphVerificationReport), structuredResult = record(taskResult?.structuredResult)
+    const failureReason = row.failureReason == null ? "none" : safeCategory(row.failureReason, [
+      "invalid_structured_result", "task_graph_verification_unverified", "task_graph_verification_failed",
+      "task_graph_verification_report_invalid", "turn_execution_failed", "budget_exhausted", "output_budget_exhausted",
+      "lease_lost", "no_progress", "step_limit", "final_unverified", "model_incomplete", "evidence_missing",
+      "evidence_conflict", "child_turn_missing", "child_resume_unavailable", "child_resume_evidence_unavailable",
+      "subagent_role_unknown",
+    ])
+    const verification = safeCategory(report?.status, ["passed", "failed", "unverified", "not_checked"])
+    const structuredFailure = safeCategory(taskResult?.structuredOutputFailureCategory,
+      ["missing_final_output", "result_too_large", "result_shape_invalid", "evidence_binding_invalid"])
+    return `scout_capture_captured_manager_${managerStatus}_manager_failure_${managerFailure}`
+      + `_task_${safeCategory(row.status, TASK_STATES)}_failure_${failureReason}`
+      + `_result_${taskResult ? "object" : row.taskResult == null ? "missing" : "other"}`
+      + `_result_status_${safeCategory(taskResult?.status, ["completed", "failed", "waiting", "waiting_for_user", "waiting_for_dependency"])}_final_text_${yesNo(typeof taskResult?.finalText === "string")}`
+      + `_structured_result_${yesNo(structuredResult !== null)}_structured_role_${safeCategory(structuredResult?.role, ["scout", "analyst", "writer", "reviewer", "prepare"])}_structured_failure_${structuredFailure}`
+      + `_verification_${verification}_verification_object_${yesNo(report !== null)}`
+      + `_events_model_started_${safeCount(row.modelStarted)}_model_completed_${safeCount(row.modelCompleted)}`
+      + `_model_usage_${safeCount(row.modelUsage)}_tool_${safeCount(row.toolEvents)}`
+      + `_task_created_${safeCount(row.taskCreated)}_task_started_${safeCount(row.taskStarted)}`
+      + `_task_completed_${safeCount(row.taskCompleted)}_task_failed_${safeCount(row.taskFailed)}`
+      + `_task_cancelled_${safeCount(row.taskCancelled)}_task_interrupted_${safeCount(row.taskInterrupted)}`
+  } catch { return `scout_capture_unavailable_manager_${managerStatus}_manager_failure_${managerFailure}` }
+}
 
 /** Failure-only projection. It emits closed statuses and booleans, never row identifiers or stored content. */
 async function queueFailureDiagnostic(pool: Pool, facts: QueueFailureFacts, result?: QueueRetirementResult): Promise<string> {
@@ -311,6 +392,9 @@ async function queueFailureDiagnostic(pool: Pool, facts: QueueFailureFacts, resu
   return `fixture_queue_state_${safeCategory(facts.stateLoad, ["loaded", "not_called", "rejected_retired_agenda_resume_fence_invalid",
     "rejected_agenda_supersession_fenced", "rejected_engine_persistence_conflict", "rejected_other"])}_runtime_${safeCategory(facts.runtimeFailure,
       ["none", "engine_persistence_conflict", "agenda_supersession_fenced", "agenda_supersession_commit_unconfirmed", "other"])}_stage_${facts.rootStage}`
+    + `_helper_${safeCategory(facts.runtimeHelperFailure, ["none", "not_helper", "missing", "retirement_receipt_invalid",
+      "pre_agenda_proof_inconsistent", "pre_agenda_step_replaced", "committed_agenda_binding_invalid",
+      "pre_agenda_context_binding_invalid", "retired_agenda_receipt_invalid", "other"])}_${facts.scoutProgress}`
     + `_calls_${count(facts.modelCalls)}_child_calls_${count(facts.childModelCalls)}_old_step_calls_${count(facts.oldStepModelCalls)}`
     + `_planned_${yesNo(facts.plannedTask)}_scout_verified_${yesNo(facts.scoutVerified)}_wait_ready_${yesNo(facts.waitReady)}`
     + `_steer_seen_${yesNo(facts.successorSawSteer)}_steer_accepted_${yesNo(facts.steerAccepted)}`
@@ -478,12 +562,14 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     const ack = loseRetirementCommitAcknowledgement(pool, oldStep.stepId)
     let modelCalls = 0, childModelCalls = 0, oldStepModelCalls = 0, successorSawSteer = false
     let scoutVerified = false, waitReady = false
-    let queueStateLoad = "not_called", queueRuntimeFailure = "none", queueRuntimeFailureStage = "none", modelStartGateReached = false
+    let queueStateLoad = "not_called", queueRuntimeFailure = "none", queueRuntimeFailureStage = "none"
+    let queueRuntimeHelperFailure = "none", scoutProgress = "not_captured", modelStartGateReached = false
     let rootStage: "plan" | "execute_child" | "final" | "done" = "plan"
     let plannedTaskId: string | undefined
     const workerId = `agenda-queue-new-${suffix}`
     const failureFacts = (): QueueFailureFacts => ({ sessionId, turnId: turnId!, userId, rootTaskId: root.id, oldStepId: oldStep.stepId,
-      workerId, steerClientMessageId, stateLoad: queueStateLoad, runtimeFailure: queueRuntimeFailure, runtimeFailureStage: queueRuntimeFailureStage, rootStage,
+      workerId, steerClientMessageId, stateLoad: queueStateLoad, runtimeFailure: queueRuntimeFailure, runtimeFailureStage: queueRuntimeFailureStage,
+      runtimeHelperFailure: queueRuntimeHelperFailure, scoutProgress, rootStage,
       modelCalls, childModelCalls, oldStepModelCalls, modelStartGateReached, retirementUpdates: ack.updates(),
       lostAcknowledgements: ack.lostAcknowledgements(), steerAccepted, plannedTask: plannedTaskId !== undefined,
       scoutVerified, waitReady, successorSawSteer })
@@ -556,8 +642,17 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
           ORDER BY task."createdAt"`, [userId, sessionId, turnId, root.id])
         if (queued.rows.length !== 1 || queued.rows[0]?.status !== "queued") throw new Error("fixture_queue_planned_scout_missing")
         plannedTaskId = queued.rows[0]!.id
-        const child = await runtime!.manager.run({ taskId: plannedTaskId, sessionId, rootTaskId: root.id, ownerId: workerId }, childExecutor)
-        if (child.status !== "completed") throw new Error("fixture_queue_scout_not_completed")
+        let managerResult: unknown
+        try { managerResult = await runtime!.manager.run({ taskId: plannedTaskId, sessionId, rootTaskId: root.id, ownerId: workerId }, childExecutor) }
+        catch (error: unknown) {
+          scoutProgress = await scoutFailureProjection(pool, { userId, sessionId, turnId: turnId!, rootTaskId: root.id,
+            taskId: plannedTaskId, workerId })
+          throw error
+        }
+        const child = record(managerResult)
+        scoutProgress = await scoutFailureProjection(pool, { userId, sessionId, turnId: turnId!, rootTaskId: root.id,
+          taskId: plannedTaskId, workerId, managerResult })
+        if (child?.status !== "completed") throw new Error("fixture_queue_scout_not_completed")
         const persisted = await pool.query<{ status: string; failureReason: string | null; result: unknown }>(`SELECT task."status", task."failureReason", task."result"
           FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session
             ON session."id" = task."sessionId" AND session."userId" = $2
@@ -619,7 +714,12 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     queueRun = runTurnJob({ data: { turnId, sessionId, ownerId: workerId }, attemptsMade: TURN_MAX_ATTEMPTS - 1 },
       { pool, execute: async input => {
         try { return await runtime!.execute(input) }
-        catch (error: unknown) { queueRuntimeFailure = resumedFailureCategory(error); queueRuntimeFailureStage = safeRuntimeFailureStage(error); throw error }
+        catch (error: unknown) {
+          queueRuntimeFailure = resumedFailureCategory(error)
+          queueRuntimeFailureStage = safeRuntimeFailureStage(error)
+          queueRuntimeHelperFailure = safeTurnEngineHelperFailure(error, queueRuntimeFailureStage)
+          throw error
+        }
       }, now: () => recoveryNow,
         leaseMs: 300_000, heartbeatMs: 60_000, active })
     void queueRun.catch(() => undefined)
