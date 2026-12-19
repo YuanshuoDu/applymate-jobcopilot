@@ -51,6 +51,7 @@ function setup(templates: Readonly<Record<string, TaskGraphTaskTemplate>> = {
 }, verificationRequirements: ReturnType<typeof resolveRootTaskVerificationRequirements> = { status: "absent" }, restart: {
   repairRepetitionPrior?: RepairRepetitionPrior; turnLeaseOwner?: string; turnLeaseVersion?: number
   parentLeaseOwner?: string; parentAttemptCount?: () => number
+  allowIndependentWaves?: true
 } = {}) {
   let received: Parameters<TaskGraphCommandPort["appendAndSchedule"]>[0] | undefined
   let operation: Parameters<NonNullable<TaskGraphCommandPort["appendAndScheduleWithReconciliation"]>>[1] | undefined
@@ -70,6 +71,7 @@ function setup(templates: Readonly<Record<string, TaskGraphTaskTemplate>> = {
     parentLeaseOwner: restart.parentLeaseOwner ?? "server-worker",
     parentAttemptCount: restart.parentAttemptCount ?? (() => 1),
     repairRepetitionPrior: restart.repairRepetitionPrior,
+    ...(restart.allowIndependentWaves ? { allowIndependentWaves: true as const } : {}),
   })
   return { tool, commandPort, getReceived: () => received, getOperation: () => operation }
 }
@@ -124,6 +126,26 @@ const selectedBatchReceipt: TaskGraphScheduleReceipt = {
   ],
   readyTaskIds: ["child-writer-alpha", "child-writer-beta"],
 }
+
+const independentWaveInput = {
+  expectedRevision: 7,
+  nodes: [
+    { ...proposal.nodes[0]!, key: "independent-scout", goal: "Research an independent source" },
+    { ...proposal.nodes[0]!, key: "blocked-repair", goal: "Repair the failed source", repairOf: {
+      nodeKey: "failed-target", taskId: "private-target-task", criterionIds: ["candidate-count"],
+    } },
+    { ...proposal.nodes[0]!, key: "blocked-descendant", goal: "Use the blocked repair", dependsOn: ["blocked-repair"] },
+    { key: "independent-analyst", templateId: "analyst", goal: "Analyze the independent source",
+      successCriteria: ["Produce one verified finding"], dependsOn: ["independent-scout"], verification: {
+        schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst" as const,
+        criteria: [{ id: "finding-count", check: { kind: "findings_from_scout_dependency" as const, dependencyNodeKey: "independent-scout" } }],
+      } },
+  ],
+}
+const independentWaveTemplates = {
+  scout: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.search"] },
+  analyst: { role: "analyst", taskType: "research", allowedActions: ["jobs.search"] },
+} as const
 
 function registeredSelectedBatchTool(responses: readonly TaskGraphScheduleReceipt[] = [selectedBatchReceipt]) {
   let nextResponse = 0
@@ -909,7 +931,7 @@ describe("agent.plan tool executor", () => {
     expect(tool.description).toContain("The deferredNodeIndexes list may be omitted when no downstream node is affected")
     expect(tool.description).toContain("Its omission does not prove that work is runnable")
     expect(tool.description).toContain("These indexes are diagnostic only and grant no approval, proof, or scheduling authority")
-    expect(tool.description).toContain("Do not truncate or auto-submit a subgraph")
+    expect(tool.description).toContain("Do not automatically replay, truncate, or schedule a subgraph")
     expect(tool.description).toContain("No repair is successful until independently verified")
     expect(tool.description).toContain("Do not infer blocked or runnable work from omitted positions")
   })
@@ -934,6 +956,71 @@ describe("agent.plan tool executor", () => {
       repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }], deferredNodeIndexes: [2, 3] })
     expect(commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledTimes(1)
     expect(commandPort.appendAndSchedule).toHaveBeenCalledTimes(1)
+  })
+
+  it("projects trusted dependency waves only through the gated ordinary Root tool", async () => {
+    const fixture = setup(independentWaveTemplates, { status: "absent" }, { allowIndependentWaves: true })
+    vi.mocked(fixture.commandPort.appendAndSchedule).mockImplementation(async input => {
+      throw createTaskGraphRepairRetryError(input.proposal, [{ nodeIndex: 1, criterionIndexes: [0] }])
+    })
+    const inputRegistry = new ToolRegistry([fixture.tool])
+    expect(inputRegistry.validateArguments("agent.plan", independentWaveInput, "1")).toBe(true)
+    expect(inputRegistry.validateArguments("agent.plan", { ...independentWaveInput, independentNodeWaves: [[0]] }, "1"))
+      .not.toBe(true)
+
+    const failure = await fixture.tool.execute(context({ actorRole: "orchestrator", taskId: "runtime-root", rootTaskId: "runtime-root",
+      remainingTurnSteps: 3, capabilities: ["coordination", "canManageChildren"] }), independentWaveInput)
+      .then(() => undefined, error => error)
+
+    expect(failure?.safeOutput).toEqual({ code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+      repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }], deferredNodeIndexes: [2], independentNodeWaves: [[0], [3]] })
+    expect(fixture.tool.description).toContain("independentNodeWaves groups zero-based indexes into the rejected nodes by dependency level, prerequisites first")
+    expect(setup(independentWaveTemplates).tool.description).not.toContain("independentNodeWaves groups zero-based indexes")
+    expect(fixture.commandPort.appendAndScheduleWithReconciliation).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ["disabled canonical option", {}, context({ actorRole: "orchestrator", taskId: "runtime-root", rootTaskId: "runtime-root", remainingTurnSteps: 3,
+      capabilities: ["coordination", "canManageChildren"] }), independentWaveInput, TASK_GRAPH_REPAIR_RETRY_EXHAUSTED],
+    ["insufficient remaining steps", { allowIndependentWaves: true }, context({ actorRole: "orchestrator", taskId: "runtime-root", rootTaskId: "runtime-root",
+      remainingTurnSteps: 2, capabilities: ["coordination", "canManageChildren"] }), independentWaveInput, TASK_GRAPH_REPAIR_RETRY_EXHAUSTED],
+    ["unknown actor", { allowIndependentWaves: true }, context({ taskId: "runtime-root", rootTaskId: "runtime-root", remainingTurnSteps: 3,
+      capabilities: ["coordination", "canManageChildren"] }), independentWaveInput, TASK_GRAPH_REPAIR_RETRY_EXHAUSTED],
+    ["missing task identity", { allowIndependentWaves: true }, context({ taskId: undefined, rootTaskId: "runtime-root", actorRole: "orchestrator",
+      remainingTurnSteps: 3, capabilities: ["coordination", "canManageChildren"] }), independentWaveInput, "task_graph_scope_unavailable"],
+    ["child task", { allowIndependentWaves: true }, context({ actorRole: "subagent", taskId: "child-task", rootTaskId: "runtime-root",
+      remainingTurnSteps: 3, capabilities: ["coordination", "canManageChildren"] }), independentWaveInput, "task_graph_scope_unavailable"],
+    ["additional root criteria", { allowIndependentWaves: true }, context({ actorRole: "orchestrator", taskId: "runtime-root", rootTaskId: "runtime-root",
+      remainingTurnSteps: 3, capabilities: ["coordination", "canManageChildren"] }), { ...independentWaveInput, rootSuccessCriteria: ["extra criterion"] }, TASK_GRAPH_REPAIR_RETRY_EXHAUSTED],
+  ] as const)("suppresses optional waves for %s", async (_name, options, callContext, input, expectedCode) => {
+    const fixture = setup(independentWaveTemplates, { status: "absent" }, options)
+    vi.mocked(fixture.commandPort.appendAndSchedule).mockImplementation(async value => {
+      throw createTaskGraphRepairRetryError(value.proposal, [{ nodeIndex: 1, criterionIndexes: [0] }])
+    })
+    const failure = await fixture.tool.execute(callContext, input).then(() => undefined, error => error)
+    expect(failure?.code).toBe(expectedCode)
+    if (expectedCode === TASK_GRAPH_REPAIR_RETRY_EXHAUSTED) {
+      expect(failure?.safeOutput).toEqual({ code: expectedCode,
+        repairBlocks: [{ nodeIndex: 1, criterionIndexes: [0] }], deferredNodeIndexes: [2] })
+      expect(failure.safeOutput).not.toHaveProperty("independentNodeWaves")
+    } else expect(fixture.commandPort.appendAndSchedule).not.toHaveBeenCalled()
+  })
+
+  it("suppresses optional waves for a replacement-mode proposal", async () => {
+    const fixture = setup(independentWaveTemplates, { status: "absent" }, { allowIndependentWaves: true })
+    const replacementNodes = independentWaveInput.nodes
+    const input = { expectedRevision: 7, nodes: replacementNodes, replaceBranch: {
+      root: { nodeKey: "source-0", taskId: "source-task-0" },
+      sources: replacementNodes.map((node, index) => ({ nodeKey: `source-${index}`, taskId: `source-task-${index}`, replacementKey: node.key })),
+    } }
+    vi.mocked(fixture.commandPort.appendAndSchedule).mockImplementation(async value => {
+      throw createTaskGraphRepairRetryError(value.proposal, [{ nodeIndex: 1, criterionIndexes: [0] }])
+    })
+    const failure = await fixture.tool.execute(context({ actorRole: "orchestrator", taskId: "runtime-root", rootTaskId: "runtime-root",
+      remainingTurnSteps: 3, capabilities: ["coordination", "canManageChildren"] }), input).then(() => undefined, error => error)
+    expect(failure?.code).toBe("task_graph_branch_replacement_invalid")
+    expect(failure?.safeOutput).toEqual({ code: "task_graph_branch_replacement_invalid" })
+    expect(fixture.commandPort.appendAndSchedule).not.toHaveBeenCalled()
   })
 
   it("adds a trusted strategy hint after equivalent denials and still schedules independent work", async () => {
