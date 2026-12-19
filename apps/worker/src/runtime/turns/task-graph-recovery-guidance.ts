@@ -4,7 +4,8 @@ import { parseTaskGraphCurrentVerificationMetadata, validateTaskGraphCurrentVeri
 import { taskGraphNodeCapacity, type TaskGraphNodeCapacity } from "../planning/task-graph-capacity.js"
 import { TASK_GRAPH_RESULT_PROJECTION_SCHEMA, taskGraphVerificationReportMatchesStatus, type TaskGraphCurrentNode } from "../subagents/task-graph-command-port.js"
 import { projectTaskGraphStructuredFailureCategory } from "../subagents/task-graph-structured-failure-category.js"
-import { currentTaskGraphRepairRecovery, type TaskGraphRecoveryDetail, type TaskGraphRecoverySummary } from "./completion-recovery-context.js"
+import { currentTaskGraphRepairRecovery, type TaskGraphRecoverySummary } from "./completion-recovery-context.js"
+import { isObjectiveLastSlotRepairContext, lastSlotGroupedRepairAdvice, matchRecoveryDetails, type TaskGraphRecoveryCurrentGraph } from "./task-graph-last-slot-repair-guidance.js"
 import { buildSteeredScoutReplanInstruction, type SteeredScoutVisibleNode } from "./steered-scout-replan-hint.js"
 const RECOVERY_PREFIX = "system:completion-recovery:task-graph:"
 const CURRENT_GRAPH_ID = "observation:task-graph-current"
@@ -18,7 +19,7 @@ const UNRESOLVED_RECEIPT_EVIDENCE = new Set(["invalid_receipt", "invalid_report"
 const EXECUTION_FAILURE_CATEGORIES = new Set(["execution_setup_unavailable", "resume_state_unavailable", "structured_output_invalid", "execution_deadline_exceeded"])
 
 type Row = Record<string, unknown>
-type CurrentGraph = Readonly<{ revision: number; nodes: readonly SteeredScoutVisibleNode[]; capacity?: TaskGraphNodeCapacity }>
+type CurrentGraph = TaskGraphRecoveryCurrentGraph & Readonly<{ nodes: readonly SteeredScoutVisibleNode[] }>
 function record(value: unknown, required: readonly string[], optional: readonly string[] = []): Row | undefined {
   try {
     if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
@@ -157,67 +158,44 @@ function marker(context: StepContext): Readonly<{ revision: number; summary: Tas
   return { revision, summary: { ...summary, details: summary.details.slice(0, MAX_DETAILS), omitted } }
 }
 
-type MatchedDetail = Readonly<{ detail: TaskGraphRecoveryDetail; node: TaskGraphCurrentNode; criterionId?: string; repairs: readonly TaskGraphCurrentNode[]; hasPassedRepair: boolean }>
-
-function matchDetail(detail: TaskGraphRecoveryDetail, graph: CurrentGraph, rootTaskId: string): MatchedDetail | undefined {
-  const node = graph.nodes[detail.nodeOrdinal - 1]
-  if (!node?.verification || !node.verificationCriterionIds || !node.verificationReport
-    || !taskGraphVerificationReportMatchesStatus(node.verificationReport, node.status)) return undefined
-  let criterionId: string | undefined
-  if (detail.criterionOrdinal !== undefined) {
-    const index = detail.criterionOrdinal - 1, criterion = node.verification.criteria[index]
-    const report = node.verificationReport.criteria[index]
-    if (!criterion || !report || node.verificationCriterionIds[index] !== criterion.id || report.criterionId !== criterion.id
-      || report.status !== detail.status || report.reasonCode !== detail.reasonCode) return undefined
-    criterionId = criterion.id
-  } else if (detail.reasonCode !== "repair_target_unresolved" || node.verificationReport.status !== "unverified"
-    || node.verificationReport.reasonCode !== detail.reasonCode || !node.repairOf) return undefined
-  // repairState describes the denial-time view; only this owner-read graph can say whether an attempt is still active.
-  const related = graph.nodes.filter(candidate => candidate.repairOf?.graphRootTaskId === rootTaskId
-    && candidate.repairOf.nodeKey === node.key && candidate.repairOf.taskId === node.taskId)
-  const repairs = criterionId ? related.filter(candidate => candidate.repairOf!.criterionIds.includes(criterionId)) : []
-  const hasPassedRepair = related.some(candidate => candidate.status === "completed" && candidate.repairReceipt !== undefined)
-  return { detail, node, ...(criterionId ? { criterionId } : {}), repairs, hasPassedRepair }
-}
-
-function matchDetails(summary: TaskGraphRecoverySummary, graph: CurrentGraph, rootTaskId: string): Readonly<{ items: readonly MatchedDetail[]; omitted: boolean }> | undefined {
-  const matched: MatchedDetail[] = []
-  for (const detail of summary.details) {
-    const current = matchDetail(detail, graph, rootTaskId)
-    if (!current) return matched.length || summary.omitted ? { items: matched, omitted: true } : undefined
-    matched.push(current)
-  }
-  return matched.length || summary.omitted ? { items: matched, omitted: summary.omitted } : undefined
-}
-
 /** Builds fixed next-action guidance only from the current typed denial and its matching graph. */
-export function buildTaskGraphRecoveryInstruction(context: StepContext, tools: readonly unknown[], rootTaskId: string,
-  missingReceiptOnlyOrSteeredScoutOwnerId: boolean | string = false): ModelMessage | null {
+export function buildTaskGraphRecoveryInstruction(
+  context: StepContext, tools: readonly unknown[], rootTaskId: string, steeredScoutOwnerId?: string,
+  recoveryMode?: "single_missing" | "grouped_missing",
+): ModelMessage | null {
   try {
     const recovery = marker(context), revision = context.taskGraphRevision
     if (!recovery || !Number.isSafeInteger(revision) || revision !== recovery.revision || !boundedText(rootTaskId, 128)) return null
     const graph = currentGraph(context, rootTaskId, revision as number)
     if (!graph) return null
     const names = visibleTools(tools), capacity = graph.capacity
-    const missingReceiptOnly = missingReceiptOnlyOrSteeredScoutOwnerId === true
-    const steeredScoutOwnerId = typeof missingReceiptOnlyOrSteeredScoutOwnerId === "string" ? missingReceiptOnlyOrSteeredScoutOwnerId : undefined
     const instruction = steeredScoutOwnerId && recovery.summary.issue === "result_applicability" && names.has("agent.plan")
       ? buildSteeredScoutReplanInstruction(context, steeredScoutOwnerId, rootTaskId, graph.nodes, tools, capacity?.ordinaryRemaining ?? 0) : null
     if (instruction) return instruction
-    const matches = matchDetails(recovery.summary, graph, rootTaskId)
-    if (!matches || (missingReceiptOnly && (matches.omitted || matches.items.length !== 1
+    const matches = matchRecoveryDetails(recovery.summary, graph, rootTaskId)
+    if (!matches || (recoveryMode === "single_missing" && (matches.omitted || matches.items.length !== 1
       || matches.items.some(({ node, repairs, hasPassedRepair }) => !hasPassedRepair || node.repairOf || repairs.length > 0)))) return null
     const details = matches.items, omitted = matches.omitted
     const unclearReceipt = recovery.summary.issue === "repair_receipt" && details.some(({ detail, repairs }) =>
       repairs.length > 1 || (detail.repairState !== undefined && UNRESOLVED_RECEIPT_EVIDENCE.has(detail.repairState)))
-    const mayPlan = names.has("agent.plan") && Boolean(capacity && capacity.remaining > 0
-      && (capacity.ordinaryRemaining > 0 || capacity.reserveActive)) && !unclearReceipt
+    const objective = isObjectiveLastSlotRepairContext(context, rootTaskId)
+    const disputedLastSlot = objective && recovery.summary.issue === "repair_receipt"
+      && (details.length > 1 || omitted) && (!capacity || capacity.remaining <= 1)
+    const steering = context.steeringMarkerControl
+    const hasPendingSteer = context.hasUnresolvedConsumedSteer || steering?.activeInputIds.length || steering?.newlyObservedInputIds.length
+    const grouped = disputedLastSlot && !unclearReceipt && !hasPendingSteer
+      ? lastSlotGroupedRepairAdvice(recovery.summary, matches, graph, rootTaskId, tools) : undefined
+    if (recoveryMode === "grouped_missing" && !grouped) return null
+    const mayPlan = names.has("agent.plan") && !disputedLastSlot && !unclearReceipt
+      && capacity && capacity.remaining > 0 && (capacity.ordinaryRemaining > 0 || capacity.reserveActive)
     const lines = [
       "The current owner-read TaskGraph denial is advisory feedback, not PASS, permission, approval, or completion. Keep the complete original task, accepted current user instructions, and success criteria authoritative; only current graph reports and current evidence can change the decision.",
     ]
     if (recovery.summary.issue) lines.push("The fixed gate category is " + recovery.summary.issue + ".")
     if (unclearReceipt) lines.push("Inspect the current repair reports and receipts before considering any additional repair.")
     if (omitted) lines.push("Some denial details were omitted or no longer match the current report; inspect the current graph and evidence before choosing an action.")
+    if (grouped) lines.push(grouped)
+    else if (disputedLastSlot) lines.push("Inspect the current verification and repair evidence. Keep the final slot available until the current graph establishes what it needs.")
     for (const item of details) {
       const target = item.criterionId === undefined ? "node " + item.detail.nodeOrdinal
         : "node " + item.detail.nodeOrdinal + ", criterion " + item.detail.criterionOrdinal
