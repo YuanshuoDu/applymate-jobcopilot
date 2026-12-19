@@ -26,6 +26,8 @@ type RuntimeImportName = "canonical_turn_runtime" | "pg_task_graph_command_port"
 type RuntimeImportStatus = "not_started" | "loading" | "loaded" | "rejected"
 const scoutVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
   criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } as const
+const initialAnalystVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",
+  criteria: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }] } as const
 const analystVerification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",
   criteria: [
     { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } },
@@ -158,6 +160,7 @@ const ROOT_DIAGNOSTIC_ERROR_CODES = new Set([
   "task_graph_plan_invalid", "task_graph_repair_retry_exhausted", "tool_execution_failed", "tool_result_storage_failed",
   "tool_result_replay_uncertain", "model_output_invalid", "model_unavailable", "runtime_error", "lease_lost",
   "turn_dispatch_failed", "context_overflow", "turn_failed", "no_progress", "task_graph_verification_unverified",
+  "task_graph_objective_coverage_incomplete",
 ])
 const ROOT_DIAGNOSTIC_EVENTS = ["model.started", "model.completed", "tool_call.started", "tool_call.completed",
   "tool_call.failed", "step.started", "step.completed", "turn.failed"] as const
@@ -415,15 +418,29 @@ describeWithServices("independent TaskGraph waves through production child Worke
               if (rootStage === "initial_plan") {
                 rootStage = "initial_wait"
                 yield { type: "tool_call_completed", callId: rootCall("initial-plan"), name: "agent.plan", arguments: {
-                  expectedRevision: 0, nodes: [{ key: "original-scout", templateId: "scout",
-                    goal: "Search for the original Dublin role", successCriteria: ["Return one evidence-bound candidate"],
-                    dependsOn: [], verification: scoutVerification }],
+                  expectedRevision: 0, nodes: [
+                    { key: "original-scout", templateId: "scout",
+                      goal: "Search for the original Dublin role", successCriteria: ["Return one evidence-bound candidate"],
+                      dependsOn: [], verification: scoutVerification },
+                    { key: "original-analyst", templateId: "analyst",
+                      goal: "Analyze evidence from the original Scout", successCriteria: ["Return one evidence-bound finding"],
+                      dependsOn: ["original-scout"], verification: initialAnalystVerification },
+                  ],
                 } }
                 yield { type: "completed", finishReason: "tool_calls" }; return
               }
               if (rootStage === "initial_wait") {
                 const plan = acceptedPlan(request, rootCall("initial-plan"))
                 acceptedPlanRevisions.push(plan.revision)
+                const graph = graphFromRequest(request), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
+                const analyst = nodes.find(node => node?.key === "original-analyst")
+                expect(analyst).toMatchObject({ status: "waiting", dependsOn: ["original-scout"],
+                  verification: { role: "analyst", criteria: [{ id: "finding-count" }] } })
+                const analystTaskId = typeof analyst?.taskId === "string" ? analyst.taskId : ""
+                expect(analystTaskId).not.toBe("")
+                const analystDispatch = await db.query('SELECT "id" FROM "agent_outbox" WHERE "aggregateId" = $1 AND "topic" = $2 AND "idempotencyKey" = $3',
+                  [sessionId, "agent.subagent.dispatch", "subagent-dispatch:" + analystTaskId])
+                expect(analystDispatch.rowCount).toBe(0)
                 const taskId = taskIdsByKey(plan.nodes, ["original-scout"])[0]!
                 rootStage = "after_initial_wait"
                 yield { type: "tool_call_completed", callId: rootCall("initial-wait"), name: "agent.wait", arguments: {
@@ -439,6 +456,21 @@ describeWithServices("independent TaskGraph waves through production child Worke
                   throw new Error("Initial Scout did not durably fail its typed criterion")
                 }
                 expectFailedVerification(task, "candidate-count")
+                const initialAnalyst = nodes.find(node => node?.key === "original-analyst")
+                expect(initialAnalyst).toMatchObject({ status: "waiting", dependsOn: ["original-scout"] })
+                const initialAnalystTaskId = typeof initialAnalyst?.taskId === "string" ? initialAnalyst.taskId : ""
+                expect(initialAnalystTaskId).not.toBe("")
+                const pendingAnalyst = await db.query<{ status: string; result: unknown; failureReason: string | null }>(
+                  'SELECT task."status", task."result", task."failureReason" FROM "sub_agent_tasks" AS task ' +
+                  'JOIN "agent_sessions" AS session ON session."id" = task."sessionId" ' +
+                  'JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId" ' +
+                  'WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 ' +
+                  'AND task."rootTaskId" = $4 AND task."parentTaskId" = $4 AND session."userId" = $5 AND turn."userId" = $5',
+                  [initialAnalystTaskId, sessionId, turnId, rootTaskId, userId])
+                expect(pendingAnalyst.rows).toEqual([{ status: "waiting", result: null, failureReason: null }])
+                const noAnalystDispatch = await db.query('SELECT "id" FROM "agent_outbox" WHERE "aggregateId" = $1 AND "topic" = $2 AND "idempotencyKey" = $3',
+                  [sessionId, "agent.subagent.dispatch", "subagent-dispatch:" + initialAnalystTaskId])
+                expect(noAnalystDispatch.rowCount).toBe(0)
                 const originalTaskId = task?.taskId
                 const revision = graph?.revision
                 if (typeof originalTaskId !== "string" || !Number.isSafeInteger(revision)) throw new Error("Original Scout identity was absent")
@@ -706,6 +738,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
       expect(lifecycleEvents.every(event => record(event.body?.event)?.expectedRevision === Number(event.body?.revision) - 1)).toBe(true)
       const expectedLifecycle: ReadonlyArray<readonly [string, readonly string[]]> = [
         ["original-scout", ["task.started", "task.failed"]],
+        ["original-analyst", []],
         ["repair-one", ["task.started", "task.failed"]],
         ["repair-two", ["task.started", "task.failed"]],
         ["independent-scout", ["task.started", "task.completed"]],
@@ -721,8 +754,10 @@ describeWithServices("independent TaskGraph waves through production child Worke
       expect(graphRevisions).toEqual(Array.from({ length: 15 }, (_, index) => index + 1))
       expect(graphRevisions.at(-1)).toBe(graphRead.rows[0]?.revision)
       expect(nodes.map(node => node?.key)).toEqual([
-        "original-scout", "repair-one", "repair-two", "independent-scout", "independent-analyst",
+        "original-scout", "original-analyst", "repair-one", "repair-two", "independent-scout", "independent-analyst",
       ])
+      expect(nodes.find(node => node?.key === "original-analyst")?.dependsOn).toEqual(["original-scout"])
+      expect(nodes.find(node => node?.key === "original-analyst")?.status).toBe("waiting")
       expect(nodes.find(node => node?.key === "independent-analyst")?.dependsOn).toEqual(["independent-scout"])
       expect(nodes.find(node => node?.key === "original-scout")?.status).toBe("failed")
       expect(nodes.find(node => node?.key === "repair-one")?.status).toBe("failed")
@@ -740,8 +775,10 @@ describeWithServices("independent TaskGraph waves through production child Worke
            AND task."parentTaskId" = $3 AND task."role" IN ('scout', 'analyst')
            AND session."userId" = $4 AND turn."userId" = $4 ORDER BY task."id"`,
         [sessionId, turnId, rootTaskId, userId])
-      expect(childRows.rows).toHaveLength(5)
+      expect(childRows.rows).toHaveLength(6)
       const byId = new Map(childRows.rows.map(row => [row.id, row] as const))
+      const originalAnalyst = byId.get(taskIds.get("original-analyst") ?? "")
+      expect(originalAnalyst).toMatchObject({ role: "analyst", status: "waiting", result: null, failureReason: null })
       for (const key of ["original-scout", "repair-one", "repair-two"]) {
         const row = byId.get(taskIds.get(key) ?? "")
         expect(row).toMatchObject({ role: "scout", status: "failed", failureReason: "task_graph_verification_failed" })
@@ -757,7 +794,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
       }
       expect(childToolsSeen.size).toBe(5)
       phase = "read_child_receipts"
-      for (const id of [...taskIds.values()]) {
+      for (const [key, id] of taskIds) {
         const receipts = await db.query<{ type: string; toolName: string | null }>(
           `SELECT item."type", item."content"->>'toolName' AS "toolName" FROM "agent_items" AS item
            JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
@@ -765,8 +802,12 @@ describeWithServices("independent TaskGraph waves through production child Worke
            WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."taskId" = $3
              AND item."type" = 'tool_call' AND session."userId" = $4 AND turn."userId" = $4`,
           [sessionId, turnId, id, userId])
+        if (key === "original-analyst") {
+          expect(receipts.rows).toHaveLength(0)
+          continue
+        }
         expect(receipts.rows).toHaveLength(1)
-        expect(receipts.rows[0]?.toolName).toBe(id === taskIds.get("independent-analyst") ? "jobs.get" : "jobs.search")
+        expect(receipts.rows[0]?.toolName).toBe(key === "independent-analyst" ? "jobs.get" : "jobs.search")
       }
       phase = "read_dispatches"
       const dispatches = await db.query<{ count: number }>(
