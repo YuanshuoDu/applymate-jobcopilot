@@ -525,6 +525,31 @@ describe("loadCanonicalTurnState", () => {
     }
   })
 
+  it("binds ordinary Objectives with only an absent or closed validated sponsorship country", async () => {
+    const base = { goal: "Find jobs", clientMessageId: "start-country", content: [{ type: "text", text: "Find jobs" }],
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
+    const country = { schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1", countryCode: "IE" }
+    const accessorInput = { ...base }
+    Object.defineProperty(accessorInput, "sponsorshipTargetCountry", { enumerable: true, get: () => country })
+    const cases: Array<{ name: string; input: Record<string, unknown>; source?: string; expected: boolean }> = [
+      { name: "no country", input: base, expected: true },
+      { name: "exact country", input: { ...base, sponsorshipTargetCountry: country }, expected: true },
+      { name: "unsupported code", input: { ...base, sponsorshipTargetCountry: { ...country, countryCode: "XK" } }, expected: false },
+      { name: "unknown country version", input: { ...base, sponsorshipTargetCountry: { ...country, schemaVersion: "v2" } }, expected: false },
+      { name: "extra country key", input: { ...base, sponsorshipTargetCountry: { ...country, extra: true } }, expected: false },
+      { name: "country accessor", input: accessorInput, expected: false },
+      { name: "unknown Objective input key", input: { ...base, unrelated: true }, expected: false },
+      { name: "automation source", input: { ...base, sponsorshipTargetCountry: country }, source: "automation", expected: false },
+    ]
+    for (const testCase of cases) {
+      const fake = pool({ turn: { source: testCase.source ?? "user", executionMode: "canonical_task_graph", input: testCase.input,
+        rootTaskId: "root-1", contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} } })
+      const state = await loadCanonicalTurnState(fake, lease)
+      if (testCase.expected) expect(state, testCase.name).toHaveProperty("ordinaryObjectiveContextBinding", true)
+      else expect(state, testCase.name).not.toHaveProperty("ordinaryObjectiveContextBinding")
+    }
+  })
+
   it("projects a fenced answered question once into recovered steer history", async () => {
     const question = { id: "question-item", type: "question", userId: "user-1", turnUserId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: null,
       stepId: null, status: "completed", content: { waitKind: "question", questionId: "question-1", toolCallId: "question-call-1", question: "Continue?", options: [{ label: "Yes", value: "yes" }], answer: "yes", answerAvailable: true } }
@@ -860,16 +885,17 @@ describe("loadCanonicalTurnState", () => {
   it.each(["COMMIT", "ROLLBACK", "lost"] as const)("activates a prepared same-Step proof only after confirmed %s", async outcome => {
     const afterCommit = vi.fn(), proof = { stepId: "step-1" } as never
     const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep").mockResolvedValue({ proof, afterCommit })
+    const sponsorshipTargetCountry = { schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1", countryCode: "IE" }
     const step = { id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
       inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
     const fake = pool({ proofHint: true, ...(outcome === "lost" ? { commitError: true } : { commitTag: outcome }),
       turn: { source: "user", executionMode: "canonical_task_graph", input: { goal: "Find jobs", clientMessageId: "start",
-        content: [{ type: "text", text: "Find jobs" }], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }, rootTaskId: "root-1",
+        content: [{ type: "text", text: "Find jobs" }], intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, sponsorshipTargetCountry }, rootTaskId: "root-1",
         contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} },
       steps: [step], events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
     try {
       if (outcome === "COMMIT") {
-        await expect(loadCanonicalTurnState(fake, lease)).resolves.toMatchObject({ resume: { preAgendaStep: proof } })
+        await expect(loadCanonicalTurnState(fake, lease)).resolves.toMatchObject({ ordinaryObjectiveContextBinding: true, resume: { preAgendaStep: proof } })
         expect(afterCommit).toHaveBeenCalledOnce()
       } else {
         await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow()
@@ -880,6 +906,22 @@ describe("loadCanonicalTurnState", () => {
       const queries = fake.client.query.mock.calls.map(([sql]) => sql)
       expect(queries.findIndex(sql => sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")))
         .toBeLessThan(queries.findIndex(sql => sql.includes('SELECT "id", "sessionId", "userId", "source"')))
+    } finally { prepare.mockRestore() }
+  })
+
+  it("does not use a committed same-Step proof to admit a malformed sponsorship target", async () => {
+    const prepare = vi.spyOn(agendaProof, "prepareCommittedAgendaStep")
+    const input = { goal: "Find jobs", clientMessageId: "start", content: [{ type: "text", text: "Find jobs" }],
+      intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      sponsorshipTargetCountry: { schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1", countryCode: "XK" } }
+    const step = { id: "step-1", ordinal: 0, attempt: 1, status: "streaming", taskId: "root-1",
+      inputThroughSequence: "4", consumedInputIds: ["input-1"], inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+    const fake = pool({ proofHint: true, turn: { source: "user", executionMode: "canonical_task_graph", input, rootTaskId: "root-1",
+      contextSnapshotId: null, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }, steps: [step],
+      events: [agendaEvent("20", {}, { inputThroughSequence: 4n, consumedInputIds: ["input-1"] })] })
+    try {
+      await expect(loadCanonicalTurnState(fake, lease)).rejects.toThrow("committed_agenda_resume_fence_invalid")
+      expect(prepare).not.toHaveBeenCalled()
     } finally { prepare.mockRestore() }
   })
 
