@@ -78,6 +78,7 @@ describe("private pre-agenda successor proof", () => {
     expect(sql).toContain(`root-task-history-session-authorization:' || $1 || ':v1`)
     expect(sql).toContain(`objective-planning-persona-snapshot:' || $1 || ':v1`)
     expect(sql).toContain(`context_outbox."payload" = jsonb_build_object`)
+    expect(sql).toContain(`'payload',later."payload"))`)
     expect(query.mock.calls[0]?.[1]?.[6]).toBe(JSON.stringify(latest.inputIds))
   })
 
