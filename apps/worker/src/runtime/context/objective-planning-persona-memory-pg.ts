@@ -5,9 +5,10 @@ import { matchesAgentOutboxIdentity, type AgentOutboxIdentity, type AgentOutboxP
 import { TurnLeaseError, type TurnLease } from "../turns/lease.js"
 import { TurnEngineError, toRepositoryJson } from "../turns/turn-engine-output.js"
 import { estimateObjectivePlanningPersonaContextTokens } from "./objective-planning-persona-memory.js"
+import { projectObjectivePlanningPersonaSnapshot } from "@jobcopilot/shared"
 import {
   OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT, OBJECTIVE_PLANNING_PERSONA_BYTE_LIMIT, parseObjectivePlanningPersonaOverflowPayload,
-  parseObjectivePlanningPersonaSnapshotPayload, projectObjectivePlanningPersonaFacts, type ObjectivePlanningPersonaFactRow,
+  parseObjectivePlanningPersonaSnapshotPayload, type ObjectivePlanningPersonaFactRow,
   type ObjectivePlanningPersonaProjection,
 } from "./objective-planning-persona-memory.js"
 
@@ -154,11 +155,11 @@ export async function loadOrCreateObjectivePlanningPersonaSnapshot(pool: Pick<pg
       await client.query("COMMIT"); committed = true
       return resultFromPayload(payload)
     }
-    const facts = await client.query<ObjectivePlanningPersonaFactRow>(`SELECT "id","key","category","value","normalized_value" AS "normalizedValue","source","evidence","updated_at" AS "updatedAt"
+    const facts = await client.query<ObjectivePlanningPersonaFactRow>(`SELECT "id","key","category","value","normalized_value" AS "normalizedValue","source","source_ref" AS "sourceRef","evidence","updated_at" AS "updatedAt"
       FROM "persona_facts" WHERE "userId"=$1 AND "status"='confirmed' AND "revoked_at" IS NULL
         AND ("expires_at" IS NULL OR "expires_at">clock_timestamp()) AND "allowedUses" @> ARRAY['objective_planning']::text[]
       ORDER BY "key","normalized_value","id" LIMIT $2`, [lease.userId, OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT + 1])
-    const projection = projectObjectivePlanningPersonaFacts(facts.rows)
+    const projection = projectObjectivePlanningPersonaSnapshot(facts.rows)
     const type = projection.kind === "accepted" ? OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT : OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT
     const key = projection.kind === "accepted" ? snapshotKey : overflowKey
     const payload = toRepositoryJson(projection.payload)

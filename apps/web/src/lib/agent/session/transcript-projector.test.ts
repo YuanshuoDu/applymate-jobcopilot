@@ -110,6 +110,12 @@ describe("V2 transcript projector", () => {
     ["agent.plan.discovery_persona_snapshot", { projection: { facts: [{ value: "PRIVATE_DISCOVERY_FACT_VALUE" }] } }],
     ["agent.plan.discovery_persona_overflow", { rawValue: "PRIVATE_OVERFLOW_VALUE", observedFactCount: 33 }],
     ["agent.plan.objective_planning_persona_snapshot", { projection: { facts: [{ value: "PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE" }] } }],
+    ["agent.plan.objective_planning_persona_snapshot", { schemaVersion: "applymate.objective-planning-persona-snapshot.v2",
+      projection: { facts: [{ value: "PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE" }] }, instructionOrigins: {
+        schemaVersion: "applymate.objective-planning-persona-origins.v1", digest: "PRIVATE_OBJECTIVE_ORIGIN_DIGEST",
+        entries: [{ factId: "PRIVATE_OBJECTIVE_ORIGIN_FACT_ID", selector: { sourceKind: "task_mailbox", sourceId: "PRIVATE_OBJECTIVE_ORIGIN_SELECTOR" },
+          sourceSessionId: "PRIVATE_OBJECTIVE_ORIGIN_SESSION", sourceTurnId: "PRIVATE_OBJECTIVE_ORIGIN_TURN", sourceTaskId: "PRIVATE_OBJECTIVE_ORIGIN_TASK", sourceAttempt: 1 }],
+      } }],
     ["agent.plan.objective_planning_persona_overflow", { rawValue: "PRIVATE_OBJECTIVE_OVERFLOW_SENTINEL", reason: "fact_limit" }],
     ["agent.plan.root_task_history_session_authorization", { consentVersion: 12, enabled: true, snapshotKey: "PRIVATE_HISTORY_AUTHORIZATION_KEY" }],
     ["agent.plan.root_task_history_memory_snapshot", { snapshot: { id: "root-task-history", value: "PRIVATE_ROOT_TASK_HISTORY_VALUE" } }],
@@ -220,7 +226,10 @@ describe("V2 transcript projector", () => {
     const objectivePlanningSnapshotEvent = {
       ...baseEvent, id: "private-objective-planning-snapshot-event", itemId: null,
       type: "agent.plan.objective_planning_persona_snapshot",
-      payload: { schemaVersion: "applymate.objective-planning-persona.v1", projection: { facts: [{ value: "PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE" }] } },
+      payload: { schemaVersion: "applymate.objective-planning-persona-snapshot.v2", projection: { facts: [{ value: "PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE" }] },
+        instructionOrigins: { schemaVersion: "applymate.objective-planning-persona-origins.v1", digest: "PRIVATE_OBJECTIVE_ORIGIN_DIGEST",
+          entries: [{ factId: "PRIVATE_OBJECTIVE_ORIGIN_FACT_ID", selector: { sourceKind: "task_mailbox", sourceId: "PRIVATE_OBJECTIVE_ORIGIN_SELECTOR" },
+            sourceSessionId: "PRIVATE_OBJECTIVE_ORIGIN_SESSION", sourceTurnId: "PRIVATE_OBJECTIVE_ORIGIN_TURN", sourceTaskId: "PRIVATE_OBJECTIVE_ORIGIN_TASK", sourceAttempt: 1 }] } },
     }
     const objectivePlanningOverflowEvent = {
       ...baseEvent, id: "private-objective-planning-overflow-event", itemId: null,
@@ -306,6 +315,9 @@ describe("V2 transcript projector", () => {
     expect(serializedTranscriptRows).not.toContain("agent.plan.discovery_persona_snapshot")
     expect(serializedTranscriptRows).not.toContain("agent.plan.discovery_persona_overflow")
     expect(serializedTranscriptRows).not.toContain("PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE")
+    expect(serializedTranscriptRows).not.toContain("PRIVATE_OBJECTIVE_ORIGIN_DIGEST")
+    expect(serializedTranscriptRows).not.toContain("PRIVATE_OBJECTIVE_ORIGIN_SELECTOR")
+    expect(serializedTranscriptRows).not.toContain("PRIVATE_OBJECTIVE_ORIGIN_SESSION")
     expect(serializedTranscriptRows).not.toContain("PRIVATE_OBJECTIVE_OVERFLOW_SENTINEL")
     expect(serializedTranscriptRows).not.toContain("agent.plan.root_task_history_session_authorization")
     expect(serializedTranscriptRows).not.toContain("agent.plan.root_task_history_memory_snapshot")

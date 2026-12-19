@@ -101,6 +101,28 @@ describe("V2 agent event stream", () => {
     await reader.cancel()
   })
 
+  it("never streams private instruction origin selectors from a v2 memory snapshot", async () => {
+    const controller = new AbortController()
+    const privateSnapshot = {
+      ...event(BigInt(1)), itemId: null, taskId: "root_1", type: "agent.plan.objective_planning_persona_snapshot",
+      payload: { schemaVersion: "applymate.objective-planning-persona-snapshot.v2", instructionOrigins: {
+        schemaVersion: "applymate.objective-planning-persona-origins.v1", digest: "private-origin-digest",
+        entries: [{ factId: "private-fact-id", selector: { sourceKind: "agent_input", sourceId: "private-source-id" },
+          sourceSessionId: "private-source-session", sourceTurnId: "private-source-turn" }],
+      } },
+    }
+    const database = db([privateSnapshot, event(BigInt(2))])
+    const stream = createV2EventStream(database as never, { sessionId: "session_1", afterSequence: BigInt(0), signal: controller.signal,
+      redisFactory: () => null, eventRedisFactory: () => null, dbPollMs: 1, heartbeatMs: 100 })
+    const reader = stream.getReader()
+    try {
+      const text = new TextDecoder().decode((await reader.read()).value)
+      expect(text).toContain("event: item.completed")
+      for (const secret of ["objective_planning_persona_snapshot", "private-origin-digest", "private-fact-id", "private-source-id", "private-source-session"])
+        expect(text).not.toContain(secret)
+    } finally { controller.abort(); await reader.cancel() }
+  })
+
   it("keeps the final-item binding in a serialized durable turn completion", async () => {
     const controller = new AbortController()
     const turnId = "turn_1"

@@ -11,21 +11,41 @@ vi.mock('@/lib/i18n', () => ({ useI18n: () => ({ lang: 'en', t: (key: string) =>
 const captured = {
   kind: 'captured', sessionId: 'session-a', capturedAt: '2026-10-15T10:00:00.000Z',
   facts: [{ key: 'target_location', label: 'Preferred city', category: 'preferences', source: 'confirmed',
-    value: 'Dublin', updatedAt: '2026-10-14T09:00:00.000Z' }],
+    value: 'Dublin', updatedAt: '2026-10-14T09:00:00.000Z' }], instructions: [],
+} as const
+const capturedInstruction = {
+  text: 'Prefer roles with a strong accessibility focus.', updatedAt: '2026-10-14T10:00:00.000Z',
+  origin: { kind: 'verified', sourceKind: 'task_mailbox', sourceSession: 'other', delivery: 'follow_up',
+    sourceText: 'Please keep accessibility roles in mind.', sourceCreatedAt: '2026-10-13T10:00:00.000Z' },
 } as const
 
 describe('SessionObjectivePersonaMemoryDisclosure', () => {
   it('accepts only closed snapshot projections and distinguishes absent, empty, captured and overflow', () => {
     expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'not_captured' } })).toEqual({ kind: 'not_captured' })
-    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [] } }))
-      .toEqual({ kind: 'captured', capturedAt: captured.capturedAt, facts: [] })
-    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: captured.facts } }))
+    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [] } })).toBeNull()
+    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [], instructions: [] } }))
+      .toEqual({ kind: 'captured', capturedAt: captured.capturedAt, facts: [], instructions: [] })
+    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: captured.facts, instructions: [] } }))
       .toMatchObject({ kind: 'captured', facts: [{ value: 'Dublin' }] })
     expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'overflow', reason: 'byte_limit', observedFactCount: 2 } }))
       .toEqual({ kind: 'overflow', reason: 'byte_limit', observedFactCount: 2 })
     expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [], digest: 'private' } })).toBeNull()
     expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: 'bad-date', facts: [] } })).toBeNull()
     expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'future-version' } })).toBeNull()
+  })
+
+  it('accepts verified and unavailable instruction origins without exposing selectors', () => {
+    const parsed = parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [],
+      instructions: [capturedInstruction, { text: 'Keep answers concise.', updatedAt: captured.capturedAt, origin: { kind: 'unavailable' } },
+        { text: 'Older instruction.', updatedAt: captured.capturedAt, origin: { kind: 'legacy_unavailable' } }] } })
+    expect(parsed).toMatchObject({ kind: 'captured', instructions: [
+      { text: capturedInstruction.text, origin: { kind: 'verified', sourceKind: 'task_mailbox', sourceSession: 'other' } },
+      { origin: { kind: 'unavailable' } }, { origin: { kind: 'legacy_unavailable' } },
+    ] })
+    expect(JSON.stringify(parsed)).not.toContain('sourceSessionId')
+    expect(JSON.stringify(parsed)).not.toContain('private-source-id')
+    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [],
+      instructions: [{ ...capturedInstruction, origin: { ...capturedInstruction.origin, sourceSessionId: 'private-source-id' } }] } })).toBeNull()
   })
 
   it('fences old requests and never renders another selected Session’s prior facts', () => {
@@ -56,7 +76,7 @@ describe('SessionObjectivePersonaMemoryDisclosure', () => {
   it('distinguishes empty, not-yet-captured, overflow and unavailable states', () => {
     const render = (state: React.ComponentProps<typeof SessionObjectivePersonaMemoryDisclosureView>['state']) =>
       renderToStaticMarkup(<SessionObjectivePersonaMemoryDisclosureView state={state} lang="en" onRetry={vi.fn()} />)
-    expect(render({ kind: 'captured', sessionId: 's', capturedAt: captured.capturedAt, facts: [] })).toContain('contains no confirmed Persona facts')
+    expect(render({ kind: 'captured', sessionId: 's', capturedAt: captured.capturedAt, facts: [], instructions: [] })).toContain('contains no confirmed Persona facts')
     expect(render({ kind: 'not_captured', sessionId: 's' })).toContain('Consent changes can affect this Session until its snapshot is captured')
     expect(render({ kind: 'not_captured', sessionId: 's' })).toContain('>Refresh</button>')
     expect(render({ kind: 'overflow', sessionId: 's', reason: 'fact_limit', observedFactCount: 33 })).toContain('fact limit was exceeded')
@@ -77,5 +97,22 @@ describe('SessionObjectivePersonaMemoryDisclosure', () => {
     expect(notCaptured).toContain(captureText)
     expect(saved).toContain(savedText)
     expect(saved).toContain(revokeText)
+  })
+
+  it('separates captured instructions and shows verified or unavailable origin without IDs', () => {
+    const state = { ...captured, instructions: [capturedInstruction,
+      { text: 'Older saved instruction.', updatedAt: captured.capturedAt, origin: { kind: 'legacy_unavailable' as const } },
+      { text: 'Source deleted.', updatedAt: captured.capturedAt, origin: { kind: 'unavailable' as const } }] }
+    const html = renderToStaticMarkup(<SessionObjectivePersonaMemoryDisclosureView state={state} lang="en" onRetry={vi.fn()} />)
+    expect(html).toContain('Captured Persona facts')
+    expect(html).toContain('Captured planning instructions')
+    expect(html).toContain(capturedInstruction.text)
+    expect(html).toContain('Task-targeted follow-up')
+    expect(html).toContain('Another Session')
+    expect(html).toContain(capturedInstruction.origin.sourceText)
+    expect(html).toContain('This legacy snapshot did not capture a verifiable source')
+    expect(html).toContain('The source cannot be verified now; no source text is shown')
+    expect(html).not.toContain('private-source-id')
+    expect(html).not.toContain('sourceSessionId')
   })
 })
