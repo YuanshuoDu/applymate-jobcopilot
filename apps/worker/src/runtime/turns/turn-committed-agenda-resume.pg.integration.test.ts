@@ -563,19 +563,21 @@ async function scoutFailureProjection(pool: Pool, input: Readonly<{
     const verification = safeCategory(report?.status, ["passed", "failed", "unverified", "not_checked"])
     const structuredFailure = safeCategory(taskResult?.structuredOutputFailureCategory,
       ["missing_final_output", "result_too_large", "result_shape_invalid", "evidence_binding_invalid"])
-    const childSteps = Array.isArray(row.childSteps) ? row.childSteps.map(record).slice(0, 8).map(step => {
-      const error = step.errorCode == null ? "none" : safeCategory(step.errorCode, ["turn_execution_failed", "invalid_output",
-        "budget_exhausted", "output_budget_exhausted", "no_progress", "model_incomplete", "tool_execution_failed",
-        "provider_result_unknown_unconfirmed", "lease_lost", "final_unverified"])
-      return `${safeCategory(step.status, STEP_STATES)}_${error}`
-    }).join(",") || "none" : "unavailable"
-    const toolSummary = Array.isArray(row.toolSummary) ? row.toolSummary.map(record).slice(0, 12).map(item => {
-      const tool = safeCategory(item.toolName, ["jobs.search", "job.read", "scout.delegate", "scout.results", "agent.plan", "agent.wait"])
-      const status = safeCategory(item.status, ["queued", "streaming", "completed", "failed", "waiting", "running", "cancelled"])
-      const error = item.errorCode == null ? "none" : safeCategory(item.errorCode, ["tool_execution_failed", "invalid_output",
-        "lease_lost", "tool_not_available", "tool_not_allowed", "budget_exhausted"])
-      return `${tool}_${status}_${error}`
-    }).join(",") || "none" : "unavailable"
+    const childSteps = Array.isArray(row.childSteps) ? row.childSteps.map(record)
+      .filter((step): step is Record<string, unknown> => step !== null).slice(0, 8).map(step => {
+        const error = step.errorCode == null ? "none" : safeCategory(step.errorCode, ["turn_execution_failed", "invalid_output",
+          "budget_exhausted", "output_budget_exhausted", "no_progress", "model_incomplete", "tool_execution_failed",
+          "provider_result_unknown_unconfirmed", "lease_lost", "final_unverified"])
+        return `${safeCategory(step.status, STEP_STATES)}_${error}`
+      }).join(",") || "none" : "unavailable"
+    const toolSummary = Array.isArray(row.toolSummary) ? row.toolSummary.map(record)
+      .filter((item): item is Record<string, unknown> => item !== null).slice(0, 12).map(item => {
+        const tool = safeCategory(item.toolName, ["jobs.search", "job.read", "scout.delegate", "scout.results", "agent.plan", "agent.wait"])
+        const status = safeCategory(item.status, ["queued", "streaming", "completed", "failed", "waiting", "running", "cancelled"])
+        const error = item.errorCode == null ? "none" : safeCategory(item.errorCode, ["tool_execution_failed", "invalid_output",
+          "lease_lost", "tool_not_available", "tool_not_allowed", "budget_exhausted"])
+        return `${tool}_${status}_${error}`
+      }).join(",") || "none" : "unavailable"
     return `scout_capture_captured_manager_${managerStatus}_manager_failure_${managerFailure}`
       + `_task_${safeCategory(row.status, TASK_STATES)}_failure_${failureReason}`
       + `_result_${taskResult ? "object" : row.taskResult == null ? "missing" : "other"}`
