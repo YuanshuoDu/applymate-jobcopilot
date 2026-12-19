@@ -14,6 +14,8 @@ import { objectiveTailorProgressHint, parseObjectiveTailorProgressSnapshot } fro
 
 const TASK_GRAPH_PROPOSAL_KEYS = ['kind', 'fingerprint', 'receipt', 'revision', 'item'] as const
 const TASK_GRAPH_PROPOSAL_CONTENT_KEYS = [...TASK_GRAPH_PROPOSAL_KEYS, 'content'] as const
+const TASK_GRAPH_REPLACEMENT_KEYS = [...TASK_GRAPH_PROPOSAL_CONTENT_KEYS, 'operationKey', 'observedRevision'] as const
+const TASK_GRAPH_OPERATION_KEY = /^agent\.plan\.reconciliation:sha256:[0-9a-f]{64}$/
 const TASK_GRAPH_LIFECYCLE_KEYS = ['kind', 'event', 'revision', 'item'] as const
 // Terminal hydration and its item API currently accept IDs up to 256 characters.
 const MAX_TERMINAL_ID_LENGTH = 256
@@ -57,6 +59,10 @@ export function redactStreamEventPayload(eventType: string, payload: unknown, id
   if (finalContent) return finalContent
   const markedFallback = hasObjectiveTailorMarker(payload) ? rejectedObjectiveTailorProjection(payload, identity) : null
   const redacted = stripObjectiveTailorFinalOutcomes(redactStreamValue(payload))
+  if (isRecord(redacted) && (redacted.kind === 'proposal' || (isRecord(redacted.item) && redacted.item.type === 'task_graph'))) {
+    delete redacted.operationKey
+    delete redacted.observedRevision
+  }
   if (eventType === 'turn.completed') return markedFallback ?? projectCompletedTurnIdentity(payload, redacted, identity)
   if (eventType !== 'item.started' && eventType !== 'item.delta') return markedFallback ?? redacted
 
@@ -141,21 +147,15 @@ function hasUnseparatedUuidComponent(value: string): boolean {
     return !isIdentityDelimiter(value[start - 1]) || !isIdentityDelimiter(value[end])
   })
 }
-function isIdentityDelimiter(value: string | undefined): boolean {
-  return value === undefined || !/[A-Za-z0-9]/u.test(value)
-}
-
+function isIdentityDelimiter(value: string | undefined): boolean { return value === undefined || !/[A-Za-z0-9]/u.test(value) }
 function hasPhoneShapedUnderscoreIdComponent(value: string): boolean {
   const withoutStableId = value.replace(STABLE_ID_COMPONENT, '$1opaque')
   return Array.from(withoutStableId.matchAll(PHONE_SHAPED_UNDERSCORE_ID_COMPONENT))
     .some(([, component]) => !!component && component.replace(/\D/g, '').length >= 10)
 }
-
 function isSafeTerminalIdentity(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0 && value.length <= MAX_TERMINAL_ID_LENGTH
-    && value.trim() === value && !/[\u0000-\u001f\u007f]/u.test(value)
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_TERMINAL_ID_LENGTH && value.trim() === value && !/[\u0000-\u001f\u007f]/u.test(value)
 }
-
 function projectCompletedFinalContent(eventType: string, payload: unknown, identity: StreamItemIdentity): unknown | null {
   if (eventType !== 'item.completed' || !identity.itemId || !isExactRecord(payload, ['itemId', 'status', 'content'])
     || payload.itemId !== identity.itemId || payload.status !== 'completed' || !isRecord(payload.content)) return null
@@ -185,7 +185,7 @@ function taskGraphSnapshotFromEvent(eventType: string, payload: unknown, identit
   | { item: Record<string, unknown>; snapshot: TaskGraphSnapshot } | null {
   if (!isRecord(payload) || !identity.itemId || !identity.taskId) return null
   const proposal = payload.kind === 'proposal' && (isExactRecord(payload, TASK_GRAPH_PROPOSAL_KEYS)
-    || (eventType === 'item.delta' && isExactRecord(payload, TASK_GRAPH_PROPOSAL_CONTENT_KEYS)))
+    || (eventType === 'item.delta' && (isExactRecord(payload, TASK_GRAPH_PROPOSAL_CONTENT_KEYS) || isTaskGraphReplacementProposal(payload))))
   const lifecycle = eventType === 'item.delta' && payload.kind === 'lifecycle' && isExactRecord(payload, TASK_GRAPH_LIFECYCLE_KEYS)
   if ((!proposal && !lifecycle) || !Number.isSafeInteger(payload.revision) || !isExactRecord(payload.item, TASK_GRAPH_ITEM_KEYS)) return null
   const item = payload.item
@@ -209,6 +209,14 @@ function taskGraphSnapshotFromEvent(eventType: string, payload: unknown, identit
   return node?.taskId === identity.taskId ? { item, snapshot } : null
 }
 
+function isTaskGraphReplacementProposal(payload: Record<string, unknown>): boolean {
+  const { operationKey, observedRevision, revision } = payload
+  return isExactRecord(payload, TASK_GRAPH_REPLACEMENT_KEYS)
+    && typeof operationKey === 'string' && TASK_GRAPH_OPERATION_KEY.test(operationKey)
+    && typeof observedRevision === 'number' && Number.isSafeInteger(observedRevision) && observedRevision > 0
+    && revision === observedRevision + 2
+}
+
 function redactTaskGraphSnapshot(snapshot: TaskGraphSnapshot, preserveGeneratedTaskIds: boolean): Record<string, unknown> {
   return {
     schemaVersion: redactSensitiveText(TASK_GRAPH_SCHEMA_VERSION),
@@ -225,25 +233,18 @@ function redactTaskGraphSnapshot(snapshot: TaskGraphSnapshot, preserveGeneratedT
 }
 
 function isGeneratedRootTaskId(taskId: unknown, turnId: unknown): boolean {
-  const boundedTaskId = boundedText(taskId, TASK_GRAPH_MAX_IDENTIFIER_LENGTH)
-  const boundedTurnId = boundedText(turnId, TASK_GRAPH_MAX_IDENTIFIER_LENGTH)
+  const boundedTaskId = boundedText(taskId, TASK_GRAPH_MAX_IDENTIFIER_LENGTH), boundedTurnId = boundedText(turnId, TASK_GRAPH_MAX_IDENTIFIER_LENGTH)
   if (boundedTaskId === null) return false
   if (SUBAGENT_TASK_ID.test(boundedTaskId)) return true
   return boundedTurnId !== null && boundedTaskId === `root-${boundedTurnId}`
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const prototype = Object.getPrototypeOf(value)
-  return prototype === Object.prototype || prototype === null
+  return !!value && typeof value === 'object' && !Array.isArray(value) && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
 }
-
 function isExactRecord(value: unknown, expectedKeys: readonly string[]): value is Record<string, unknown> {
   if (!isRecord(value)) return false
   const keys = Reflect.ownKeys(value)
   return keys.length === expectedKeys.length && keys.every((key): key is string => typeof key === 'string' && expectedKeys.includes(key))
 }
-
-function boundedText(value: unknown, maximum: number): string | null {
-  return typeof value === 'string' && value.trim().length > 0 && value.length <= maximum ? value : null
-}
+function boundedText(value: unknown, maximum: number): string | null { return typeof value === 'string' && value.trim().length > 0 && value.length <= maximum ? value : null }
