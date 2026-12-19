@@ -813,14 +813,9 @@ describeWithServices("independent TaskGraph waves through production child Worke
       expect(nodes.map(node => node?.key)).toEqual([
         "original-scout", "original-analyst", "repair-one", "repair-two", "independent-scout", "independent-analyst",
       ])
+      expect(nodes.every(node => node !== null && !Object.hasOwn(node, "status") && !Object.hasOwn(node, "failureReason"))).toBe(true)
       expect(nodes.find(node => node?.key === "original-analyst")?.dependsOn).toEqual(["original-scout"])
-      expect(nodes.find(node => node?.key === "original-analyst")?.status).toBe("cancelled")
       expect(nodes.find(node => node?.key === "independent-analyst")?.dependsOn).toEqual(["independent-scout"])
-      expect(nodes.find(node => node?.key === "original-scout")?.status).toBe("failed")
-      expect(nodes.find(node => node?.key === "repair-one")?.status).toBe("failed")
-      expect(nodes.find(node => node?.key === "repair-two")?.status).toBe("failed")
-      expect(nodes.find(node => node?.key === "independent-scout")?.status).toBe("completed")
-      expect(nodes.find(node => node?.key === "independent-analyst")?.status).toBe("completed")
       expect(nodes.some(node => node?.key === "repair-three")).toBe(false)
       const originalAnalystTaskId = taskIds.get("original-analyst")
       if (!originalAnalystTaskId) throw new Error("Original Analyst task identity is missing")
