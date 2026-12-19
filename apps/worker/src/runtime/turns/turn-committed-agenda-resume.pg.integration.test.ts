@@ -548,8 +548,25 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     await bounded(Promise.race([originalAgendaCommitted.promise,
       oldRun.then(() => { throw new Error("fixture_queue_old_worker_finished_early") }, () => { throw new Error("fixture_queue_old_worker_failed_early") })]),
     "fixture_queue_old_agenda_timeout")
-    const proofState = await loadCanonicalTurnState(pool, oldLease), oldStep = proofState.resume?.preAgendaStep
-    if (!proofState.resume || !oldStep) throw new Error("fixture_queue_old_step_proof_missing")
+    const agendaStep = await pool.query<{ stepId: string; agendaCount: number; effectCount: string }>(`SELECT step."id" AS "stepId",
+      (SELECT COUNT(*)::int FROM "agent_events" AS agenda WHERE agenda."sessionId" = step."sessionId"
+        AND agenda."turnId" = step."turnId" AND agenda."taskId" = step."taskId" AND agenda."type" = 'cognitive.agenda'
+        AND agenda."actor" = 'orchestrator' AND agenda."itemId" IS NULL AND agenda."correlationId" = step."id"
+        AND agenda."payload"->>'stepId' = step."id") AS "agendaCount",
+      (SELECT COUNT(*)::text FROM "agent_events" AS effect WHERE effect."sessionId" = step."sessionId"
+        AND effect."turnId" = step."turnId" AND effect."correlationId" = step."id"
+        AND (effect."type" IN ('model.started', 'model.completed', 'model.usage') OR effect."type" LIKE 'tool.%'
+          OR effect."type" LIKE 'tool_call.%' OR effect."type" LIKE 'tool_result.%')) AS "effectCount"
+      FROM "agent_steps" AS step JOIN "agent_sessions" AS session
+        ON session."id" = step."sessionId" AND session."userId" = $1
+      JOIN "agent_turns" AS turn ON turn."id" = step."turnId" AND turn."sessionId" = step."sessionId"
+        AND turn."userId" = $1 AND turn."rootTaskId" = $4
+      WHERE step."sessionId" = $2 AND step."turnId" = $3 AND step."taskId" = $4
+        AND step."ordinal" = 0 AND step."attempt" = 1 AND step."status" = 'streaming' AND step."errorCode" IS NULL` ,
+    [userId, sessionId, turnId, root.id])
+    if (agendaStep.rows.length !== 1 || agendaStep.rows[0]?.agendaCount !== 1 || agendaStep.rows[0]?.effectCount !== "0")
+      throw new Error("fixture_queue_old_step_persisted_state_invalid")
+    const oldStep = { stepId: agendaStep.rows[0]!.stepId }
 
     const steerClientMessageId = `agenda-queue-steer-${suffix}`
     let steerAccepted = false
