@@ -155,7 +155,7 @@ export async function loadOrCreateObjectivePlanningPersonaSnapshot(pool: Pick<pg
       await client.query("COMMIT"); committed = true
       return resultFromPayload(payload)
     }
-    const facts = await client.query<ObjectivePlanningPersonaFactRow>(`SELECT "id","key","category","value","normalized_value" AS "normalizedValue","source","sourceRef","evidence","updated_at" AS "updatedAt"
+    const facts = await client.query<ObjectivePlanningPersonaFactRow>(`SELECT "id","key","category","value","normalized_value" AS "normalizedValue","source","source_ref" AS "sourceRef","evidence","updated_at" AS "updatedAt"
       FROM "persona_facts" WHERE "userId"=$1 AND "status"='confirmed' AND "revoked_at" IS NULL
         AND ("expires_at" IS NULL OR "expires_at">clock_timestamp()) AND "allowedUses" @> ARRAY['objective_planning']::text[]
       ORDER BY "key","normalized_value","id" LIMIT $2`, [lease.userId, OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT + 1])

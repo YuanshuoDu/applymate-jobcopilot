@@ -149,7 +149,7 @@ describe("objective-planning persona snapshot transaction boundary", () => {
     expect(fake.statements.some(statement => statement === "BEGIN ISOLATION LEVEL READ COMMITTED")).toBe(true)
     expect(fake.statements.some(statement => statement.includes("applymate:persona-facts:"))).toBe(true)
     expect(fake.statements.some(statement => statement.includes('INSERT INTO "agent_events"'))).toBe(true)
-    expect(fake.client.query.mock.calls.find(([statement]) => statement.includes('FROM "persona_facts"'))?.[0]).toContain('"sourceRef"')
+    expect(fake.client.query.mock.calls.find(([statement]) => statement.includes('FROM "persona_facts"'))?.[0]).toContain('"source_ref" AS "sourceRef"')
     expect(fake.statements.some(statement => statement.includes('INSERT INTO "agent_outbox"'))).toBe(true)
     expect(fake.client.query.mock.calls.find(([statement]) => statement.includes('FROM "persona_facts"'))?.[1])
       .toEqual([lease.userId, 33])
