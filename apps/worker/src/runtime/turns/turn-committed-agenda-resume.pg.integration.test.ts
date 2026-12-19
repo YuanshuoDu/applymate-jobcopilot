@@ -186,8 +186,12 @@ async function agendaStartProofDiagnostic(pool: Pool, facts: QueueFailureFacts):
       SELECT event."type" AS "eventType", COUNT(*)::int AS "count" FROM "agent_events" AS event
       WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."sequence" > $3
       GROUP BY event."type" ORDER BY event."type" LIMIT 12`, [facts.sessionId, facts.turnId, row.startSequence])).rows
-    const allowed = ["turn.started", "input.accepted", "step.started", "step.completed", "cognitive.agenda", "model.started",
-      "model.completed", "model.usage", "tool.call", "tool.result", "tool_call.completed", "tool_result.completed"]
+    const allowed = ["turn.started", "turn.wakeup", "turn.resumed", "session.pause_requested", "session.resume_requested", "session.resumed",
+      "session.paused", "session.pause_blocked", "turn.completed", "turn.failed", "step.started", "step.completed", "step.failed",
+      "item.started", "item.delta", "item.completed", "item.failed", "input.accepted", "input.consumed", "input.cancelled",
+      "tool_call.started", "tool_call.completed", "tool_call.failed", "policy.decision", "approval.requested", "approval.resolved",
+      "approval.consumed", "approval.expired", "question.answered", "question.cancelled", "external_action.reserved",
+      "cognitive.agenda", "model.started", "model.completed", "model.usage", "tool.call", "tool.result", "tool_result.completed"]
     const events = laterTypes.map(item => `${safeCategory(item.eventType, allowed)}:${safeCount(item.count)}`).join(",") || "none"
     return `step_${safeCategory(row.stepStatus, STEP_STATES)}_attempt_one_${yesNo(row.stepAttempt === 1)}_unfinished_${yesNo(row.stepUnfinished)}`
       + `_effects_clear_${yesNo(row.stepUnstartedEffects)}_profile_${yesNo(row.profileValid)}_starts_${safeCount(row.candidateCount)}`
