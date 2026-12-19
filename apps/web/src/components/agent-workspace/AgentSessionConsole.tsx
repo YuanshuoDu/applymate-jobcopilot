@@ -9,6 +9,7 @@ import { SessionFocusPanel } from './SessionFocusPanel'
 import { useI18n } from '@/lib/i18n'
 import { AgentTaskHistoryMemoryConsent } from './AgentTaskHistoryMemoryConsent'
 import { AgentSearchFootprintMemoryConsent } from './AgentSearchFootprintMemoryConsent'
+import { SessionObjectivePersonaMemoryDisclosure } from './SessionObjectivePersonaMemoryDisclosure'
 import { EmptyText } from './AgentSessionConsoleParts'
 
 function statusColor(status: string): string {
@@ -222,6 +223,7 @@ export function AgentSessionConsole({
           })}
         </div>
         <SessionFocusPanel sessionId={selectedSessionId} onAttentionChange={onAttentionChange} />
+        <SessionObjectivePersonaMemoryDisclosure sessionId={selectedSessionId} />
         <AgentSessionTools
           onCreate={onNewChat}
           onSessionStarted={(sessionId, policy) => {
