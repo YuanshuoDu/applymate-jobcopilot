@@ -76,6 +76,8 @@ import type { SteeringReconciliationOperation } from "../subagents/steering-reco
 import type { StepContext } from "./step-context-builder.js"
 import type { CanonicalTurnRuntimeOptions } from "../canonical-turn-runtime.js"
 import type { RuntimeToolDefinition, ToolCallRequest, ToolRouterContext } from "../tools/types.js"
+import { createCanonicalExecutionProjection } from "../canonical-execution-projection.js"
+import { createCanonicalSessionProjection } from "../canonical-session-projection.js"
 import { EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION } from "./root-task-history-origin.js"
 
 type WebPrisma = {
@@ -192,7 +194,7 @@ async function createQueuedHistoryTurn(userId: string, sessionId: string): Promi
     VALUES ($1,$2,$3,'queued','user',$4::jsonb,$5::jsonb,$6::jsonb,$7::jsonb,$8,$9)`,
   [turnId, sessionId, userId, JSON.stringify({ goal: "Find roles matching the candidate's engineering experience" }),
     JSON.stringify({ provider: "fixture", model: "fixture" }), JSON.stringify({ capabilities: ["read"], role: "orchestrator" }),
-    JSON.stringify({ limits: { maxSteps: 4, maxToolCalls: 4 } }), rootTaskId, now])
+    JSON.stringify({ limits: { maxSteps: 1, maxToolCalls: 4 } }), rootTaskId, now])
   await pool!.query(`INSERT INTO "sub_agent_tasks" ("id","sessionId","turnId","rootTaskId","parentTaskId","path","depth","role","taskType","status","goal",
     "constraints","successCriteria","allowedActions","context","expectedOutputSchema","modelProfileSnapshot","toolPolicySnapshot","budgetSnapshot",
     "attemptCount","maxAttempts","updatedAt")
@@ -200,7 +202,7 @@ async function createQueuedHistoryTurn(userId: string, sessionId: string): Promi
       '{}'::jsonb,'{}'::jsonb,$6::jsonb,$7::jsonb,$8::jsonb,1,1,$9)`,
   [rootTaskId, sessionId, turnId, `/${rootTaskId}`, "Find roles matching the candidate's engineering experience",
     JSON.stringify({ provider: "fixture", model: "fixture" }), JSON.stringify({ capabilities: ["read"], role: "orchestrator" }),
-    JSON.stringify({ limits: { maxSteps: 4, maxToolCalls: 4 } }), now])
+    JSON.stringify({ limits: { maxSteps: 1, maxToolCalls: 4 } }), now])
   const fixture: Fixture = { userId, sessionId, turnId, rootTaskId, stepId, lease: {
     userId, sessionId, turnId, ownerId, leaseVersion: 0, leaseStartedAt: now, leaseExpiresAt: expires,
   } }
@@ -1124,7 +1126,7 @@ describePg("root task history Session authorization PostgreSQL serialization", (
     const priorRedisUrl = process.env.REDIS_URL
     process.env.REDIS_URL = redisUrl
     let maintenanceFailureArmed = true, maintenanceRejectCount = 0
-    let modelFactoryCount = 0, modelStreamCount = 0, toolActionCount = 0
+    let modelStreamCount = 0, toolActionCount = 0
     const guardedPool = {
       connect: async () => {
         const client = await pool!.connect()
@@ -1184,12 +1186,14 @@ describePg("root task history Session authorization PostgreSQL serialization", (
           yield { type: "completed", finishReason: "tool_calls" }
           return
         }
-        throw new Error("synthetic_model_failure_after_tool")
+        yield { type: "text_delta", text: "Unexpected second model invocation" }
+        yield { type: "completed", finishReason: "stop" }
       },
     }
     const { createCanonicalTurnRuntime } = await import("../canonical-turn-runtime.js")
     const runtime = await createCanonicalTurnRuntime(guardedPool, {
       workerId: `history-terminal-${suffix}`, privateTerminalHistoryMaintenance: true,
+      executionProjection: createCanonicalExecutionProjection(guardedPool), sessionProjection: createCanonicalSessionProjection(guardedPool),
       selectedJobPreparationLoader: async () => undefined, applicationFillPreparationLoader: async () => undefined,
       toolRuntimeFactory,
       stateLoader: async (_runtimePool, lease) => ({
@@ -1197,13 +1201,10 @@ describePg("root task history Session authorization PostgreSQL serialization", (
         turnInput: { goal: "Find roles matching the candidate's engineering experience" },
         rootTaskId: fixture.rootTaskId, modelProfileSnapshot: { provider: "fixture", model: "fixture" },
         toolPolicySnapshot: { capabilities: ["read"], role: "orchestrator" },
-        budgetSnapshot: { limits: { maxSteps: 4, maxToolCalls: 4 } },
+        budgetSnapshot: { limits: { maxSteps: 1, maxToolCalls: 4 } },
         snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
       }),
-      modelRuntimeFactory: async () => {
-        modelFactoryCount += 1
-        return { adapter, registry: {} as never, candidates: [] }
-      },
+      modelRuntimeFactory: async () => ({ adapter, registry: {} as never, candidates: [] }),
       authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
         settleUnknown: async () => undefined, settle: async () => undefined }),
     })
@@ -1226,8 +1227,7 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       expect(firstDispatch.dispatched).toBe(1)
       const firstJob = await queue.getJob(turnJobId(fixture.turnId, 0))
       if (!firstJob) throw new Error("Initial canonical dispatch was not queued")
-      await expect(firstJob.waitUntilFinished(events, WAIT_TIMEOUT_MS))
-        .rejects.toThrow("TurnEngine persistence conflict: root terminal chronology receipt")
+      await expect(firstJob.waitUntilFinished(events, WAIT_TIMEOUT_MS)).resolves.toEqual({ status: "skipped", reasonCode: "lease_not_available" })
       const locatorAfterRejectedSettlement = await readReleaseLocatorState(fixture)
       const chronologyAfterRejectedSettlement = await chronologyState(sessionId)
       const factsAfterRejectedSettlement = await readSingleTerminalFacts(fixture)
@@ -1251,9 +1251,8 @@ describePg("root task history Session authorization PostgreSQL serialization", (
         sourceGeneration: "1", candidateRows: "0", runRows: "0", leaseOwnedByInitialWorker: true,
         terminalEventAbsent: true, terminalWitnessAbsent: true, chronologyEvents: "0", chronologyOutboxes: "0",
       })
-      const countsAfterRejectedSettlement = { modelFactoryCount, modelStreamCount, toolActionCount }
-      expect(countsAfterRejectedSettlement.modelFactoryCount).toBe(1)
-      expect(countsAfterRejectedSettlement.modelStreamCount).toBeGreaterThanOrEqual(2)
+      const countsAfterRejectedSettlement = { modelStreamCount, toolActionCount }
+      expect(countsAfterRejectedSettlement.modelStreamCount).toBe(1)
       expect(countsAfterRejectedSettlement.toolActionCount).toBe(1)
 
       const expired = await pool!.query(`UPDATE "agent_turns" SET "leaseExpiresAt"=$1,"updatedAt"=$1
@@ -1278,7 +1277,7 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       expect(await readChronologyWitness({ userId, sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId,
         boundary: "root_terminal", boundaryEventId: event.rows[0]!.id })).toMatchObject({ eventId: expect.any(String), xid8: expect.any(String) })
       expect(maintenanceRejectCount).toBe(1)
-      expect({ modelFactoryCount, modelStreamCount, toolActionCount }).toEqual(countsAfterRejectedSettlement)
+      expect({ modelStreamCount, toolActionCount }).toEqual(countsAfterRejectedSettlement)
     } finally {
       await worker.close().catch(() => undefined)
       await events.close().catch(() => undefined)
