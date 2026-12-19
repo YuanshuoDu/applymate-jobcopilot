@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
-import { Pool } from "pg"
+import { Pool, type QueryConfig } from "pg"
 import { Redis } from "ioredis"
 import { describe, expect, it, vi } from "vitest"
 import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
@@ -183,27 +183,28 @@ async function rootTerminalFailureDiagnostic(pool: Pool, input: Readonly<{
   sessionId: string; turnId: string; rootTaskId: string; userId: string; terminal: Row
 }>): Promise<Readonly<Record<string, unknown>>> {
   try {
-    const [rootTask, steps, items, events] = await Promise.all([
-      pool.query<{ status: string; failureReason: string | null }>({
-        text: `SELECT task."status", task."failureReason" FROM "sub_agent_tasks" AS task
+    const rootTaskQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
+      text: `SELECT task."status", task."failureReason" FROM "sub_agent_tasks" AS task
          JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
          JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
          WHERE task."id" = $3 AND task."sessionId" = $1 AND task."turnId" = $2 AND task."rootTaskId" = $3
            AND turn."rootTaskId" = $3 AND task."id" = turn."rootTaskId"
            AND session."userId" = $4 AND turn."userId" = $4 LIMIT 1`,
-        values: [input.sessionId, input.turnId, input.rootTaskId, input.userId], query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
-      }),
-      pool.query<{ status: string; errorCode: string | null; finishReason: string | null }>({
-        text: `SELECT step."status", step."errorCode", step."finishReason" FROM "agent_steps" AS step
+      values: [input.sessionId, input.turnId, input.rootTaskId, input.userId],
+      query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+    }
+    const stepsQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
+      text: `SELECT step."status", step."errorCode", step."finishReason" FROM "agent_steps" AS step
          JOIN "agent_sessions" AS session ON session."id" = step."sessionId"
          JOIN "agent_turns" AS turn ON turn."id" = step."turnId" AND turn."sessionId" = step."sessionId"
          WHERE step."sessionId" = $1 AND step."turnId" = $2 AND step."taskId" = $3
            AND turn."rootTaskId" = $3 AND session."userId" = $4 AND turn."userId" = $4
          ORDER BY step."ordinal", step."attempt" LIMIT 16`,
-        values: [input.sessionId, input.turnId, input.rootTaskId, input.userId], query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
-      }),
-      pool.query<{ type: string; content: unknown; contentOversized: boolean }>({
-        text: `SELECT item."type",
+      values: [input.sessionId, input.turnId, input.rootTaskId, input.userId],
+      query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+    }
+    const itemsQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
+      text: `SELECT item."type",
            CASE WHEN octet_length(item."content"::text) <= $5 THEN item."content" ELSE NULL END AS "content",
            octet_length(item."content"::text) > $5 AS "contentOversized"
          FROM "agent_items" AS item
@@ -213,20 +214,25 @@ async function rootTerminalFailureDiagnostic(pool: Pool, input: Readonly<{
            AND item."type" IN ('tool_call', 'tool_result') AND turn."rootTaskId" = $3
            AND session."userId" = $4 AND turn."userId" = $4
          ORDER BY item."createdAt", item."id" LIMIT 32`,
-        values: [input.sessionId, input.turnId, input.rootTaskId, input.userId, ROOT_DIAGNOSTIC_ITEM_CONTENT_MAX_BYTES],
-        query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
-      }),
-      pool.query<{ type: string }>({
-        text: `SELECT event."type" FROM "agent_events" AS event
+      values: [input.sessionId, input.turnId, input.rootTaskId, input.userId, ROOT_DIAGNOSTIC_ITEM_CONTENT_MAX_BYTES],
+      query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+    }
+    const eventsQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
+      text: `SELECT event."type" FROM "agent_events" AS event
          JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
          JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
          WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $3
            AND event."type" = ANY($5::text[]) AND turn."rootTaskId" = $3
            AND session."userId" = $4 AND turn."userId" = $4
          ORDER BY event."sequence" LIMIT 64`,
-        values: [input.sessionId, input.turnId, input.rootTaskId, input.userId, [...ROOT_DIAGNOSTIC_EVENTS]],
-        query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
-      }),
+      values: [input.sessionId, input.turnId, input.rootTaskId, input.userId, [...ROOT_DIAGNOSTIC_EVENTS]],
+      query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+    }
+    const [rootTask, steps, items, events] = await Promise.all([
+      pool.query<{ status: string; failureReason: string | null }, unknown[]>(rootTaskQuery),
+      pool.query<{ status: string; errorCode: string | null; finishReason: string | null }, unknown[]>(stepsQuery),
+      pool.query<{ type: string; content: unknown; contentOversized: boolean }, unknown[]>(itemsQuery),
+      pool.query<{ type: string }, unknown[]>(eventsQuery),
     ])
     const calls = items.rows.filter(row => row.type === "tool_call").map(row => record(row.content)).filter(Boolean)
     const results = items.rows.filter(row => row.type === "tool_result").map(row => record(row.content)).filter(Boolean)
