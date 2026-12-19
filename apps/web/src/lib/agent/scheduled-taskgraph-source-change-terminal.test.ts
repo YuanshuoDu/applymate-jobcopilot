@@ -37,6 +37,18 @@ function stateFor(stateOwner: ScheduledTaskGraphPipelineOwner = owner) {
     scheduledTaskGraphScheduledWaitId: "scheduled-question-1",
   };
 }
+function emptyAnalyzeStateFor(stateOwner: ScheduledTaskGraphPipelineOwner = owner) {
+  return {
+    nextStage: "prepare", analysisFailed: 0, scoutedJobs: [], scoredJobs: [],
+    scheduledTaskGraphAnalyzeSourceFingerprints: {},
+    scheduledTaskGraphClaim: { schemaVersion: "agent-harness.v2.scheduled-pipeline-claim.v1", key, claimToken, owner: stateOwner,
+      claimedAt: "2026-11-01T12:00:00.000Z", leaseExpiresAt: "2026-11-01T12:10:00.000Z" },
+    scheduledTaskGraphContinuation: { schemaVersion: "agent-harness.v2.scheduled-pipeline-continuation.v1", key, owner: stateOwner,
+      snapshotDigest: oldDigest, graphRevision: 9, evidenceDigest: "c".repeat(64) },
+    scheduledTaskGraphAnalyzeJournal: { schemaVersion: "agent-harness.v2.scheduled-taskgraph-analysis-journal.v2", key,
+      owner: stateOwner, attemptsByJob: {}, failedJobIds: [], sourceFingerprintsByJob: {} },
+  };
+}
 function liveTurn(digest = oldDigest) {
   return { id: owner.turnId, input: { scheduledAutomationSnapshot: { digest } } };
 }
@@ -81,6 +93,37 @@ describe("scheduled TaskGraph source-change terminalization", () => {
     const savedState = mocks.updateMany.mock.calls[0]?.[0]?.data?.state as Record<string, unknown>;
     for (const keyToClear of ["scoutedJobs", "scoredJobs", "scheduledTaskGraphAnalyzeJournal",
       "scheduledTaskGraphContinuation", "scheduledTaskGraphClaim", "scheduledTaskGraphAnalyzeSourceFingerprints"]) expect(savedState).not.toHaveProperty(keyToClear);
+  });
+  it("terminalizes a valid empty Analyze source change only for the exact current claim and owner", async () => {
+    const state = emptyAnalyzeStateFor();
+    const sourceChangeError = createAnalyzeSourceChangedErrorWithClaims([]);
+
+    await expect(terminalizeScheduledTaskGraphSourceChange({ owner, key, claimToken, attestationSnapshotDigest: oldDigest,
+      expectedStatus: "running", expectedState: state, sourceChangeError })).resolves.toBe("terminalized");
+
+    expect(mocks.queryRaw).toHaveBeenCalledTimes(2);
+    expect(mocks.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: owner.executionId, userId: owner.userId, sessionId: owner.sessionId,
+        status: "running", attemptCount: owner.executionAttemptCount, state: { equals: state } }),
+      data: expect.objectContaining({ status: "failed", error: "scheduled_pipeline_source_changed" }),
+    }));
+    expect(mocks.updateTask).not.toHaveBeenCalled();
+
+    resetMocks();
+    await expect(terminalizeScheduledTaskGraphSourceChange({ owner, key, claimToken: "different-claim",
+      attestationSnapshotDigest: oldDigest, expectedStatus: "running", expectedState: state, sourceChangeError }))
+      .resolves.toBe("not_confirmed");
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.queryRaw).not.toHaveBeenCalled();
+    expect(mocks.updateMany).not.toHaveBeenCalled();
+
+    resetMocks();
+    await expect(terminalizeScheduledTaskGraphSourceChange({ owner: { ...owner, userId: "foreign-user" }, key,
+      claimToken, attestationSnapshotDigest: oldDigest, expectedStatus: "running", expectedState: state, sourceChangeError }))
+      .resolves.toBe("not_confirmed");
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.queryRaw).not.toHaveBeenCalled();
+    expect(mocks.updateMany).not.toHaveBeenCalled();
   });
   it("rechecks the live snapshot digest under the Turn lock after route preflight", async () => {
     const state = stateFor();
