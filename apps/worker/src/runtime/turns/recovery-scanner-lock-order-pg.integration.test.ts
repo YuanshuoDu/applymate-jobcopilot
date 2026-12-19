@@ -978,8 +978,8 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
       // advance through the later candidate, finish that fixed sweep, then revisit the released row.
       await insertOrdinaryCandidate(ordinary, "2031-01-30 00:00:00.001")
       await insertOrdinaryCandidate(ordinaryTie, "2031-01-30 00:00:00.002")
-      const staleLaneIndex = RECOVERY_SCAN_LANES.indexOf("stale_in_progress")
-      await pool.query(`UPDATE public."agent_recovery_scanner_scheduler" SET "nextLane"=$1 WHERE "id"=1`, [staleLaneIndex])
+      const lockedSweepStaleLaneIndex = RECOVERY_SCAN_LANES.indexOf("stale_in_progress")
+      await pool.query(`UPDATE public."agent_recovery_scanner_scheduler" SET "nextLane"=$1 WHERE "id"=1`, [lockedSweepStaleLaneIndex])
       const candidateLockClient = await pool.connect()
       try {
         await candidateLockClient.query(`SET search_path TO "${schema}"`)
