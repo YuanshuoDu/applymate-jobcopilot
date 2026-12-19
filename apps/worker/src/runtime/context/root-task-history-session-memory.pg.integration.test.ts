@@ -58,7 +58,9 @@ import { createRootTaskHistoryObjectiveSnapshotIdentity, readRootTaskHistoryObje
 import { matchesAgentOutboxIdentity } from "../outbox-identity.js"
 import { readRootTaskHistoryFence, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
 import { readRootTaskHistoryCandidates } from "./root-task-history-source-store.js"
-import { parseTaskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId } from "../subagents/task-graph-snapshot.js"
+import { parseTaskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphFingerprint, taskGraphItemId, taskGraphProposalKey, taskGraphState } from "../subagents/task-graph-snapshot.js"
+import { writePlanReceipt } from "../subagents/task-graph-pg-events.js"
+import { persistGraphTransition, prepareGraphTransition } from "../subagents/task-graph-pg-lifecycle.js"
 import { buildCanonicalRootTaskHistoryContext } from "../canonical-turn-root-task-history.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import { createPgTaskGraphCommandPort } from "../subagents/pg-task-graph-command-port.js"
@@ -206,27 +208,83 @@ async function createQueuedHistoryTurn(userId: string, sessionId: string): Promi
   const fixture: Fixture = { userId, sessionId, turnId, rootTaskId, stepId, lease: {
     userId, sessionId, turnId, ownerId, leaseVersion: 0, leaseStartedAt: now, leaseExpiresAt: expires,
   } }
-  await addCanonicalTaskGraph(fixture)
+  await addCanonicalTaskGraph(fixture, true)
   await setMatchingHistoryObjective(fixture)
   return fixture
 }
 
-async function addCanonicalTaskGraph(fixture: Fixture): Promise<void> {
+async function addCanonicalTaskGraph(fixture: Fixture, persistProposal = false): Promise<void> {
   const childTaskId = `${fixture.rootTaskId}-history-source`
+  const proposal = { expectedRevision: 0, nodes: [{ key: "history-source", templateId: "analyst",
+    goal: "Preserve the historical source task", successCriteria: ["The historical task identity remains bound"], dependsOn: [] }] }
   const snapshot = parseTaskGraphSnapshot({ schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [{
     key: "history-source", templateId: "analyst", goal: "Preserve the historical source task",
     successCriteria: ["The historical task identity remains bound"], dependsOn: [], depth: 1, taskId: childTaskId,
   }] })
-  await pool!.query(`INSERT INTO "sub_agent_tasks" ("id","sessionId","turnId","rootTaskId","parentTaskId","path","depth","role","taskType",
-    "status","goal","constraints","successCriteria","allowedActions","context","expectedOutputSchema","result","modelProfileSnapshot",
-    "toolPolicySnapshot","budgetSnapshot","attemptCount","maxAttempts","completedAt","updatedAt")
-    VALUES ($1,$2,$3,$4,$4,$5,1,'analyst','job_analysis','completed',$6,'[]'::jsonb,$7::jsonb,'[]'::jsonb,
-      '{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,1,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-  [childTaskId, fixture.sessionId, fixture.turnId, fixture.rootTaskId, `/${fixture.rootTaskId}/history-source`,
-    "Preserve the historical source task", JSON.stringify(["The historical task identity remains bound"])])
-  await pool!.query(`INSERT INTO "agent_items" ("id","sessionId","turnId","taskId","type","status","revision","content","startedAt","completedAt","updatedAt")
-    VALUES ($1,$2,$3,$4,'task_graph','completed',1,$5::jsonb,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-  [taskGraphItemId(fixture.rootTaskId), fixture.sessionId, fixture.turnId, fixture.rootTaskId, JSON.stringify(snapshot)])
+  if (!persistProposal) {
+    await pool!.query(`INSERT INTO "sub_agent_tasks" ("id","sessionId","turnId","rootTaskId","parentTaskId","path","depth","role","taskType",
+      "status","goal","constraints","successCriteria","allowedActions","context","expectedOutputSchema","result","modelProfileSnapshot",
+      "toolPolicySnapshot","budgetSnapshot","attemptCount","maxAttempts","completedAt","updatedAt")
+      VALUES ($1,$2,$3,$4,$4,$5,1,'analyst','job_analysis','completed',$6,'[]'::jsonb,$7::jsonb,'[]'::jsonb,
+        '{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,1,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+    [childTaskId, fixture.sessionId, fixture.turnId, fixture.rootTaskId, `/${fixture.rootTaskId}/history-source`,
+      "Preserve the historical source task", JSON.stringify(["The historical task identity remains bound"])])
+    await pool!.query(`INSERT INTO "agent_items" ("id","sessionId","turnId","taskId","type","status","revision","content","startedAt","completedAt","updatedAt")
+      VALUES ($1,$2,$3,$4,'task_graph','completed',1,$5::jsonb,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+    [taskGraphItemId(fixture.rootTaskId), fixture.sessionId, fixture.turnId, fixture.rootTaskId, JSON.stringify(snapshot)])
+    return
+  }
+
+  const client = await pool!.connect()
+  const now = new Date()
+  try {
+    await client.query("BEGIN")
+    await client.query("SELECT set_config('app.user_id',$1,true)", [fixture.userId])
+    await client.query(`INSERT INTO "sub_agent_tasks" ("id","sessionId","turnId","rootTaskId","parentTaskId","path","depth","role","taskType",
+      "status","goal","constraints","successCriteria","allowedActions","context","expectedOutputSchema","modelProfileSnapshot",
+      "toolPolicySnapshot","budgetSnapshot","attemptCount","maxAttempts","updatedAt")
+      VALUES ($1,$2,$3,$4,$4,$5,1,'analyst','job_analysis','queued',$6,'[]'::jsonb,$7::jsonb,'[]'::jsonb,
+        '{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,0,1,$8)`,
+    [childTaskId, fixture.sessionId, fixture.turnId, fixture.rootTaskId, `/${fixture.rootTaskId}/history-source`,
+      "Preserve the historical source task", JSON.stringify(["The historical task identity remains bound"]), now])
+    const queuedState = taskGraphState(snapshot, 1, new Map([[childTaskId, { status: "queued" as const, failureReason: null }]]), [])
+    await writePlanReceipt(client, {
+      scope: { userId: fixture.userId, sessionId: fixture.sessionId, turnId: fixture.turnId,
+        rootTaskId: fixture.rootTaskId, parentTaskId: fixture.rootTaskId },
+      state: queuedState, snapshot, expectedRevision: 0, now, idempotencyKey: taskGraphProposalKey(fixture.rootTaskId, 0),
+      fingerprint: taskGraphFingerprint(proposal),
+      receipt: { status: "accepted", revision: 1, nodes: [{ key: "history-source", taskId: childTaskId, status: "queued" }], readyTaskIds: [childTaskId] },
+    })
+    const start = await prepareGraphTransition(client, {
+      taskId: childTaskId, sessionId: fixture.sessionId, type: "task.started", attemptCount: 1,
+    })
+    if (!start || "blocked" in start) throw new Error("Canonical history graph child could not be started")
+    const childOwner = `${fixture.lease.ownerId}-history-source`
+    const startedChild = await client.query(`UPDATE "sub_agent_tasks" AS task SET "status"='running', "attemptCount"=1,
+        "leaseOwner"=$6, "leaseExpiresAt"=$7, "startedAt"=$8, "updatedAt"=$8
+      WHERE task."id"=$1 AND task."sessionId"=$2 AND task."turnId"=$3 AND task."rootTaskId"=$4
+        AND task."parentTaskId"=$4 AND task."status"='queued' AND task."attemptCount"=0
+        AND EXISTS (SELECT 1 FROM "agent_sessions" AS session WHERE session."id"=$2 AND session."userId"=$5)` ,
+    [childTaskId, fixture.sessionId, fixture.turnId, fixture.rootTaskId, fixture.userId, childOwner, fixture.lease.leaseExpiresAt, now])
+    if (startedChild.rowCount !== 1) throw new Error("Canonical history graph child start lost its owner scope")
+    await persistGraphTransition(client, start, now)
+    const completion = await prepareGraphTransition(client, {
+      taskId: childTaskId, sessionId: fixture.sessionId, type: "task.completed", attemptCount: 1,
+    })
+    if (!completion || "blocked" in completion) throw new Error("Canonical history graph child could not be completed")
+    const completedChild = await client.query(`UPDATE "sub_agent_tasks" AS task SET "status"='completed', "result"='{}'::jsonb,
+        "leaseOwner"=NULL, "leaseExpiresAt"=NULL, "completedAt"=$7, "updatedAt"=$7
+      WHERE task."id"=$1 AND task."sessionId"=$2 AND task."turnId"=$3 AND task."rootTaskId"=$4
+        AND task."parentTaskId"=$4 AND task."status"='running' AND task."attemptCount"=1 AND task."leaseOwner"=$5
+        AND EXISTS (SELECT 1 FROM "agent_sessions" AS session WHERE session."id"=$2 AND session."userId"=$6)` ,
+    [childTaskId, fixture.sessionId, fixture.turnId, fixture.rootTaskId, childOwner, fixture.userId, now])
+    if (completedChild.rowCount !== 1) throw new Error("Canonical history graph child completion lost its owner scope")
+    await persistGraphTransition(client, completion, now)
+    await client.query("COMMIT")
+  } catch (error: unknown) {
+    await client.query("ROLLBACK").catch(() => undefined)
+    throw error
+  } finally { client.release() }
 }
 
 async function setConsent(userId: string, enabled: boolean, expectedVersion: number) {
@@ -1322,7 +1380,7 @@ describePg("root task history Session authorization PostgreSQL serialization", (
         maintenanceRejectCount: 1, rootFinishCalls: 1, rootFinishOutcome: "committed",
         terminalProofState: { rootRows: "1", rootFailed: true, rootLeaseFree: true,
           rootFirstAttempt: true, rootCompleted: true, rootOpen: true, rootNoNextAttempt: true,
-        failedEvents: "1", exactFailedEvent: true, failedEventErrorCode: "no_progress" },
+          failedEvents: "1", exactFailedEvent: true, failedEventErrorCode: "budget_exhausted" },
         turnStatus: "in_progress", rootStatus: "failed", turnEvents: "1", toolCalls: "1",
         sourceGeneration: "1", candidateRows: "0", runRows: "0", leaseOwnedByInitialWorker: true,
         terminalEventAbsent: true, terminalWitnessAbsent: true, chronologyEvents: "0", chronologyOutboxes: "0",
