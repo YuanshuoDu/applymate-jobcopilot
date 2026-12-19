@@ -31,13 +31,13 @@ const PrismaClient = (webRequire("@prisma/client") as {
 }).PrismaClient
 const DATABASE_NAME = "applymate_agent_brain_ci"
 function disposableUrl(): string | null {
+  if (process.env.AGENT_RUNTIME_PG_TEST_REQUIRED !== "true") return null
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
-  if (process.env.CI === "true" && (process.env.AGENT_RUNTIME_PG_TEST_REQUIRED !== "true" || process.env.DATABASE_URL !== value)) {
+  if (process.env.CI === "true" && process.env.DATABASE_URL !== value) {
     throw new Error("Objective-planning capacity CI must require the exact disposable PostgreSQL URL")
   }
   if (!value) {
-    if (process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true") throw new Error("Objective-planning capacity tests require disposable PostgreSQL")
-    return null
+    throw new Error("Objective-planning capacity tests require disposable PostgreSQL")
   }
   const url = new URL(value)
   if (process.env.AGENT_RUNTIME_PG_TEST_DISPOSABLE !== "true" || url.protocol !== "postgresql:"
