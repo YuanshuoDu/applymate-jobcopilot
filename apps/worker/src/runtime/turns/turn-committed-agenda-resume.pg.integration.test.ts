@@ -208,7 +208,7 @@ function safeQueueResultCategory(result: QueueRetirementResult): string {
 type QueueFailureFacts = Readonly<{
   sessionId: string; turnId: string; userId: string; rootTaskId: string; oldStepId: string; workerId: string
   steerClientMessageId: string; stateLoad: string; runtimeFailure: string; rootStage: "plan" | "execute_child" | "final" | "done"
-  runtimeFailureStage: string; runtimeHelperFailure: string; scoutProgress: string
+  runtimeFailureStage: string; runtimeFailureLocation: string; runtimeHelperFailure: string; scoutProgress: string
   modelCalls: number; childModelCalls: number; oldStepModelCalls: number; modelStartGateReached: boolean
   retirementUpdates: number; lostAcknowledgements: number; steerAccepted: boolean; plannedTask: boolean
   scoutVerified: boolean; waitReady: boolean; successorSawSteer: boolean
@@ -234,6 +234,17 @@ function safeRuntimeFailureStage(error: unknown): string {
   const frame = stack.split("\n").find(line => /[/\\]src[/\\]runtime[/\\]/.test(line) && !line.includes(".test."))
   const module = frame && /[/\\]([a-z0-9-]+)\.ts(?::\d+)?/i.exec(frame)?.[1]
   return module && (RUNTIME_FAILURE_MODULES as readonly string[]).includes(module) ? module : frame ? "other" : "missing"
+}
+function safeRuntimeFailureLocation(error: unknown): string {
+  const stack = error instanceof Error ? error.stack : undefined
+  if (typeof stack !== "string") return "missing"
+  const frame = stack.split("\n").find(line => /[/\\]src[/\\]runtime[/\\]/.test(line) && !line.includes(".test."))
+  const match = frame && /[/\\]([a-z0-9-]+)\.ts:(\d+)(?::\d+)?/i.exec(frame)
+  const module = match?.[1]
+  const line = Number(match?.[2])
+  if (!module || !(RUNTIME_FAILURE_MODULES as readonly string[]).includes(module)
+    || !Number.isSafeInteger(line) || line < 1 || line > 9999) return frame ? "other" : "missing"
+  return `${module}_line_${line}`
 }
 const TURN_ENGINE_HELPER_FAILURES: Readonly<Record<string, string>> = {
   "Pre-agenda retirement is inconsistent": "retirement_receipt_invalid",
@@ -400,6 +411,7 @@ async function queueFailureDiagnostic(pool: Pool, facts: QueueFailureFacts, resu
     + `_steer_seen_${yesNo(facts.successorSawSteer)}_steer_accepted_${yesNo(facts.steerAccepted)}`
     + `_model_start_gate_${facts.modelStartGateReached ? "reached" : "not_reached"}_retirement_${updates}_ack_${ack}`
     + `_runtime_stage_${safeCategory(facts.runtimeFailureStage, [...RUNTIME_FAILURE_MODULES, "none", "missing", "other"])}_result_${result ? safeQueueResultCategory(result) : "rejected"}_${durable}`
+    + `_runtime_location_${facts.runtimeFailureLocation}`
 }
 async function expireSyntheticAgendaLeases(
   pool: Pool,
@@ -584,13 +596,14 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     const ack = loseRetirementCommitAcknowledgement(pool, oldStep.stepId)
     let modelCalls = 0, childModelCalls = 0, oldStepModelCalls = 0, successorSawSteer = false
     let scoutVerified = false, waitReady = false
-    let queueStateLoad = "not_called", queueRuntimeFailure = "none", queueRuntimeFailureStage = "none"
+    let queueStateLoad = "not_called", queueRuntimeFailure = "none", queueRuntimeFailureStage = "none", queueRuntimeFailureLocation = "none"
     let queueRuntimeHelperFailure = "none", scoutProgress = "not_captured", modelStartGateReached = false
     let rootStage: "plan" | "execute_child" | "final" | "done" = "plan"
     let plannedTaskId: string | undefined
     const workerId = `agenda-queue-new-${suffix}`
     const failureFacts = (): QueueFailureFacts => ({ sessionId, turnId: turnId!, userId, rootTaskId: root.id, oldStepId: oldStep.stepId,
       workerId, steerClientMessageId, stateLoad: queueStateLoad, runtimeFailure: queueRuntimeFailure, runtimeFailureStage: queueRuntimeFailureStage,
+      runtimeFailureLocation: queueRuntimeFailureLocation,
       runtimeHelperFailure: queueRuntimeHelperFailure, scoutProgress, rootStage,
       modelCalls, childModelCalls, oldStepModelCalls, modelStartGateReached, retirementUpdates: ack.updates(),
       lostAcknowledgements: ack.lostAcknowledgements(), steerAccepted, plannedTask: plannedTaskId !== undefined,
@@ -739,6 +752,7 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
         catch (error: unknown) {
           queueRuntimeFailure = resumedFailureCategory(error)
           queueRuntimeFailureStage = safeRuntimeFailureStage(error)
+          queueRuntimeFailureLocation = safeRuntimeFailureLocation(error)
           queueRuntimeHelperFailure = safeTurnEngineHelperFailure(error, queueRuntimeFailureStage)
           throw error
         }
