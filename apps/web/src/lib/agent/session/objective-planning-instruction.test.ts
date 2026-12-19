@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { objectivePlanningInstructionEvidence, objectivePlanningInstructionSourceRef } from "./objective-planning-instruction-source-binding"
 
 const mocks = vi.hoisted(() => ({ sourceFence: vi.fn(), lock: vi.fn(), listInputs: vi.fn(), readInput: vi.fn(), listMailbox: vi.fn(), readMailbox: vi.fn() }))
@@ -28,7 +28,8 @@ const row = { id: "fact-1", userId: "owner-1", key: "objective_planning_instruct
   createdAt, updatedAt: createdAt }
 function objectiveFact(index: number, value = `preference-${index}`) {
   return { id: `base-fact-${index}`, key: `base-key-${index}`, category: "preference", value,
-    normalizedValue: value.trim().toLowerCase(), source: "manual", evidence: { label: `Preference ${index}` }, updatedAt: createdAt }
+    normalizedValue: value.trim().toLowerCase(), source: "manual", evidence: { label: `Preference ${index}` }, updatedAt: createdAt,
+    userId: "owner-1", allowedUses: ["objective_planning"], status: "confirmed", revokedAt: null, expiresAt: null }
 }
 
 function transaction() {
@@ -49,6 +50,7 @@ function database(tx: ReturnType<typeof transaction>) {
 }
 
 describe("objective planning instruction source binding", () => {
+  afterEach(() => vi.useRealTimers())
   beforeEach(() => {
     mocks.sourceFence.mockReset().mockResolvedValue(undefined); mocks.lock.mockReset()
     mocks.listInputs.mockReset().mockResolvedValue([sourceInput]); mocks.readInput.mockReset().mockResolvedValue(sourceInput)
@@ -108,6 +110,36 @@ describe("objective planning instruction source binding", () => {
     expect(tx.personaFact.findMany.mock.calls[1]?.[0]).toMatchObject({ where: {
       OR: [{ expiresAt: null }, { expiresAt: { gt: databaseNow } }],
     } })
+  })
+
+  it("uses the PostgreSQL clock for instruction visibility and replay when the app clock is ahead", async () => {
+    const tx = transaction(), expiresAt = new Date(createdAt.getTime() + 2)
+    const current = { ...row, evidence: objectivePlanningInstructionEvidence(sourceInput, requestId), expiresAt }
+    vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date(createdAt.getTime() + 3))
+    tx.personaFact.findMany.mockResolvedValue([current])
+    const listed = await listObjectivePlanningInstructions(database(tx), { userId: "owner-1", sessionId: "session-1" })
+    expect(listed.instructions[0]?.enabled).toBe(true)
+
+    const replay = await saveObjectivePlanningInstruction(database(tx), { userId: "owner-1", sessionId: "session-1" }, {
+      sourceKind: "agent_input", sourceId: inputId, text: current.value, requestId,
+    })
+    expect(replay.enabled).toBe(true)
+    expect(tx.personaFact.updateMany).not.toHaveBeenCalled()
+  })
+
+  it("allows owner-version revocation of an instruction regardless of app clock expiry", async () => {
+    const tx = transaction(), expiresAt = new Date(createdAt.getTime() + 2)
+    const current = { ...row, evidence: objectivePlanningInstructionEvidence(sourceInput, requestId), expiresAt }
+    vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date(createdAt.getTime() + 3))
+    tx.personaFact.findMany.mockResolvedValueOnce([current])
+    const revoked = await revokeObjectivePlanningInstruction(database(tx), "owner-1", {
+      instructionId: current.id, expectedVersion: current.updatedAt.toISOString(),
+    })
+    expect(revoked.enabled).toBe(false)
+    expect(tx.personaFact.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: current.id, userId: current.userId, updatedAt: current.updatedAt }),
+      data: expect.objectContaining({ allowedUses: [], updatedAt: new Date(current.updatedAt.getTime() + 1) }),
+    }))
   })
 
   it("rejects an oversized UTF-8 snapshot before storing a long instruction", async () => {

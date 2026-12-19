@@ -61,6 +61,12 @@ describe('objective planning consent messages', () => {
     expect(enabled[5]).toContain('下次创建目标规划快照时使用')
   })
 
+  it.each(languages)('explains capacity recovery without automatic retry in %s', lang => {
+    const capacity = personaObjectivePlanningMessage(lang, 'capacityExceeded')
+    expect(capacity.length).toBeGreaterThan(30)
+    expect(capacity).not.toContain('{')
+  })
+
   it.each(languages)('explains explicit user confirmation, advisory use and future-only revocation in %s', lang => {
     const disclosure = personaObjectivePlanningInstructionMessage(lang, 'instructionDisclosure')
     expect(disclosure.length).toBeGreaterThan(150)

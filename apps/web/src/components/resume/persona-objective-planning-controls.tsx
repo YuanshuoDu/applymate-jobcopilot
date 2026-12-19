@@ -9,6 +9,7 @@ export type ObjectivePlanningPersonaFact = {
   source: string; allowedUses: string[]; updatedAt: string; expiresAt: string | null
 }
 type ConsentChange = { kind: 'updated'; fact: ObjectivePlanningPersonaFact } | { kind: 'stale' } |
+  { kind: 'capacity_exceeded' } |
   { kind: 'stale_refresh_failed' } | { kind: 'stale_refresh_superseded' } | { kind: 'failed' }
 type LoadResult = 'loaded' | 'failed' | 'superseded'
 
@@ -49,6 +50,12 @@ export async function requestObjectivePlanningConsentChange(
       body: JSON.stringify({ factId: fact.id, key: fact.key, expectedValue: fact.value,
         expectedNormalizedValue: fact.normalizedValue, expectedUpdatedAt: fact.updatedAt, enabled }),
     })
+    if (response.status === 409) {
+      const payload: unknown = await response.json().catch(() => null)
+      if (isRecord(payload) && payload.error === 'objective_planning_capacity_exceeded') {
+        return { kind: 'capacity_exceeded' }
+      }
+    }
     if (response.status === 409 || response.status === 404) {
       try {
         const result = await refresh()
@@ -120,6 +127,7 @@ export function PersonaObjectivePlanningControls({ refreshKey }: { refreshKey: n
       fence.invalidate()
       setFacts(current => current.map(item => item.id === fact.id ? result.fact : item))
     } else if (result.kind === 'stale') setError(personaObjectivePlanningMessage(lang, 'stale'))
+    else if (result.kind === 'capacity_exceeded') setError(personaObjectivePlanningMessage(lang, 'capacityExceeded'))
     else if (result.kind === 'stale_refresh_failed') setError(personaObjectivePlanningMessage(lang, 'loadFailed'))
     else if (result.kind === 'stale_refresh_superseded') { /* A newer read owns the visible state. */ }
     else setError(personaObjectivePlanningMessage(lang, 'saveFailed'))

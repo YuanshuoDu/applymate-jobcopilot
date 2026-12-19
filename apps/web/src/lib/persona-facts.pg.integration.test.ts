@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { PrismaClient } from "@prisma/client"
+import { projectObjectivePlanningPersonaFacts } from "@jobcopilot/shared"
 
 import type { PersonaField } from "@/lib/persona"
 import {
@@ -81,6 +82,11 @@ describePg("PersonaFact PostgreSQL consent serialization", () => {
       expect(granted.fact.allowedUses).toContain("discovery")
       expect(new Date(granted.fact.updatedAt).getTime()).toBe(fixed.getTime() + 1)
 
+      const databaseClock = await client.$queryRaw<{ now: Date }[]>`SELECT clock_timestamp() AS "now"`
+      const databaseNow = databaseClock[0]?.now
+      if (!(databaseNow instanceof Date) || !Number.isFinite(databaseNow.getTime())) {
+        throw new Error("Expected the disposable PostgreSQL clock")
+      }
       const objectiveGranted = await setObjectivePlanningPersonaFactConsent(userId, consentInput({
         ...row, updatedAt: new Date(granted.fact.updatedAt),
       }, true), client)
@@ -88,7 +94,9 @@ describePg("PersonaFact PostgreSQL consent serialization", () => {
       if (objectiveGranted.kind !== "updated") throw new Error("Expected objective-planning grant")
       expect(objectiveGranted.fact.allowedUses).toContain("discovery")
       expect(objectiveGranted.fact.allowedUses).toContain("objective_planning")
-      expect(new Date(objectiveGranted.fact.updatedAt).getTime()).toBe(fixed.getTime() + 2)
+      const objectiveGrantVersion = new Date(objectiveGranted.fact.updatedAt).getTime()
+      expect(objectiveGrantVersion).toBeGreaterThanOrEqual(databaseNow.getTime())
+      expect(objectiveGrantVersion).toBeGreaterThan(new Date(granted.fact.updatedAt).getTime())
 
       const revoked = await setObjectivePlanningPersonaFactConsent(userId, {
         ...consentInput({ ...row, updatedAt: new Date(objectiveGranted.fact.updatedAt) }, false),
@@ -97,7 +105,8 @@ describePg("PersonaFact PostgreSQL consent serialization", () => {
       if (revoked.kind !== "updated") throw new Error("Expected objective-planning revoke")
       expect(revoked.fact.allowedUses).not.toContain("objective_planning")
       expect(revoked.fact.allowedUses).toContain("discovery")
-      expect(new Date(revoked.fact.updatedAt).getTime()).toBe(fixed.getTime() + 3)
+      const objectiveRevokeVersion = new Date(revoked.fact.updatedAt).getTime()
+      expect(objectiveRevokeVersion).toBe(objectiveGrantVersion + 1)
 
       const staleObjectiveGrant = await setObjectivePlanningPersonaFactConsent(userId, consentInput({
         ...row, updatedAt: new Date(objectiveGranted.fact.updatedAt),
@@ -111,7 +120,7 @@ describePg("PersonaFact PostgreSQL consent serialization", () => {
       if (discoveryRevoked.kind !== "updated") throw new Error("Expected discovery revoke")
       expect(discoveryRevoked.fact.allowedUses).not.toContain("discovery")
       expect(discoveryRevoked.fact.allowedUses).not.toContain("objective_planning")
-      expect(new Date(discoveryRevoked.fact.updatedAt).getTime()).toBe(fixed.getTime() + 4)
+      expect(new Date(discoveryRevoked.fact.updatedAt).getTime()).toBe(objectiveRevokeVersion + 1)
 
       const staleGrant = await setDiscoveryPersonaFactConsent(userId, {
         ...consentInput({ ...row, updatedAt: new Date(granted.fact.updatedAt) }, false),
@@ -183,5 +192,62 @@ describePg("PersonaFact PostgreSQL consent serialization", () => {
     expect(await setObjectivePlanningPersonaFactConsent(userId, input, client)).toEqual({ kind: "not_found" })
     const retained = await client.personaFact.findUniqueOrThrow({ where: { id: row.id } })
     expect(retained.allowedUses).toEqual(["objective_planning"])
+  })
+
+  it("keeps a legacy overflow grant no-op idempotent and allows a purpose revoke", async () => {
+    const client = prisma!, userId = await createOwner(client), rows = []
+    for (let index = 0; index < 33; index += 1) {
+      rows.push(await client.personaFact.create({ data: {
+        id: `overflow-${randomUUID()}`, userId, key: `overflow-${String(index).padStart(2, "0")}`,
+        category: "preferences", value: `value-${index}`, normalizedValue: `value-${index}`, source: "manual",
+        evidence: { label: `Label ${index}` }, status: "confirmed", allowedUses: ["objective_planning"], consentAt: new Date(),
+      } }))
+    }
+    expect(projectObjectivePlanningPersonaFacts(rows.map(row => ({ ...row, updatedAt: row.updatedAt }))).kind).toBe("overflow")
+    const first = rows[0]!
+    const noOp = await setObjectivePlanningPersonaFactConsent(userId, consentInput(first, true), client)
+    expect(noOp.kind).toBe("updated")
+    if (noOp.kind !== "updated") throw new Error("Expected the existing consent to remain idempotent")
+    expect(noOp.fact.updatedAt).toBe(first.updatedAt.toISOString())
+    const unchanged = await client.personaFact.findUniqueOrThrow({ where: { id: first.id } })
+    expect(unchanged.allowedUses).toEqual(["objective_planning"])
+    expect(unchanged.updatedAt).toEqual(first.updatedAt)
+
+    const revoked = await setObjectivePlanningPersonaFactConsent(userId, consentInput(unchanged, false), client)
+    expect(revoked.kind).toBe("updated")
+    if (revoked.kind !== "updated") throw new Error("Expected a purpose revoke to remain available during legacy overflow")
+    expect(revoked.fact.allowedUses).not.toContain("objective_planning")
+    expect(await client.personaFact.count({ where: { userId, status: "confirmed", revokedAt: null,
+      allowedUses: { has: "objective_planning" } } })).toBe(32)
+  })
+
+  it("rejects an overflowing multi-fact confirmation before changing either objective-planning fact", async () => {
+    const client = prisma!, userId = await createOwner(client), updatedAt = new Date("2026-10-24T12:00:00.000Z")
+    const labels = ["é".repeat(1_500), "界".repeat(1_000)]
+    const keys = ["target_location", "target_role"]
+    const values = ["Dublin", "Engineer"]
+    const rows = await Promise.all(keys.map((key, index) => client.personaFact.create({ data: {
+      id: `batch-${randomUUID()}`, userId, key, category: "preferences", value: values[index]!,
+      normalizedValue: values[index]!.toLowerCase(), source: "manual", evidence: { label: labels[index] },
+      status: "confirmed", allowedUses: ["form_fill", "objective_planning"], consentAt: updatedAt, updatedAt,
+    } })))
+    const rowProjection = (row: typeof rows[number], label: string) => ({ id: row.id, key: row.key,
+      category: row.category, value: row.value, normalizedValue: row.normalizedValue, source: row.source,
+      evidence: { label }, updatedAt })
+    const changedLabels = ["é".repeat(2_200), "界".repeat(1_500)]
+    expect(projectObjectivePlanningPersonaFacts(rows.map((row, index) => rowProjection(row, changedLabels[index]!))).kind).toBe("overflow")
+    for (let index = 0; index < rows.length; index += 1) {
+      const singleChange = rows.map((row, rowIndex) => rowProjection(row,
+        rowIndex === index ? changedLabels[rowIndex]! : labels[rowIndex]!))
+      expect(projectObjectivePlanningPersonaFacts(singleChange).kind).toBe("accepted")
+    }
+    const before = rows.map(row => ({ id: row.id, key: row.key, category: row.category, evidence: row.evidence,
+      allowedUses: row.allowedUses, updatedAt: row.updatedAt }))
+    const fields: PersonaField[] = rows.map((row, index) => ({ key: row.key, category: row.category,
+      label: changedLabels[index]!, value: row.value, confidence: 1, source: row.source, updatedAt: updatedAt.toISOString() }))
+    await expect(confirmPersonaFacts(userId, fields, client)).rejects.toMatchObject({ code: "objective_planning_capacity_exceeded" })
+    const after = await client.personaFact.findMany({ where: { id: { in: rows.map(row => row.id) } }, orderBy: { key: "asc" } })
+    expect(after.map(row => ({ id: row.id, key: row.key, category: row.category, evidence: row.evidence,
+      allowedUses: row.allowedUses, updatedAt: row.updatedAt }))).toEqual(before.sort((left, right) => left.key.localeCompare(right.key)))
   })
 })

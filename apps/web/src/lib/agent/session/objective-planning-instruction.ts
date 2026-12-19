@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto"
 import { Prisma, type PrismaClient } from "@prisma/client"
-import { OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT, projectObjectivePlanningPersonaFacts,
-  type ObjectivePlanningPersonaFactRow } from "@jobcopilot/shared"
 import { acquireSourceMaterialFence } from "@/lib/agent/source-material-fence"
 import { isObjectivePlanningInstructionFact, lockPersonaFacts, newObjectivePlanningInstructionKey,
   normalizePersonaFactValue, nextPersonaFactVersion,
   OBJECTIVE_PLANNING_INSTRUCTION_CATEGORY as CATEGORY,
   type ObjectivePlanningInstructionFact as Fact } from "@/lib/persona-facts"
+import { checkObjectivePlanningPersonaCapacity, type ObjectivePlanningCapacityFact,
+  type ObjectivePlanningPersonaCapacityChange, readObjectivePlanningPersonaDatabaseNow } from "@/lib/objective-planning-persona-capacity"
 import { listObjectivePlanningInstructionSources, readObjectivePlanningInstructionSource, objectivePlanningInstructionEvidence,
   objectivePlanningInstructionSourceRef, objectivePlanningInstructionSourceRefs, objectivePlanningEvidenceMatchesSource,
   parseObjectivePlanningInstructionBinding, type ObjectivePlanningInstructionSelector,
@@ -41,14 +41,14 @@ function text(value: unknown, limit = MAX_TEXT_BYTES): value is string {
     && Buffer.byteLength(value, "utf8") <= limit
 }
 function validId(value: unknown): value is string { return typeof value === "string" && value.length > 0 && value.length <= 128 && value.trim() === value }
-function view(row: Fact, source: VerifiedSource | null): Instruction {
+function view(row: Fact, source: VerifiedSource | null, now?: Date): Instruction {
   const createdAt = iso(row.createdAt), updatedAt = iso(row.updatedAt)
   const binding = parseObjectivePlanningInstructionBinding(row.evidence, row.sourceRef)
   if (!createdAt || !updatedAt || !isObjectivePlanningInstructionFact(row) || !binding
     || source && !objectivePlanningEvidenceMatchesSource(row.evidence, row.sourceRef, source)) error("planning_instruction_unavailable")
   return { id: row.id, ...binding.selector, sourceSessionId: binding.sourceSessionId, sourceText: source?.text ?? null, text: row.value,
-    enabled: row.status === "confirmed" && row.revokedAt === null && (!row.expiresAt || row.expiresAt > new Date())
-      && row.allowedUses.includes(PURPOSE), version: updatedAt, createdAt, updatedAt }
+    enabled: row.status === "confirmed" && row.revokedAt === null && row.allowedUses.includes(PURPOSE)
+      && (!row.expiresAt || !!now && row.expiresAt > now), version: updatedAt, createdAt, updatedAt }
 }
 
 export async function listObjectivePlanningInstructions(database: Database, scope: Scope): Promise<{
@@ -57,6 +57,8 @@ export async function listObjectivePlanningInstructions(database: Database, scop
   return database.$transaction(async tx => {
     const session = await tx.agentSession.findFirst({ where: { id: scope.sessionId, userId: scope.userId }, select: { id: true } })
     if (!session) error("planning_instruction_not_found")
+    const now = await readObjectivePlanningPersonaDatabaseNow(tx)
+    if (!now) error("planning_instruction_unavailable")
     const verifiedSources = await listObjectivePlanningInstructionSources(tx, scope.userId, scope.sessionId)
     const sources: SourceOption[] = verifiedSources.map(source => source.sourceKind === "task_mailbox"
       ? { sourceKind: source.sourceKind, sourceId: source.sourceId, turnId: source.turnId, taskId: source.taskId,
@@ -74,7 +76,7 @@ export async function listObjectivePlanningInstructions(database: Database, scop
       const source = await readObjectivePlanningInstructionSource(tx, scope.userId, binding.sourceSessionId, binding.selector,
         { historical: true, lockRows: false })
       if (source && !objectivePlanningEvidenceMatchesSource(row.evidence, row.sourceRef, source)) error("planning_instruction_unavailable")
-      instructions.push(view(row, source))
+      instructions.push(view(row, source, now))
     }
     return { sources, instructions }
   }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
@@ -102,29 +104,25 @@ function existingFact(rows: readonly Fact[], source: VerifiedSource): Fact | nul
     || !objectivePlanningEvidenceMatchesSource(row.evidence, row.sourceRef, source))) error("planning_instruction_unavailable")
   return rows[0] ?? null
 }
-function enabled(row: Fact): boolean { return row.status === "confirmed" && row.revokedAt === null
-  && (!row.expiresAt || row.expiresAt > new Date()) && row.allowedUses.includes(PURPOSE) }
+function enabled(row: Fact, now: Date): boolean { return row.status === "confirmed" && row.revokedAt === null
+  && row.allowedUses.includes(PURPOSE) && (!row.expiresAt || row.expiresAt > now) }
 function factForSource(tx: Client, userId: string, selector: ObjectivePlanningInstructionSelector): Promise<Fact[]> {
   return tx.personaFact.findMany({ where: { userId, category: CATEGORY, sourceRef: { in: [...objectivePlanningInstructionSourceRefs(selector)] } }, take: 2 }) as unknown as Promise<Fact[]>
 }
-async function assertCapacity(tx: Client, userId: string, candidate: ObjectivePlanningPersonaFactRow, replaceId?: string): Promise<void> {
-  const clockRows = await tx.$queryRaw<{ now: unknown }[]>`SELECT clock_timestamp() AS "now"`
-  const now = clockRows.length === 1 ? clockRows[0]?.now : null
-  if (!(now instanceof Date) || !Number.isFinite(now.getTime())) error("planning_instruction_unavailable")
-  const query = await tx.personaFact.findMany({ where: { userId, status: "confirmed", revokedAt: null,
-    OR: [{ expiresAt: null }, { expiresAt: { gt: now } }], allowedUses: { has: PURPOSE } },
-    orderBy: [{ key: "asc" }, { normalizedValue: "asc" }, { id: "asc" }], take: OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT + 1,
-    select: { id: true, key: true, category: true, value: true, normalizedValue: true, source: true, evidence: true, updatedAt: true } })
-  const rows = query as unknown as ObjectivePlanningPersonaFactRow[]
-  if (rows.length > OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT || replaceId && !rows.some(row => row.id === replaceId)) error("planning_instruction_capacity_exceeded")
-  const projection = projectObjectivePlanningPersonaFacts([...rows.filter(row => row.id !== replaceId), candidate])
-  if (projection.kind === "overflow") error("planning_instruction_capacity_exceeded")
+function capacityFact(row: Fact, patch: Partial<Fact> = {}): ObjectivePlanningCapacityFact {
+  return { ...row, ...patch }
 }
-async function saveFact(tx: Client, input: { userId: string; source: VerifiedSource; text: string; requestId: string }): Promise<Fact> {
+async function assertCapacity(tx: Client, userId: string, changes: readonly ObjectivePlanningPersonaCapacityChange[], now: Date): Promise<void> {
+  const result = await checkObjectivePlanningPersonaCapacity(tx, userId, changes, now)
+  if (result.kind === "capacity_exceeded") error("planning_instruction_capacity_exceeded")
+  if (result.kind === "stale") error("planning_instruction_stale")
+  if (result.kind === "unavailable") error("planning_instruction_unavailable")
+}
+async function saveFact(tx: Client, input: { userId: string; source: VerifiedSource; text: string; requestId: string; now: Date }): Promise<Fact> {
   const selector = { sourceKind: input.source.sourceKind, sourceId: input.source.sourceId }
   const sourceRef = objectivePlanningInstructionSourceRef(selector)
   const previous = existingFact(await factForSource(tx, input.userId, selector), input.source)
-  const now = new Date(), normalizedValue = normalizePersonaFactValue(input.text), evidence = objectivePlanningInstructionEvidence(input.source, input.requestId)
+  const now = input.now, normalizedValue = normalizePersonaFactValue(input.text), evidence = objectivePlanningInstructionEvidence(input.source, input.requestId)
   const persistedEvidence = evidence as Prisma.InputJsonValue
   if (previous) {
     const priorEvidence = parseObjectivePlanningInstructionBinding(previous.evidence, previous.sourceRef)
@@ -132,7 +130,7 @@ async function saveFact(tx: Client, input: { userId: string; source: VerifiedSou
       if (previous.value !== input.text) error("planning_instruction_source_conflict")
       return previous
     }
-    if (enabled(previous)) {
+    if (enabled(previous, now)) {
       if (previous.value !== input.text || previous.normalizedValue !== normalizedValue) error("planning_instruction_source_conflict")
       return previous
     }
@@ -141,20 +139,24 @@ async function saveFact(tx: Client, input: { userId: string; source: VerifiedSou
       normalizedValue, id: { not: previous.id } }, take: 1 })
     if (conflictingText.length) error("planning_instruction_source_conflict")
     const updatedAt = nextPersonaFactVersion(previous.updatedAt, now)
-    await assertCapacity(tx, input.userId, { id: previous.id, key: previous.key, category: CATEGORY, value: input.text,
-      normalizedValue, source: previous.source, evidence, updatedAt })
+    const allowedUses = [...new Set([...previous.allowedUses, PURPOSE])]
+    await assertCapacity(tx, input.userId, [{ before: null, after: capacityFact(previous, { sourceRef, value: input.text,
+      normalizedValue, evidence, allowedUses, status: "confirmed", revokedAt: null, expiresAt: null, updatedAt }) }], now)
     const result = await tx.personaFact.updateMany({ where: { id: previous.id, userId: input.userId, key: previous.key,
       category: CATEGORY, source: previous.source, sourceRef: previous.sourceRef, value: previous.value,
       normalizedValue: previous.normalizedValue, status: previous.status, revokedAt: null,
       expiresAt: previous.expiresAt, updatedAt: previous.updatedAt }, data: { sourceRef, value: input.text, normalizedValue,
-      allowedUses: [...new Set([...previous.allowedUses, PURPOSE])], status: "confirmed", revokedAt: null, expiresAt: null,
+      allowedUses, status: "confirmed", revokedAt: null, expiresAt: null,
       consentAt: now, updatedAt, evidence: persistedEvidence } })
     if (result.count !== 1) error("planning_instruction_stale")
     return { ...previous, sourceRef, value: input.text, normalizedValue, allowedUses: [...new Set([...previous.allowedUses, PURPOSE])],
       status: "confirmed", revokedAt: null, expiresAt: null, consentAt: now, updatedAt, evidence: persistedEvidence }
   }
   const id = randomUUID(), key = newObjectivePlanningInstructionKey()
-  await assertCapacity(tx, input.userId, { id, key, category: CATEGORY, value: input.text, normalizedValue, source: "manual", evidence, updatedAt: now })
+  const candidate: ObjectivePlanningCapacityFact = { id, userId: input.userId, key, category: CATEGORY, value: input.text,
+    normalizedValue, source: "manual", evidence, updatedAt: now, allowedUses: [PURPOSE], status: "confirmed",
+    revokedAt: null, expiresAt: null }
+  await assertCapacity(tx, input.userId, [{ before: null, after: candidate }], now)
   return tx.personaFact.create({ data: { id, userId: input.userId, key, category: CATEGORY, value: input.text,
     normalizedValue, source: "manual", sourceRef, evidence: persistedEvidence, confidence: 1, status: "confirmed",
     allowedUses: [PURPOSE], consentAt: now } }) as unknown as Promise<Fact>
@@ -172,8 +174,10 @@ export async function saveObjectivePlanningInstruction(database: Database, scope
     if (!session) error("planning_instruction_not_found")
     const source = await readObjectivePlanningInstructionSource(tx, scope.userId, scope.sessionId, selector)
     if (!source) error("planning_instruction_source_invalid")
-    const row = await saveFact(tx, { userId: scope.userId, source, text: value, requestId: request })
-    return view(row, source)
+    const now = await readObjectivePlanningPersonaDatabaseNow(tx)
+    if (!now) error("planning_instruction_unavailable")
+    const row = await saveFact(tx, { userId: scope.userId, source, text: value, requestId: request, now })
+    return view(row, source, now)
   }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted })
 }
 
@@ -202,19 +206,20 @@ export async function editObjectivePlanningInstruction(database: Database, userI
   return database.$transaction(async tx => {
     await acquireSourceMaterialFence(tx, [userId]); await lockPersonaFacts(tx, userId)
     const row = await ownedInstruction(tx, userId, raw.instructionId)
-    if (!enabled(row)) error("planning_instruction_stale")
+    const now = await readObjectivePlanningPersonaDatabaseNow(tx)
+    if (!now) error("planning_instruction_unavailable")
+    if (!enabled(row, now)) error("planning_instruction_stale")
     if (row.updatedAt.toISOString() !== raw.expectedVersion || !isObjectivePlanningInstructionFact(row)) error("planning_instruction_stale")
     const binding = await instructionSource(tx, userId, row)
-    if (row.value === value) return view(row, binding.source)
-    const normalizedValue = normalizePersonaFactValue(value), updatedAt = nextPersonaFactVersion(row.updatedAt), now = new Date()
+    if (row.value === value) return view(row, binding.source, now)
+    const normalizedValue = normalizePersonaFactValue(value), updatedAt = nextPersonaFactVersion(row.updatedAt, now)
     const conflict = await tx.personaFact.findMany({ where: { userId, key: row.key, normalizedValue, id: { not: row.id } }, take: 1 })
     if (conflict.length) error("planning_instruction_source_conflict")
-    await assertCapacity(tx, userId, { id: row.id, key: row.key, category: CATEGORY, value,
-      normalizedValue, source: row.source, evidence: row.evidence, updatedAt }, row.id)
+    await assertCapacity(tx, userId, [{ before: capacityFact(row), after: capacityFact(row, { value, normalizedValue, updatedAt }) }], now)
     const result = await tx.personaFact.updateMany({ where: { id: row.id, userId, key: row.key, sourceRef: row.sourceRef,
       updatedAt: expected, status: "confirmed", revokedAt: null }, data: { value, normalizedValue, updatedAt } })
     if (result.count !== 1) error("planning_instruction_stale")
-    return view({ ...row, value, normalizedValue, updatedAt }, binding.source)
+    return view({ ...row, value, normalizedValue, updatedAt }, binding.source, now)
   }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted })
 }
 
@@ -226,9 +231,9 @@ export async function revokeObjectivePlanningInstruction(database: Database, use
     await acquireSourceMaterialFence(tx, [userId]); await lockPersonaFacts(tx, userId)
     const row = await ownedInstruction(tx, userId, raw.instructionId)
     const binding = await instructionSource(tx, userId, row)
-    if (!enabled(row)) return view(row, binding.source)
+    if (row.status !== "confirmed" || row.revokedAt !== null || !row.allowedUses.includes(PURPOSE)) return view(row, binding.source)
     if (row.updatedAt.toISOString() !== raw.expectedVersion) error("planning_instruction_stale")
-    const allowedUses = row.allowedUses.filter(use => use !== PURPOSE), updatedAt = nextPersonaFactVersion(row.updatedAt)
+    const allowedUses = row.allowedUses.filter(use => use !== PURPOSE), updatedAt = nextPersonaFactVersion(row.updatedAt, row.updatedAt)
     const result = await tx.personaFact.updateMany({ where: { id: row.id, userId, key: row.key, sourceRef: row.sourceRef,
       updatedAt: expected, status: "confirmed", revokedAt: null }, data: { allowedUses, updatedAt } })
     if (result.count !== 1) error("planning_instruction_stale")
