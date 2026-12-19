@@ -208,7 +208,7 @@ function safeQueueResultCategory(result: QueueRetirementResult): string {
 type QueueFailureFacts = Readonly<{
   sessionId: string; turnId: string; userId: string; rootTaskId: string; oldStepId: string; workerId: string
   steerClientMessageId: string; stateLoad: string; runtimeFailure: string; rootStage: "plan" | "execute_child" | "final" | "done"
-  runtimeFailureStage: string; runtimeFailureLocation: string; runtimeHelperFailure: string; scoutProgress: string
+  runtimeFailureStage: string; runtimeFailureLocation: string; runtimeHelperFailure: string; agendaResumeReject: string; scoutProgress: string
   modelCalls: number; childModelCalls: number; oldStepModelCalls: number; modelStartGateReached: boolean
   retirementUpdates: number; lostAcknowledgements: number; steerAccepted: boolean; plannedTask: boolean
   scoutVerified: boolean; waitReady: boolean; successorSawSteer: boolean
@@ -228,6 +228,10 @@ function safeFailureCategory(value: unknown): string {
 const RUNTIME_FAILURE_MODULES = ["canonical-turn-runtime", "canonical-turn-state", "canonical-turn-agenda-resume", "turn-engine",
   "turn-engine-helpers", "turn-execution-loop", "turn-pre-agenda-resume", "turn-committed-agenda-resume", "turn-committed-agenda-supersession",
   "turn-committed-agenda-retirement-readback", "turn-engine-store", "root-task-store", "turn-queue", "lease-release"] as const
+const AGENDA_RESUME_REJECTIONS = ["not_observed", "step_snapshot_invalid", "previous_step_invalid", "previous_closure_invalid",
+  "previous_receipt_invalid", "agenda_missing", "agenda_mismatch", "steer_conflict", "successor_start_invalid",
+  "predecessor_changed", "closure_without_predecessor", "agenda_changed", "active_work_present", "model_start_present",
+  "steer_changed", "inputs_changed", "successor_start_changed"] as const
 function safeRuntimeFailureStage(error: unknown): string {
   const stack = error instanceof Error ? error.stack : undefined
   if (typeof stack !== "string") return "missing"
@@ -412,6 +416,7 @@ async function queueFailureDiagnostic(pool: Pool, facts: QueueFailureFacts, resu
     + `_model_start_gate_${facts.modelStartGateReached ? "reached" : "not_reached"}_retirement_${updates}_ack_${ack}`
     + `_runtime_stage_${safeCategory(facts.runtimeFailureStage, [...RUNTIME_FAILURE_MODULES, "none", "missing", "other"])}_result_${result ? safeQueueResultCategory(result) : "rejected"}_${durable}`
     + `_runtime_location_${facts.runtimeFailureLocation}`
+    + `_agenda_rejection_${safeCategory(facts.agendaResumeReject, AGENDA_RESUME_REJECTIONS)}`
 }
 async function expireSyntheticAgendaLeases(
   pool: Pool,
@@ -597,13 +602,14 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     let modelCalls = 0, childModelCalls = 0, oldStepModelCalls = 0, successorSawSteer = false
     let scoutVerified = false, waitReady = false
     let queueStateLoad = "not_called", queueRuntimeFailure = "none", queueRuntimeFailureStage = "none", queueRuntimeFailureLocation = "none"
+    let queueAgendaResumeReject = "not_observed"
     let queueRuntimeHelperFailure = "none", scoutProgress = "not_captured", modelStartGateReached = false
     let rootStage: "plan" | "execute_child" | "final" | "done" = "plan"
     let plannedTaskId: string | undefined
     const workerId = `agenda-queue-new-${suffix}`
     const failureFacts = (): QueueFailureFacts => ({ sessionId, turnId: turnId!, userId, rootTaskId: root.id, oldStepId: oldStep.stepId,
       workerId, steerClientMessageId, stateLoad: queueStateLoad, runtimeFailure: queueRuntimeFailure, runtimeFailureStage: queueRuntimeFailureStage,
-      runtimeFailureLocation: queueRuntimeFailureLocation,
+      runtimeFailureLocation: queueRuntimeFailureLocation, agendaResumeReject: queueAgendaResumeReject,
       runtimeHelperFailure: queueRuntimeHelperFailure, scoutProgress, rootStage,
       modelCalls, childModelCalls, oldStepModelCalls, modelStartGateReached, retirementUpdates: ack.updates(),
       lostAcknowledgements: ack.lostAcknowledgements(), steerAccepted, plannedTask: plannedTaskId !== undefined,
@@ -721,7 +727,8 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     runtime = await createCanonicalTurnRuntime(pool, { workerId, now: () => recoveryNow,
       stateLoader: async (statePool, stateLease, stateNow, stateOptions) => {
         try {
-          const state = await loadCanonicalTurnState(statePool, stateLease, stateNow, stateOptions)
+          const state = await loadCanonicalTurnState(statePool, stateLease, stateNow, { ...stateOptions,
+            onAgendaResumeRejected: reason => { queueAgendaResumeReject = reason } })
           queueStateLoad = "loaded"
           return state
         } catch (error: unknown) {

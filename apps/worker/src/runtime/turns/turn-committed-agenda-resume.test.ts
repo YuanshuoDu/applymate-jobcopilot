@@ -248,6 +248,12 @@ describe("committed agenda private reopening proof", () => {
     })
     return { client: { query } as unknown as Pick<pg.PoolClient, "query">, query }
   }
+  it("reports a closed reason when the latest persisted Step cannot form a recovery proof", async () => {
+    const report = vi.fn()
+    await expect(prepareCommittedAgendaStep(clientWithModel().client, resumeScope, [], receipt, report)).resolves.toBeNull()
+    expect(report).toHaveBeenCalledTimes(1)
+    expect(report).toHaveBeenCalledWith("step_snapshot_invalid")
+  })
   it("keeps proof unusable until activation and makes both handoffs one-shot", async () => {
     graphScopeLockMock.mockClear()
     const { client } = clientWithModel()
