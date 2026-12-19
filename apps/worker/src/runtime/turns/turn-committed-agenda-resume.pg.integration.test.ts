@@ -506,7 +506,7 @@ async function scoutFailureProjection(pool: Pool, input: Readonly<{
   userId: string; sessionId: string; turnId: string; rootTaskId: string; taskId: string; workerId: string; managerResult?: unknown
 }>): Promise<string> {
   const manager = record(input.managerResult)
-  const managerStatus = safeCategory(manager?.status, TASK_STATES)
+  const managerStatus = safeCategory(manager?.status, [...TASK_STATES, "retrying"])
   const managerFailure = manager?.failureReason == null ? "none" : safeCategory(manager.failureReason, [
     "invalid_structured_result", "task_graph_verification_unverified", "task_graph_verification_failed",
     "task_graph_verification_report_invalid", "turn_execution_failed", "budget_exhausted", "output_budget_exhausted",
@@ -518,7 +518,7 @@ async function scoutFailureProjection(pool: Pool, input: Readonly<{
     const result = await pool.query<{
       status: unknown; failureReason: unknown; taskResult: unknown; modelStarted: unknown; modelCompleted: unknown
       modelUsage: unknown; toolEvents: unknown; taskCreated: unknown; taskStarted: unknown; taskCompleted: unknown
-      taskFailed: unknown; taskCancelled: unknown; taskInterrupted: unknown
+      taskFailed: unknown; taskCancelled: unknown; taskInterrupted: unknown; childSteps: unknown; toolSummary: unknown
     }>(`SELECT task."status", task."failureReason", task."result" AS "taskResult",
         COUNT(event."id") FILTER (WHERE event."type" = 'model.started')::int AS "modelStarted",
         COUNT(event."id") FILTER (WHERE event."type" = 'model.completed')::int AS "modelCompleted",
@@ -530,7 +530,15 @@ async function scoutFailureProjection(pool: Pool, input: Readonly<{
         COUNT(event."id") FILTER (WHERE event."type" = 'task.completed')::int AS "taskCompleted",
         COUNT(event."id") FILTER (WHERE event."type" = 'task.failed')::int AS "taskFailed",
         COUNT(event."id") FILTER (WHERE event."type" = 'task.cancelled')::int AS "taskCancelled",
-        COUNT(event."id") FILTER (WHERE event."type" = 'task.interrupted')::int AS "taskInterrupted"
+        COUNT(event."id") FILTER (WHERE event."type" = 'task.interrupted')::int AS "taskInterrupted",
+        (SELECT jsonb_agg(jsonb_build_object('status', step."status", 'errorCode', step."errorCode")
+          ORDER BY step."ordinal", step."attempt") FROM "agent_steps" AS step
+          WHERE step."sessionId" = task."sessionId" AND step."turnId" = task."turnId" AND step."taskId" = task."id") AS "childSteps",
+        (SELECT jsonb_agg(jsonb_build_object('type', item."type", 'toolName', item."content"->>'toolName',
+          'status', COALESCE(item."content"->>'status', item."status'), 'errorCode', item."content"->>'errorCode')
+          ORDER BY item."createdAt") FROM "agent_items" AS item
+          WHERE item."sessionId" = task."sessionId" AND item."turnId" = task."turnId" AND item."taskId" = task."id"
+            AND item."type" IN ('tool_call', 'tool_result')) AS "toolSummary"
       FROM "sub_agent_tasks" AS task
       JOIN "agent_sessions" AS session ON session."id" = task."sessionId" AND session."userId" = $5
       JOIN "sub_agent_tasks" AS root ON root."id" = $4 AND root."sessionId" = task."sessionId"
@@ -555,6 +563,19 @@ async function scoutFailureProjection(pool: Pool, input: Readonly<{
     const verification = safeCategory(report?.status, ["passed", "failed", "unverified", "not_checked"])
     const structuredFailure = safeCategory(taskResult?.structuredOutputFailureCategory,
       ["missing_final_output", "result_too_large", "result_shape_invalid", "evidence_binding_invalid"])
+    const childSteps = Array.isArray(row.childSteps) ? row.childSteps.map(record).slice(0, 8).map(step => {
+      const error = step.errorCode == null ? "none" : safeCategory(step.errorCode, ["turn_execution_failed", "invalid_output",
+        "budget_exhausted", "output_budget_exhausted", "no_progress", "model_incomplete", "tool_execution_failed",
+        "provider_result_unknown_unconfirmed", "lease_lost", "final_unverified"])
+      return `${safeCategory(step.status, STEP_STATES)}_${error}`
+    }).join(",") || "none" : "unavailable"
+    const toolSummary = Array.isArray(row.toolSummary) ? row.toolSummary.map(record).slice(0, 12).map(item => {
+      const tool = safeCategory(item.toolName, ["jobs.search", "job.read", "scout.delegate", "scout.results", "agent.plan", "agent.wait"])
+      const status = safeCategory(item.status, ["queued", "streaming", "completed", "failed", "waiting", "running", "cancelled"])
+      const error = item.errorCode == null ? "none" : safeCategory(item.errorCode, ["tool_execution_failed", "invalid_output",
+        "lease_lost", "tool_not_available", "tool_not_allowed", "budget_exhausted"])
+      return `${tool}_${status}_${error}`
+    }).join(",") || "none" : "unavailable"
     return `scout_capture_captured_manager_${managerStatus}_manager_failure_${managerFailure}`
       + `_task_${safeCategory(row.status, TASK_STATES)}_failure_${failureReason}`
       + `_result_${taskResult ? "object" : row.taskResult == null ? "missing" : "other"}`
@@ -563,6 +584,7 @@ async function scoutFailureProjection(pool: Pool, input: Readonly<{
       + `_verification_${verification}_verification_object_${yesNo(report !== null)}`
       + `_events_model_started_${safeCount(row.modelStarted)}_model_completed_${safeCount(row.modelCompleted)}`
       + `_model_usage_${safeCount(row.modelUsage)}_tool_${safeCount(row.toolEvents)}`
+      + `_step_trace_${childSteps}_tool_trace_${toolSummary}`
       + `_task_created_${safeCount(row.taskCreated)}_task_started_${safeCount(row.taskStarted)}`
       + `_task_completed_${safeCount(row.taskCompleted)}_task_failed_${safeCount(row.taskFailed)}`
       + `_task_cancelled_${safeCount(row.taskCancelled)}_task_interrupted_${safeCount(row.taskInterrupted)}`
