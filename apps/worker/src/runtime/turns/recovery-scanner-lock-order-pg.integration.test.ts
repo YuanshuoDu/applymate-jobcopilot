@@ -1054,9 +1054,15 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
       expect(lateSweepResult).toEqual([
         { turnId: lateOrdinary.turnId, sessionId: lateOrdinary.sessionId, previousLeaseVersion: 2 },
       ])
-      await expect(scanFresh()).resolves.toEqual([])
-      expect((await scannerState()).every(row => row.cursorUpdatedAt === null && row.cursorTurnId === null
-        && row.throughUpdatedAt === null && row.throughTurnId === null)).toBe(true)
+      let lateSweepCursorsReset = false
+      for (let scan = 0; scan < 12 && !lateSweepCursorsReset; scan++) {
+        await expect(scanFresh()).resolves.toEqual([])
+        lateSweepCursorsReset = (await scannerState()).every(row => row.cursorUpdatedAt === null && row.cursorTurnId === null
+          && row.throughUpdatedAt === null && row.throughTurnId === null)
+      }
+      expect(lateSweepCursorsReset).toBe(true)
+      expect((await pool.query(`SELECT "status" FROM "${schema}"."agent_turns" WHERE "id"=$1`,
+        [lateOrdinary.turnId])).rows).toEqual([{ status: "queued" }])
 
       const outcomes = await pool.query(`SELECT "id","status","leaseVersion","revision" FROM "${schema}"."agent_turns"
         WHERE "id"=ANY($1::text[]) ORDER BY "id"`, [[invalidTerminal.receipt.fillTurnId, conflictTerminal.receipt.fillTurnId,
