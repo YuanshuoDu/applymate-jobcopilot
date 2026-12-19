@@ -149,6 +149,128 @@ function waitForTerminal(pool: Pool, turnId: string, timeoutMs = 110_000): Promi
     void poll()
   })
 }
+
+const ROOT_DIAGNOSTIC_STATUSES = new Set(["queued", "running", "streaming", "waiting_for_user", "waiting_for_approval", "waiting_for_dependency", "completed", "failed", "interrupted", "cancelled"])
+const ROOT_DIAGNOSTIC_FINISH_REASONS = new Set(["stop", "tool_calls", "length", "error"])
+const ROOT_DIAGNOSTIC_TOOL_NAMES = new Set(["agent.plan", "agent.wait"])
+const ROOT_DIAGNOSTIC_RESULT_STATUSES = new Set(["accepted", "duplicate", "rejected", "ready", "waiting", "timed_out", "failed", "error"])
+const ROOT_DIAGNOSTIC_ERROR_CODES = new Set([
+  "task_graph_plan_invalid", "task_graph_repair_retry_exhausted", "tool_execution_failed", "tool_result_storage_failed",
+  "tool_result_replay_uncertain", "model_output_invalid", "model_unavailable", "runtime_error", "lease_lost",
+  "turn_dispatch_failed", "context_overflow", "turn_failed", "no_progress", "task_graph_verification_unverified",
+])
+const ROOT_DIAGNOSTIC_EVENTS = ["model.started", "model.completed", "tool_call.started", "tool_call.completed",
+  "tool_call.failed", "step.started", "step.completed", "turn.failed"] as const
+const ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS = 2_000
+const ROOT_DIAGNOSTIC_ITEM_CONTENT_MAX_BYTES = 2_048
+const ROOT_DIAGNOSTIC_TERMINAL_ERRORS = new Map([
+  ["Expected accepted durable plan receipt", "scripted_plan_receipt_invalid"],
+  ["Initial Scout did not durably fail", "scripted_initial_wait_invalid"],
+  ["Root model request escaped its exact synthetic Turn scope", "synthetic_scope_mismatch"],
+])
+
+function safeDiagnosticEnum(value: unknown, allowed: ReadonlySet<string>): string {
+  return typeof value === "string" && allowed.has(value) ? value : value == null ? "missing" : "other"
+}
+function terminalErrorCategory(value: unknown): string {
+  if (typeof value !== "string" || value.length === 0) return "none"
+  if (ROOT_DIAGNOSTIC_ERROR_CODES.has(value)) return `error_code:${value}`
+  const known = ROOT_DIAGNOSTIC_TERMINAL_ERRORS.get(value)
+  if (known) return known
+  return "other"
+}
+async function rootTerminalFailureDiagnostic(pool: Pool, input: Readonly<{
+  sessionId: string; turnId: string; rootTaskId: string; userId: string; terminal: Row
+}>): Promise<Readonly<Record<string, unknown>>> {
+  try {
+    const [rootTask, steps, items, events] = await Promise.all([
+      pool.query<{ status: string; failureReason: string | null }>({
+        text: `SELECT task."status", task."failureReason" FROM "sub_agent_tasks" AS task
+         JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+         WHERE task."id" = $3 AND task."sessionId" = $1 AND task."turnId" = $2 AND task."rootTaskId" = $3
+           AND turn."rootTaskId" = $3 AND task."id" = turn."rootTaskId"
+           AND session."userId" = $4 AND turn."userId" = $4 LIMIT 1`,
+        values: [input.sessionId, input.turnId, input.rootTaskId, input.userId], query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+      }),
+      pool.query<{ status: string; errorCode: string | null; finishReason: string | null }>({
+        text: `SELECT step."status", step."errorCode", step."finishReason" FROM "agent_steps" AS step
+         JOIN "agent_sessions" AS session ON session."id" = step."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = step."turnId" AND turn."sessionId" = step."sessionId"
+         WHERE step."sessionId" = $1 AND step."turnId" = $2 AND step."taskId" = $3
+           AND turn."rootTaskId" = $3 AND session."userId" = $4 AND turn."userId" = $4
+         ORDER BY step."ordinal", step."attempt" LIMIT 16`,
+        values: [input.sessionId, input.turnId, input.rootTaskId, input.userId], query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+      }),
+      pool.query<{ type: string; content: unknown; contentOversized: boolean }>({
+        text: `SELECT item."type",
+           CASE WHEN octet_length(item."content"::text) <= $5 THEN item."content" ELSE NULL END AS "content",
+           octet_length(item."content"::text) > $5 AS "contentOversized"
+         FROM "agent_items" AS item
+         JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
+         WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."taskId" = $3
+           AND item."type" IN ('tool_call', 'tool_result') AND turn."rootTaskId" = $3
+           AND session."userId" = $4 AND turn."userId" = $4
+         ORDER BY item."createdAt", item."id" LIMIT 32`,
+        values: [input.sessionId, input.turnId, input.rootTaskId, input.userId, ROOT_DIAGNOSTIC_ITEM_CONTENT_MAX_BYTES],
+        query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+      }),
+      pool.query<{ type: string }>({
+        text: `SELECT event."type" FROM "agent_events" AS event
+         JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+         WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $3
+           AND event."type" = ANY($5::text[]) AND turn."rootTaskId" = $3
+           AND session."userId" = $4 AND turn."userId" = $4
+         ORDER BY event."sequence" LIMIT 64`,
+        values: [input.sessionId, input.turnId, input.rootTaskId, input.userId, [...ROOT_DIAGNOSTIC_EVENTS]],
+        query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+      }),
+    ])
+    const calls = items.rows.filter(row => row.type === "tool_call").map(row => record(row.content)).filter(Boolean)
+    const results = items.rows.filter(row => row.type === "tool_result").map(row => record(row.content)).filter(Boolean)
+    const planCalls = calls.filter(item => item?.toolName === "agent.plan")
+    const planCallIds = new Set(planCalls.map(item => item?.toolCallId).filter((value): value is string => typeof value === "string"))
+    const planCallCount = planCalls.length
+    const waitCallCount = calls.filter(item => item?.toolName === "agent.wait").length
+    const otherCallCount = calls.filter(item => !ROOT_DIAGNOSTIC_TOOL_NAMES.has(String(item?.toolName ?? ""))).length
+    const planResults = results.filter(item => typeof item?.toolCallId === "string" && planCallIds.has(item.toolCallId)).slice(0, 4).map(item => ({
+      status: safeDiagnosticEnum(record(item?.output)?.status, ROOT_DIAGNOSTIC_RESULT_STATUSES),
+      errorCode: safeDiagnosticEnum(item?.errorCode ?? record(item?.output)?.code, ROOT_DIAGNOSTIC_ERROR_CODES),
+    }))
+    const eventCounts = Object.fromEntries(ROOT_DIAGNOSTIC_EVENTS.map(type => [
+      type, Math.min(64, events.rows.filter(row => row.type === type).length),
+    ]))
+    const root = rootTask.rows[0]
+    return {
+      available: true,
+      turnStatus: safeDiagnosticEnum(input.terminal.status, ROOT_DIAGNOSTIC_STATUSES),
+      turnErrorPresent: typeof input.terminal.error === "string" && input.terminal.error.length > 0,
+      turnErrorCategory: terminalErrorCategory(input.terminal.error),
+      rootTaskStatus: safeDiagnosticEnum(root?.status, ROOT_DIAGNOSTIC_STATUSES),
+      rootFailureReason: safeDiagnosticEnum(root?.failureReason, ROOT_DIAGNOSTIC_ERROR_CODES),
+      stepCount: Math.min(16, steps.rows.length),
+      steps: steps.rows.map(step => ({
+        status: safeDiagnosticEnum(step.status, ROOT_DIAGNOSTIC_STATUSES),
+        errorCode: safeDiagnosticEnum(step.errorCode, ROOT_DIAGNOSTIC_ERROR_CODES),
+        finishReason: safeDiagnosticEnum(step.finishReason, ROOT_DIAGNOSTIC_FINISH_REASONS),
+      })),
+      toolCallCount: Math.min(32, calls.length),
+      agentPlanCallCount: planCallCount,
+      agentWaitCallCount: waitCallCount,
+      otherToolCallCount: otherCallCount,
+      toolResultCount: Math.min(32, results.length),
+      planResults,
+      oversizedToolItemCount: items.rows.filter(row => row.contentOversized).length,
+      eventCounts,
+      eventWindowCapped: events.rows.length === 64,
+      itemWindowCapped: items.rows.length === 32,
+    }
+  } catch {
+    return { available: false, reason: "exact_root_projection_unavailable" }
+  }
+}
 function expectFailedVerification(value: unknown, criterionId: string): void {
   const task = record(value)
   const report = record(task?.taskGraphVerificationReport ?? task?.verificationReport)
@@ -536,6 +658,10 @@ describeWithServices("independent TaskGraph waves through production child Worke
       const terminal = await waitForTerminal(db, turnId)
       phase = "verify_terminal"
       expect(terminal.status).toBe("failed")
+      if (!rootWaitRead && rootTaskId) {
+        const diagnostic = await rootTerminalFailureDiagnostic(db, { sessionId, turnId, rootTaskId, userId, terminal })
+        console.error("INDEPENDENT_WAVES_ROOT_TERMINAL_FAILURE " + JSON.stringify(diagnostic))
+      }
       expect(rootWaitRead).toBe(true)
       expect(selectedWaveKeys).toEqual(["independent-scout", "independent-analyst"])
       expect(deniedBefore).toEqual(deniedAfter)
