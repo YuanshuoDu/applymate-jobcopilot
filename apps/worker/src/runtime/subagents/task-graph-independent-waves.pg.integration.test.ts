@@ -244,7 +244,7 @@ async function rootTerminalFailureDiagnostic(pool: Pool, input: Readonly<{
     const planCallCount = planCalls.length
     const waitCallCount = calls.filter(item => item?.toolName === "agent.wait").length
     const otherCallCount = calls.filter(item => !ROOT_DIAGNOSTIC_TOOL_NAMES.has(String(item?.toolName ?? ""))).length
-    const planResults = results.filter(item => typeof item?.toolCallId === "string" && planCallIds.has(item.toolCallId)).slice(0, 4).map(item => ({
+    const planResults = results.filter(item => typeof item?.toolCallId === "string" && planCallIds.has(item.toolCallId)).slice(0, 6).map(item => ({
       status: safeDiagnosticEnum(record(item?.output)?.status, ROOT_DIAGNOSTIC_RESULT_STATUSES),
       errorCode: safeDiagnosticEnum(item?.errorCode ?? record(item?.output)?.code, ROOT_DIAGNOSTIC_ERROR_CODES),
     }))
