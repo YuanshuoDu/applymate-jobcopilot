@@ -141,11 +141,13 @@ export function createApplicationSubmissionRouteHandler(
             console.warn("[apply-worker] Could not release ambiguous submission start fence:", releaseError instanceof Error ? releaseError.message : String(releaseError));
           });
           try {
-            if (await finishApplicationTask(
+            const outcome = await finishApplicationTask(
               getPool(), applicationTaskId, "waiting_for_user", "submission_uncertain",
               UNCONFIRMED_SUBMISSION_MESSAGE, "submit", context.submissionIdentity!,
-            ) === "superseded") state.submissionSuperseded = true;
-            state.applicationTaskFinalized = true;
+            );
+            if (outcome === "superseded") state.submissionSuperseded = true;
+            else if (outcome === "current" || outcome === "already_current") state.applicationTaskFinalized = true;
+            else console.warn("[apply-worker] Ambiguous submission start remains pending exact attempt recovery.");
           } catch (stateError: unknown) {
             console.warn("[apply-worker] Could not persist ambiguous submission start state:", stateError instanceof Error ? stateError.message : String(stateError));
           }

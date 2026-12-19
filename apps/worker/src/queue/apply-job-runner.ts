@@ -26,13 +26,10 @@ import type { HarnessResult } from "../harness/agent-harness.js";
 import { APPLY_TIMEOUT_MS, createApplyJobFinalization, finalizeApplyJob, handleApplyJobFailure, persistStoppedSubmission } from "./apply-job-finalization.js";
 import { runApplyBrowserSession } from "./apply-browser-session.js";
 import { loadApprovedTurnScope } from "./application-submission-route-gate.js";
-import { handOffUnavailableUnattendedTask } from "./apply-job-outcomes.js";
+import { createApplyResultNotification, handOffUnavailableUnattendedTask } from "./apply-job-outcomes.js";
 
 export type ApplyJobRunState = {
-  resultWritten: boolean;
-  resultWriteStarted: boolean;
-  browserAttemptStarted: boolean;
-  submissionClaimed: boolean;
+  resultWritten: boolean; resultWriteStarted: boolean; browserAttemptStarted: boolean; submissionClaimed: boolean;
   approvedTurnScope: ApplicationSubmissionStartScope | null;
   turnStopped: boolean;
   submissionRequestStarted: boolean;
@@ -71,9 +68,7 @@ export type ApplyJobLifecycle = {
   releaseSubmissionFence(commit: boolean): Promise<void>;
   markSubmissionUncertain(message: string): Promise<SubmissionUncertainTaskWrite>;
 };
-
 export type SubmissionUncertainTaskWrite = "written" | "superseded" | "failed";
-
 export type ApplyJobRunContext = {
   job: Job<ApplyTaskPayload>;
   payload: ApplyTaskPayload;
@@ -89,20 +84,31 @@ export type ApplyJobRunContext = {
   state: ApplyJobRunState;
 };
 
+async function persistStoppedSubmitOutcome(context: ApplyJobRunContext): Promise<void> {
+  const { submissionIdentity, state, payload } = context;
+  if (!submissionIdentity) return;
+  const persisted = await persistStoppedSubmission({ identity: submissionIdentity, startedAt: context.startedAt,
+    jobWorkflowState: state.submissionClaimed ? "submitting" : "queued" });
+  if (persisted === "superseded") { state.submissionSuperseded = true; return; }
+  if (persisted === "unconfirmed") throw new Error("Stopped submit outcome was not confirmed.");
+  if (persisted !== "written") return;
+  state.resultWritten = true;
+  createApplyResultNotification({ userId: payload.userId, jobId: payload.jobId,
+    jobTitle: context.taskContext?.jobTitle ?? null, jobCompany: context.taskContext?.jobCompany ?? "Application", status: "failed" })
+    .catch((error: Error) => console.warn("[notify] in-app notification failed:", error.message));
+}
+
 export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise<boolean> }) {
   return async (job: Job<ApplyTaskPayload>): Promise<void> => {
     const payload = job.data;
     const workerTaskId = typeof job.id === "string" ? job.id : "";
     const executionId = randomUUID();
     const { applicationTaskId, operation, userId, jobId, applyUrl, constraintHash } = payload;
-    const submissionIdentity: ApplicationSubmitIdentity | null = operation === "submit"
-      ? {
-          applicationTaskId, userId, jobId, sessionId: payload.sessionId, fillTurnId: payload.fillTurnId,
-          approvalId: payload.receiptId, constraintHash,
-        }
-      : null;
-    const validSubmitPayload = operation !== "submit" ||
-      (workerTaskId.length > 0 && matchesApplyTaskSubmitPayload(payload, payload) && /^[a-f0-9]{64}$/.test(constraintHash));
+    const submissionIdentity: ApplicationSubmitIdentity | null = operation === "submit" ? {
+      applicationTaskId, userId, jobId, sessionId: payload.sessionId, fillTurnId: payload.fillTurnId,
+      approvalId: payload.receiptId, constraintHash,
+    } : null;
+    const validSubmitPayload = operation !== "submit" || (workerTaskId.length > 0 && matchesApplyTaskSubmitPayload(payload, payload) && /^[a-f0-9]{64}$/.test(constraintHash));
     let domain: string | null = null;
     try { domain = new URL(applyUrl).hostname.replace(/^www[.]/, ""); } catch { /* invalid URL — skip domain check */ }
     const state: ApplyJobRunState = {
@@ -158,7 +164,10 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
           const legacyFillOutcomes = await import("./legacy-apply-outcomes.js");
           await legacyFillOutcomes.persistSuspendedLegacyFillOutcome(getPool(), { applicationTaskId, userId, jobId });
         } else if (submissionIdentity) {
-          await finishApplicationTask(getPool(), applicationTaskId, "failed", "account_suspended", "Account suspended by an administrator.", "submit", submissionIdentity);
+          const outcome = await finishApplicationTask(getPool(), applicationTaskId, "failed", "account_suspended", "Account suspended by an administrator.", "submit", submissionIdentity);
+          if (outcome === "superseded") { state.submissionSuperseded = true; return; }
+          if (outcome !== "current" && outcome !== "already_current") throw new Error("Suspended submit outcome was not confirmed.");
+          state.applicationTaskFinalized = true;
         }
         console.warn("[apply-worker] Skipping suspended account for job=" + jobId);
         return;
@@ -171,42 +180,23 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
       if (!initialControl.allowed) {
         const handedOff = await handOffUnavailableUnattendedTask({
           applicationTaskId, operation, userId, jobId, submissionIdentity: submissionIdentity ?? undefined,
+          jobWorkflowState: "queued",
           flow: initialControl.flow, startedAt: context.startedAt, jobTitle: null, jobCompany: "Application",
         });
-        if (!handedOff) { state.submissionSuperseded = true; return; }
-        state.resultWritten = true;
+        if (handedOff === "superseded") { state.submissionSuperseded = true; return; }
+        state.resultWritten = handedOff === "written";
         return;
       }
       const limit = await checkRateLimit(userId, domain);
       if (!limit.allowed) throw new Error("RATE_LIMITED:" + (limit.retryAfterMs ?? 60_000));
 
-      context.taskContext = await loadTaskContext(getPool(), userId, jobId, applyUrl, applicationTaskId);
-      const actualUrlControl = context.taskContext.applyUrl === applyUrl
-        ? initialControl
-        : await evaluateUnattendedApplyControl(getPool(), context.taskContext.applyUrl, userId);
-      if (!actualUrlControl.allowed) {
-        const handedOff = await handOffUnavailableUnattendedTask({
-          applicationTaskId, operation, userId, jobId, submissionIdentity: submissionIdentity ?? undefined,
-          flow: actualUrlControl.flow, startedAt: context.startedAt,
-          jobTitle: context.taskContext.jobTitle, jobCompany: context.taskContext.jobCompany,
-        });
-        if (!handedOff) { state.submissionSuperseded = true; return; }
-        state.resultWritten = true;
-        return;
-      }
-      state.flow = actualUrlControl.flow;
-
       if (operation === "submit" && submissionIdentity) {
         state.approvedTurnScope = await loadApprovedTurnScope(submissionIdentity, executionId, workerTaskId);
         if (await isApplicationSubmissionStopped(getPool(), state.approvedTurnScope)) {
-          if (!await persistStoppedSubmission({
-            identity: submissionIdentity, jobTitle: context.taskContext.jobTitle,
-            jobCompany: context.taskContext.jobCompany, startedAt: context.startedAt,
-          })) { state.submissionSuperseded = true; return; }
-          state.resultWritten = true;
+          await persistStoppedSubmitOutcome(context);
           return;
         }
-        state.stopProbe = startApplicationSubmissionStopProbe({
+        const stopProbe = startApplicationSubmissionStopProbe({
           pool: getPool(), scope: state.approvedTurnScope, closePage: context.lifecycle.closeActivePage,
           controller: state.stopController, hasSubmissionStarted: () => state.submissionRequestStarted,
           onStopped: () => { state.turnStopped = true; },
@@ -215,8 +205,7 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
             console.warn("[apply-worker] Agent turn state probe failed:", error instanceof Error ? error.message : String(error));
           },
         });
-      }
-      if (operation === "submit" && submissionIdentity) {
+        state.stopProbe = stopProbe;
         const claim = await claimUnattendedSubmission(getPool(), submissionIdentity, workerTaskId);
         if (claim === "superseded") { state.submissionSuperseded = true; return; }
         if (claim !== "claimed") {
@@ -224,8 +213,27 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
           return;
         }
         state.submissionClaimed = true;
+        await stopProbe.pollNow();
+        if (state.submissionFenceUnavailable) throw new Error("Agent turn state could not be verified before loading submit context.");
+        if (state.turnStopped) { await persistStoppedSubmitOutcome(context); return; }
       }
 
+      context.taskContext = await loadTaskContext(getPool(), userId, jobId, applyUrl, applicationTaskId);
+      const actualUrlControl = context.taskContext.applyUrl === applyUrl
+        ? initialControl
+        : await evaluateUnattendedApplyControl(getPool(), context.taskContext.applyUrl, userId);
+      if (!actualUrlControl.allowed) {
+        const handedOff = await handOffUnavailableUnattendedTask({
+          applicationTaskId, operation, userId, jobId, submissionIdentity: submissionIdentity ?? undefined,
+          jobWorkflowState: state.submissionClaimed ? "submitting" : "queued",
+          flow: actualUrlControl.flow, startedAt: context.startedAt,
+          jobTitle: context.taskContext.jobTitle, jobCompany: context.taskContext.jobCompany,
+        });
+        if (handedOff === "superseded") { state.submissionSuperseded = true; return; }
+        state.resultWritten = handedOff === "written";
+        return;
+      }
+      state.flow = actualUrlControl.flow;
       const browserExecution = runApplyBrowserSession(context);
       state.activeBrowserExecution = browserExecution;
       await Promise.race([

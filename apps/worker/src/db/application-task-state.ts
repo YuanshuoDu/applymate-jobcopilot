@@ -4,8 +4,13 @@ import { hashAgentReceiptValue, redactSensitiveText } from "@jobcopilot/shared";
 import { createPgApprovalStore } from "../runtime/approval/pg-store.js";
 import { ensureSubmissionArtifact, ensureSubmissionArtifactWithClient } from "./submission-artifact.js";
 import type { ApplicationSubmitIdentity } from "../queue/application-submit-fence.js";
-import { withExactSubmissionClientWrite, withExactSubmissionWrite } from "./submission-guard.js";
+import {
+  persistApplicationSubmitOutcome,
+  persistApplicationSubmitTaskWithClient,
+  type ApplicationTaskFinishResult as FinishResult,
+} from "./application-submit-outcome.js";
 type TerminalStatus = "submitted" | "failed" | "waiting_for_user" | "waiting_for_authorization";
+export type { ApplicationTaskFinishResult } from "./application-submit-outcome.js";
 
 /** Stable checkpoint shared by CAPTCHA, login-wall, and MFA user handoffs. */
 export const USER_TAKEOVER_CHECKPOINT = "user_takeover" as const;
@@ -55,48 +60,52 @@ export async function claimApplicationTask(
   );
   return result.rowCount === 1;
 }
-export async function finishApplicationTask(
-  pool: Pool | PoolClient, taskId: string, status: TerminalStatus, checkpoint: string, error: string | null,
-  operation: "fill" | "submit", identity?: ApplicationSubmitIdentity,
-): Promise<"current" | "superseded"> {
-  if (operation === "submit" && !identity) throw new Error("Submit task results require an exact application attempt identity.");
-  const write = async (client: Pick<PoolClient, "query">): Promise<void> => {
-    const transitioned = await client.query<{ sessionId: string | null }>(
-    `UPDATE application_tasks
-     SET status = $2, "checkpoint" = $3, error = $4,
-           "completedAt" = CASE WHEN $2 IN ('submitted', 'failed') THEN NOW() ELSE NULL END,
-           "updatedAt" = NOW()
-     WHERE id = $1 AND (($5 = 'submit') OR ($5 = 'fill' AND "fillTurnId" IS NULL))
-       AND ($5 = 'fill' OR ("sessionId" = $6 AND "fillTurnId" = $7)) AND (
-         status NOT IN ('cancelled', 'submitted')
-         OR (status = 'cancelled' AND "checkpoint" = 'turn_stopped_before_submit'
-           AND $2 = 'waiting_for_user' AND $3 = 'submission_uncertain')
-       )
-        AND NOT ("checkpoint" IN ('submission_uncertain', 'admin_review') AND $2 <> 'submitted')
-       AND NOT ("checkpoint" = 'submission_request_started'
-         AND NOT ($2 = 'submitted' OR ($2 = 'waiting_for_user' AND $3 = 'submission_uncertain')))
+async function writeFillApplicationTaskFinish(
+  client: Pool | PoolClient, taskId: string, status: TerminalStatus, checkpoint: string, error: string | null,
+): Promise<FinishResult> {
+  const transitioned = await client.query<{ sessionId: string | null }>(
+    `UPDATE application_tasks SET status = $2, "checkpoint" = $3, error = $4,
+       "completedAt" = CASE WHEN $2 IN ('submitted', 'failed') THEN NOW() ELSE NULL END, "updatedAt" = NOW()
+     WHERE id = $1 AND "fillTurnId" IS NULL AND (status NOT IN ('cancelled', 'submitted') OR (status = 'cancelled'
+       AND "checkpoint" = 'turn_stopped_before_submit' AND $2 = 'waiting_for_user' AND $3 = 'submission_uncertain'))
+       AND NOT ("checkpoint" IN ('submission_uncertain', 'admin_review') AND $2 <> 'submitted')
+       AND NOT ("checkpoint" = 'submission_request_started' AND NOT ($2 = 'submitted' OR ($2 = 'waiting_for_user' AND $3 = 'submission_uncertain')))
        AND (status IS DISTINCT FROM $2 OR "checkpoint" IS DISTINCT FROM $3 OR error IS DISTINCT FROM $4)
      RETURNING "sessionId"`,
-    [taskId, status, checkpoint, error, operation, identity?.sessionId ?? null, identity?.fillTurnId ?? null],
+    [taskId, status, checkpoint, error],
   );
-  if (transitioned.rowCount !== 1) return;
+  if (transitioned.rowCount !== 1) return "unconfirmed";
   await client.query(
     `INSERT INTO application_task_events (id, "taskId", type, actor, body, "createdAt")
      VALUES ('evt_' || md5(random()::text || clock_timestamp()::text), $1, $2, 'worker', $3, NOW())`,
     [taskId, status, redactSensitiveText(error ?? checkpoint)],
   );
   const sessionId = transitioned.rows[0]?.sessionId;
-  if (sessionId) await refreshSessionStatus(client as PoolClient, sessionId);
-  };
-  if (operation === "fill") {
-    await write(pool as PoolClient);
-    return "current";
+  if (sessionId) await refreshSessionStatus(client, sessionId);
+  return "current";
+}
+
+export function finishApplicationTask(pool: Pool, taskId: string, status: TerminalStatus, checkpoint: string, error: string | null, operation: "fill" | "submit", identity?: ApplicationSubmitIdentity): Promise<FinishResult>;
+export function finishApplicationTask(client: PoolClient, taskId: string, status: TerminalStatus, checkpoint: string, error: string | null, operation: "fill"): Promise<FinishResult>;
+export async function finishApplicationTask(
+  poolOrClient: Pool | PoolClient, taskId: string, status: TerminalStatus, checkpoint: string, error: string | null,
+  operation: "fill" | "submit", identity?: ApplicationSubmitIdentity,
+): Promise<FinishResult> {
+  if (operation === "submit") {
+    if (!identity) throw new Error("Submit task results require an exact application attempt identity.");
+    if (taskId !== identity.applicationTaskId) return "unconfirmed";
+    return persistApplicationSubmitOutcome(poolOrClient as Pool, { identity, status, checkpoint, error });
   }
-  const attempt = identity!;
-  const outcome = typeof (pool as Pool).connect === "function"
-    ? await withExactSubmissionWrite(pool as Pool, attempt, "finish_application_task", client => write(client))
-    : await withExactSubmissionClientWrite(pool as PoolClient, attempt, "finish_application_task", () => write(pool as PoolClient));
-  return outcome.kind;
+  return writeFillApplicationTaskFinish(poolOrClient, taskId, status, checkpoint, error);
+}
+
+/** Explicit submit path for a caller-owned PoolClient transaction. */
+export async function finishApplicationTaskWithClient(
+  client: PoolClient, taskId: string, status: TerminalStatus, checkpoint: string, error: string | null,
+  identity: ApplicationSubmitIdentity,
+): Promise<FinishResult> {
+  if (taskId !== identity.applicationTaskId) return "unconfirmed";
+  return persistApplicationSubmitTaskWithClient(client, { identity, status, checkpoint, error });
 }
 
 export async function applicationTaskStillActive(
