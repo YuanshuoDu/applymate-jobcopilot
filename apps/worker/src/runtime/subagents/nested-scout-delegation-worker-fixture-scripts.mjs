@@ -8,17 +8,19 @@ const SAFE_PARENT_RESUME_ERROR_CODES = new Set("invalid_output model_execution_f
 const SAFE_PARENT_RESUME_FIXTURE_ERROR_CLASSES = new Map([
   ["p1143_parent_job_read_failed", "parent_job_read_failed"], ["p1143_parent_current_reads_missing", "parent_current_reads_missing"],
   ["p1143_fixture_tool_pair_request_invalid", "tool_pair_request_invalid"], ["p1143_fixture_tool_pair_call_invalid", "tool_pair_call_invalid"],
-  ["p1143_fixture_wait_input_invalid", "wait_input_invalid"],
+  ["p1143_fixture_wait_input_invalid", "wait_input_invalid"], ["p1143_bounded_wait_count_invalid", "bounded_wait_count_invalid"],
+  ["p1143_bounded_wait_exhausted", "bounded_wait_exhausted"],
 ])
 const SAFE_PARENT_RESUME_STAGES = [
   "model_stream_started", "discovery_result", "source_scope_result", "alpha_delegate_result", "step_fence_replay",
   "beta_delegate_result", "wait_input_parse", "wait_result_lookup", "wait_context_marker", "scout_results_lookup",
-  "join_report", "joined_result_validation", "parent_job_reads", "parent_role_result",
+  "final_dependency_wait", "join_report", "joined_result_validation", "parent_job_reads", "parent_role_result",
 ]
 const SAFE_PARENT_RESUME_ERROR_CLASSES = [
   "invalid_output", "model_execution_failed", "tool_execution_failed", "turn_execution_failed", "persistence_conflict",
   "step_limit", "budget_exhausted", "no_progress", "parent_job_read_failed", "parent_current_reads_missing",
-  "tool_pair_request_invalid", "tool_pair_call_invalid", "wait_input_invalid", "error", "non_error", "unknown",
+  "tool_pair_request_invalid", "tool_pair_call_invalid", "wait_input_invalid", "bounded_wait_count_invalid", "bounded_wait_exhausted",
+  "error", "non_error", "unknown",
 ]
 export function parentResumeFixtureErrorClass(error) { try {
   const code = object(error)?.code
@@ -37,7 +39,7 @@ export function isSafeParentCurrentReadsDiagnostic(value) {
   return !!match && readState.test(match[2]) && readState.test(match[3])
 }
 
-export function createNestedScoutFixtureScripts({ mode, profile, ids, pool, say, pauseSubagentClaims, reportParentJoinState }) {
+export function createNestedScoutFixtureScripts({ mode, profile, ids, pool, say, pauseSubagentClaims, reportParentJoinState, waitForFinalWaitRelease }) {
 const discoverInput = { targetRoles: ["Software Engineer"], targetLocations: ["Dublin"], source: "greenhouse", pageSize: 10 }; const deniedSourceInput = { goal: "Try to escape the discovered source", sourceSlice: ["lever"] }
 const delegateAlphaInput = { goal: "Read the Fixture Alpha role", sourceSlice: ["greenhouse"] }; const delegateBetaInput = { goal: "Read the Fixture Beta role", sourceSlice: ["greenhouse"] }
 function outputFor(request, name, input, errorCode = "p1143_fixture_tool_result_unexpected_error") {
@@ -62,6 +64,16 @@ function hasTerminalWaitOutcome(waitOutput, expectedTaskIds) {
     && expectedTaskIds.every(id => values.includes(id))
   return sameIds(taskIds) && tasks.length === expectedTaskIds.length
     && sameIds(tasks.map(task => task?.taskId)) && tasks.every(task => terminal.has(task?.status))
+}
+function exactWaitUseCount(request, expectedTaskIds) {
+  const expected = [...expectedTaskIds].sort((left, right) => left.localeCompare(right))
+  return (request.messages ?? []).reduce((count, message) => count + (message?.role === "assistant" && Array.isArray(message.content)
+    ? message.content.filter(part => {
+      const input = object(part?.input), taskIds = input?.taskIds
+      return part?.type === "tool_use" && part.name === "wait_subagents" && Array.isArray(taskIds)
+        && taskIds.length === expected.length && new Set(taskIds).size === taskIds.length
+        && expected.every(id => taskIds.includes(id))
+    }).length : 0), 0)
 }
 function toolCall(callId, name, args) { return { type: "tool_call_completed", callId, name, arguments: args } }
 function completed() { return { type: "completed", finishReason: "tool_calls" } }
@@ -173,6 +185,10 @@ function childModelRuntime({ task, runtime, markerState }) {
       const sourceEvidenceId = Array.isArray(job.evidenceRefs) ? job.evidenceRefs.find(id => typeof id === "string" && id.startsWith("source:")) : null
       if (!sourceEvidenceId) throw new Error("p1143_grandchild_source_evidence_missing")
       const evidence = { id: sourceEvidenceId, kind: "job", ref: job.id, source: job.source }
+      if (mode === "resume") {
+        say("P1143_CHILD_ROLE_RESULT_HELD_FOR_FINAL_WAIT")
+        await waitForFinalWaitRelease()
+      }
       yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
         candidates: [{ jobId: job.id, source: job.source, url: job.url, evidenceIds: [sourceEvidenceId] }], evidence: [evidence], summary: "Read the assigned source-bound fixture role" }) }
       say("P1143_CHILD_ROLE_RESULT_STREAMED")
@@ -234,6 +250,15 @@ function childModelRuntime({ task, runtime, markerState }) {
       say(waitInput ? "P1143_PARENT_RESUME_WAIT_INPUT_PRESENT" : "P1143_PARENT_RESUME_WAIT_INPUT_MISSING"); say(waitResult ? "P1143_PARENT_RESUME_WAIT_RESULT_PRESENT" : "P1143_PARENT_RESUME_WAIT_RESULT_MISSING")
       const status = ["ready", "timed_out", "waiting", "failed"].includes(waitOutput?.status) ? waitOutput.status : "other"
       say(`P1143_PARENT_RESUME_WAIT_CONTEXT_${status.toUpperCase()}`)
+    }
+    if (task.depth === 1 && mode === "resume" && waitOutput?.status === "timed_out" && !terminalWaitMatch) {
+      parentResumeStage = "final_dependency_wait"
+      const priorWaitCount = exactWaitUseCount(request, childIds)
+      if (priorWaitCount !== 1) throw new Error(priorWaitCount > 1 ? "p1143_bounded_wait_exhausted" : "p1143_bounded_wait_count_invalid")
+      if (!waitInput || !request.tools.some(tool => tool.name === "wait_subagents")) throw new Error("p1143_parent_wait_failed")
+      say("P1143_PARENT_SERVER_FINAL_WAIT_REQUESTED")
+      yield { type: "text_delta", text: "The delegated Scouts have not produced terminal outcomes yet. Wait for their exact child results before writing a final summary." }
+      yield { type: "completed", finishReason: "stop" }; return
     }
     parentResumeStage = "scout_results_lookup"; const joined = outputFor(request, "scout.results", {}), issueScoutResults = terminalWaitMatch && !joined
     parentResumeStage = "join_report"; reportParentJoinState({ delegateResultCount: delegateResults.filter(Boolean).length, childIdCount: childIds.length, waitResultPresent: waitResult !== null, terminalWaitMatch, scoutResultsIssued: issueScoutResults })
