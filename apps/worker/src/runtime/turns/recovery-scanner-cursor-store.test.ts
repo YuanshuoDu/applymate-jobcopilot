@@ -10,11 +10,15 @@ const cursorRows = ["reviewed_fill_terminal", "scheduled_gate", "stale_in_progre
   throughUpdatedAt: null, throughTurnId: null, nextLane: 0,
 }))
 
-function poolFor(options: { enabled?: boolean; rows?: unknown[] } = {}) {
+function poolFor(options: { enabled?: boolean; authorized?: boolean; authorizationError?: Error; rows?: unknown[] } = {}) {
   const query = vi.fn(async (sql: string) => {
     if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql)) return { rows: [], rowCount: 0 }
     if (sql.startsWith("SET LOCAL ROLE ")) return { rows: [] }
     if (sql.includes("pg_has_role")) return { rows: [{ enabled: options.enabled ?? true, currentUser: "worker" }] }
+    if (sql.includes("applymate_recovery_scan_authorized_v1")) {
+      if (options.authorizationError) throw options.authorizationError
+      return { rows: [{ authorized: options.authorized ?? true }] }
+    }
     if (sql.includes("applymate_recovery_scan_lock_v1")) return { rows: options.rows ?? cursorRows }
     if (sql.startsWith("SELECT to_char(turn.")) return { rows: [{ updatedAt: "2030-01-01T00:00:00.000", turnId: "high" }] }
     if (sql.includes("applymate_recovery_scan_write_v1")) return { rows: [{ applymate_recovery_scan_write_v1: true }] }
@@ -44,6 +48,30 @@ describe("durable recovery scanner capability gate", () => {
     expect(fake.query.mock.calls.at(-1)?.[0]).toBe("COMMIT")
   })
 
+  it("rejects an unapproved login before reading or writing durable scanner state", async () => {
+    vi.stubEnv("APPLYMATE_DURABLE_RECOVERY_SCANNER_ENABLED", "true")
+    const fake = poolFor({ authorized: false })
+    await expect(reclaimExpiredTurnsWithDurableCursor(fake.pool, now, 3))
+      .rejects.toThrow("recovery_scan_authorization_denied")
+    const sql = fake.query.mock.calls.map(([query]) => String(query))
+    expect(sql.indexOf("SET LOCAL ROLE applymate_recovery_scanner"))
+      .toBeLessThan(sql.findIndex(query => query.includes("applymate_recovery_scan_authorized_v1")))
+    expect(sql.some(query => query.includes("applymate_recovery_scan_lock_v1"))).toBe(false)
+    expect(sql.some(query => query.includes("applymate_recovery_scan_write_v1"))).toBe(false)
+    expect(sql.at(-1)).toBe("ROLLBACK")
+  })
+
+  it("rolls back if the durable login authorization check is unavailable", async () => {
+    vi.stubEnv("APPLYMATE_DURABLE_RECOVERY_SCANNER_ENABLED", "true")
+    const fake = poolFor({ authorizationError: new Error("synthetic authorization query error") })
+    await expect(reclaimExpiredTurnsWithDurableCursor(fake.pool, now, 3))
+      .rejects.toThrow("recovery_scan_authorization_unavailable")
+    const sql = fake.query.mock.calls.map(([query]) => String(query))
+    expect(sql.some(query => query.includes("applymate_recovery_scan_lock_v1"))).toBe(false)
+    expect(sql.some(query => query.includes("applymate_recovery_scan_write_v1"))).toBe(false)
+    expect(sql.at(-1)).toBe("ROLLBACK")
+  })
+
   it("leaves both cursor and candidate work untouched when another scanner holds the scheduler row", async () => {
     vi.stubEnv("APPLYMATE_DURABLE_RECOVERY_SCANNER_ENABLED", "true")
     const fake = poolFor({ rows: [{ acquired: false, lane: null, cursorUpdatedAt: null, cursorTurnId: null,
@@ -60,5 +88,15 @@ describe("durable recovery scanner capability gate", () => {
     await expect(reclaimExpiredTurnsWithDurableCursor(fake.pool, now, 3)).rejects.toThrow("recovery_scan_cursor_state_unavailable")
     expect(fake.query.mock.calls.some(([sql]) => String(sql).includes("FROM \"agent_outbox\" AS receipt"))).toBe(false)
     expect(fake.query.mock.calls.at(-1)?.[0]).toBe("ROLLBACK")
+  })
+
+  it("projects the exact Session owner and status required by active-reviewed receipt validation", async () => {
+    vi.stubEnv("APPLYMATE_DURABLE_RECOVERY_SCANNER_ENABLED", "true")
+    const fake = poolFor()
+    await expect(reclaimExpiredTurnsWithDurableCursor(fake.pool, now, 1)).resolves.toEqual([])
+    const staleSql = fake.query.mock.calls.map(([sql]) => String(sql))
+      .find(sql => sql.includes("WITH stale AS MATERIALIZED"))
+    expect(staleSql).toContain('session."userId" AS "sessionUserId"')
+    expect(staleSql).toContain('session."status" AS "sessionStatus"')
   })
 })

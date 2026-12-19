@@ -28,6 +28,7 @@ export async function reclaimExpiredTurnsWithDurableCursor(pool: LeasePool, now:
       AND pg_catalog.pg_has_role(current_user,'applymate_recovery_scanner','MEMBER') AS enabled`)
     if (identity.rows[0]?.enabled !== true) return { durable: false, reclaimed: [] }
     const principal = identity.rows[0].currentUser
+    await assertRecoveryScannerSession(client, principal)
     const locked = await withScannerRole(client, principal, () => client.query<StoredLane>("SELECT * FROM public.applymate_recovery_scan_lock_v1()"))
     if (locked.rows.length === 1 && locked.rows[0]?.acquired === false) return { durable: true, reclaimed: [] }
     if (locked.rows.length !== RECOVERY_SCAN_LANES.length || locked.rows.some(row => row.acquired !== true)) {
@@ -72,6 +73,21 @@ export async function reclaimExpiredTurnsWithDurableCursor(pool: LeasePool, now:
     return { durable: true, reclaimed }
   })
   return result.durable ? result.reclaimed : null
+}
+
+async function assertRecoveryScannerSession(client: pg.PoolClient, principal: string): Promise<void> {
+  let authorized = false
+  try {
+    authorized = await withScannerRole(client, principal, async () => {
+      const result = await client.query<{ authorized: boolean }>(
+        "SELECT public.applymate_recovery_scan_authorized_v1() AS authorized",
+      )
+      return result.rows.length === 1 && result.rows[0]?.authorized === true
+    })
+  } catch {
+    throw new Error("recovery_scan_authorization_unavailable")
+  }
+  if (!authorized) throw new Error("recovery_scan_authorization_denied")
 }
 
 async function attemptLane(client: pg.PoolClient, lane: LaneState, now: Date): Promise<Attempt | null> {
@@ -124,7 +140,8 @@ async function attemptStaleTurn(client: pg.PoolClient, now: Date,
   window: { after: RecoveryScanTuple | null; through: RecoveryScanTuple }): Promise<Attempt | null> {
   const result = await client.query<StaleTurnReclaimRow & { scanUpdatedAt: string }>(
     `WITH stale AS MATERIALIZED (
-       SELECT turn."id",turn."sessionId",turn."userId",turn."rootTaskId",turn."source",turn."executionMode",
+       SELECT turn."id",turn."sessionId",turn."userId",session."userId" AS "sessionUserId",
+         session."status" AS "sessionStatus",turn."rootTaskId",turn."source",turn."executionMode",
          turn."leaseOwnerId",turn."leaseStartedAt",turn."leaseExpiresAt",turn."leaseVersion",turn."revision",
          to_char(turn."updatedAt", 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS "scanUpdatedAt",
          turn."updatedAt", EXISTS (SELECT 1 FROM "application_tasks" AS app
