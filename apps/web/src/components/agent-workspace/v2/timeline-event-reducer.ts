@@ -5,6 +5,7 @@ import { reduceApprovalLedger } from './approval-ledger-view'
 import { reduceCognitiveAgenda } from './timeline-cognitive-agenda'
 import { parseQuestionInputItem, parseQuestionTerminalEvent } from './question-input-parser'
 import { normalizeTimelineEvent, normalizeTimelineItem } from './timeline-event-normalizer'
+import { reduceNoProgressCancellation, reduceStaleNoProgressEvidence } from './timeline-no-progress-follow-up-replay'
 import { reduceTimelineDelta, questionTerminalItem, upsertTimelineItem } from './timeline-reducer-items'
 import { appendFallbackEvent, appendTimelineEvent, isAfter, isRecord, itemFromTimelineEvent } from './timeline-reducer-utils'
 import { reduceTimelineSteeringMarkers, STEERING_MARKER_EVENT_TYPE, STEERING_MARKER_MAX_EVENTS, type TimelineSteeringMarkerEvent, type TimelineSteeringMarkerState } from './timeline-steering-markers'
@@ -15,7 +16,7 @@ const KNOWN_EVENT_TYPES = new Set([
   'turn.started', 'turn.wakeup', 'turn.resumed', 'turn.completed', 'turn.failed',
   'task.started', 'task.completed', 'task.interrupted', 'task.failed',
   'step.started', 'step.completed', 'item.started', 'item.delta', 'item.completed', 'item.failed',
-  'input.accepted', 'input.consumed', 'tool_call.started', 'tool_call.completed', 'tool_call.failed',
+  'input.accepted', 'input.consumed', 'input.cancelled', 'tool_call.started', 'tool_call.completed', 'tool_call.failed',
   'policy.decision', 'approval.requested', 'approval.resolved', 'approval.consumed', 'approval.expired',
   'question.answered', 'question.cancelled', 'external_action.reserved', 'stream.overflow', 'cognitive.agenda', STEERING_MARKER_EVENT_TYPE,
 ])
@@ -27,6 +28,7 @@ const LIFECYCLE_EVENT_TYPES = new Set([
   'turn.started', 'turn.wakeup', 'turn.resumed', 'turn.completed', 'turn.failed',
   'task.started', 'task.completed', 'task.interrupted', 'task.failed',
   'step.started', 'step.completed', 'item.started', 'item.completed', 'item.failed',
+  'input.cancelled',
   'tool_call.started', 'tool_call.completed', 'tool_call.failed',
   'approval.requested', 'approval.resolved', 'approval.consumed', 'approval.expired',
   'question.answered', 'question.cancelled', 'external_action.reserved',
@@ -72,9 +74,10 @@ export function reduceTimelineEvent(state: TimelineState, value: unknown): Timel
   if (isRecord(value) && isApprovalLedgerEventType(value.type)) return reduceApprovalEvent(state, value)
   const event = normalizeTimelineEvent(value)
   if (!event || event.sessionId !== state.sessionId || state.processedEventIds[event.id]) return state
+  if (event.type === 'input.cancelled') return reduceNoProgressCancellation(state, event)
   const markerState = event.type === STEERING_MARKER_EVENT_TYPE ? reduceMarkerEvent(state, event) : null
   if (event.type === STEERING_MARKER_EVENT_TYPE && !markerState) return state
-  if (event.sequence !== null && !isAfter(event.sequence, state.lastSequence)) return state
+  if (event.sequence !== null && !isAfter(event.sequence, state.lastSequence)) return reduceStaleNoProgressEvidence(state, value, event) ?? state
   const processedEventIds: Record<string, true> = { ...state.processedEventIds, [event.id]: true }
   let next: TimelineState = {
     ...state,

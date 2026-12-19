@@ -54,6 +54,12 @@ export { normalizeExternalApiErrorCode, sharedExternalApiErrorCode, type Externa
 export { getAzureManagementToken, type AzureManagementTokenCredential } from "./azure-management.js";
 export { canonicalJson, CanonicalJsonError, hashContent } from "./canonical-json.js";
 export {
+  SELECTED_JOB_BATCH_REVIEWED_PROOF_SCHEMA,
+  hashSelectedJobBatchReviewedProof,
+  parseSelectedJobBatchReviewedProof,
+  type SelectedJobBatchReviewedProof,
+} from "./agent-selected-job-batch-reviewed-proof.js";
+export {
   DISCOVERY_PERSONA_BYTE_LIMIT,
   DISCOVERY_PERSONA_FACT_LIMIT,
   DISCOVERY_PERSONA_PROJECTION_SCHEMA,
@@ -67,6 +73,24 @@ export {
   type DiscoveryPersonaProjection,
   type DiscoveryPersonaProjectionBuildResult,
 } from "./discovery-persona-projection.js";
+export {
+  OBJECTIVE_PLANNING_PERSONA_BYTE_LIMIT,
+  OBJECTIVE_PLANNING_PERSONA_EVENT_SCHEMA,
+  OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT,
+  OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT,
+  OBJECTIVE_PLANNING_PERSONA_PROJECTION_SCHEMA,
+  OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT,
+  canonicalObjectivePlanningPersonaProjection,
+  parseObjectivePlanningPersonaOverflowPayload,
+  parseObjectivePlanningPersonaSnapshotPayload,
+  projectObjectivePlanningPersonaFacts,
+  type ObjectivePlanningPersonaFact,
+  type ObjectivePlanningPersonaFactRow,
+  type ObjectivePlanningPersonaOverflowPayload,
+  type ObjectivePlanningPersonaProjection,
+  type ObjectivePlanningPersonaProjectionResult,
+  type ObjectivePlanningPersonaSnapshotPayload,
+} from "./objective-planning-persona-snapshot.js";
 export { canonicalJsonFixtures, type CanonicalJsonFixture } from "./fixtures/canonical-json-fixtures.js";
 export {
   AGENT_HARNESS_FEATURES,

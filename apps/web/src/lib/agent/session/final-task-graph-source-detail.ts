@@ -1,15 +1,17 @@
 import { createHash } from 'node:crypto'
 import {
-  parseTaskGraphSnapshot,
   projectPlanLedger,
   projectTaskGraphVerificationSummary,
+  TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION,
   type TaskGraphVerificationDisplayNode,
 } from '@jobcopilot/agent-protocol'
 
+import { readWorkbenchTaskGraphSnapshot, WORKBENCH_TASK_GRAPH_READ_OPTIONS } from '@/lib/task-graph-workbench-snapshot'
 import {
   parseFinalTaskGraphSourceManifest,
   TASK_GRAPH_SOURCES_SCHEMA_VERSION_V2,
-  TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4,
+  TASK_GRAPH_SOURCES_SCHEMA_VERSION_V3,
+  TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4,
   TASK_GRAPH_SOURCE_ROLES,
   TASK_GRAPH_SOURCE_TASK_STATUSES,
   type FinalTaskGraphSource,
@@ -19,8 +21,12 @@ import {
   type TaskGraphSourceRoleResultStatus,
   type TaskGraphSourceTaskStatus,
 } from './final-task-graph-source-manifest'
-
-const MAX_TASK_GRAPH_NODES = 11
+import {
+  hasCanonicalFinalAnswerContent,
+  hasCanonicalObjectiveFinalAnswerContent,
+  readFinalTaskGraphSourceSnapshot,
+} from './objective-tailor-final-source-graph'
+import { parseObjectiveTailorFinalOutcomesFromContent } from './objective-tailor-final-content'
 
 export interface FinalTaskGraphSourceDetail {
   readonly goal: string
@@ -29,6 +35,7 @@ export interface FinalTaskGraphSourceDetail {
   readonly resultState: TaskGraphSourceResultState
   readonly roleResultStatus?: TaskGraphSourceRoleResultStatus
   readonly verification: TaskGraphVerificationDisplayNode
+  readonly verificationSummaryVersion?: typeof TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION
 }
 
 export function canonicalTaskGraphSourceKey(finalItemId: string, graphRevision: number, nodeIndex: number): string {
@@ -40,29 +47,39 @@ export function canonicalTaskGraphItemId(rootTaskId: string): string {
   return `task-graph-${createHash('sha256').update(rootTaskId, 'utf8').digest('hex')}`
 }
 
+export function readFinalTaskGraphSourceSnapshotForWorkbench(graphContent: unknown, finalContent: unknown, graphRevision: unknown) {
+  const workbench = readWorkbenchTaskGraphSnapshot(graphContent)
+  const sourceGraph = readFinalTaskGraphSourceSnapshot(workbench?.content ?? graphContent, finalContent, graphRevision)
+  if (!sourceGraph || sourceGraph.kind === 'objective-tailor' && !hasCanonicalObjectiveFinalAnswerContent(finalContent)) return null
+  const display = sourceGraph.kind === 'objective-tailor'
+    ? readWorkbenchTaskGraphSnapshot(sourceGraph.graph) : workbench
+  const snapshot = display?.snapshot
+  if (!snapshot || snapshot.nodes.length !== sourceGraph.snapshot.nodes.length || !snapshot.nodes.every((node, index) => {
+    const source = sourceGraph.snapshot.nodes[index]
+    return source?.key === node.key && source.taskId === node.taskId && source.templateId === node.templateId
+  })) return null
+  return { ...sourceGraph, graph: display.content, snapshot }
+}
+
 export function isCanonicalTaskGraphSourceManifest(finalItemId: string, manifest: FinalTaskGraphSourceManifest): boolean {
   return manifest.sources.every(source => source.sourceKey === canonicalTaskGraphSourceKey(finalItemId, manifest.graphRevision, source.nodeIndex))
 }
 
-export function projectFinalAnswerTaskGraphSourceContent(finalItemId: string, phase: unknown, status: unknown,
-  answerText: string, summary: string | undefined, answerEvidence: unknown, rawContent: unknown): Record<string, unknown> {
+export function projectFinalAnswerTaskGraphSourceContent(finalItemId: string, phase: unknown, status: unknown, answerText: string,
+  summary: string | undefined, answerEvidence: unknown, rawContent: unknown): Record<string, unknown> {
   const manifest = phase === 'final_answer' && status === 'completed'
     ? parseFinalTaskGraphSourceManifest(record(rawContent)?.taskGraphSources) : null
   const taskGraphSources = manifest && isCanonicalTaskGraphSourceManifest(finalItemId, manifest) ? manifest : undefined
+  const objectiveTailorFinalOutcomes = phase === 'final_answer' && status === 'completed' && hasCanonicalFinalAnswerContent(rawContent)
+    ? parseObjectiveTailorFinalOutcomesFromContent(rawContent) : undefined
   return { text: answerText, ...(summary ? { summary } : {}), ...(answerEvidence ? { answerEvidence } : {}),
-    ...(taskGraphSources ? { taskGraphSources } : {}) }
+    ...(taskGraphSources ? { taskGraphSources } : {}), ...(objectiveTailorFinalOutcomes ? { objectiveTailorFinalOutcomes } : {}) }
 }
 
 export function projectFinalTaskGraphSourceDetail(input: {
-  readonly userId: string
-  readonly sessionId: string
-  readonly finalItemId: string
-  readonly sourceKey: string
-  readonly session: unknown
-  readonly finalItem: unknown
-  readonly turn: unknown
-  readonly graphRows: readonly unknown[]
-  readonly taskRows: readonly unknown[]
+  readonly userId: string; readonly sessionId: string; readonly finalItemId: string
+  readonly sourceKey: string; readonly session: unknown; readonly finalItem: unknown
+  readonly turn: unknown; readonly graphRows: readonly unknown[]; readonly taskRows: readonly unknown[]
 }): FinalTaskGraphSourceDetail | null {
   const session = record(input.session), finalItem = record(input.finalItem), turn = record(input.turn)
   if (!session || session.id !== input.sessionId || session.userId !== input.userId || !finalItem || !turn
@@ -81,8 +98,10 @@ export function projectFinalTaskGraphSourceDetail(input: {
   if (graph.id !== canonicalTaskGraphItemId(turn.rootTaskId as string) || graph.sessionId !== input.sessionId
     || graph.turnId !== finalItem.turnId || graph.taskId !== turn.rootTaskId
     || graph.type !== 'task_graph' || graph.revision !== manifest.graphRevision) return null
-  const snapshot = parseTaskGraphSnapshot(graph.content)
-  if (!snapshot || snapshot.nodes.length < 1 || snapshot.nodes.length > MAX_TASK_GRAPH_NODES) return null
+  const sourceGraph = readFinalTaskGraphSourceSnapshotForWorkbench(graph.content, finalItem.content, graph.revision)
+  if (!sourceGraph) return null
+  const snapshot = sourceGraph.snapshot
+  if (snapshot.nodes.length < 1) return null
   const taskIds = [turn.rootTaskId as string, ...snapshot.nodes.map(node => node.taskId)]
   if (new Set(taskIds).size !== taskIds.length || taskIds.some(id => !boundedId(id))) return null
 
@@ -99,6 +118,7 @@ export function projectFinalTaskGraphSourceDetail(input: {
   if (taskIds.some(id => !taskById.has(id))) return null
   const root = taskById.get(turn.rootTaskId as string)
   if (!root || root.parentTaskId !== null || root.role !== 'orchestrator' || root.taskType !== 'root') return null
+  if (sourceGraph.kind === 'objective-tailor' && root.status !== 'completed') return null
   for (const id of taskIds.slice(1)) {
     const task = taskById.get(id)!
     if (task.parentTaskId !== turn.rootTaskId) return null
@@ -133,6 +153,7 @@ export function projectFinalTaskGraphSourceDetail(input: {
     const source = manifest.sources[index]!
     if (source.nodeIndex !== member.nodeIndex || source.taskStatus !== member.task.status || !sourceRoleMatches(member.task, source)
       || source.resultState === 'valid' && !roleResultMatches(member.task.result, source)) return null
+    if (sourceGraph.kind === 'objective-tailor' && !objectiveSourceMatches(member.node, member.task, source)) return null
   }
 
   const selectedSource = sources[0]!
@@ -147,14 +168,16 @@ export function projectFinalTaskGraphSourceDetail(input: {
     goal: row.goal, result: row.result, hasResult: row.result !== null && row.result !== undefined, updatedAt: row.updatedAt,
   }))
   const plan = projectPlanLedger({ sessionId: input.sessionId, revision: manifest.graphRevision,
-    rootTaskId: turn.rootTaskId, graph: graph.content, tasks: publicTasks })
+    rootTaskId: turn.rootTaskId, graph: sourceGraph.graph, tasks: publicTasks }, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
   const goal = plan?.nodes[selectedSource.nodeIndex]?.goal
   if (!goal) return null
+  const evidencePreview = plan?.nodes[selectedSource.nodeIndex]?.evidencePreview
+  if (sourceGraph.kind === 'objective-tailor' && (!evidencePreview || evidencePreview.role !== selectedSource.role)) return null
   const verification = plan ? projectTaskGraphVerificationSummary({ sessionId: input.sessionId,
     turnId: finalItem.turnId as string, rootTaskId: turn.rootTaskId as string, revision: manifest.graphRevision,
-    graph: graph.content, tasks: scopedRows,
+    graph: sourceGraph.graph, tasks: scopedRows,
     digestCanonicalJson: canonicalJson => createHash('sha256').update(canonicalJson, 'utf8').digest('hex'),
-  }, plan)?.nodes[selectedSource.nodeIndex] : undefined
+  }, plan, { displayVersion: TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION, workbench: WORKBENCH_TASK_GRAPH_READ_OPTIONS })?.nodes[selectedSource.nodeIndex] : undefined
 
   return {
     goal,
@@ -162,8 +185,17 @@ export function projectFinalTaskGraphSourceDetail(input: {
     taskStatus: selectedSource.taskStatus,
     resultState: selectedSource.resultState,
     ...(selectedSource.roleResultStatus ? { roleResultStatus: selectedSource.roleResultStatus } : {}),
-    verification: verification ?? { status: 'unavailable' },
+    ...publicSourceVerification(verification),
   }
+}
+
+function publicSourceVerification(verification: TaskGraphVerificationDisplayNode | undefined):
+  Pick<FinalTaskGraphSourceDetail, 'verification' | 'verificationSummaryVersion'> {
+  if (!verification || !('checks' in verification)) return { verification: verification ?? { status: 'unavailable' } }
+  if (verification.checks.some(check => check.kind === 'candidate_location_in')) {
+    return { verification, verificationSummaryVersion: TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION }
+  }
+  return { verification: { ...verification, checks: verification.checks.map(({ displayReason: _reason, ...check }) => check) } }
 }
 
 export function parseTaskGraphSourcesFromFinalContent(value: unknown): FinalTaskGraphSourceManifest | null {
@@ -176,13 +208,17 @@ function sourceRoleMatches(task: Record<string, unknown>, source: FinalTaskGraph
   return typeof task.role === 'string' && !oneOf(task.role, TASK_GRAPH_SOURCE_ROLES.slice(0, -1))
     && !(task.role === 'auditor' && task.taskType === 'native_verification')
 }
+function objectiveSourceMatches(node: { templateId: string }, task: Record<string, unknown>, source: FinalTaskGraphSource): boolean {
+  const taskType = node.templateId === 'scout' ? 'job_discovery' : node.templateId === 'analyst' ? 'job_analysis' : null
+  return taskType !== null && source.role === node.templateId && source.resultState === 'valid'
+    && task.status === 'completed' && task.role === node.templateId && task.taskType === taskType
+}
 
 function roleResultMatches(value: unknown, source: FinalTaskGraphSource): boolean {
   const envelope = parseRecord(value)
   const result = envelope && record(envelope.structuredResult)
   return !!result && result.role === source.role && result.status === source.roleResultStatus
 }
-
 function parseRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== 'string') return record(value)
   try { return record(JSON.parse(value) as unknown) } catch { return null }

@@ -13,7 +13,7 @@ import { assertExecutionAlive, assertModelAllowance, assertPreAgendaContext, dis
 import { excludeUnconsumedRootReferenceFromAgenda } from "./cognitive-action-agenda.js"
 import { hasFreshSteering, recoverPersistedToolCalls, rememberSteeringMarkers, withServerGeneratedFinalDependencyWait } from "./turn-execution-tools.js"
 import { stopForRepeatedTaskGraphDenial } from "./turn-execution-final-candidate.js"
-import { nativeQuestionCallId, recoverPendingNativeQuestion } from "./turn-execution-question.js"
+import { assertTurnLocationRenewalSteering, enforceLocationRenewalOutput, locationRenewalModelRequest, nativeQuestionCallId, readTurnLocationRenewal, recoverPendingNativeQuestion } from "./turn-execution-question.js"
 import { hasNewlyAcceptedInput } from "../context/step-context-support.js"
 import { handoffRecoveredArchivedWait } from "./turn-execution-wait.js"
 import { assertFinalDependencyWaitAvailable, prepareFinalDependencyWaitCall } from "./turn-execution-final-dependency-wait.js"
@@ -38,7 +38,7 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
   let planSchemaRepair = canonicalRootTurn ? options.resume?.planSchemaRepair : undefined
   let recoveredCandidate = options.recoveredFinalCandidate, recoveredScheduledCandidate: ReturnType<typeof takeRecoveredScheduledPipelineCandidate> = undefined
   if (options.identity.kind === "turn" && options.identity.taskId === options.identity.rootTaskId && recoveredCandidate !== undefined) recoveredScheduledCandidate = takeRecoveredScheduledPipelineCandidate({ owner: options.identity, candidateText: recoveredCandidate })
-  let steeringMarkerState = options.steeringMarkerState, priorAgendaReceipt = options.resume?.cognitiveAgendaReceipt; const seenCallIds = new Set<string>()
+  let steeringMarkerState = options.steeringMarkerState, priorAgendaReceipt = options.resume?.cognitiveAgendaReceipt; const seenCallIds = new Set<string>(), renewal = readTurnLocationRenewal(options), locationRenewal = renewal !== undefined
   let lastStep: TurnEngineStep | null = null, closedSteps = new Set<string>(), receiptClosedSteps = new Set<string>(), protectingReopen = !!(options.resume?.preAgendaStep || options.resume?.retiredAgendaStep)
   try {
     const recovered = await reopenOrRetirePreAgendaStep(options, signal, now)
@@ -51,8 +51,8 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
       { goal: options.goal, taskId: options.identity.taskId, rootTaskId: options.identity.rootTaskId }, "turn-started")
     if (retired) writer.seedCausationId(retired.eventId)
     if (options.recoveredWaitControl) {
-      const recoveredWait = await handoffRecoveredArchivedWait(options, writer, options.recoveredWaitControl, { stepCount: steps, toolCallCount: toolCalls }, now)
-      if (recoveredWait) return recoveredWait
+      if (locationRenewal) throw new TurnEngineError("persistence_conflict", "Objective location renewal has another archived wait")
+      const recoveredWait = await handoffRecoveredArchivedWait(options, writer, options.recoveredWaitControl, { stepCount: steps, toolCallCount: toolCalls }, now); if (recoveredWait) return recoveredWait
     }
     let recoveredToolObservations: Awaited<ReturnType<typeof recoverPersistedToolCalls>>
     try {
@@ -70,14 +70,14 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
       throw error
     }
     if (recoveredToolObservations.length > 0) snapshot = { ...snapshot, toolObservations: [...snapshot.toolObservations, ...recoveredToolObservations] }
-    const recoveredQuestion = await recoverPendingNativeQuestion(executionOptions, now, steps, toolCalls)
-    if (recoveredQuestion) return recoveredQuestion
-    if (recoveredScheduledCandidate && !options.resume) {
+    const recoveredQuestion = await recoverPendingNativeQuestion(executionOptions, now, steps, toolCalls); if (recoveredQuestion) return recoveredQuestion
+    if (recoveredScheduledCandidate && (!options.resume || renewal)) {
       throw new TurnEngineError("persistence_conflict", "Scheduled candidate recovery does not match the next durable step")
     }
     for (;;) {
       assertExecutionAlive(options, signal)
       const reuse = preAgendaStep, retiredProof = retiredContinuation, retiredStep = retiredProof?.successor, ordinal = reuse?.step.ordinal ?? retiredStep?.ordinal ?? nextOrdinal++; preAgendaStep = undefined; retiredContinuation = undefined
+      if (renewal && ordinal !== renewal.nextOrdinal) throw new TurnEngineError("persistence_conflict", "Objective location renewal does not match the next durable step")
       if (!reuse && !retiredProof) protectingReopen = false
       const replayCandidate = recoveredScheduledCandidate && ordinal === options.resume?.nextOrdinal ? recoveredScheduledCandidate : undefined
       const replayScheduled = replayCandidate !== undefined
@@ -102,9 +102,9 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         consumedInputIds: retiredStep?.consumedInputIds ?? [], modelProfileSnapshot, now: now(), ...(retiredProof ? { retiredAgendaStep: retiredProof } : {}) })
       if (retiredProof && !retiredStep) writer.seedCausationId(retiredProof.closeId)
       lastStep = step
-      let stepOutput: ModelStepResult | null = null
-      let questionIntentCallId: string | null = null
+      let stepOutput: ModelStepResult | null = null, questionIntentCallId: string | null = null
       try {
+        if (renewal && step.ordinal !== renewal.nextOrdinal) throw new TurnEngineError("persistence_conflict", "Objective location renewal Step changed")
         if (replayCandidate) {
           recoveredCandidate = undefined
           const replay = await replayScheduledFinalAnswer({ options, writer, step, candidate: replayCandidate, recoveryMarker, snapshot,
@@ -125,13 +125,12 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         const context = await options.contextBuilder.build({
           scope: options.scope, identity: options.identity, stepId: step.id, snapshot: toolCallProjection?.snapshot ?? (canonicalRootTurn && planSchemaRepair?.retryPending ? withPlanSchemaRepairSnapshot(snapshot, step.id) : snapshot),
           rootInputId: ordinal === 0 ? options.rootInputId : undefined, now: now(),
-          rootContextInputId: options.rootContextInputId,
-          taskId: options.identity.taskId,
+          rootContextInputId: options.rootContextInputId, taskId: options.identity.taskId,
           steeringMarkerState,
         })
         if (reuse || retiredStep) assertPreAgendaContext(context, reuse?.proof ?? retiredStep!, options.identity)
         const freshSteering = hasFreshSteering(context, reuse?.proof.priorConsumedInputIds ?? retiredStep?.priorConsumedInputIds ?? consumedInputIds), acceptedInput = hasNewlyAcceptedInput(context, reuse?.proof.priorConsumedInputIds ?? retiredStep?.priorConsumedInputIds ?? consumedInputIds)
-        if (acceptedInput) { options.completionGate?.[RESET_NATIVE_SEMANTIC_PROGRESS]?.(); denialProgress.clear(); snapshot = retireScheduledPostGateRecovery(snapshot) }
+        assertTurnLocationRenewalSteering(options, freshSteering); if (acceptedInput) { options.completionGate?.[RESET_NATIVE_SEMANTIC_PROGRESS]?.(); denialProgress.clear(); snapshot = retireScheduledPostGateRecovery(snapshot) }
         const newlyObservedMarkers = context.steeringMarkerControl?.newlyObservedMarkers ?? []
         if (newlyObservedMarkers.length > 0) steeringMarkerState = rememberSteeringMarkers(steeringMarkerState, newlyObservedMarkers)
         inputThroughSequence = context.inputThroughSequence
@@ -140,7 +139,7 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         const agendaContext = excludeUnconsumedRootReferenceFromAgenda(context, ordinal > 0 ? options.rootContextInputId : undefined)
         const readCheckpoint = options.completionGate?.[READ_TASK_GRAPH_DENIAL_CHECKPOINT]
         const checkpoint = await matchedTaskGraphDenialCheckpoint(denialProgress.shouldStop, context, options.identity.rootTaskId, readCheckpoint)
-        if (checkpoint) {
+        if (checkpoint && !locationRenewal) {
           const terminal = await stopForRepeatedTaskGraphDenial({ options: withTaskGraphDenialCheckpoint(options, checkpoint, readCheckpoint), writer, step, context, stepCount: steps, toolCallCount: toolCalls, usage: budget.usage(), now })
           closedSteps.add(step.id); return terminal
         }
@@ -154,24 +153,25 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         const { receipt, goalChanged, requestContext, agendaEventId, contextBindingRequired } = agenda
         if (goalChanged) snapshot = retireScheduledPostGateRecovery(snapshot)
         if (freshSteering) recoveredCandidate = undefined
-        let answerEvidenceBindingMap: ReturnType<typeof prepareTurnExecutionModelRequest>["bindingMap"] = null
+        let answerEvidenceBindingMap: Awaited<ReturnType<typeof prepareTurnExecutionModelRequest>>["bindingMap"] = null
         let output: ModelStepResult
-        if (recoveredCandidate !== undefined) {
+        if (!locationRenewal && recoveredCandidate !== undefined) {
           output = { text: recoveredCandidate, reasoningSummary: "", toolCalls: [], provider: "recovered", model: "recovered", finishReason: "stop", usage: null, continuation: null }
           recoveredCandidate = undefined
         } else {
           assertModelAllowance(budget.snapshot())
-          const preparedRequest = prepareTurnExecutionModelRequest({ options, context: requestContext, snapshot, stepId: step.id, signal,
-            continuation, freshSteering: options.identity.kind === "turn" && freshSteering, cognitiveAgendaReceipt: receipt })
+          const preparedRequest = await prepareTurnExecutionModelRequest({ options, context: requestContext, snapshot, stepId: step.id, signal,
+            continuation, freshSteering: options.identity.kind === "turn" && freshSteering, cognitiveAgendaReceipt: receipt, recoveryOrdinal: !acceptedInput && !goalChanged && ordinal === options.resume?.nextOrdinal ? ordinal : undefined })
+          assertExecutionAlive(options, signal)
           answerEvidenceBindingMap = preparedRequest.bindingMap
           const reservation = budget.reserveModel()
           if (canonicalRootTurn && planSchemaRepair?.retryPending) planSchemaRepair = { ...planSchemaRepair, retryPending: false }
-          output = await runTurnExecutionModelStep({ options, writer, stepId: step.id, request: preparedRequest.request, reservation,
+          output = await runTurnExecutionModelStep({ options, writer, stepId: step.id, request: locationRenewalModelRequest(locationRenewal, preparedRequest.request), reservation,
             classifyRootPlanSchemaRejection: canonicalRootTurn, now: now(), agendaEventId,
             contextDigest: contextBindingRequired ? digestProviderResultUnknownContext(requestContext, options.identity, step.id) : null, contextBindingRequired,
             onUsageAccepted: accepted => { stepOutput = accepted } })
         }
-        if (retiredProof) protectingReopen = false
+        output = enforceLocationRenewalOutput(locationRenewal, output, options.identity); if (retiredProof) protectingReopen = false
         output = toolCallProjection ? { ...output, toolCalls: normalizeProjectedToolCallIds(output.toolCalls, toolCallProjection) } : output; stepOutput = output; continuation = output.continuation ?? undefined
         if (output.planSchemaRejection === "invalid_arguments") {
           planSchemaRepair = await schedulePlanSchemaRepair({ identity: options.identity, store: options.store, writer, step, output,
