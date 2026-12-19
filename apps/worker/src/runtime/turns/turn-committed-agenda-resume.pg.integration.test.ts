@@ -791,7 +791,7 @@ async function retirementCutIsExact(pool: Pool, input: { userId: string; session
   const row = rows.rows[0]
   return rows.rows.length === 1 && row?.stepStatus === "interrupted" && row.stepError === "agenda_superseded_by_steer"
     && row.stepCount === "1" && row.retirementCount === "1" && row.oldEffectCount === "0"
-    && row.inputStatus === "pending" && row.consumedByStepId === null
+    && row.inputStatus === "accepted" && row.consumedByStepId === null
 }
 async function successorAgendaCutIsExact(pool: Pool, input: { userId: string; sessionId: string; turnId: string; rootTaskId: string;
   steerClientMessageId: string }): Promise<boolean> {
