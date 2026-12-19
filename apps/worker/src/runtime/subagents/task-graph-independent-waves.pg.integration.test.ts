@@ -168,6 +168,16 @@ const ROOT_DIAGNOSTIC_EVENTS = ["model.started", "model.completed", "tool_call.s
   "tool_call.failed", "step.started", "step.completed", "turn.failed"] as const
 const ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS = 2_000
 const ROOT_DIAGNOSTIC_ITEM_CONTENT_MAX_BYTES = 2_048
+const GRAPH_DIAGNOSTIC_KINDS = new Set(["proposal", "lifecycle"])
+const GRAPH_DIAGNOSTIC_OUTER_TYPES = new Set(["item.started", "item.delta", "task_graph.lifecycle"])
+const GRAPH_DIAGNOSTIC_LIFECYCLE_TYPES = new Set([
+  "task.started", "task.queued", "task.gate_choice_resumed", "task.waiting", "task.waiting_for_user",
+  "task.retrying", "task.completed", "task.failed", "task.interrupted", "task.cancelled", "task.closed",
+])
+const GRAPH_DIAGNOSTIC_NODE_KEYS = ["original-scout", "original-analyst", "repair-one", "repair-two",
+  "independent-scout", "independent-analyst"] as const
+const GRAPH_DIAGNOSTIC_NODE_KEY_SET: ReadonlySet<string> = new Set(GRAPH_DIAGNOSTIC_NODE_KEYS)
+const GRAPH_DIAGNOSTIC_EVENT_LIMIT = 24
 const ROOT_DIAGNOSTIC_TERMINAL_ERRORS = new Map([
   ["Expected accepted durable plan receipt", "scripted_plan_receipt_invalid"],
   ["Initial Scout did not durably fail", "scripted_initial_wait_invalid"],
@@ -176,6 +186,32 @@ const ROOT_DIAGNOSTIC_TERMINAL_ERRORS = new Map([
 
 function safeDiagnosticEnum(value: unknown, allowed: ReadonlySet<string>): string {
   return typeof value === "string" && allowed.has(value) ? value : value == null ? "missing" : "other"
+}
+function safeDiagnosticInteger(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : null
+}
+function graphEventShapeDiagnostic(rows: readonly Readonly<{
+  type: string; taskId: string | null; body: Row | null
+}>[], taskIds: ReadonlyMap<string, string>): Readonly<Record<string, unknown>> {
+  const events = rows.slice(0, GRAPH_DIAGNOSTIC_EVENT_LIMIT).map((row, index) => {
+    const body = record(row.body), graphEvent = record(body?.event)
+    const nodeKey = safeDiagnosticEnum(graphEvent?.nodeKey, GRAPH_DIAGNOSTIC_NODE_KEY_SET)
+    const matchingTaskKeys = GRAPH_DIAGNOSTIC_NODE_KEYS.filter(key => taskIds.get(key) === row.taskId)
+    const graphTaskKey = matchingTaskKeys.length === 1 ? matchingTaskKeys[0]
+      : matchingTaskKeys.length > 1 ? "ambiguous" : "not_graph_node"
+    return {
+      ordinal: index + 1,
+      kind: safeDiagnosticEnum(body?.kind, GRAPH_DIAGNOSTIC_KINDS),
+      outerType: safeDiagnosticEnum(row.type, GRAPH_DIAGNOSTIC_OUTER_TYPES),
+      lifecycleType: safeDiagnosticEnum(graphEvent?.type, GRAPH_DIAGNOSTIC_LIFECYCLE_TYPES),
+      nodeKey,
+      graphTaskKey,
+      taskIdMatchesNodeKey: nodeKey === "missing" || nodeKey === "other" ? null : graphTaskKey === nodeKey,
+      revision: safeDiagnosticInteger(body?.revision),
+      expectedRevision: safeDiagnosticInteger(graphEvent?.expectedRevision),
+    }
+  })
+  return { eventCount: rows.length, reportedEventCount: events.length, truncated: rows.length > events.length, events }
 }
 function terminalErrorCategory(value: unknown): string {
   if (typeof value !== "string" || value.length === 0) return "none"
@@ -730,33 +766,45 @@ describeWithServices("independent TaskGraph waves through production child Worke
       const persistedEvents = graphEvents.rows.map(event => ({ ...event, body: record(event.payload) }))
       const planEvents = persistedEvents.filter(event => event.body?.kind === "proposal")
       const lifecycleEvents = persistedEvents.filter(event => event.body?.kind === "lifecycle")
-      expect(persistedEvents).toHaveLength(15)
-      expect(planEvents).toHaveLength(4)
-      expect(planEvents.every(event => event.taskId === rootTaskId)).toBe(true)
-      expect(planEvents[0]?.type).toBe("item.started")
-      expect(planEvents.slice(1).every(event => event.type === "item.delta")).toBe(true)
-      expect(planEvents.map(event => event.body?.revision)).toEqual(acceptedPlanRevisions)
-      expect(acceptedPlanRevisions).toHaveLength(4)
-      expect(lifecycleEvents).toHaveLength(11)
-      expect(persistedEvents.every(event => record(event.body?.item)?.revision === event.body?.revision)).toBe(true)
-      expect(lifecycleEvents.every(event => record(event.body?.event)?.expectedRevision === Number(event.body?.revision) - 1)).toBe(true)
-      const expectedLifecycle: ReadonlyArray<readonly [string, readonly string[]]> = [
-        ["original-scout", ["task.started", "task.failed"]],
-        ["original-analyst", []],
-        ["repair-one", ["task.started", "task.failed"]],
-        ["repair-two", ["task.started", "task.failed"]],
-        ["independent-scout", ["task.started", "task.completed"]],
-        ["independent-analyst", ["task.queued", "task.started", "task.completed"]],
-      ]
-      for (const [key, types] of expectedLifecycle) {
-        const taskId = taskIds.get(key)
-        const transitions = lifecycleEvents.filter(event => event.taskId === taskId)
-          .map(event => record(event.body?.event)?.type)
-        expect(transitions).toEqual(types)
+      try {
+        expect(persistedEvents).toHaveLength(15)
+        expect(planEvents).toHaveLength(4)
+        expect(planEvents.every(event => event.taskId === rootTaskId)).toBe(true)
+        expect(planEvents[0]?.type).toBe("item.started")
+        expect(planEvents.slice(1).every(event => event.type === "item.delta")).toBe(true)
+        expect(planEvents.map(event => event.body?.revision)).toEqual(acceptedPlanRevisions)
+        expect(acceptedPlanRevisions).toHaveLength(4)
+        expect(lifecycleEvents).toHaveLength(11)
+        expect(persistedEvents.every(event => record(event.body?.item)?.revision === event.body?.revision)).toBe(true)
+        expect(lifecycleEvents.every(event => record(event.body?.event)?.expectedRevision === Number(event.body?.revision) - 1)).toBe(true)
+        const expectedLifecycle: ReadonlyArray<readonly [string, readonly string[]]> = [
+          ["original-scout", ["task.started", "task.failed"]],
+          ["original-analyst", []],
+          ["repair-one", ["task.started", "task.failed"]],
+          ["repair-two", ["task.started", "task.failed"]],
+          ["independent-scout", ["task.started", "task.completed"]],
+          ["independent-analyst", ["task.queued", "task.started", "task.completed"]],
+        ]
+        for (const [key, types] of expectedLifecycle) {
+          const taskId = taskIds.get(key)
+          const transitions = lifecycleEvents.filter(event => event.taskId === taskId)
+            .map(event => record(event.body?.event)?.type)
+          expect(transitions).toEqual(types)
+        }
+        const graphRevisions = persistedEvents.map(event => event.body?.revision)
+        expect(graphRevisions).toEqual(Array.from({ length: 15 }, (_, index) => index + 1))
+        expect(graphRevisions.at(-1)).toBe(graphRead.rows[0]?.revision)
+      } catch (error) {
+        try {
+          console.error("INDEPENDENT_WAVES_GRAPH_EVENT_SHAPE " + JSON.stringify({
+            graphRevision: safeDiagnosticInteger(graphRead.rows[0]?.revision),
+            ...graphEventShapeDiagnostic(persistedEvents, taskIds),
+          }))
+        } catch {
+          console.error("INDEPENDENT_WAVES_GRAPH_EVENT_SHAPE projection_unavailable")
+        }
+        throw error
       }
-      const graphRevisions = persistedEvents.map(event => event.body?.revision)
-      expect(graphRevisions).toEqual(Array.from({ length: 15 }, (_, index) => index + 1))
-      expect(graphRevisions.at(-1)).toBe(graphRead.rows[0]?.revision)
       expect(nodes.map(node => node?.key)).toEqual([
         "original-scout", "original-analyst", "repair-one", "repair-two", "independent-scout", "independent-analyst",
       ])
