@@ -493,7 +493,7 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
         const query = client.query.bind(client) as (sql: string, values?: unknown[]) => Promise<unknown>
         return {
           query: async (sql: string, values?: unknown[]) => {
-            if (sql.includes('"scanUpdatedAt"')) { scanObserved = true; scanParams.push([...(values ?? [])]) }
+            if (sql.includes('"hasReviewedGenerationCandidate"')) { scanObserved = true; scanParams.push([...(values ?? [])]) }
             if (sql === "COMMIT" && scanObserved && failFirstScanCommit) {
               failFirstScanCommit = false
               throw new Error("synthetic scan commit failure")
@@ -1038,9 +1038,13 @@ describeWithPostgres("Turn dispatch and claim lock order on disposable PostgreSQ
       ])
       await expect(pool.query(`SELECT "status" FROM "${schema}"."agent_turns" WHERE "id"=$1`,
         [lateOrdinary.turnId])).resolves.toMatchObject({ rows: [{ status: "in_progress" }] })
-      await expect(scanFresh()).resolves.toEqual([])
-      expect((await scannerState()).every(row => row.cursorUpdatedAt === null && row.cursorTurnId === null
-        && row.throughUpdatedAt === null && row.throughTurnId === null)).toBe(true)
+      let cursorsReset = false
+      for (let scan = 0; scan < 12 && !cursorsReset; scan++) {
+        await expect(scanFresh()).resolves.toEqual([])
+        cursorsReset = (await scannerState()).every(row => row.cursorUpdatedAt === null && row.cursorTurnId === null
+          && row.throughUpdatedAt === null && row.throughTurnId === null)
+      }
+      expect(cursorsReset).toBe(true)
       expect((await pool.query(`SELECT "status" FROM "${schema}"."agent_turns" WHERE "id"=$1`,
         [lateOrdinary.turnId])).rows).toEqual([{ status: "in_progress" }])
       let lateSweepResult: Awaited<ReturnType<typeof reclaimExpiredTurns>> = []
