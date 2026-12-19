@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { createRequire } from "node:module"
 import { fileURLToPath } from "node:url"
@@ -305,6 +305,7 @@ async function agendaStartProofDiagnostic(pool: Pool, facts: QueueFailureFacts):
     const eventTypeCategory = (value: unknown) => {
       const exact = safeCategory(value, allowed)
       if (exact !== "other" || typeof value !== "string") return exact
+      if (value.startsWith("agent.")) return `agent_other_${createHash("sha256").update(value, "utf8").digest("hex").slice(0, 12)}`
       const prefix = ["turn", "session", "step", "item", "input", "task", "tool_call", "tool_result", "tool", "model", "cognitive",
         "approval", "question", "external_action", "agent", "subagent", "objective", "task_graph", "job", "user", "assistant", "provider",
         "message", "response", "usage", "dispatch", "outbox", "execution", "runtime", "worker", "event", "history", "control", "browser",
