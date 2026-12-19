@@ -1149,20 +1149,25 @@ async function readSingleTerminalFacts(fixture: Fixture) {
 }
 
 async function readTerminalSettlementReplaySnapshot(fixture: Fixture) {
-  const [terminal, chronology, failedEvents, witnessEvents, chronologyOutboxes] = await Promise.all([
+  const [terminal, chronology, failedEvents] = await Promise.all([
     readSingleTerminalFacts(fixture), chronologyState(fixture.sessionId),
     pool!.query<{ id: string; sequence: string; idempotencyKey: string; payload: unknown }>(`SELECT "id","sequence"::text,"idempotencyKey","payload"
       FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3 AND "type"='turn.failed'
         AND "actor"='orchestrator' AND "payload"->>'taskId'=$3 ORDER BY "sequence" LIMIT 2`,
     [fixture.sessionId, fixture.turnId, fixture.rootTaskId]),
+  ])
+  const terminalEventId = failedEvents.rows.length === 1 ? failedEvents.rows[0]!.id : null
+  const [witnessEvents, chronologyOutboxes] = await Promise.all([
     pool!.query<{ id: string; sequence: string; idempotencyKey: string; payload: unknown }>(`SELECT "id","sequence"::text,"idempotencyKey","payload"
       FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "taskId"=$3
-        AND "type"='agent.plan.root_task_history_chronology_witness' ORDER BY "sequence" LIMIT 2`,
-    [fixture.sessionId, fixture.turnId, fixture.rootTaskId]),
+        AND "type"='agent.plan.root_task_history_chronology_witness'
+        AND "payload"->>'boundary'='root_terminal' AND "payload"->>'boundaryEventId'=$4 ORDER BY "sequence" LIMIT 2`,
+    [fixture.sessionId, fixture.turnId, fixture.rootTaskId, terminalEventId]),
     pool!.query<{ id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown }>(`SELECT "id","topic","aggregateId","idempotencyKey","payload"
       FROM "agent_outbox" WHERE "aggregateId"=$1 AND "topic"='agent.events'
         AND "payload"->>'type'='agent.plan.root_task_history_chronology_witness'
-        AND "payload"->'payload'->>'boundary'='root_terminal' ORDER BY "id" LIMIT 2`, [fixture.sessionId]),
+        AND "payload"->'payload'->>'boundary'='root_terminal'
+        AND "payload"->'payload'->>'boundaryEventId'=$2 ORDER BY "id" LIMIT 2`, [fixture.sessionId, terminalEventId]),
   ])
   const event = failedEvents.rows.length === 1 ? failedEvents.rows[0] : undefined
   const witness = event ? await readRootTaskHistoryChronologyWitness(pool!, { userId: fixture.userId,
