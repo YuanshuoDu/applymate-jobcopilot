@@ -1227,11 +1227,16 @@ describePg("root task history Session authorization PostgreSQL serialization", (
       expect(firstDispatch.dispatched).toBe(1)
       const firstJob = await queue.getJob(turnJobId(fixture.turnId, 0))
       if (!firstJob) throw new Error("Initial canonical dispatch was not queued")
-      await expect(firstJob.waitUntilFinished(events, WAIT_TIMEOUT_MS)).resolves.toEqual({ status: "skipped", reasonCode: "lease_not_available" })
+      const firstJobOutcome = await firstJob.waitUntilFinished(events, WAIT_TIMEOUT_MS).then(result =>
+        result?.status === "skipped" && result.reasonCode === "lease_not_available" ? "lease_not_available"
+          : result?.status === "dead_lettered" ? "dead_lettered" : "other_resolved",
+      error => error instanceof Error && error.message === "TurnEngine persistence conflict: root terminal chronology receipt"
+        ? "terminal_chronology_conflict" : "other_rejected")
       const locatorAfterRejectedSettlement = await readReleaseLocatorState(fixture)
       const chronologyAfterRejectedSettlement = await chronologyState(sessionId)
       const factsAfterRejectedSettlement = await readSingleTerminalFacts(fixture)
       expect({
+        firstJobOutcome,
         maintenanceRejectCount,
         turnStatus: factsAfterRejectedSettlement.turnStatus,
         rootStatus: factsAfterRejectedSettlement.rootStatus,
@@ -1247,6 +1252,7 @@ describePg("root task history Session authorization PostgreSQL serialization", (
         chronologyEvents: chronologyAfterRejectedSettlement.events,
         chronologyOutboxes: chronologyAfterRejectedSettlement.outboxes,
       }).toEqual({
+        firstJobOutcome: "lease_not_available",
         maintenanceRejectCount: 1, turnStatus: "in_progress", rootStatus: "failed", turnEvents: "1", toolCalls: "1",
         sourceGeneration: "1", candidateRows: "0", runRows: "0", leaseOwnedByInitialWorker: true,
         terminalEventAbsent: true, terminalWitnessAbsent: true, chronologyEvents: "0", chronologyOutboxes: "0",
