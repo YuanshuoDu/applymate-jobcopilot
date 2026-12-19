@@ -59,12 +59,14 @@ import { TASK_GRAPH_TEMPLATES } from "./src/runtime/subagents/task-graph-templat
 import { TURN_MAX_ATTEMPTS } from "./src/runtime/turns/dlq.js"
 import { runTurnJob, TurnExecutionRegistry } from "./src/runtime/turns/turn-queue.js"
 import { createPgTurnEngineStore } from "./src/runtime/turns/turn-engine-store.js"
+process.stdout.write("PROCESS_SCRIPT_LOADED\\n")
 const fixture = JSON.parse(process.env.AGENDA_PROCESS_FIXTURE ?? "{}")
 function barrier(marker) {
   process.stdout.write(marker + "\\n")
   return new Promise(resolve => process.stdin.once("data", resolve))
 }
 async function main() {
+  process.stdout.write("PROCESS_MAIN_STARTED\\n")
   const pool = new Pool({ connectionString: process.env.DATABASE_URL })
   const runtime = await createCanonicalTurnRuntime(pool, {
     workerId: fixture.ownerId,
@@ -80,8 +82,10 @@ async function main() {
       const store = createPgTurnEngineStore(runtimePool, terminalGuard)
       return { ...store,
         async retirePreAgendaStep(input) {
+          process.stdout.write("PROCESS_RETIREMENT_ENTERED\\n")
           if (typeof store.retirePreAgendaStep !== "function") throw new Error("fixture_process_retirement_unavailable")
           const result = await store.retirePreAgendaStep(input)
+          process.stdout.write("PROCESS_RETIREMENT_RETURNED\\n")
           if (result !== undefined) return result
           if (fixture.cut === "after_retirement") await barrier("RETIREMENT_BARRIER_REACHED")
           return result
@@ -95,8 +99,9 @@ async function main() {
       }
     },
   })
+  process.stdout.write("PROCESS_RUNTIME_READY\\n")
   await runTurnJob({ data: { turnId: fixture.turnId, sessionId: fixture.sessionId, ownerId: fixture.ownerId },
-    attemptsMade: TURN_MAX_ATTEMPTS - 1 }, { pool, execute: input => runtime.execute(input), now: () => new Date(fixture.now),
+    attemptsMade: TURN_MAX_ATTEMPTS - 1 }, { pool, execute: input => { process.stdout.write("PROCESS_EXECUTE_ENTERED\\n"); return runtime.execute(input) }, now: () => new Date(fixture.now),
     leaseMs: 300000, heartbeatMs: 60000, active: new TurnExecutionRegistry() })
 }
 main().catch(() => { process.stdout.write("PROCESS_WORKER_FAILED\\n"); process.exit(1) })
@@ -174,16 +179,19 @@ function startProcessWorker(fixture: ProcessWorkerFixture): ProcessWorker {
   return child
 }
 async function killProcessAtBarrier(child: ProcessWorker, marker: string): Promise<boolean> {
+  const progressMarkers = ["PROCESS_SCRIPT_LOADED", "PROCESS_MAIN_STARTED", "PROCESS_RUNTIME_READY", "PROCESS_EXECUTE_ENTERED",
+    "PROCESS_RETIREMENT_ENTERED", "PROCESS_RETIREMENT_RETURNED", "PROCESS_WORKER_FAILED"]
+  const progress = () => progressMarkers.filter(item => child.lines.includes(item)).join("_") || "none"
   let joined = false
   try {
     const deadline = Date.now() + 45_000
     while (Date.now() < deadline) {
       if (child.lines.includes(marker)) break
       if (child.lines.includes("PROCESS_WORKER_FAILED") || child.exitCode !== null || child.signalCode !== null)
-        throw new Error("fixture_process_worker_failed_before_barrier")
+        throw new Error(`fixture_process_worker_failed_before_barrier_${progress()}`)
       await new Promise(resolve => setTimeout(resolve, 25))
     }
-    if (!child.lines.includes(marker)) throw new Error("fixture_process_worker_barrier_timeout")
+    if (!child.lines.includes(marker)) throw new Error(`fixture_process_worker_barrier_timeout_${progress()}`)
     if (!child.kill("SIGKILL")) throw new Error("fixture_process_worker_kill_rejected")
     await bounded(new Promise<void>(resolve => {
       if (child.exitCode !== null || child.signalCode !== null) resolve()
@@ -1192,7 +1200,8 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
       successorAgendaProcessCrashRecovered: successorAgendaCrashVerified,
     }
     const witnessState = Object.entries(witness).map(([name, passed]) => `${name}_${yesNo(passed)}`).join("_")
-    expect(Object.values(witness).every(Boolean), `fixture_retirement_witness_${witnessState}`).toBe(true)
+    const stepShape = steps.rows.map(step => `${safeCount(step.ordinal)}_${safeCategory(step.status, STEP_STATES)}`).join(",") || "none"
+    expect(Object.values(witness).every(Boolean), `fixture_retirement_witness_${witnessState}_step_count_${safeCount(steps.rows.length)}_shape_${stepShape}`).toBe(true)
     expect(originalStream).not.toHaveBeenCalled()
   } finally {
     originalAbort.abort()
