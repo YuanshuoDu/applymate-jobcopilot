@@ -113,7 +113,7 @@ function fixture(input: { rootRow?: Record<string, unknown>; parent?: typeof ter
         : [{ rootTaskId: input.preReadRootTaskId === undefined ? rootId : input.preReadRootTaskId }]
       return { rows, rowCount: rows.length }
     }
-    if (sql.startsWith('SELECT "rootTaskId" FROM "agent_turns"')) return { rows: [{ rootTaskId: rootId }], rowCount: 1 }
+    if (sql.startsWith('SELECT "rootTaskId" FROM "agent_turns"')) return { rows: [{ rootTaskId: input.preReadRootTaskId === undefined ? rootId : input.preReadRootTaskId }], rowCount: 1 }
     if (sql.includes('UPDATE "agent_turns"')) return { rows: [{ rootTaskId: input.returnedRootTaskId === undefined ? rootId : input.returnedRootTaskId }], rowCount: input.turnUpdateRows ?? 1 }
     if (sql.includes('UPDATE "agent_inputs"')) return { rows: [], rowCount: 0 }
     if (sql.includes('FROM "sub_agent_tasks"')) return input.rootRow === null ? { rows: [], rowCount: 0 } : { rows: [input.rootRow ?? root], rowCount: 1 }
@@ -305,6 +305,49 @@ describe("terminal Turn lease chronology", () => {
     ])
     expect(dlqRead).toBeGreaterThan(dlqInsert)
     expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("commits an opt-in final DLQ for an exact null Root without writing history evidence", async () => {
+    const writer = candidateWriter()
+    const fake = fixture({ preReadRootTaskId: null, returnedRootTaskId: null })
+    await expect(releaseTurnLeaseWithTerminalDlq(fake.pool, lease, now, maintenanceOptIn, terminalDlqEvent, writeTerminalTurnDlqWithClient))
+      .resolves.toBe("committed")
+
+    const session = fake.calls.findIndex(call => call.sql.includes('FROM "agent_sessions"') && call.sql.includes("FOR UPDATE"))
+    const turn = fake.calls.findIndex(call => call.sql.includes('UPDATE "agent_turns"'))
+    const dlqInsert = fake.calls.findIndex(call => call.sql.startsWith('INSERT INTO "agent_outbox"') && call.values?.[1] === "agent.turn.dlq")
+    expect(fake.calls[turn]?.values).toEqual([lease.turnId, lease.sessionId, lease.ownerId, lease.leaseVersion, "failed", now, lease.userId])
+    expect(fake.calls[turn]?.sql).toMatch(/"userId"\s*=\s*\$7\s+AND\s+"leaseExpiresAt"\s*>\s*\$6/)
+    expect(session).toBeGreaterThanOrEqual(0)
+    expect(turn).toBeGreaterThan(session)
+    expect(dlqInsert).toBeGreaterThan(turn)
+    expect(writer).not.toHaveBeenCalled()
+    expect(prepareTerminalMock).not.toHaveBeenCalled()
+    expect(fake.calls.some(call => call.sql.includes('FROM "sub_agent_tasks"') || call.sql.startsWith('SELECT graph."id"'))).toBe(false)
+    expect(fake.calls.some(call => call.sql.includes('INSERT INTO "agent_events"') || call.sql.includes('"terminalEventId"'))).toBe(false)
+    expect(fake.calls[dlqInsert]?.values?.slice(1, 4)).toEqual([
+      "agent.turn.dlq", lease.sessionId, "turn-dlq:turn-1:5:max_retries_exhausted",
+    ])
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it.each([
+    { preReadRootTaskId: null, returnedRootTaskId: rootId },
+    { preReadRootTaskId: " " },
+  ])("fails closed for malformed Root IDs or null Root drift: %j", async identity => {
+    const fake = fixture(identity)
+    await expect(releaseTurnLeaseWithTerminalDlq(fake.pool, lease, now, maintenanceOptIn, terminalDlqEvent, writeTerminalTurnDlqWithClient))
+      .rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"') && call.values?.[1] === "agent.turn.dlq")).toBe(false)
+    expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
+  })
+
+  it("does not confirm a null Root replay or append another DLQ", async () => {
+    const fake = fixture({ preReadRootTaskId: null, turnUpdateRows: 0, noProgressReceipt: true })
+    await expect(releaseTurnLeaseWithTerminalDlq(fake.pool, lease, now, maintenanceOptIn, terminalDlqEvent, writeTerminalTurnDlqWithClient))
+      .rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"') && call.values?.[1] === "agent.turn.dlq")).toBe(false)
+    expect(fake.calls.at(-1)?.sql).toBe("ROLLBACK")
   })
 
   it("rolls back the exact failed lease when the in-transaction DLQ insert fails", async () => {

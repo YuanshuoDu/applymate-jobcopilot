@@ -196,9 +196,9 @@ async function terminalRelease(pool: LeasePool, current: TurnLease, status: "fai
       WHERE "sessionId"=$1 AND "userId"=$2 AND "targetTurnId"=$3 AND "delivery"='follow_up'
         AND "status" IN ('accepted','queued','consumed') AND "cancelledAt" IS NULL`,
     [current.sessionId, current.userId, current.turnId, now])
-    const evidence = await appendTerminalWitness(client, current, status, result.rows[0]?.rootTaskId, chronologyLock, options)
+    const evidence = terminalDlq && rootTaskIdSnapshot === null ? undefined : await appendTerminalWitness(client, current, status, result.rows[0]?.rootTaskId, chronologyLock, options)
     if (terminalDlq && (status !== "failed" || options?.maintainEligibleDirectory !== true
-      || typeof rootTaskIdSnapshot !== "string" || !maintenance || evidence === "unavailable")) throw conflict()
+      || (rootTaskIdSnapshot !== null && (typeof rootTaskIdSnapshot !== "string" || !maintenance || evidence === "unavailable")))) throw conflict()
     if (maintenance?.status === "prepared") {
       if (evidence === undefined) await maintenance.maintain()
       else {

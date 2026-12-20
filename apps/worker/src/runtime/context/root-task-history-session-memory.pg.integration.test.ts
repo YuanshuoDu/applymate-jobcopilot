@@ -1706,6 +1706,173 @@ describePg("root task history Session authorization PostgreSQL serialization", (
     }
   }, 120_000)
 
+  itProtectedPgRedis("commits an exact null-Root final failure and Session-scoped DLQ through the Bull processor", async () => {
+    if (process.env.AGENT_TURN_REDIS_TEST_URL && process.env.AGENT_TURN_REDIS_TEST_URL !== PROTECTED_REDIS_URL) {
+      throw new Error("Protected terminal recovery requires the disposable Redis database")
+    }
+    const userId = await createUser(), sessionId = await createSession(userId)
+    const turnId = `history-null-root-turn-${randomUUID()}`, ownerId = `history-null-root-worker-${suffix}`
+    const goal = "Synthetic terminal failure for a queued Turn without a Root"
+    await pool!.query(`INSERT INTO "agent_turns" ("id","sessionId","userId","status","source","input","modelProfileSnapshot",
+      "toolPolicySnapshot","budgetSnapshot","rootTaskId","updatedAt")
+      VALUES ($1,$2,$3,'queued','user',$4::jsonb,$5::jsonb,$6::jsonb,$7::jsonb,NULL,CURRENT_TIMESTAMP)`,
+    [turnId, sessionId, userId, JSON.stringify({ goal }), JSON.stringify({ provider: "fixture", model: "fixture" }),
+      JSON.stringify({ capabilities: [], role: "orchestrator" }), JSON.stringify({ limits: { maxSteps: 1, maxToolCalls: 1 } })])
+    const generation = await inLocatorHistoryTransaction(userId, (client, lock) => bumpRootTaskHistoryEligibleSourceGeneration(client,
+      { userId, semanticsVersion: OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }, lock))
+    expect(generation).toEqual({ status: "exact", generation: "1" })
+
+    let clientSequence = 0, transactionSequence = 0
+    const transactionByClient = new Map<number, number>()
+    const committedTransactions = new Set<number>()
+    const terminalWrites: Array<{ kind: "failed-turn" | "dlq"; clientId: number; transactionId: number | undefined }> = []
+    const guardedPool = {
+      connect: async () => {
+        const client = await pool!.connect(), clientId = ++clientSequence
+        return new Proxy(client, { get(target, property) {
+          if (property === "query") return async (query: unknown, values?: readonly unknown[]) => {
+            const sql = typeof query === "string" ? query : ""
+            if (sql === "BEGIN") transactionByClient.set(clientId, ++transactionSequence)
+            const result = await target.query(query as never, values as never)
+            const transactionId = transactionByClient.get(clientId)
+            if (sql.includes('UPDATE "agent_turns"') && values?.[4] === "failed") {
+              terminalWrites.push({ kind: "failed-turn", clientId, transactionId })
+            }
+            if (sql.includes('INSERT INTO "agent_outbox"') && values?.[1] === "agent.turn.dlq") {
+              terminalWrites.push({ kind: "dlq", clientId, transactionId })
+            }
+            if (sql === "COMMIT" && transactionId !== undefined) committedTransactions.add(transactionId)
+            if (sql === "COMMIT" || sql === "ROLLBACK") transactionByClient.delete(clientId)
+            return result
+          }
+          const value = Reflect.get(target, property, target) as unknown
+          return typeof value === "function" ? value.bind(target) : value
+        } })
+      },
+      query: pool!.query.bind(pool!),
+    } as unknown as Pool
+
+    const priorRedisUrl = process.env.REDIS_URL
+    let queueConnection: Redis | undefined, workerConnection: Redis | undefined, eventsConnection: Redis | undefined
+    let queue: Queue | undefined, events: QueueEvents | undefined, worker: Worker | undefined
+    let closeRuntime: (() => Promise<void>) | undefined
+    try {
+      process.env.REDIS_URL = PROTECTED_REDIS_URL
+      const { createCanonicalTurnRuntime } = await import("../canonical-turn-runtime.js")
+      const runtime = await createCanonicalTurnRuntime(guardedPool, {
+        workerId: `history-null-root-runtime-${suffix}`, privateTerminalHistoryMaintenance: true,
+      })
+      closeRuntime = () => runtime.close()
+      if (!runtime.terminalLocatorOptions) throw new Error("Canonical runtime did not expose its private terminal-maintenance capability")
+      const queueName = `history-null-root-${suffix}`
+      queueConnection = new Redis(PROTECTED_REDIS_URL, { maxRetriesPerRequest: null, enableReadyCheck: false })
+      workerConnection = new Redis(PROTECTED_REDIS_URL, { maxRetriesPerRequest: null, enableReadyCheck: false })
+      eventsConnection = new Redis(PROTECTED_REDIS_URL, { maxRetriesPerRequest: null, enableReadyCheck: false })
+      queue = new Queue(queueName, { connection: queueConnection, skipVersionCheck: true })
+      events = new QueueEvents(queueName, { connection: eventsConnection, skipVersionCheck: true })
+      const { runTurnJob } = await import("../turns/turn-queue.js")
+      let executorCalls = 0
+      const attemptNumbers: number[] = []
+      const fixedFailure = new Error("synthetic_null_root_terminal_failure")
+      worker = new Worker(queueName, job => runTurnJob(job, {
+        pool: guardedPool, requireCanonicalAutomationMode: true, terminalLocatorOptions: runtime.terminalLocatorOptions,
+        execute: async () => {
+          executorCalls += 1
+          attemptNumbers.push(job.attemptsMade)
+          throw fixedFailure
+        },
+      }), { connection: workerConnection, concurrency: 1, skipVersionCheck: true })
+      await Promise.all([queue.waitUntilReady(), events.waitUntilReady(), worker.waitUntilReady()])
+      const { recoverTurnQueue, turnJobId } = await import("../turns/recovery-scanner.js")
+      expect(await recoverTurnQueue(guardedPool, queue, ownerId)).toMatchObject({ reclaimed: 0, dispatched: 1 })
+      const jobId = turnJobId(turnId, 0), job = await queue.getJob(jobId)
+      if (!job) throw new Error("Null-Root canonical dispatch was not queued")
+      expect(await job.waitUntilFinished(events, 60_000)).toEqual({ status: "dead_lettered", reasonCode: "max_retries_exhausted" })
+      const completedJob = await queue.getJob(jobId)
+      if (!completedJob) throw new Error("Completed null-Root Bull job was not retained")
+      expect({ state: await completedJob.getState(), attemptsMade: completedJob.attemptsMade, executorCalls, attemptNumbers })
+        .toEqual({ state: "completed", attemptsMade: 5, executorCalls: 5, attemptNumbers: [0, 1, 2, 3, 4] })
+
+      const failedTurnWrites = terminalWrites.filter(write => write.kind === "failed-turn")
+      const dlqWrites = terminalWrites.filter(write => write.kind === "dlq")
+      expect(failedTurnWrites).toHaveLength(1)
+      expect(dlqWrites).toHaveLength(1)
+      const failedTurnWrite = failedTurnWrites[0]!, dlqWrite = dlqWrites[0]!
+      if (failedTurnWrite.transactionId === undefined || dlqWrite.transactionId !== failedTurnWrite.transactionId) {
+        throw new Error("Failed Turn and DLQ were not written in the same observed transaction")
+      }
+      expect(dlqWrite.clientId).toBe(failedTurnWrite.clientId)
+      expect(committedTransactions.has(failedTurnWrite.transactionId)).toBe(true)
+
+      const turn = await pool!.query<{ rootTaskId: string | null; status: string; leaseOwnerId: string | null;
+        leaseExpiresAt: Date | null; terminalEventId: string | null; terminalWitnessEventId: string | null; terminalWitnessXid8: string | null }>(
+        `SELECT "rootTaskId","status","leaseOwnerId","leaseExpiresAt","terminalEventId","terminalWitnessEventId",
+          "terminalWitnessXid8"::text FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`,
+        [turnId, sessionId, userId])
+      expect(turn.rows).toEqual([{ rootTaskId: null, status: "failed", leaseOwnerId: null, leaseExpiresAt: null,
+        terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null }])
+      const roots = await pool!.query<{ count: string }>(`SELECT COUNT(*)::text AS "count" FROM "sub_agent_tasks"
+        WHERE "sessionId"=$1 AND "turnId"=$2`, [sessionId, turnId])
+      expect(roots.rows[0]?.count).toBe("0")
+      const directory = await pool!.query<{ generation: string | null; generationRows: string; candidates: string; runs: string }>(`SELECT
+        (SELECT "generation"::text FROM "agent_root_history_eligible_source_generations" WHERE "userId"=$1 AND "semanticsVersion"=$2) AS "generation",
+        (SELECT COUNT(*)::text FROM "agent_root_history_eligible_source_generations" WHERE "userId"=$1 AND "semanticsVersion"=$2) AS "generationRows",
+        (SELECT COUNT(*)::text FROM "agent_root_history_eligible_candidates" WHERE "userId"=$1 AND "sessionId"=$3) AS "candidates",
+        (SELECT COUNT(*)::text FROM "agent_root_history_session_runs" WHERE "userId"=$1 AND "sessionId"=$3) AS "runs"`,
+      [userId, OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, sessionId])
+      expect(directory.rows[0]).toEqual({ generation: "1", generationRows: "1", candidates: "0", runs: "0" })
+      const beforeReplayChronology = await chronologyState(sessionId)
+      expect(beforeReplayChronology).toMatchObject({ events: "0", outboxes: "0" })
+      const dlq = await pool!.query<{ id: string; topic: string; aggregateId: string; idempotencyKey: string; payload: unknown }>(`SELECT "id","topic","aggregateId","idempotencyKey","payload"
+        FROM "agent_outbox" WHERE "topic"='agent.turn.dlq' AND "aggregateId"=$1 AND "payload"->>'turnId'=$2
+        ORDER BY "id" LIMIT 2`, [sessionId, turnId])
+      expect(dlq.rows).toHaveLength(1)
+      expect(dlq.rows[0]).toMatchObject({ topic: "agent.turn.dlq", aggregateId: sessionId,
+        idempotencyKey: `turn-dlq:${turnId}:5:max_retries_exhausted`,
+        payload: { turnId, sessionId, ownerId, attemptsMade: 5, reason_code: "max_retries_exhausted", error_code: "turn_execution_error" } })
+
+      const completedJobId = completedJob.id, completedJobData = completedJob.data
+      if (!completedJobId) throw new Error("Completed null-Root Bull job has no stable ID")
+      await queue.pause()
+      await completedJob.retry("completed")
+      const duplicateJob = await queue.getJob(completedJobId)
+      if (!duplicateJob) throw new Error("Completed null-Root Bull job was not retained for exact redelivery")
+      expect({ id: duplicateJob.id, data: duplicateJob.data }).toEqual({ id: completedJobId, data: completedJobData })
+      const duplicateOutcome = duplicateJob.waitUntilFinished(events, WAIT_TIMEOUT_MS)
+      await queue.resume()
+      expect(await duplicateOutcome).toMatchObject({ status: "skipped", reasonCode: "lease_not_available" })
+      expect(executorCalls).toBe(5)
+      const turnAfterReplay = await pool!.query(`SELECT "rootTaskId","status","leaseOwnerId","leaseExpiresAt","terminalEventId","terminalWitnessEventId",
+        "terminalWitnessXid8"::text FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`, [turnId, sessionId, userId])
+      expect(turnAfterReplay.rows).toEqual(turn.rows)
+      expect(turnAfterReplay.rowCount).toBe(turn.rowCount)
+      const dlqAfterReplay = await pool!.query(`SELECT "id","topic","aggregateId","idempotencyKey","payload" FROM "agent_outbox"
+        WHERE "topic"='agent.turn.dlq' AND "aggregateId"=$1 AND "payload"->>'turnId'=$2 ORDER BY "id" LIMIT 2`,
+      [sessionId, turnId])
+      expect(dlqAfterReplay.rows).toEqual(dlq.rows)
+      expect(dlqAfterReplay.rowCount).toBe(dlq.rowCount)
+      expect(await chronologyState(sessionId)).toEqual(beforeReplayChronology)
+      expect(await pool!.query(`SELECT (SELECT COUNT(*)::text FROM "agent_root_history_eligible_candidates" WHERE "userId"=$1 AND "sessionId"=$2) AS candidates,
+        (SELECT COUNT(*)::text FROM "agent_root_history_session_runs" WHERE "userId"=$1 AND "sessionId"=$2) AS runs`, [userId, sessionId]))
+        .toMatchObject({ rows: [{ candidates: "0", runs: "0" }] })
+    } finally {
+      await worker?.close().catch(() => undefined)
+      await events?.close().catch(() => undefined)
+      await queue?.obliterate({ force: true }).catch(() => undefined)
+      await queue?.close().catch(() => undefined)
+      await Promise.all([queueConnection?.quit().catch(() => undefined), workerConnection?.quit().catch(() => undefined),
+        eventsConnection?.quit().catch(() => undefined)])
+      try {
+        const { closeSharedRedisConnections } = await import("../../redis.js")
+        await closeSharedRedisConnections()
+      } finally {
+        if (priorRedisUrl === undefined) delete process.env.REDIS_URL
+        else process.env.REDIS_URL = priorRedisUrl
+        await closeRuntime?.()
+      }
+    }
+  }, 120_000)
+
   it("serializes revocation-first authorization and keeps failed marker writes atomic", async () => {
     const userId = await createUser(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
     await setConsent(userId, true, 0)
