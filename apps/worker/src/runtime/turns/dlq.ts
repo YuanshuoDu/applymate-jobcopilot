@@ -78,6 +78,12 @@ function errorCode(error: unknown): string {
   return "turn_execution_error"
 }
 
+export function createTurnDlqEvent<Reason extends TurnFailureReasonCode>(
+  payload: unknown, attemptsMade: number, reasonCode: Reason, error: unknown,
+): TurnDlqEvent & { reason_code: Reason } {
+  return { ...payloadIdentity(payload), attemptsMade, reason_code: reasonCode, error_code: errorCode(error) }
+}
+
 /** Writes only typed operational metadata; never persists model/tool payloads. */
 export async function recordTurnDlq(
   pool: LeasePool,
@@ -87,12 +93,7 @@ export async function recordTurnDlq(
   error: unknown,
 ): Promise<void> {
   const identity = payloadIdentity(payload)
-  const event: TurnDlqEvent = {
-    ...identity,
-    attemptsMade,
-    reason_code: reasonCode,
-    error_code: errorCode(error),
-  }
+  const event = createTurnDlqEvent(payload, attemptsMade, reasonCode, error)
   const client = await pool.connect()
   try {
     await client.query("BEGIN")
