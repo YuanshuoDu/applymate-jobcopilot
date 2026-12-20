@@ -25,7 +25,7 @@ const DB_PATH = "@/lib/db"
 const GATE_SERVICE_PATH = "@/lib/agent/scheduled-taskgraph-run-service"
 
 export type ScheduledGatePrepareFixtureOptions = Readonly<{ jobCount?: number; scoutCount?: number; selectedJobCount?: number;
-  resumeSelection?: "default" | "same_timestamp_no_default" }>
+  resumeSelection?: "default" | "same_timestamp_no_default"; includeTailorWriterInput?: boolean }>
 export type ScheduledGatePrepareFixture = Readonly<{
   ids: ScheduledGatePrepareSeedFixture["ids"] & { prepareTaskId: string; gateTaskId?: string }
   analyzeResumeId: string
@@ -53,8 +53,7 @@ export async function createScheduledGatePrepareFixture(pool: Pool, redisUrl: st
   const seed = await seedScheduledGatePrepareFixture(pool, { jobCount: options.jobCount ?? 1,
     ...(options.scoutCount === undefined ? {} : { scoutCount: options.scoutCount }),
     ...(options.selectedJobCount === undefined ? {} : { selectedJobCount: options.selectedJobCount }) })
-  const bridge = createBridge(pool, seed)
-  const analyze = await bridge(seed.ownerV1)
+  const bridge = createBridge(pool, seed), analyze = await bridge(seed.ownerV1)
   if (analyze.status !== "ready") throw new Error(`scheduled_gate_prepare_analyze_${analyze.reasonCode}`)
   const attestationV1 = analyze.attestation, executionOwner = seed.executionOwner
   const initialContinuationKey = scheduledTaskGraphContinuationKey(seed.ownerV1, attestationV1,
@@ -62,9 +61,9 @@ export async function createScheduledGatePrepareFixture(pool: Pool, redisUrl: st
   const claimToken = `scheduled-gate-prepare-claim-${randomUUID()}`
   const claimOwner = { ...seed.ownerV1, ...executionOwner }
   const resumeId = `scheduled-gate-resume-${seed.ids.turnId}`
+  const tiedAt = "2026-12-01T12:00:00.000Z"
   const sameTimestampNoDefault = options.resumeSelection === "same_timestamp_no_default"
   if (sameTimestampNoDefault) {
-    const tiedAt = "2026-12-01T12:00:00.000Z"
     await pool.query(`INSERT INTO "Resume" ("id", "userId", "name", "content", "kind", "origin", "isDefault", "createdAt", "updatedAt")
       VALUES ($1, $2, 'Fixture Base Resume', $3::jsonb, 'base', 'manual', false, $4::timestamptz, $4::timestamptz),
         ($5, $2, 'Fixture Tied Resume', $6::jsonb, 'base', 'manual', false, $4::timestamptz, $4::timestamptz)`,
@@ -75,6 +74,12 @@ export async function createScheduledGatePrepareFixture(pool: Pool, redisUrl: st
       VALUES ($1, $2, 'Fixture Base Resume', $3::jsonb, 'base', 'manual', true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
     [resumeId, seed.ids.userId, JSON.stringify(SCHEDULED_GATE_BASE_RESUME)])
   }
+  if (options.includeTailorWriterInput) await pool.query(`INSERT INTO "Resume" ("id", "userId", "name", "content", "kind", "origin", "isDefault", "createdAt", "updatedAt")
+    VALUES ($1, $2, 'Fixture Tailor Input', $3::jsonb, 'base', 'manual', false,
+      COALESCE($4::timestamptz, CURRENT_TIMESTAMP - INTERVAL '1 day'), COALESCE($4::timestamptz, CURRENT_TIMESTAMP - INTERVAL '1 day'))`,
+  [`scheduled-tailor-input-${seed.ids.turnId}`, seed.ids.userId,
+    JSON.stringify({ summary: "Grounded fixture summary for a route-level tailor request" }),
+    sameTimestampNoDefault ? new Date(Date.parse(tiedAt) - 1) : null])
   const analyzeResumeId = sameTimestampNoDefault ? await selectedAnalyzeResumeId(pool, seed.ids.userId) : resumeId
   if (sameTimestampNoDefault && analyzeResumeId !== resumeId) throw new Error("scheduled_gate_prepare_analyze_resume_selection_mismatch")
   const sourceFingerprintsByJob = await readAnalyzeSourceFingerprints(pool, seed, analyzeResumeId, !sameTimestampNoDefault)

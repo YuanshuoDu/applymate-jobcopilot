@@ -5,7 +5,6 @@
  */
 import { NextRequest } from 'next/server'
 import { randomUUID } from 'node:crypto'
-import { Prisma } from '@prisma/client'
 import { db } from '@/lib/db'
 import { prepareAiRoute, ok, err } from '@/lib/api-helpers'
 import { modelChat, parseAiJson } from '@/lib/model-router'
@@ -14,10 +13,10 @@ import { personaEvidenceContext } from '@/lib/persona-evidence'
 import { hasEffectiveEntitlement } from '@/lib/entitlements'
 import type { ApplicationAuditFinding } from '@/lib/types'
 import { requireLegacyPolicy } from '@/lib/agent/policy/legacy'
-import { acquireSourceMaterialFence } from '@/lib/agent/source-material-fence'
-import { auditJobBasisHash, registerAuditOperation, staleAuditOperation } from '@/lib/application-audit-operation'
+import { auditJobBasisHash } from '@/lib/application-audit-operation'
 import { AuditMaterialBusyError, withApplicationAuditLock } from '@/lib/application-audit-transaction'
-import { cloneResumeRepairContent, guardedRepairBasis, parseResumeAfterValue, sameResumeSectionShape,
+import { guardedRepairBasis, persistAdaptedResume } from './persist-adapted-resume'
+import { cloneResumeRepairContent, parseResumeAfterValue, sameResumeSectionShape,
   sectionsForAuditRepair, stringifyResumeSection, TAILORABLE_RESUME_SECTIONS } from '@/lib/application-tailor-resume-repair'
 
 type Params = { params: Promise<{ id: string }> }
@@ -76,7 +75,8 @@ export async function POST(req: NextRequest, { params }: Params) {
   if (forceRetailor) {
     if (typeof auditReceiptSignature !== 'string' || !/^[a-f0-9]{64}$/.test(auditReceiptSignature)
       || typeof auditOperationId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(auditOperationId)) return err('Run the independent audit again before applying a correction.', 409)
-    try { repairBasis = await withApplicationAuditLock(scope, tx => guardedRepairBasis(tx, scope, resumeId, auditReceiptSignature, auditOperationId)) }
+    try { repairBasis = await withApplicationAuditLock(scope,
+      tx => guardedRepairBasis(tx, scope, resumeId, auditReceiptSignature, auditOperationId), { sourceMaterialFence: true }) }
     catch (error) { return error instanceof AuditMaterialBusyError ? err('The application materials are being changed. Refresh before applying a correction.', 409) : err('The review status could not be read. Refresh before applying a correction.', 503) }
     if (!repairBasis || repairBasis.resume.updatedAt.getTime() !== resume.updatedAt.getTime()
       || auditJobBasisHash(repairBasis.job) !== auditJobBasisHash(job) || repairBasis.job.keywords !== job.keywords) return err('The audit or application materials changed. Run the audit again.', 409)
@@ -165,61 +165,32 @@ export async function POST(req: NextRequest, { params }: Params) {
 
   if (changes.length === 0) return err('No resume sections could be tailored', 502)
 
-  let adapted: { id: string; name: string }
-  if (existing && forceRetailor) {
-    if (!(existing.updatedAt instanceof Date) || !Number.isFinite(existing.updatedAt.getTime())) return err('The selected resume version is unavailable. Refresh before correcting it.', 409)
-    try {
-      const updated = await withApplicationAuditLock(scope, async tx => {
-        const current = await guardedRepairBasis(tx, scope, existing.id, auditReceiptSignature!, auditOperationId!)
-        if (!current || !repairBasis || current.operation.operationId !== repairBasis.operation.operationId
-          || current.job.keywords !== job.keywords || current.job.finalResumeId !== repairBasis.job.finalResumeId) return false
-        const result = await tx.resume.updateMany({
-          where: { id: existing.id, userId: prep.userId, targetJobId: jobId, kind: 'adapted', origin: 'ai-adapted', parentResumeId: existing.parentResumeId, updatedAt: existing.updatedAt, content: { equals: existing.content as Prisma.InputJsonValue } },
-          data: { content: adaptedContent as Prisma.InputJsonValue },
-        })
-        if (result.count !== 1) return false
-        await tx.resumeVersion.create({ data: { resumeId: existing.id, userId: prep.userId, content: existing.content as Prisma.InputJsonValue, name: existing.name } })
-        const invalidation = await registerAuditOperation(tx, scope)
-        if (!await staleAuditOperation(tx, scope, invalidation)) throw new Error('Could not invalidate the previous audit')
-        return true
-      })
-      if (!updated) return err('The resume changed during correction. Refresh and review the latest version.', 409)
-      adapted = existing
-    } catch {
-      return err('The correction could not be confirmed. Refresh and review the latest resume.', 503)
-    }
-  } else {
-    adapted = await db.$transaction(async tx => {
-      // Do not change the default/latest source selected by Analyze and Gate while their fence is held.
-      await acquireSourceMaterialFence(tx, [prep.userId])
-      return tx.resume.create({
-        data: {
-          userId: prep.userId,
-          name: `Tailored for ${job.company} - ${job.role}`,
-          content: adaptedContent as Prisma.InputJsonValue,
-          templateId: sourceResume.templateId ?? null,
-          templateOptions: sourceResume.templateOptions ?? undefined,
-          isDefault: false,
-          directionId: sourceResume.directionId ?? null,
-          kind: 'adapted',
-          parentResumeId: sourceResume.id,
-          targetJobId: job.id,
-          origin: 'ai-adapted',
-          basicsDetached: sourceResume.basicsDetached ?? false,
-        },
-      })
-    })
-  }
+  if (existing && forceRetailor && (!(existing.updatedAt instanceof Date) || !Number.isFinite(existing.updatedAt.getTime()))) return err('The selected resume version is unavailable. Refresh before correcting it.', 409)
 
-  await db.activity.create({
-    data: {
-      userId: prep.userId,
-      jobId:  job.id,
-      type:   'resume_tailored',
-      text:   `${forceRetailor ? 'Revised' : 'Created'} tailored resume "${adapted.name}"`,
-      color:  '#3B6D11',
-    },
-  }).catch(() => null)
+  let persisted: Awaited<ReturnType<typeof persistAdaptedResume>>
+  try {
+    persisted = await persistAdaptedResume({
+      scope,
+      job,
+      sourceResume,
+      existing,
+      forceRetailor,
+      repairBasis,
+      auditReceiptSignature,
+      auditOperationId,
+      adaptedContent,
+    })
+  } catch (error) {
+    if (error instanceof AuditMaterialBusyError && !forceRetailor) return err('The application materials are being changed. Refresh before tailoring.', 409)
+    if (!forceRetailor) throw error
+    return err('The correction could not be confirmed. Refresh and review the latest resume.', 503)
+  }
+  if (persisted.kind === 'reused') return ok({ adaptedResumeId: persisted.adapted.id, changes: [], reused: true })
+  if (persisted.kind === 'job-missing') return err('Job not found', 404)
+  if (persisted.kind === 'conflict') return forceRetailor
+    ? err('The resume changed during correction. Refresh and review the latest version.', 409)
+    : err('The job or source resume changed while tailoring. Run tailoring again.', 409)
+  const { adapted } = persisted
 
   return ok({ adaptedResumeId: adapted.id, changes, revised: Boolean(existing && forceRetailor) })
 }

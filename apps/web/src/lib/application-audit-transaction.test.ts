@@ -29,13 +29,24 @@ describe('application audit transaction', () => {
     mocks.transaction.mockImplementation((callback: (tx: unknown) => unknown) => callback({ $queryRaw: mocks.query }))
   })
 
-  it('runs a decision only after locking the owned job', async () => {
+  it('runs a decision after locking the owned job without opting into the source fence', async () => {
+    mocks.query.mockResolvedValueOnce([{ id: 'job_1' }])
+    const decision = vi.fn().mockResolvedValue('locked')
+    await expect(withApplicationAuditLock(scope, decision)).resolves.toBe('locked')
+    expect(mocks.query).toHaveBeenCalledTimes(1)
+    expect(rawQueryText(mocks.query.mock.calls[0]?.[0])).toContain('FOR UPDATE')
+    expect(rawQueryText(mocks.query.mock.calls[0]?.[0])).not.toContain('pg_advisory_xact_lock')
+    expect(rawQueryValues(mocks.query.mock.calls[0] ?? [])).toEqual(['job_1', 'user_1'])
+    expect(decision).toHaveBeenCalledTimes(1)
+  })
+
+  it('takes the source fence before the owned Job lock when requested', async () => {
     mocks.query
       .mockResolvedValueOnce([{ transaction_id: '31', lock_acquired: '' }])
       .mockResolvedValueOnce([{ transaction_id: '31' }])
       .mockResolvedValueOnce([{ id: 'job_1' }])
     const decision = vi.fn().mockResolvedValue('locked')
-    await expect(withApplicationAuditLock(scope, decision)).resolves.toBe('locked')
+    await expect(withApplicationAuditLock(scope, decision, { sourceMaterialFence: true })).resolves.toBe('locked')
     expect(mocks.query).toHaveBeenCalledTimes(3)
     expect(rawQueryText(mocks.query.mock.calls[0]?.[0])).toContain('pg_advisory_xact_lock')
     expect(rawQueryText(mocks.query.mock.calls[1]?.[0])).toContain('pg_current_xact_id')
@@ -45,13 +56,10 @@ describe('application audit transaction', () => {
   })
 
   it('does not run a decision for an absent or foreign job', async () => {
-    mocks.query
-      .mockResolvedValueOnce([{ transaction_id: '32', lock_acquired: '' }])
-      .mockResolvedValueOnce([{ transaction_id: '32' }])
-      .mockResolvedValueOnce([])
+    mocks.query.mockResolvedValueOnce([])
     const decision = vi.fn()
     await expect(withApplicationAuditLock(scope, decision)).resolves.toBeNull()
-    expect(mocks.query).toHaveBeenCalledTimes(3)
+    expect(mocks.query).toHaveBeenCalledTimes(1)
     expect(decision).not.toHaveBeenCalled()
   })
 

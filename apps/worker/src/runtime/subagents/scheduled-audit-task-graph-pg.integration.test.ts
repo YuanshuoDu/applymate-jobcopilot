@@ -678,17 +678,20 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     await expectNoGateApprovalWrites(fixture)
   })
 
-  it("keeps the Analyze-selected Resume when no-default candidates share a creation timestamp", async () => {
+  it("accepts Gate with same-timestamp no-default candidates and a preseeded Tailor input when no writer runs", async () => {
     const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, {
-      jobCount: 1, resumeSelection: "same_timestamp_no_default",
+      jobCount: 1, resumeSelection: "same_timestamp_no_default", includeTailorWriterInput: true,
     })
     fixtureUsers.push(fixture.ids.userId)
     const tiedAt = "2026-12-01T12:00:00.000Z"
+    const tailorInputResumeId = `scheduled-tailor-input-${fixture.ids.turnId}`
     const candidates = await pool!.query<{ id: string; isDefault: boolean; createdAt: Date; updatedAt: Date }>(`SELECT "id", "isDefault", "createdAt", "updatedAt"
       FROM "Resume" WHERE "userId"=$1 ORDER BY "isDefault" DESC, "createdAt" DESC, "id" DESC`, [fixture.ids.userId])
-    expect(candidates.rows).toHaveLength(2)
-    expect(candidates.rows.every(row => !row.isDefault && row.createdAt.toISOString() === tiedAt && row.updatedAt.toISOString() === tiedAt)).toBe(true)
+    expect(candidates.rows).toHaveLength(3)
+    expect(candidates.rows.slice(0, 2).every(row => !row.isDefault && row.createdAt.toISOString() === tiedAt && row.updatedAt.toISOString() === tiedAt)).toBe(true)
     expect(candidates.rows[0]?.id).toBe(fixture.analyzeResumeId)
+    expect(candidates.rows[2]).toMatchObject({ id: tailorInputResumeId, isDefault: false })
+    expect(candidates.rows[2]?.createdAt.getTime()).toBeLessThan(Date.parse(tiedAt))
 
     await seedGateReceiptRequirements(fixture)
     const response = await setupFetcher(fixture, { useReservedQualityReview: true, useStoredAiSettings: true })
@@ -741,16 +744,21 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     await expectNoGateApprovalWrites(fixture)
   })
 
-  it("rejects Gate after tailored Resume creation changes its latest-source fallback", async () => {
-    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 1 })
+  it("rejects Gate only after tailored Resume creation changes the pre-proved tied source fallback", async () => {
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, {
+      jobCount: 1, resumeSelection: "same_timestamp_no_default", includeTailorWriterInput: true,
+    })
     fixtureUsers.push(fixture.ids.userId)
     const sourceJob = fixture.jobRecords.find(job => job.id === fixture.selectedJobIds[0])
     if (!sourceJob) throw new Error("scheduled Gate fixture has no selected source Job")
-    const selectedResumeId = `scheduled-gate-resume-${fixture.ids.turnId}`
-    const tailorInputResumeId = await seedTailorResumeInput(fixture)
-    await pool!.query(`UPDATE "Resume" SET "isDefault"=false WHERE "id"=$1 AND "userId"=$2`,
-      [selectedResumeId, fixture.ids.userId])
-    const response = await setupFetcher(fixture)
+    const tailorInputResumeId = `scheduled-tailor-input-${fixture.ids.turnId}`
+    await seedGateReceiptRequirements(fixture)
+    const response = await setupFetcher(fixture, { useReservedQualityReview: true, useStoredAiSettings: true })
+    const analyzeSource = await vi.importActual<{ analyzeResumeSelectionOrderBy(): unknown }>("@/lib/agent/stages/analyze-model-input")
+    const selectedBeforeWriter = debugRecord(await response.webDatabase.resume.findFirst({
+      where: { userId: fixture.ids.userId }, orderBy: analyzeSource.analyzeResumeSelectionOrderBy(), select: { id: true },
+    }))
+    expect(selectedBeforeWriter?.id).toBe(fixture.analyzeResumeId)
     const tailored = await createFixtureTailoredResume(fixture, sourceJob.id, tailorInputResumeId)
     expect(tailored.status).toBe(200)
     const adapted = debugRecord(await response.webDatabase.resume.findFirst({
@@ -758,6 +766,11 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
       orderBy: { createdAt: "desc" }, select: { id: true, isDefault: true, parentResumeId: true },
     }))
     expect(adapted).toMatchObject({ isDefault: false, parentResumeId: tailorInputResumeId })
+    const selectedAfterWriter = debugRecord(await response.webDatabase.resume.findFirst({
+      where: { userId: fixture.ids.userId }, orderBy: analyzeSource.analyzeResumeSelectionOrderBy(), select: { id: true },
+    }))
+    expect(selectedAfterWriter?.id).toBe(adapted?.id)
+    expect(selectedAfterWriter?.id).not.toBe(fixture.analyzeResumeId)
 
     const commandPort = createPgTaskGraphCommandPort(pool as never), waitPort = createPgDurableWaitPort(pool!)
     const continuation = createScheduledAutomationGateContinuation({ pool: pool as never, commandPort, waitPort,
@@ -780,11 +793,12 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
   })
 
   it("rejects Gate without approval rows, items, or events after the internal Prepare Resume writer changes its fallback", async () => {
-    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, scoutCount: 2, selectedJobCount: 1 })
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, scoutCount: 2, selectedJobCount: 1,
+      resumeSelection: "same_timestamp_no_default", includeTailorWriterInput: true })
     fixtureUsers.push(fixture.ids.userId)
     const targetJob = fixture.jobRecords.find(job => !fixture.selectedJobIds.includes(job.id))
     if (!targetJob) throw new Error("scheduled Gate fixture has no unselected Prepare writer Job")
-    const baseResumeId = await prepareNoDefaultResumeFallback(fixture)
+    const baseResumeId = `scheduled-gate-resume-${fixture.ids.turnId}`
     const task = await seedPrepareWriterTask(fixture, targetJob.id)
     await seedGateReceiptRequirements(fixture)
     mockInternalResumeWriterDependencies()
@@ -844,11 +858,12 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
   })
 
   it("rejects Gate without approval rows, items, or events after the internal session-tailoring writer changes its fallback", async () => {
-    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, scoutCount: 2, selectedJobCount: 1 })
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 2, scoutCount: 2, selectedJobCount: 1,
+      resumeSelection: "same_timestamp_no_default", includeTailorWriterInput: true })
     fixtureUsers.push(fixture.ids.userId)
     const targetJob = fixture.jobRecords.find(job => !fixture.selectedJobIds.includes(job.id))
     if (!targetJob) throw new Error("scheduled Gate fixture has no unselected session-tailoring Job")
-    const baseResumeId = await prepareNoDefaultResumeFallback(fixture)
+    const baseResumeId = `scheduled-gate-resume-${fixture.ids.turnId}`
     await seedGateReceiptRequirements(fixture)
     mockInternalResumeWriterDependencies()
     const response = await setupFetcher(fixture, { sessionTailoringModelResponse: JSON.stringify(SCHEDULED_GATE_BASE_RESUME),
@@ -906,12 +921,13 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
   })
 
   it("rejects Gate skip after the internal session-tailoring writer changes its fallback", async () => {
-    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!)
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, {
+      resumeSelection: "same_timestamp_no_default", includeTailorWriterInput: true,
+    })
     fixtureUsers.push(fixture.ids.userId)
     const sourceJob = fixture.jobRecords.find(job => job.id === fixture.selectedJobIds[0])
     if (!sourceJob) throw new Error("scheduled Gate fixture has no selected skip Job")
-    await prepareNoDefaultResumeFallback(fixture)
-    const alternateBaseId = await seedTailorResumeInput(fixture)
+    const alternateBaseId = `scheduled-tailor-input-${fixture.ids.turnId}`
     const task = await seedPrepareWriterTask(fixture, sourceJob.id)
     const probe = await scheduledGateSkipProbe(fixture)
     mockInternalResumeWriterDependencies()
@@ -929,11 +945,13 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
   })
 
   it("commits Gate skip before the internal Prepare Resume writer can persist", async () => {
-    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!)
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, {
+      resumeSelection: "same_timestamp_no_default", includeTailorWriterInput: true,
+    })
     fixtureUsers.push(fixture.ids.userId)
     const sourceJob = fixture.jobRecords.find(job => job.id === fixture.selectedJobIds[0])
     if (!sourceJob) throw new Error("scheduled Gate fixture has no selected Prepare Job")
-    const baseResumeId = await prepareNoDefaultResumeFallback(fixture)
+    const baseResumeId = `scheduled-gate-resume-${fixture.ids.turnId}`
     const task = await seedPrepareWriterTask(fixture, sourceJob.id)
     const priorResumeCount = await adaptedResumeCount(fixture, sourceJob.id)
     const probe = await scheduledGateSkipProbe(fixture)
@@ -1094,7 +1112,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
   })
 
   it("commits the Gate receipt before tailored Resume creation while the default source remains selected", async () => {
-    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 1 })
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 1, includeTailorWriterInput: true })
     fixtureUsers.push(fixture.ids.userId)
     const sourceJob = fixture.jobRecords.find(job => job.id === fixture.selectedJobIds[0])
     if (!sourceJob) throw new Error("scheduled Gate fixture has no selected source Job")
@@ -1102,7 +1120,7 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     await seedScheduledAuditByokSettings(fixture)
     await pool!.query(`UPDATE "sub_agent_tasks" SET "budgetSnapshot"=$2::jsonb, "outputTokenReservationVersion"=1 WHERE "id"=$1`,
       [fixture.ids.rootTaskId, JSON.stringify({ limits: { maxOutputTokens: 64 } })])
-    const tailorInputResumeId = await seedTailorResumeInput(fixture)
+    const tailorInputResumeId = `scheduled-tailor-input-${fixture.ids.turnId}`
     let tailorWriter: Promise<Response> | undefined
     let writerWasBlockedByGate = false
     const response = await setupFetcher(fixture, { useReservedQualityReview: true, useStoredAiSettings: true,
@@ -5296,23 +5314,6 @@ function mockInternalResumeWriterDependencies(): void {
     retrievePersonaEvidence: async () => [] }))
 }
 
-async function prepareNoDefaultResumeFallback(fixture: Fixture): Promise<string> {
-  const baseResumeId = `scheduled-gate-resume-${fixture.ids.turnId}`
-  const base = await pool!.query<{ id: string }>(`UPDATE "Resume" SET "isDefault"=false,
-      "createdAt"=CURRENT_TIMESTAMP - INTERVAL '10 minutes'
-    WHERE "id"=$1 AND "userId"=$2 AND "kind"='base' RETURNING "id"`, [baseResumeId, fixture.ids.userId])
-  if (base.rows.length !== 1) throw new Error("scheduled Gate base Resume is unavailable")
-  await pool!.query(`UPDATE "Resume" SET "createdAt"=(SELECT "createdAt" FROM "Resume" WHERE "id"=$1) - INTERVAL '1 millisecond'
-    WHERE "userId"=$2 AND "kind"='adapted'`, [baseResumeId, fixture.ids.userId])
-  const state = await pool!.query<{ id: string; hasDefault: boolean }>(`SELECT
-      (SELECT "id" FROM "Resume" WHERE "userId"=$1 ORDER BY "createdAt" DESC, "id" DESC LIMIT 1) AS "id",
-      EXISTS(SELECT 1 FROM "Resume" WHERE "userId"=$1 AND "isDefault"=true) AS "hasDefault"`, [fixture.ids.userId])
-  if (state.rows[0]?.id !== baseResumeId || state.rows[0]?.hasDefault !== false) {
-    throw new Error("scheduled Gate no-default Resume baseline is invalid")
-  }
-  return baseResumeId
-}
-
 async function seedPrepareWriterTask(fixture: Fixture, jobId: string): Promise<{ id: string; updatedAt: Date | string }> {
   const inserted = await pool!.query<{ id: string; updatedAt: Date | string }>(`INSERT INTO "application_tasks"
     ("id", "userId", "jobId", "sessionId", "status", "checkpoint", "createdAt", "updatedAt")
@@ -5432,15 +5433,6 @@ async function expectNoGateApprovalWrites(fixture: Fixture): Promise<void> {
       AND "type"='approval.requested'`, [fixture.ids.sessionId, fixture.ids.turnId]),
   ])
   expect([approvals.rows[0]?.count, items.rows[0]?.count, events.rows[0]?.count]).toEqual([0, 0, 0])
-}
-
-async function seedTailorResumeInput(fixture: Fixture): Promise<string> {
-  const resumeId = `scheduled-tailor-input-${fixture.ids.turnId}`
-  await pool!.query(`INSERT INTO "Resume" ("id", "userId", "name", "content", "kind", "origin", "isDefault", "createdAt", "updatedAt")
-    VALUES ($1, $2, 'Fixture Tailor Input', $3::jsonb, 'base', 'manual', false,
-      CURRENT_TIMESTAMP - INTERVAL '1 day', CURRENT_TIMESTAMP - INTERVAL '1 day')`,
-  [resumeId, fixture.ids.userId, JSON.stringify({ summary: "Grounded fixture summary for a route-level tailor request" })])
-  return resumeId
 }
 
 async function cleanupFixtureUsers(): Promise<void> {
