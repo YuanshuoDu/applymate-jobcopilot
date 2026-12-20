@@ -25,6 +25,34 @@ import { parseTaskGraphSupersededScoutRetirementReceipt, TASK_GRAPH_SUPERSEDED_S
 import { parsePlanLedger, projectPlanLedger } from "@jobcopilot/agent-protocol"
 
 const [, , mode, rawIds] = process.argv, ids = JSON.parse(rawIds)
+const SCOUT_POOL_NONCE_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_NONCE"
+const SCOUT_POOL_NONCE_PATTERN = /^[a-f0-9]{12}$/
+const SCOUT_POOL_ROLES = Object.freeze({ parent: "fixture_parent", worker: "fixture_worker", diagnostic: "fixture_diagnostic" })
+function scoutPoolApplicationName(role) {
+  const nonce = process.env[SCOUT_POOL_NONCE_ENV]
+  if (!Object.hasOwn(SCOUT_POOL_ROLES, role) || typeof nonce !== "string" || !SCOUT_POOL_NONCE_PATTERN.test(nonce)) return null
+  return `applymate-p3-${role}-${nonce}`
+}
+function scoutBlockerPoolOrigin(applicationName, nonce = process.env[SCOUT_POOL_NONCE_ENV]) {
+  if (typeof applicationName !== "string" || applicationName.length > 63
+    || typeof nonce !== "string" || !SCOUT_POOL_NONCE_PATTERN.test(nonce)) return "unattributed"
+  for (const [role, origin] of Object.entries(SCOUT_POOL_ROLES)) {
+    if (applicationName === `applymate-p3-${role}-${nonce}`) return origin
+  }
+  return "unattributed"
+}
+function scoutClaimPoolOriginSelfTest() {
+  const nonce = process.env[SCOUT_POOL_NONCE_ENV]
+  if (typeof nonce !== "string" || !SCOUT_POOL_NONCE_PATTERN.test(nonce)) return false
+  const foreignNonce = nonce === "aaaaaaaaaaaa" ? "bbbbbbbbbbbb" : "aaaaaaaaaaaa"
+  return scoutBlockerPoolOrigin(scoutPoolApplicationName("parent"), nonce) === "fixture_parent"
+    && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker"), nonce) === "fixture_worker"
+    && scoutBlockerPoolOrigin(scoutPoolApplicationName("diagnostic"), nonce) === "fixture_diagnostic"
+    && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker"), foreignNonce) === "unattributed"
+    && scoutBlockerPoolOrigin("unrecognized-application", nonce) === "unattributed"
+    && scoutPoolApplicationName("foreign") === null
+    && scoutBlockerPoolOrigin(scoutPoolApplicationName("parent"), "invalid") === "unattributed"
+}
 const sourceGoal = "Read the durable TaskGraph source", dependentGoal = "Summarize the restored TaskGraph source"
 const followUpGoal = "Verify the restored TaskGraph summary after restart", followUpKey = "verification"
 const discoveryScoutGoal = "Find the owner-scoped fixture job"
@@ -87,7 +115,9 @@ const SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS = Object.freeze({
   round2Entered: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_ROUND_2_ENTERED",
   readyEmissionReached: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_READY_EMISSION_REACHED",
 })
-const pool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 5 })
+const workerPoolApplicationName = scoutPoolApplicationName("worker")
+const pool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 5,
+  ...(workerPoolApplicationName ? { application_name: workerPoolApplicationName } : {}) })
 const scoutClaimObservationContext = new AsyncLocalStorage()
 let bootstrap
 let selectedJobWorker
@@ -204,7 +234,9 @@ async function scoutClaimBlockerDiagnostic(observation) {
     return { available: false, scope: "exact_scout_claim_wait", reason: "backend_unavailable" }
   }
 
+  const diagnosticPoolApplicationName = scoutPoolApplicationName("diagnostic")
   const diagnosticPool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 1,
+    ...(diagnosticPoolApplicationName ? { application_name: diagnosticPoolApplicationName } : {}),
     connectionTimeoutMillis: 300, idleTimeoutMillis: 250, statement_timeout: 400, query_timeout: 500 })
   let client
   let clientReleased = false
@@ -231,7 +263,8 @@ async function scoutClaimBlockerDiagnostic(observation) {
         ), limited_blockers AS MATERIALIZED (
           SELECT blocking."pid" AS "blockerPid", blocker."state" AS "blockerState",
             blocker."wait_event_type" AS "blockerWaitType", blocker."wait_event" AS "blockerWaitEvent",
-            blocker."xact_start" AS "blockerXactStart", LEFT(blocker."query", 512) AS "blockerQuery"
+            blocker."xact_start" AS "blockerXactStart", LEFT(blocker."query", 512) AS "blockerQuery",
+            blocker."application_name" AS "blockerApplicationName"
           FROM waiter CROSS JOIN LATERAL unnest(waiter."blockingPids") WITH ORDINALITY AS blocking("pid", "ordinal")
           LEFT JOIN pg_stat_activity AS blocker ON blocker."pid" = blocking."pid"
           ORDER BY blocking."ordinal" LIMIT 4
@@ -264,6 +297,7 @@ async function scoutClaimBlockerDiagnostic(observation) {
         waitEvent: scoutBlockerWaitEvent(row.blockerWaitEvent, waitType),
         transactionAge: scoutBlockerTransactionAge(row.blockerXactStart),
         statementClass: scoutBlockerStatementClass(row.blockerQuery),
+        poolOrigin: scoutBlockerPoolOrigin(row.blockerApplicationName),
       })
     }
     const projectedBlockers = blockers.sort((left, right) =>
@@ -4500,6 +4534,9 @@ try {
   }
   else if (mode === "scout-restart-timeout-self-test") {
     assertScoutRestartTimeoutRecoverySelfTest()
+    const poolOriginSelfTestPassed = scoutClaimPoolOriginSelfTest()
+    say(poolOriginSelfTestPassed ? "P3_SCOUT_POOL_ORIGIN_SELF_TEST_OK" : "P3_SCOUT_POOL_ORIGIN_SELF_TEST_FAILED")
+    if (!poolOriginSelfTestPassed) process.exitCode = 1
     say("P3_SCOUT_RESTART_TIMEOUT_SELF_TEST_OK")
     process.stdin.off("data", onStdinData); process.stdin.pause(); process.stdin.destroy()
   }
