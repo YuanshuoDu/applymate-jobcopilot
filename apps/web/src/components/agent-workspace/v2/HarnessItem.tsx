@@ -10,6 +10,7 @@ import type { TimelineItem } from './timeline-reducer'
 import { contentParts, itemText, type HarnessContentPart, type SuggestedActionCommand } from './harness-item-types'
 import { FinalAnswerEvidenceDisclosure } from './FinalAnswerEvidenceDisclosure'
 import { FinalTaskGraphSources } from './FinalTaskGraphSources'
+import { ObjectiveTailorFinalOutcomes } from './ObjectiveTailorFinalOutcomes'
 import { HarnessMarkdown } from './HarnessMarkdown'
 import { NativeVerificationFeedbackCard } from './NativeVerificationFeedbackCard'
 import { extractNativeVerificationFeedback, safeNativeFeedbackOutput } from './native-verification-feedback'
@@ -31,6 +32,8 @@ export function HarnessItem({ item, highlightedFinal = false, onSuggestedAction 
   const final = item.phase === 'final_answer'
   const accent = final ? 'var(--c-success)' : item.type === 'reasoning_summary' ? '#7c3aed' : 'var(--primary)'
   const title = itemTitle(item.type, t)
+  const cancelledFollowUp = item.type === 'user_message' && isRecord(item.content)
+    && item.content.deliveryStatus === 'cancelled' && item.content.deliveryCancellationReason === 'no_progress'
 
   return (
     <article
@@ -52,6 +55,9 @@ export function HarnessItem({ item, highlightedFinal = false, onSuggestedAction 
         {final && <span data-agent-final-label="true" style={{ marginLeft: 'auto', color: accent, fontSize: 10, fontWeight: 700 }}>{t('agent.finalAnswer')}</span>}
       </div>
       {renderItemBody(item, t, lang, onSuggestedAction)}
+      {cancelledFollowUp && <p role="status" data-agent-input-cancelled="no_progress" style={{ color: 'var(--text-muted)', fontSize: 12 }}>
+        {t('agent.followUpCancelled')}
+      </p>}
       <div style={{ marginTop: 11, paddingTop: 8, borderTop: '1px solid var(--border)', color: 'var(--text-muted)', fontSize: 10 }}>
         {t('agent.itemStatus')}: {itemStatusLabel(item.status, t)}
       </div>
@@ -84,6 +90,8 @@ function renderItemBody(item: TimelineItem, t: (key: string) => string, lang: La
   const answerEvidence = finalAnswerEvidence(item)
   const taskGraphSources = item.type === 'agent_message' && item.phase === 'final_answer' && item.status === 'completed'
     ? <FinalTaskGraphSources content={item.content} sessionId={item.sessionId} finalItemId={item.id} lang={lang} /> : null
+  const objectiveTailorFinalOutcomes = item.type === 'agent_message' && item.phase === 'final_answer' && item.status === 'completed'
+    ? <ObjectiveTailorFinalOutcomes content={item.content} lang={lang} /> : null
   return <>
     <div style={{ display: 'grid', gap: 8 }}>
       {summary && <section aria-label={summaryLabel} data-agent-final-summary="true">
@@ -94,6 +102,7 @@ function renderItemBody(item: TimelineItem, t: (key: string) => string, lang: La
         ? <FinalAnswerContent parts={parts} evidence={answerEvidence} t={t} lang={lang} onSuggestedAction={onSuggestedAction} />
         : parts.map((part, index) => <ContentPart key={index} part={part} t={t} onSuggestedAction={onSuggestedAction} />)}
     </div>
+    {objectiveTailorFinalOutcomes}
     {taskGraphSources}
   </>
 }
