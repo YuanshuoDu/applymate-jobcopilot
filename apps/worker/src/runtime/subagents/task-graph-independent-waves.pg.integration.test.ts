@@ -670,12 +670,21 @@ describeWithServices("independent TaskGraph waves through production child Worke
                 if (!pair || pair.name !== "agent.plan" || pair.isError !== true || output?.code !== "task_graph_repair_retry_exhausted") {
                   throw new Error("Mixed exhausted plan did not return the production denial receipt")
                 }
+                const persistedMixedProposal = record(pair.input)
+                const persistedMixedRevision = persistedMixedProposal?.expectedRevision
+                if (!persistedMixedProposal || Object.keys(persistedMixedProposal).sort().join(",") !== "expectedRevision,nodes"
+                  || typeof persistedMixedRevision !== "number" || !Number.isSafeInteger(persistedMixedRevision)
+                  || !Array.isArray(persistedMixedProposal.nodes)) {
+                  throw new Error("Matching durable tool_use omitted the exact mixed plan input")
+                }
+                expect(persistedMixedProposal).toEqual(mixedProposal)
                 deniedAfter = await graphWriteCounts(db, sessionId, turnId!, rootTaskId!)
                 if (!deniedBefore || deniedAfter.tasks !== deniedBefore.tasks || deniedAfter.outbox !== deniedBefore.outbox) {
                   throw new Error("Denied mixed plan wrote child or outbox rows")
                 }
                 expect(output).toMatchObject({ repairBlocks: [{ nodeIndex: 0, criterionIndexes: [0] }], independentNodeWaves: [[1], [2]] })
-                const mixedNodes = Array.isArray(mixedProposal?.nodes) ? mixedProposal.nodes : []
+                const mixedNodes = persistedMixedProposal.nodes.map(record)
+                if (mixedNodes.some(node => node === null)) throw new Error("Matching durable tool_use included malformed mixed plan nodes")
                 const rawWaves = output.independentNodeWaves
                 if (!Array.isArray(rawWaves)) throw new Error("Repair denial omitted independent wave guidance")
                 const indexes = rawWaves.flatMap(wave => Array.isArray(wave) ? wave : [])
@@ -684,14 +693,16 @@ describeWithServices("independent TaskGraph waves through production child Worke
                 if (selected.length !== 2 || selected.some(node => !node)) throw new Error("Wave hint did not select the Scout and dependent Analyst")
                 selectedWaveKeys = selected.map(node => String(record(node)?.key ?? ""))
                 const graph = graphFromRequest(request)
-                if (typeof graph?.revision !== "number") throw new Error("Fresh plan did not receive the current graph revision")
+                if (!Number.isSafeInteger(graph?.revision) || graph?.revision !== persistedMixedRevision) {
+                  throw new Error("Denied plan changed the revision bound to its matching durable tool_use")
+                }
                 await db.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "url", "description", "source", "updatedAt")
                   VALUES ($1, $2, 'Synthetic Independent Wave', 'Software Engineer', 'Dublin', 'saved',
                     'https://jobs.example.invalid/p3-1854-synthetic', 'Synthetic role for local Worker tools', 'greenhouse', CURRENT_TIMESTAMP)`,
                 [jobId, userId])
                 rootStage = "fresh_wait"
                 yield { type: "tool_call_completed", callId: rootCall("fresh-plan"), name: "agent.plan", arguments: {
-                  expectedRevision: graph.revision, nodes: selected,
+                  expectedRevision: persistedMixedRevision, nodes: selected,
                 } }
                 yield { type: "completed", finishReason: "tool_calls" }; return
               }
