@@ -769,7 +769,11 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
         projectionOutcome = await projectSyntheticGmailInterviewStatus(fixture, sourceJob, gmailMessageId)
       } })
 
-    await expect(executeGateReceipt(fixture, response)).rejects.toThrow()
+    const gate = await executeGateReceipt(fixture, response)
+    expect(debugRecord(gate.outcome)).toMatchObject({ taskId: gate.gateTaskId, status: "failed" })
+    const persistedGate = await taskState(gate.gateTaskId)
+    expect(persistedGate.status).toBe("failed")
+    expect(persistedGate.failureReason).toBe("scheduled_pipeline_turn_stale")
 
     expect(projectionOutcome).toEqual({ kind: "tracked", statusUpdated: true })
     const job = await pool!.query<{ status: string; workflowState: string }>(
