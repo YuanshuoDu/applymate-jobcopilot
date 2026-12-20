@@ -481,7 +481,9 @@ describeWithServices("agent events route replays a disconnected Worker event", (
                  payload ->> 'error_code' AS "errorCode",
                  (payload ->> 'attemptsMade')::integer AS "attemptsMade"
           FROM "agent_outbox"
-          WHERE "topic" = 'agent.turn.dlq' AND "aggregateId" = ${turnId}
+          WHERE "topic" = 'agent.turn.dlq'
+            AND ("aggregateId" = ${turnId} OR "aggregateId" = ${sessionId})
+            AND payload ->> 'turnId' = ${turnId} AND payload ->> 'sessionId' = ${sessionId}
           ORDER BY "createdAt" DESC LIMIT 1
         `
         const steps = await testDatabase.$queryRaw<Array<{
