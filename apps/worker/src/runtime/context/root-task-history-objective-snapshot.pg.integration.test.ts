@@ -642,10 +642,12 @@ async function workerAExecutionDiagnostic(pool: Pool, turnId: string) {
        EXISTS(SELECT 1 FROM "agent_events" WHERE "turnId"=$1 AND "type"='model.failed') AS "modelFailed",
        EXISTS(SELECT 1 FROM "agent_events" WHERE "turnId"=$1 AND "type"='turn.failed') AS "hasTurnFailedEvent",
        (SELECT "payload"->>'errorCode' FROM "agent_events" WHERE "turnId"=$1 AND "type"='turn.failed' ORDER BY "sequence" DESC LIMIT 1) AS "turnFailureCode",
-       (SELECT "payload"->>'reason_code' FROM "agent_outbox" WHERE "topic"='agent.turn.dlq' AND "aggregateId"=$1
-         AND "payload"->>'turnId'=$1 LIMIT 1) AS "dlqReasonCode",
-       (SELECT "payload"->>'error_code' FROM "agent_outbox" WHERE "topic"='agent.turn.dlq' AND "aggregateId"=$1
-         AND "payload"->>'turnId'=$1 LIMIT 1) AS "dlqErrorCode"
+       (SELECT "payload"->>'reason_code' FROM "agent_outbox" WHERE "topic"='agent.turn.dlq'
+         AND ("aggregateId"=turn."id" OR "aggregateId"=turn."sessionId")
+         AND "payload"->>'turnId'=turn."id" AND "payload"->>'sessionId'=turn."sessionId" LIMIT 1) AS "dlqReasonCode",
+       (SELECT "payload"->>'error_code' FROM "agent_outbox" WHERE "topic"='agent.turn.dlq'
+         AND ("aggregateId"=turn."id" OR "aggregateId"=turn."sessionId")
+         AND "payload"->>'turnId'=turn."id" AND "payload"->>'sessionId'=turn."sessionId" LIMIT 1) AS "dlqErrorCode"
      FROM "agent_turns" turn LEFT JOIN "sub_agent_tasks" root ON root."id"=turn."rootTaskId"
        AND root."sessionId"=turn."sessionId" AND root."turnId"=turn."id"
        LEFT JOIN "agent_wait_conditions" objective_wait ON objective_wait."turnId"=turn."id"
