@@ -78,11 +78,15 @@ describe("session action handlers", () => {
   it("fences tailored-resume Job status writes before the row lock and applies an exact CAS", async () => {
     const order: string[] = []
     let queryCount = 0
-    mocks.transaction.mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => callback({
-      $queryRaw: mocks.txQueryRaw,
-      resume: { findFirst: mocks.resumeFindFirst },
-      job: { findFirst: mocks.jobFindFirst, updateMany: mocks.jobUpdateMany },
-    }))
+    mocks.transaction.mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => {
+      const result = await callback({
+        $queryRaw: mocks.txQueryRaw,
+        resume: { findFirst: mocks.resumeFindFirst },
+        job: { findFirst: mocks.jobFindFirst, updateMany: mocks.jobUpdateMany },
+      })
+      order.push("transaction-finished")
+      return result
+    })
     mocks.txQueryRaw.mockImplementation(async () => {
       queryCount += 1
       order.push(queryCount === 1 ? "source-lock" : queryCount === 2 ? "source-verify" : "job-row-lock")
@@ -94,15 +98,25 @@ describe("session action handlers", () => {
       workflowState: "draft", finalResumeId: null,
     } })
     mocks.jobUpdateMany.mockImplementation(async () => { order.push("job-cas"); return { count: 1 } })
-    mocks.eventCreate.mockResolvedValue({ id: "event_1", sessionId: "session_1", taskId: null, type: "resume_finalized",
-      speaker: "Reviewer", title: "Application pack ready", durationMs: null, createdAt: new Date() })
+    mocks.eventCreate.mockImplementation(async () => {
+      order.push("event-create")
+      return { id: "event_1", sessionId: "session_1", taskId: null, type: "resume_finalized",
+        speaker: "Reviewer", title: "Application pack ready", durationMs: null, createdAt: new Date() }
+    })
+    mocks.updateAgentSession.mockImplementation(async () => { order.push("session-update") })
 
     const response = await handleConfirmedTailoredResume("session_1", "user_1", {
       id: "approval_1", payload: { resumeId: "resume_1", jobId: "job_1" },
     } as Parameters<typeof handleConfirmedTailoredResume>[2])
 
     expect(response.status).toBe(200)
-    expect(order).toEqual(["source-lock", "source-verify", "resume-read", "job-row-lock", "job-read", "job-cas"])
+    expect(order).toEqual([
+      "source-lock", "source-verify", "resume-read", "job-row-lock", "job-read", "job-cas",
+      "transaction-finished", "event-create", "session-update",
+    ])
+    expect(mocks.resumeFindFirst).toHaveBeenCalledWith({
+      where: { id: "resume_1", userId: "user_1", targetJobId: "job_1" }, select: { id: true, name: true },
+    })
     expect(mocks.txQueryRaw).toHaveBeenCalledTimes(3)
     const rowLock = mocks.txQueryRaw.mock.calls[2]?.[0] as { sql?: string }
     expect(rowLock.sql).toContain('FROM "Job"')
@@ -111,7 +125,35 @@ describe("session action handlers", () => {
       where: { id: "job_1", userId: "user_1", status: "discovered", workflowState: "draft", finalResumeId: null },
       data: expect.objectContaining({ finalResumeId: "resume_1", status: "saved", workflowState: "ready_to_apply" }),
     })
-    expect(mocks.updateAgentSession).toHaveBeenCalledOnce()
+    expect(mocks.updateAgentSession).toHaveBeenCalledWith(expect.anything(), {
+      sessionId: "session_1", status: "completed", completedAt: expect.any(Date),
+    })
+  })
+
+  it("keeps missing-source responses ahead of any Job state or finalization write", async () => {
+    let queryCount = 0
+    mocks.transaction.mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => callback({
+      $queryRaw: mocks.txQueryRaw,
+      resume: { findFirst: mocks.resumeFindFirst },
+      job: { findFirst: mocks.jobFindFirst, updateMany: mocks.jobUpdateMany },
+    }))
+    mocks.txQueryRaw.mockImplementation(async () => {
+      queryCount += 1
+      return [{ transaction_id: "34", ...(queryCount === 1 ? { lock_acquired: "" } : {}) }]
+    })
+    mocks.resumeFindFirst.mockResolvedValue(null)
+
+    const response = await handleConfirmedTailoredResume("session_1", "user_1", {
+      id: "approval_1", payload: { resumeId: "resume_missing", jobId: "job_1" },
+    } as Parameters<typeof handleConfirmedTailoredResume>[2])
+
+    expect(response.status).toBe(404)
+    await expect(response.json()).resolves.toEqual({ error: "The tailored resume or job is no longer available." })
+    expect(mocks.txQueryRaw).toHaveBeenCalledTimes(2)
+    expect(mocks.jobFindFirst).not.toHaveBeenCalled()
+    expect(mocks.jobUpdateMany).not.toHaveBeenCalled()
+    expect(mocks.eventCreate).not.toHaveBeenCalled()
+    expect(mocks.updateAgentSession).not.toHaveBeenCalled()
   })
 
   it("does not overwrite a Job that became applied before the locked read", async () => {

@@ -1,7 +1,9 @@
 import { db } from '@/lib/db'
 import { acquireSourceMaterialFence } from '@/lib/agent/source-material-fence'
 import { Prisma } from '@prisma/client'
+import { randomUUID } from 'node:crypto'
 import type { PersonaField } from '@/lib/persona'
+import { parseObjectivePlanningInstructionBinding } from '@/lib/agent/session/objective-planning-instruction-source-binding'
 
 export type PersonaAllowedUse = 'form_fill' | 'tailor' | 'cover_letter'
 type PersonaConsentPurpose = 'discovery' | 'objective_planning'
@@ -30,18 +32,32 @@ export type ObjectivePlanningPersonaFactConsentInput = DiscoveryPersonaFactConse
 export type ObjectivePlanningPersonaFactConsentResult = DiscoveryPersonaFactConsentResult
 
 type FactTransaction = Prisma.TransactionClient
+export const OBJECTIVE_PLANNING_INSTRUCTION_CATEGORY = 'planning_instruction'
+export const OBJECTIVE_PLANNING_INSTRUCTION_KEY_PREFIX = 'objective_planning_instruction:'
+export type ObjectivePlanningInstructionFact = {
+  id: string; userId: string; key: string; category: string; value: string; normalizedValue: string; source: string
+  sourceRef: string | null; evidence: unknown; allowedUses: string[]; status: string; revokedAt: Date | null; expiresAt: Date | null
+  consentAt: Date | null; createdAt: Date; updatedAt: Date
+}
+export function newObjectivePlanningInstructionKey(): string { return OBJECTIVE_PLANNING_INSTRUCTION_KEY_PREFIX + randomUUID() }
+export function isObjectivePlanningInstructionFact(row: ObjectivePlanningInstructionFact): boolean {
+  return row.category === OBJECTIVE_PLANNING_INSTRUCTION_CATEGORY && row.source === 'manual'
+    && new RegExp('^' + OBJECTIVE_PLANNING_INSTRUCTION_KEY_PREFIX + '[0-9a-f-]{36}$', 'iu').test(row.key)
+    && Array.isArray(row.allowedUses) && row.allowedUses.every(use => use === 'objective_planning')
+    && parseObjectivePlanningInstructionBinding(row.evidence, row.sourceRef) !== null
+}
 
 export function isPersonaAllowedUse(value: string | null): value is PersonaAllowedUse {
   return value === 'form_fill' || value === 'tailor' || value === 'cover_letter'
 }
 
-function normalized(value: string) { return value.trim().toLowerCase() }
+export function normalizePersonaFactValue(value: string) { return value.trim().toLowerCase() }
 
-function nextVersion(previous: Date | null, now = new Date()): Date {
+export function nextPersonaFactVersion(previous: Date | null, now = new Date()): Date {
   return previous && previous.getTime() >= now.getTime() ? new Date(previous.getTime() + 1) : now
 }
 
-async function lockPersonaFacts(tx: FactTransaction, userId: string) {
+export async function lockPersonaFacts(tx: FactTransaction, userId: string) {
   await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended('applymate:persona-facts:' || ${userId}::text, 0))::text AS lock_acquired`
 }
 
@@ -76,21 +92,23 @@ export async function listConfirmedPersonaFacts(userId: string, allowedUse?: Per
   const facts = await client.personaFact.findMany({
     where: {
       userId, status: 'confirmed', revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      category: { not: OBJECTIVE_PLANNING_INSTRUCTION_CATEGORY },
       ...(allowedUse ? { allowedUses: { has: allowedUse } } : {}),
     },
     orderBy: { updatedAt: 'desc' },
   })
-  return facts.map(toField)
+  return facts.filter(fact => fact.category !== OBJECTIVE_PLANNING_INSTRUCTION_CATEGORY).map(toField)
 }
 
 /** Consent UI source; never merges legacy profile fields or non-current facts. */
 export async function listDiscoveryPersonaFacts(userId: string, client: typeof db = db): Promise<DiscoveryPersonaFact[]> {
   const facts = await client.personaFact.findMany({
-    where: { userId, status: 'confirmed', revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+    where: { userId, status: 'confirmed', revokedAt: null, category: { not: OBJECTIVE_PLANNING_INSTRUCTION_CATEGORY },
+      OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
     orderBy: [{ key: 'asc' }, { id: 'asc' }],
     select: { id: true, key: true, category: true, value: true, normalizedValue: true, source: true, evidence: true, allowedUses: true, updatedAt: true, expiresAt: true },
   })
-  return facts.map(toDiscoveryFact)
+  return facts.filter(fact => fact.category !== OBJECTIVE_PLANNING_INSTRUCTION_CATEGORY).map(toDiscoveryFact)
 }
 
 export async function listObjectivePlanningPersonaFacts(
@@ -104,14 +122,14 @@ export async function confirmPersonaFacts(userId: string, fields: PersonaField[]
     await acquireSourceMaterialFence(tx, [userId])
     await lockPersonaFacts(tx, userId)
     for (const field of fields) {
-      const normalizedValue = normalized(field.value)
+      const normalizedValue = normalizePersonaFactValue(field.value)
       const now = new Date()
       const superseded = await tx.personaFact.findMany({
         where: { userId, key: field.key, status: 'confirmed', normalizedValue: { not: normalizedValue } },
         select: { id: true, updatedAt: true },
       })
       for (const old of superseded) await tx.personaFact.update({
-        where: { id: old.id }, data: { status: 'superseded', updatedAt: nextVersion(old.updatedAt, now) },
+        where: { id: old.id }, data: { status: 'superseded', updatedAt: nextPersonaFactVersion(old.updatedAt, now) },
       })
 
       const where = { userId_key_normalizedValue: { userId, key: field.key, normalizedValue } }
@@ -130,7 +148,7 @@ export async function confirmPersonaFacts(userId: string, fields: PersonaField[]
           category: field.category, value: field.value.trim(), source: field.source || 'manual',
           evidence: { label: field.label }, confidence: Number.isFinite(field.confidence) ? field.confidence : 1,
           status: 'confirmed', consentAt: now, revokedAt: null,
-          allowedUses, updatedAt: nextVersion(previous?.updatedAt ?? null, now),
+          allowedUses, updatedAt: nextPersonaFactVersion(previous?.updatedAt ?? null, now),
         },
         create: {
           userId, key: field.key, category: field.category, value: field.value.trim(), normalizedValue,
@@ -156,13 +174,13 @@ async function setPersonaFactConsent(
       where: { id: input.factId, userId },
       select: { id: true, key: true, category: true, value: true, normalizedValue: true, source: true, evidence: true, allowedUses: true, updatedAt: true, expiresAt: true, status: true, revokedAt: true },
     })
-    if (!row) return { kind: 'not_found' }
+    if (!row || row.category === OBJECTIVE_PLANNING_INSTRUCTION_CATEGORY) return { kind: 'not_found' }
     const now = new Date()
     const expectedVersion = new Date(input.expectedUpdatedAt)
     const active = row.status === 'confirmed' && row.revokedAt === null && (!row.expiresAt || row.expiresAt > now)
     if (!Number.isFinite(expectedVersion.getTime()) || expectedVersion.toISOString() !== input.expectedUpdatedAt ||
       row.key !== input.key || row.value !== input.expectedValue || row.normalizedValue !== input.expectedNormalizedValue ||
-      normalized(row.value) !== row.normalizedValue || row.updatedAt.toISOString() !== input.expectedUpdatedAt || !active) {
+      normalizePersonaFactValue(row.value) !== row.normalizedValue || row.updatedAt.toISOString() !== input.expectedUpdatedAt || !active) {
       return { kind: 'stale' }
     }
     const allowedUses = input.enabled
@@ -171,7 +189,7 @@ async function setPersonaFactConsent(
     if (allowedUses.length === row.allowedUses.length && allowedUses.every((use, index) => use === row.allowedUses[index])) {
       return { kind: 'updated', fact: toDiscoveryFact(row) }
     }
-    const updatedAt = nextVersion(row.updatedAt, now)
+    const updatedAt = nextPersonaFactVersion(row.updatedAt, now)
     const result = await tx.personaFact.updateMany({
       where: {
         id: input.factId, userId, key: input.key, value: input.expectedValue,
@@ -211,7 +229,7 @@ export async function revokePersonaFact(userId: string, key: string, client: typ
       data: {
         status: 'revoked', revokedAt: now,
         allowedUses: row.allowedUses.filter(use => use !== 'discovery' && use !== 'objective_planning'),
-        updatedAt: nextVersion(row.updatedAt, now),
+        updatedAt: nextPersonaFactVersion(row.updatedAt, now),
       },
     })
   }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted })

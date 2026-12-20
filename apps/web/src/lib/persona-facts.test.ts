@@ -59,10 +59,29 @@ describe('persona facts', () => {
     const facts = await listDiscoveryPersonaFacts('user_1')
     expect(facts[0]).toMatchObject({ id: 'fact-1', label: 'Notice period', allowedUses: ['form_fill'] })
     expect(mocks.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { userId: 'user_1', status: 'confirmed', revokedAt: null, OR: expect.any(Array) },
+      where: expect.objectContaining({ userId: 'user_1', status: 'confirmed', revokedAt: null,
+        category: { not: 'planning_instruction' }, OR: expect.any(Array) }),
       orderBy: [{ key: 'asc' }, { id: 'asc' }],
     }))
     expect(mocks.findMany.mock.calls[0]?.[0].where).not.toHaveProperty('allowedUses')
+  })
+
+  it('keeps planning instructions out of generic retrieval and discovery consent', async () => {
+    const planningInstruction = row({ id: 'instruction-1', key: 'objective_planning_instruction:uuid', category: 'planning_instruction',
+      value: 'Prefer concise plans', normalizedValue: 'prefer concise plans', sourceRef: 'source-1', allowedUses: ['objective_planning'] })
+    mocks.findMany.mockResolvedValue([row(), planningInstruction])
+    const ordinary = await listConfirmedPersonaFacts('user_1')
+    const discovery = await listDiscoveryPersonaFacts('user_1')
+    expect(ordinary.map(fact => fact.key)).toEqual(['notice_period'])
+    expect(discovery.map(fact => fact.id)).toEqual(['fact-1'])
+    expect(mocks.findMany.mock.calls[1]?.[0].where.category).toEqual({ not: 'planning_instruction' })
+    mocks.findFirst.mockResolvedValue(planningInstruction)
+    const consent = await setDiscoveryPersonaFactConsent('user_1', {
+      factId: 'instruction-1', key: planningInstruction.key, expectedValue: planningInstruction.value,
+      expectedNormalizedValue: planningInstruction.normalizedValue, expectedUpdatedAt: version.toISOString(), enabled: true,
+    })
+    expect(consent).toEqual({ kind: 'not_found' })
+    expect(mocks.updateMany).not.toHaveBeenCalled()
   })
 
   it('uses the same current-fact projection for objective-planning consent without granting it', async () => {
@@ -70,7 +89,8 @@ describe('persona facts', () => {
     const facts = await listObjectivePlanningPersonaFacts('user_1')
     expect(facts[0]?.allowedUses).toEqual(['form_fill'])
     expect(mocks.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { userId: 'user_1', status: 'confirmed', revokedAt: null, OR: expect.any(Array) },
+      where: expect.objectContaining({ userId: 'user_1', status: 'confirmed', revokedAt: null,
+        category: { not: 'planning_instruction' }, OR: expect.any(Array) }),
     }))
   })
 

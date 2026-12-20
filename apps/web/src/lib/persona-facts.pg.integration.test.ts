@@ -3,7 +3,10 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { PrismaClient } from "@prisma/client"
 
 import type { PersonaField } from "@/lib/persona"
-import { confirmPersonaFacts, revokePersonaFact, setDiscoveryPersonaFactConsent, setObjectivePlanningPersonaFactConsent } from "./persona-facts"
+import {
+  confirmPersonaFacts, listConfirmedPersonaFacts, listDiscoveryPersonaFacts, listObjectivePlanningPersonaFacts,
+  revokePersonaFact, setDiscoveryPersonaFactConsent, setObjectivePlanningPersonaFactConsent,
+} from "./persona-facts"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 function disposableUrl(): string | null {
@@ -160,5 +163,25 @@ describePg("PersonaFact PostgreSQL consent serialization", () => {
     const reactivated = await client.personaFact.findFirstOrThrow({ where: { userId, key: replacement.key, normalizedValue: "cork", status: "confirmed" } })
     expect(reactivated.allowedUses).not.toContain("discovery")
     expect(reactivated.allowedUses).not.toContain("objective_planning")
+  })
+
+  it("keeps planning instructions out of both generic consent purposes and Persona retrieval", async () => {
+    const client = prisma!, userId = await createOwner(client), sourceRef = randomUUID(), now = new Date()
+    const row = await client.personaFact.create({ data: {
+      id: `instruction-${randomUUID()}`, userId, key: `objective_planning_instruction:${randomUUID()}`,
+      category: "planning_instruction", value: "Prefer concise plans", normalizedValue: "prefer concise plans",
+      source: "manual", sourceRef, evidence: { schemaVersion: "applymate.objective-planning-instruction.v1",
+        label: "Objective planning instruction", sourceSessionId: "source-session", sourceTurnId: "source-turn",
+        sourceInputId: sourceRef, requestId: randomUUID() }, confidence: 1, status: "confirmed",
+      allowedUses: ["objective_planning"], consentAt: now,
+    } })
+    expect(await listConfirmedPersonaFacts(userId, undefined, client)).toEqual([])
+    expect(await listDiscoveryPersonaFacts(userId, client)).toEqual([])
+    expect(await listObjectivePlanningPersonaFacts(userId, client)).toEqual([])
+    const input = consentInput(row, true)
+    expect(await setDiscoveryPersonaFactConsent(userId, input, client)).toEqual({ kind: "not_found" })
+    expect(await setObjectivePlanningPersonaFactConsent(userId, input, client)).toEqual({ kind: "not_found" })
+    const retained = await client.personaFact.findUniqueOrThrow({ where: { id: row.id } })
+    expect(retained.allowedUses).toEqual(["objective_planning"])
   })
 })
