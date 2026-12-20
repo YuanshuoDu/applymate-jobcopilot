@@ -12,14 +12,21 @@ export const TURN_HEARTBEAT_INTERVAL_MS = 20_000
 /** Maximum continuous ownership; heartbeat renewal cannot extend beyond it. */
 export const TURN_MAX_LEASE_MS = 5 * 60_000
 
-export type TurnJobPayload = { turnId: string; sessionId: string; ownerId: string }
+export type TurnJobPayload = { turnId: string; sessionId: string; ownerId: string; webOwnerAuthority?: string }
 export function parseTurnJobPayload(value: unknown): TurnJobPayload | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null
   const row = value as Record<string, unknown>
   const keys = Object.keys(row).sort().join(",")
-  if (keys !== "ownerId,sessionId,turnId") return null
+  if (keys !== "ownerId,sessionId,turnId" && keys !== "ownerId,sessionId,turnId,webOwnerAuthority") return null
   if (![row.turnId, row.sessionId, row.ownerId].every((entry) => typeof entry === "string" && entry.trim().length > 0)) return null
-  return { turnId: row.turnId as string, sessionId: row.sessionId as string, ownerId: row.ownerId as string }
+  if (row.webOwnerAuthority !== undefined
+    && (typeof row.webOwnerAuthority !== "string" || row.webOwnerAuthority.length < 20 || row.webOwnerAuthority.length > 8_192)) return null
+  return {
+    turnId: row.turnId as string,
+    sessionId: row.sessionId as string,
+    ownerId: row.ownerId as string,
+    ...(typeof row.webOwnerAuthority === "string" ? { webOwnerAuthority: row.webOwnerAuthority } : {}),
+  }
 }
 
 export type TurnLease = TurnJobPayload & { userId: string; leaseVersion: number; leaseStartedAt: Date; leaseExpiresAt: Date }
