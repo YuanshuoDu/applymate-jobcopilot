@@ -178,6 +178,16 @@ type ExecuteHttpFailure = Readonly<{ status: number; errorCode: string | null; k
     preparedArtifactRefs: string; gateDecisions: string; persistedGateDecisions: string; gateOutput: string;
     serializedCheckpoint: string; checkpointSave: string }> }>
 type GateHistoryProbeRow = Readonly<{ actor: string | null; taskId: string | null; idempotencyKey: string | null; sequence: bigint; payload: unknown }>
+type GmailStatusProjectionProbeOutcome = Readonly<{ kind: "tracked" | "duplicate" | "retry"; statusUpdated?: boolean; reason?: string }>
+type GmailStatusProjectionProbe = Readonly<{
+  trackAndProjectLinkedStatusMessage(userId: string,
+    matchedJob: Readonly<{ id: string; company: string; role: string; status: string }>, receivedAt: Date,
+    kind: "interview_invitation", notificationPreferences: Readonly<{ apply: boolean; reject: boolean; interview: boolean;
+      offer: boolean; weekly: boolean; followUp: boolean }>, trackedMessage: Readonly<{ userId: string; gmailMessageId: string;
+      gmailThreadId: string; kind: "interview_invitation"; senderEmail: string; senderName: string; subject: string;
+      excerpt: string; inferredCompany: string; inferredRole: string; receivedAt: Date; scheduledAt: null; jobId: string;
+      matchConfidence: number; processedAt: Date }>): Promise<GmailStatusProjectionProbeOutcome>
+}>
 const diagnosticOutcomeStatuses = new Set(["completed", "retrying", "failed", "waiting", "waiting_for_user", "interrupted", "skipped", "lease_lost"])
 const diagnosticGateErrorCodes = new Set([
   "scheduled_pipeline_account_unavailable", "scheduled_pipeline_agent_unavailable", "scheduled_pipeline_ai_budget_exhausted",
@@ -744,6 +754,38 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
     await expectNoGateApprovalWrites(fixture)
   })
 
+  it("rejects Gate after the real Gmail status projector changes a prepared Job source", async () => {
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 1 })
+    fixtureUsers.push(fixture.ids.userId)
+    const sourceJob = fixture.jobRecords.find(job => job.id === fixture.selectedJobIds[0])
+    if (!sourceJob) throw new Error("scheduled Gate fixture has no selected source Job")
+    expect(sourceJob.status).toBe("saved")
+    await seedGateReceiptRequirements(fixture)
+
+    const gmailMessageId = `scheduled-gate-gmail-${randomUUID()}`
+    let projectionOutcome: GmailStatusProjectionProbeOutcome | undefined
+    const response = await setupFetcher(fixture, { useReservedQualityReview: true, useStoredAiSettings: true,
+      beforeGatePolicy: async () => {
+        projectionOutcome = await projectSyntheticGmailInterviewStatus(fixture, sourceJob, gmailMessageId)
+      } })
+
+    await expect(executeGateReceipt(fixture, response)).rejects.toThrow()
+
+    expect(projectionOutcome).toEqual({ kind: "tracked", statusUpdated: true })
+    const job = await pool!.query<{ status: string; workflowState: string }>(
+      `SELECT "status", "workflowState" FROM "Job" WHERE "id"=$1 AND "userId"=$2`, [sourceJob.id, fixture.ids.userId])
+    expect(job.rows[0]).toEqual({ status: "interview", workflowState: "submitted" })
+    const messages = await pool!.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS "count" FROM "gmail_messages" WHERE "user_id"=$1 AND "gmail_message_id"=$2`,
+      [fixture.ids.userId, gmailMessageId])
+    expect(messages.rows[0]?.count).toBe(1)
+    expect(response.gateHttpFailures().map(({ status, errorCode }) => ({ status, errorCode }))).toEqual([
+      { status: 409, errorCode: "scheduled_pipeline_turn_stale" },
+    ])
+    expect(response.gateQualityCalls()).toEqual([])
+    await expectNoGateApprovalWrites(fixture)
+  })
+
   it("rejects Gate only after tailored Resume creation changes the pre-proved tied source fallback", async () => {
     const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, {
       jobCount: 1, resumeSelection: "same_timestamp_no_default", includeTailorWriterInput: true,
@@ -1109,6 +1151,50 @@ describeWithServices("scheduled Audit child on disposable PostgreSQL and Redis",
       where: { userId: fixture.ids.userId, kind: "base" }, orderBy: [{ isDefault: "desc" }, { updatedAt: "desc" }, { id: "desc" }],
     }))
     expect(debugRecord(updatedResume?.content)?.summary).toBe("Supported summary after audit repair.")
+  })
+
+  it("commits the Gate receipt before the real Gmail status projector proceeds", async () => {
+    const fixture = await createScheduledGatePrepareFixture(pool!, redisUrl!, { jobCount: 1 })
+    fixtureUsers.push(fixture.ids.userId)
+    const sourceJob = fixture.jobRecords.find(job => job.id === fixture.selectedJobIds[0])
+    if (!sourceJob) throw new Error("scheduled Gate fixture has no selected source Job")
+    expect(sourceJob.status).toBe("saved")
+    await seedGateReceiptRequirements(fixture)
+
+    const gmailMessageId = `scheduled-gate-gmail-${randomUUID()}`
+    let gmailWriter: Promise<GmailStatusProjectionProbeOutcome> | undefined
+    let writerWasBlockedByGate = false
+    const response = await setupFetcher(fixture, { useReservedQualityReview: true, useStoredAiSettings: true,
+      beforeSecondGateReceiptFence: async transactionClient => {
+        const blockerPid = await transactionBackendPid(transactionClient)
+        gmailWriter = projectSyntheticGmailInterviewStatus(fixture, sourceJob, gmailMessageId)
+        void gmailWriter.catch(() => undefined)
+        await waitForScheduledGateSourceFenceWaiters(blockerPid, 1)
+        writerWasBlockedByGate = true
+        const before = await pool!.query<{ status: string; messageCount: number }>(
+          `SELECT job."status", (SELECT COUNT(*)::int FROM "gmail_messages" message
+             WHERE message."user_id"=$2 AND message."gmail_message_id"=$3) AS "messageCount"
+           FROM "Job" job WHERE job."id"=$1 AND job."userId"=$2`,
+          [sourceJob.id, fixture.ids.userId, gmailMessageId])
+        expect(before.rows[0]).toEqual({ status: "saved", messageCount: 0 })
+      } })
+
+    const gate = await executeGateReceipt(fixture, response)
+    expect(debugRecord(gate.outcome)?.status).toBe("completed")
+    expect(response.gateReceiptFenceAssertions()).toBeGreaterThanOrEqual(2)
+    expect(writerWasBlockedByGate).toBe(true)
+    expect(await assertPersistedGateApprovalWitnesses(pool!, fixture, gate.gateTaskId)).toHaveLength(1)
+    if (!gmailWriter) throw new Error("scheduled Gate receipt did not start the Gmail status projector")
+    await expect(gmailWriter).resolves.toEqual({ kind: "tracked", statusUpdated: true })
+
+    const job = await pool!.query<{ status: string; workflowState: string }>(
+      `SELECT "status", "workflowState" FROM "Job" WHERE "id"=$1 AND "userId"=$2`, [sourceJob.id, fixture.ids.userId])
+    expect(job.rows[0]).toEqual({ status: "interview", workflowState: "submitted" })
+    const messages = await pool!.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS "count" FROM "gmail_messages" WHERE "user_id"=$1 AND "gmail_message_id"=$2`,
+      [fixture.ids.userId, gmailMessageId])
+    expect(messages.rows[0]?.count).toBe(1)
+    expect(await assertPersistedGateApprovalWitnesses(pool!, fixture, gate.gateTaskId)).toHaveLength(1)
   })
 
   it("commits the Gate receipt before tailored Resume creation while the default source remains selected", async () => {
@@ -5272,6 +5358,23 @@ async function applyFixtureResumeCorrection(fixture: Fixture, jobId: string,
     body: JSON.stringify({ auditOperationId: receipt.operationId, resumeId: receipt.resumeId, findingIndex: 0 }),
   })
   return route.POST(request, { params: Promise.resolve({ id: jobId }) })
+}
+
+async function projectSyntheticGmailInterviewStatus(
+  fixture: Fixture,
+  job: Readonly<{ id: string; company: string; role: string; status: string }>,
+  gmailMessageId: string,
+): Promise<GmailStatusProjectionProbeOutcome> {
+  const projector = await vi.importActual<GmailStatusProjectionProbe>("@/lib/gmail-tracking/gmail-status-projection")
+  const receivedAt = new Date("2026-12-20T14:00:00.000Z")
+  return projector.trackAndProjectLinkedStatusMessage(fixture.ids.userId, job, receivedAt, "interview_invitation", {
+    apply: false, reject: false, interview: false, offer: false, weekly: false, followUp: false,
+  }, {
+    userId: fixture.ids.userId, gmailMessageId, gmailThreadId: `scheduled-gate-thread-${gmailMessageId}`,
+    kind: "interview_invitation", senderEmail: "talent@example.test", senderName: "Recruiting",
+    subject: "Interview invitation", excerpt: "We would like to interview you.", inferredCompany: job.company,
+    inferredRole: job.role, receivedAt, scheduledAt: null, jobId: job.id, matchConfidence: 1, processedAt: receivedAt,
+  })
 }
 
 async function createFixtureTailoredResume(fixture: Fixture, jobId: string, resumeId: string): Promise<Response> {
