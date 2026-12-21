@@ -485,7 +485,7 @@ function observeScoutClaimClient(client, observation) {
   }
   return client
 }
-function observeScoutPoolOperationClient(client, operation) {
+function observeScoutPoolOperationClient(client, operation, callbackArgs = undefined) {
   if (!SCOUT_POOL_OPERATIONS.has(operation) || !Number.isSafeInteger(client?.processID) || client.processID <= 0
     || typeof client?.release !== "function") return client
   const backendPid = client.processID, originalRelease = client.release
@@ -495,17 +495,27 @@ function observeScoutPoolOperationClient(client, operation) {
     if (releaseDescriptor) Object.defineProperty(client, "release", releaseDescriptor)
     else delete client.release
   }
-  const observedRelease = function (...args) {
+  const cleanup = () => {
     if (active) {
       active = false
       if (scoutPoolBackendOperations.get(backendPid) === operation) scoutPoolBackendOperations.delete(backendPid)
       try { restore() } catch { /* Operation attribution cannot affect pool release. */ }
     }
+  }
+  const observedRelease = function (...args) {
+    cleanup()
     return Reflect.apply(originalRelease, client, args)
   }
   try {
     Object.defineProperty(client, "release", { value: observedRelease, configurable: true, writable: true })
     scoutPoolBackendOperations.set(backendPid, operation)
+    const release = callbackArgs?.[2]
+    if (typeof release === "function") {
+      callbackArgs[2] = release === originalRelease ? observedRelease : function (...args) {
+        cleanup()
+        return Reflect.apply(release, this, args)
+      }
+    }
   } catch { /* Unavailable client instrumentation remains diagnostic-only. */ }
   return client
 }
@@ -519,7 +529,7 @@ if (Object.hasOwn(SCOUT_POOL_WORKER_INSTANCES, workerPoolInstance)) {
         const callback = args[0]
         const observedCallback = function (...callbackArgs) {
           if (!callbackArgs[0]) {
-            try { observeScoutPoolOperationClient(callbackArgs[1], operation) } catch { /* Attribution cannot change checkout behavior. */ }
+            try { observeScoutPoolOperationClient(callbackArgs[1], operation, callbackArgs) } catch { /* Attribution cannot change checkout behavior. */ }
           }
           return Reflect.apply(callback, this, callbackArgs)
         }
