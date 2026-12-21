@@ -34,6 +34,11 @@ const holdFinalWorkerForStaleDispatch = mode === "worker-b-loop-final" && ids.ho
 let finalStaleDispatchObserved = false
 let finalCurrentExecutionCompleted = false
 const phoneShapedToolCallId = "child-wait-call:415-555-0134"
+const sponsorshipPrivateFields = ["binding", "bindingDigest", "materialDigest", "descriptionExcerpt", "descriptionExcerptStartByte",
+  "sourceContext", "sourceReceipt", "sourceReceiptDigest", "reviewProof", "roleDigest", "targetCountryCode", "claimDigest", "citationDigest", "claim", "citation"]
+const sponsorshipPrivateFieldSet = new Set(sponsorshipPrivateFields)
+const sponsorshipNestedPrivateFieldProbe = JSON.stringify([{ content: [{ type: "text",
+  text: JSON.stringify({ frame: { bindingDigest: "fixture-private-probe" } }) }] }])
 const workerResultStatuses = new Set(["completed", "failed", "interrupted", "lease_lost", "retrying", "skipped", "waiting", "waiting_for_user"])
 const workerFailureReasonCategories = new Set([
   "wait_checkpoint_invalid", "wait_scope_error", "wait_invalid", "wait_conflict",
@@ -42,6 +47,21 @@ const workerFailureReasonCategories = new Set([
   "unsettled_external_call_rejected", "durable_wait_graph_blocked", "task_graph_transition_blocked",
   "turn_execution_failed", "fixture_source_wait_call_receipt_invalid",
 ])
+
+function containsSponsorshipPrivateField(value, depth = 0) {
+  if (depth > 12) return true
+  try {
+    if (typeof value === "string") {
+      try { return containsSponsorshipPrivateField(JSON.parse(value), depth + 1) } catch { /* Treat plain text below. */ }
+      const fieldPattern = sponsorshipPrivateFields.join("|")
+      return new RegExp(`[\\"'](?:${fieldPattern})[\\"']\\s*:`).test(value)
+    }
+    if (Array.isArray(value)) return value.some(item => containsSponsorshipPrivateField(item, depth + 1))
+    if (!value || typeof value !== "object") return false
+    return Object.keys(value).some(key => sponsorshipPrivateFieldSet.has(key)
+      || containsSponsorshipPrivateField(value[key], depth + 1))
+  } catch { return true }
+}
 const loopErrorCategories = new Set([
   ...workerFailureReasonCategories,
   "invalid_output", "persistence_conflict", "unsettled_external_call_rejected", "model_execution_failed",
@@ -523,6 +543,64 @@ function restoredWaitObservationSummary(restored, wait, pendingWait, owner, step
   }
 }
 
+function safeSponsorshipWaitSummary(restored, wait, pendingWait, lease) {
+  const matches = restored.observations.filter(item => item?.content?.toolCallId === wait.toolCallId
+    && item.content.toolName === "wait_subagents")
+  if (matches.length !== 1) throw new Error("nested_scout_wait_observation_missing")
+  const output = matches[0].content.output
+  const row = value => value && typeof value === "object" && !Array.isArray(value) ? value : null
+  const outer = row(output), outcome = row(outer?.outcome) ?? outer
+  const tasks = Array.isArray(outcome?.tasks) ? outcome.tasks.map(row).filter(Boolean) : []
+  const targetRows = tasks.filter(task => task.taskId === ids.targetTaskId)
+  const target = targetRows.length === 1 ? targetRows[0] : null
+  const result = row(target?.result), structured = row(result?.structuredResult)
+  const candidates = Array.isArray(structured?.candidates) ? structured.candidates.map(row).filter(Boolean) : []
+  const candidate = candidates.length === 1 ? candidates[0] : null
+  const evidence = Array.isArray(structured?.evidence) ? structured.evidence.map(row).filter(Boolean) : []
+  const evidenceId = Array.isArray(candidate?.evidenceIds) && candidate.evidenceIds.length === 1 ? candidate.evidenceIds[0] : null
+  const boundEvidence = typeof evidenceId === "string" && evidence.length === 1 && evidence[0].id === evidenceId && evidence[0].kind === "job"
+    && evidence[0].ref === ids.sponsorshipJobId && evidence[0].source === "greenhouse"
+  const frames = Array.isArray(result?.sponsorshipObservations) ? result.sponsorshipObservations.map(row).filter(Boolean) : []
+  const frame = frames.length === 1 ? frames[0] : null
+  const observation = row(frame?.observation)
+  const serialized = JSON.stringify(output) ?? ""
+  const publicStatus = ["not_checked", "unavailable", "inconclusive", "explicit"].includes(observation?.status) ? observation.status : "other"
+  const publicReason = ["not_performed", "read_failed", "source_missing", "invalid_receipt", "duplicate_receipt", "source_drift",
+    "wrong_job", "interpretation_unverified", "claim_unverified", "citation_unverified"].includes(observation?.reason)
+    ? observation.reason : "other"
+  return {
+    state: pendingWait ? "unconsumed" : "consumed",
+    currentAttemptMatches: wait.attempt === lease.attemptCount,
+    oneCompletedScout: targetRows.length === 1 && target.status === "completed" && target.role === "scout",
+    oneStructuredCandidate: structured?.schemaVersion === "agent-harness.v2.subagent.result" && structured.role === "scout"
+      && structured.status === "completed" && candidates.length === 1 && candidate?.jobId === ids.sponsorshipJobId
+      && candidate.source === "greenhouse" && candidate.url === `https://jobs.example.invalid/${ids.sponsorshipJobId}`,
+    oneBoundEvidence: boundEvidence,
+    frameCount: Math.min(frames.length, 51),
+    frameKeysClosed: !!frame && Object.keys(frame).sort().join(",") === "guidance,jobId,observation,sourceRef",
+    observationKeysClosed: !!observation && Object.keys(observation).sort().join(",") === "reason,schemaVersion,status",
+    frameJobMatches: frame?.jobId === ids.sponsorshipJobId,
+    publicSchemaMatches: observation?.schemaVersion === "agent-harness.v2.job-sponsorship-observation-public.v1",
+    publicStatus,
+    publicReason,
+    sourceRefMatches: frame?.sourceRef === "saved_job_listing",
+    guidanceMatches: frame?.guidance === "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source.",
+    privateFieldsAbsent: !containsSponsorshipPrivateField(output),
+    listingTextAbsent: typeof ids.sponsorshipListingSentinel === "string" && !serialized.includes(ids.sponsorshipListingSentinel),
+  }
+}
+
+function safeSponsorshipModelContextSummary(request) {
+  const serialized = JSON.stringify(request?.messages) ?? ""
+  return {
+    publicFrameVisible: [ids.sponsorshipJobId, "agent-harness.v2.job-sponsorship-observation-public.v1",
+      "inconclusive", "interpretation_unverified", "saved_job_listing"].every(value => serialized.includes(value)),
+    privateFieldsAbsent: !containsSponsorshipPrivateField(request?.messages),
+    listingTextAbsent: typeof ids.sponsorshipListingSentinel === "string" && !serialized.includes(ids.sponsorshipListingSentinel),
+    nestedPrivateFieldProbeDetected: containsSponsorshipPrivateField(sponsorshipNestedPrivateFieldProbe),
+  }
+}
+
 
 function boundedErrorDetails(error) {
   if (error instanceof Error) return { name: String(error.name).slice(0, 128), message: error.message.slice(0, 1_000), stack: error.stack?.slice(0, 3_000) ?? null }
@@ -895,7 +973,11 @@ async function resumeChildThroughLoop(lease, phase, preloadedRestored) {
     reportFinalResumeDiagnosticFailure("observation_projection", error)
     throw error
   }
-  say(`WORKER_B_RESTORED_WAIT_OBSERVATION ${JSON.stringify(observationSummary)}`)
+  if (ids.sponsorshipWitness === true) {
+    const summary = safeSponsorshipWaitSummary(restored, wait, pendingWait, lease)
+    say(`WORKER_B_SPONSORSHIP_WAIT_RESTORED ${JSON.stringify(summary)}`)
+    if (!summary.privateFieldsAbsent || !summary.listingTextAbsent) throw new Error("nested_scout_wait_projection_contains_private_source")
+  } else say(`WORKER_B_RESTORED_WAIT_OBSERVATION ${JSON.stringify(observationSummary)}`)
   if (phase === "multi-reject" && (restored.childWaitOrphanRecovery || restored.childWaitClaimRecovery)) {
     throw new Error("fixture_multi_tool_receipt_was_not_rejected")
   }
@@ -906,7 +988,7 @@ async function resumeChildThroughLoop(lease, phase, preloadedRestored) {
     reportFinalResumeDiagnosticFailure("claim_recovery_check", error)
     throw error
   }
-  if (phase === "claim-recovery-cut" || phase === "claim-item-completed-cut" || phase === "final") {
+  if (ids.sponsorshipWitness !== true && (phase === "claim-recovery-cut" || phase === "claim-item-completed-cut" || phase === "final")) {
     say(`WORKER_B_LOOP_RESTORED ${JSON.stringify({ phase, waitId: wait.waitId, recoveryCallId: recovery?.call.id ?? null,
       recoveryStepId: recovery?.stepId ?? null, logicalStepOrdinal: recovery?.stepOrdinal ?? null,
       physicalContinuationOrdinal: wait.continuationOrdinal ?? null, resumeNextOrdinal: restored.resume.nextOrdinal,
@@ -915,7 +997,15 @@ async function resumeChildThroughLoop(lease, phase, preloadedRestored) {
   const expectedClaimKey = `task:${lease.id}:event:child-wait-claim:${lease.attemptCount}:${continuationStepId}`
   const expectedStepId = `task:${lease.id}:step:${restored.resume.nextOrdinal}:attempt:${lease.attemptCount}`
   const activityCounts = { modelCalls: 0, executorCalls: 0, priorNoopExecutorCalls: 0, dispatcherCalls: 0 }
-  const modelResponse = ({ stepId }) => {
+  const modelResponse = ({ stepId, request }) => {
+    if (ids.sponsorshipWitness === true) {
+      const summary = safeSponsorshipModelContextSummary(request)
+      say(`WORKER_B_SPONSORSHIP_MODEL_CONTEXT ${JSON.stringify(summary)}`)
+      if (!summary.publicFrameVisible || !summary.privateFieldsAbsent || !summary.listingTextAbsent
+        || !summary.nestedPrivateFieldProbeDetected) {
+        throw new Error("nested_scout_model_context_projection_invalid")
+      }
+    }
     if (phase === "preclaim" || phase === "multi-preclaim") {
       if (stepId !== expectedStepId) throw new Error("fixture_unexpected_preclaim_step_id")
       const calls = [{ id: callId, name: "wait_subagents", arguments: wait.input }]
@@ -1134,7 +1224,10 @@ async function resumeChildThroughLoop(lease, phase, preloadedRestored) {
   const loop = await runChildWaitLoop(lease, restored, modelResponse, {
     activityCounts, beforeAppendEvent, afterAppendEvent, beforeUpdateItem,
   })
-  say(`WORKER_B_LOOP_RESUMED ${JSON.stringify({ phase, status: loop.result.status, stepCount: loop.result.stepCount,
+  if (ids.sponsorshipWitness === true) {
+    say(`WORKER_B_SPONSORSHIP_RESUMED ${JSON.stringify({ status: loop.result.status,
+      attemptCount: lease.attemptCount, modelCalls: loop.invocations.length, dispatcherCalls: loop.dispatcherCalls })}`)
+  } else say(`WORKER_B_LOOP_RESUMED ${JSON.stringify({ phase, status: loop.result.status, stepCount: loop.result.stepCount,
     toolCallCount: loop.result.toolCallCount, finalText: loop.result.finalText ?? null,
     invocations: loop.invocations, executorCalls: loop.executorCalls, dispatcherCalls: loop.dispatcherCalls,
     errorCodeCategory: loopErrorCategory(loop.result.errorCode),
@@ -1584,7 +1677,7 @@ worker.on("completed", (job, result) => {
   void (async () => {
     if (job.data.taskId !== ids.waiterTaskId) {
       if (boundedLoopDiagnosticModes.has(mode)) traceLoopStage("other", "fail")
-      else if (sourceWaitWorkerModes.has(mode)) process.stderr.write("UNEXPECTED_COMPLETED_SUBAGENT_TASK {\"category\":\"scope_mismatch\"}\n")
+      else if (ids.sponsorshipWitness === true || sourceWaitWorkerModes.has(mode)) process.stderr.write("UNEXPECTED_COMPLETED_SUBAGENT_TASK {\"category\":\"scope_mismatch\"}\n")
       else process.stderr.write(`UNEXPECTED_COMPLETED_SUBAGENT_TASK ${JSON.stringify({ taskId: job.data.taskId })}\n`)
       await stop(1)
       return
@@ -1622,7 +1715,7 @@ worker.on("completed", (job, result) => {
         return
       }
       if (boundedLoopDiagnosticModes.has(mode)) traceLoopStage("other", "fail")
-      else if (sourceWaitWorkerModes.has(mode)) process.stderr.write("UNEXPECTED_DISPATCH_IDENTITY_MISMATCH {\"category\":\"identity_mismatch\"}\n")
+      else if (ids.sponsorshipWitness === true || sourceWaitWorkerModes.has(mode)) process.stderr.write("UNEXPECTED_DISPATCH_IDENTITY_MISMATCH {\"category\":\"identity_mismatch\"}\n")
       else process.stderr.write(`UNEXPECTED_DISPATCH_IDENTITY_MISMATCH ${JSON.stringify({ taskId: job.data.taskId, dispatchGeneration })}\n`)
       await stop(1)
       return
@@ -1711,7 +1804,10 @@ try {
         recovery: { reclaimed: recovered.reclaimed, terminal: recovered.terminal, targetReclaimed: recovered.rows.some(row => row.id === ids.waiterTaskId) },
         before, after })}`)
     }
-    say(`WORKER_B_RECOVERED ${JSON.stringify({ reclaimed: recovered.reclaimed, terminal: recovered.terminal, rows: recovered.rows.map(row => ({ id: row.id, status: row.status })) })}`)
+    const recoveredMarker = ids.sponsorshipWitness === true
+      ? { targetRecovered: recovered.rows.some(row => row.id === ids.waiterTaskId) }
+      : { reclaimed: recovered.reclaimed, terminal: recovered.terminal, rows: recovered.rows.map(row => ({ id: row.id, status: row.status })) }
+    say(`WORKER_B_RECOVERED ${JSON.stringify(recoveredMarker)}`)
   }
   await worker.waitUntilReady()
   const readyMarker = readyMarkerByMode[mode]
@@ -1727,7 +1823,7 @@ try {
     const run = worker.run()
     say("WORKER_B_PROCESSING_RELEASED")
     void run.catch(error => {
-      process.stderr.write(`WORKER_RUN_FAILED ${String(error)}\n`)
+      process.stderr.write(ids.sponsorshipWitness === true ? "WORKER_RUN_FAILED\n" : `WORKER_RUN_FAILED ${String(error)}\n`)
       void stop(1)
     })
   }

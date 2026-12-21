@@ -23,7 +23,7 @@ const MAIN_PROGRESS_QUERY_TIMEOUT_MS = 2_000
 const CRASH_TEST_LEASE_EXPIRY_TIMEOUT_MS = 40_000 // 30s fixture lease plus a bounded 10s margin.
 
 type FixtureIds = Readonly<{ userId: string; sessionId: string; turnId: string; alphaJobId: string; betaJobId: string; foreignJobId: string }>
-type FixtureProcess = { child: ChildProcess; waitForLine(marker: string, timeoutMs: number): Promise<void>; output: string[] }
+type FixtureProcess = { child: ChildProcess; waitForLine(marker: string, timeoutMs: number): Promise<void>; sendLine(value: string): void; output: string[] }
 type CommandPrismaClient = { $disconnect(): Promise<void> }
 type UserStopCommandService = Readonly<{ interrupt(command: {
   sessionId: string; userId: string; clientMessageId: string; source: "user"; expectedTurnId: string; expectedRevision: number
@@ -38,7 +38,8 @@ const MAIN_PROGRESS_MARKERS = new Set([
   "P1143_RECOVERY_DEPTH2_QUEUED", "P1143_RECOVERY_DEPTH2_NOT_QUEUED", "P1143_RECOVERY_NO_DEPTH2_ROW",
   "P1143_CHILD_SCOUT_RECLAIMED",
   "P1143_TWO_CHILDREN_RUNNING_IN_PARALLEL", "P1143_CHILD_DISCOVERY_RESULT_RECEIVED",
-  "P1143_CHILD_ROLE_RESULT_STREAMED", "P1143_PARENT_SCOUT_RESULTS_RECEIVED", "P1143_PARENT_ROLE_RESULT_STREAMED",
+  "P1143_CHILD_ROLE_RESULT_HELD_FOR_FINAL_WAIT", "P1143_CHILD_ROLE_RESULT_STREAMED",
+  "P1143_PARENT_SCOUT_RESULTS_RECEIVED", "P1143_PARENT_ROLE_RESULT_STREAMED",
   "P1143_ROOT_GRAPH_COMPLETED", "P1143_PARENT_DELEGATE_RESULTS_BOTH", "P1143_PARENT_DELEGATE_RESULTS_ONE",
   "P1143_PARENT_DELEGATE_RESULTS_NONE", "P1143_PARENT_DELEGATE_TASK_IDS_BOTH", "P1143_PARENT_DELEGATE_TASK_IDS_ONE",
   "P1143_PARENT_DELEGATE_TASK_IDS_NONE", "P1143_PARENT_WAIT_RESULT_PRESENT", "P1143_PARENT_WAIT_RESULT_MISSING",
@@ -46,6 +47,7 @@ const MAIN_PROGRESS_MARKERS = new Set([
   "P1143_PARENT_SCOUT_RESULTS_NOT_ISSUED",
   "P1143_PARENT_MODEL_STREAM_ENTERED", "P1143_PARENT_RESUME_MODEL_FIRST_ATTEMPT", "P1143_PARENT_RESUME_MODEL_RETRIED",
   "P1143_PARENT_RESUME_FINAL_CANDIDATE",
+  "P1143_PARENT_SERVER_FINAL_WAIT_REQUESTED",
   "P1143_PARENT_RESUME_WAIT_INPUT_PRESENT", "P1143_PARENT_RESUME_WAIT_INPUT_MISSING",
   "P1143_PARENT_RESUME_WAIT_RESULT_PRESENT", "P1143_PARENT_RESUME_WAIT_RESULT_MISSING",
   "P1143_PARENT_RESUME_WAIT_CONTEXT_READY", "P1143_PARENT_RESUME_WAIT_CONTEXT_TIMED_OUT",
@@ -958,6 +960,20 @@ async function waitForMainMarker(ids: FixtureIds, worker: FixtureProcess, marker
   }
 }
 
+async function waitForMainMarkerCount(ids: FixtureIds, worker: FixtureProcess, marker: string, expectedCount: number, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (worker.output.filter(value => value === marker).length >= expectedCount) return
+    const fixtureFailure = worker.output.find(isSafeFixtureFailure)
+    if (fixtureFailure) throw new Error(`Worker fixture failed before ${marker}: ${fixtureFailure}`)
+    if (worker.child.exitCode !== null || worker.child.signalCode !== null) throw new Error(`Worker fixture exited before ${marker}`)
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  const diagnostic = await readMainProgressDiagnostic(ids, worker.output)
+  console.info(`P1143_MAIN_PROGRESS_DIAGNOSTIC:${JSON.stringify({ waitingFor: `${marker}_count_${expectedCount}`, ...diagnostic })}`)
+  throw new Error(`Worker fixture did not emit ${marker} ${expectedCount} times`)
+}
+
 function disposableUrl(): string | null {
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
   if (!value) {
@@ -1009,6 +1025,7 @@ function launch(mode: "park" | "crash-child" | "resume", ids: FixtureIds, leaseP
   })
   return {
     child, output,
+    sendLine(value) { child.stdin?.write(`${value}\n`) },
     async waitForLine(marker, timeoutMs) {
       const deadline = Date.now() + timeoutMs
       while (Date.now() < deadline) {
@@ -1071,8 +1088,8 @@ async function waitForFinalWaitAfterTimeout(ids: FixtureIds, parentTaskId: strin
       ORDER BY "createdAt", "id"`, [ids.sessionId, ids.turnId, parentTaskId])
     const oldWait = result.rows.find(row => row.id === initialWaitId)
     const nextWait = result.rows.find(row => row.id !== initialWaitId)
-    if (result.rows.length >= 2 && oldWait?.status === "timed_out" && oldWait.consumedAt instanceof Date
-      && nextWait?.suspendedAt instanceof Date && ["waiting", "ready"].includes(nextWait.status)) return result.rows
+    if (result.rows.length === 2 && oldWait?.status === "timed_out" && oldWait.consumedAt instanceof Date
+      && nextWait?.suspendedAt instanceof Date && nextWait.status === "waiting") return result.rows
     await new Promise(resolve => setTimeout(resolve, 50))
   }
   const diagnostic = await readMainProgressDiagnostic(ids, worker.output)
@@ -1394,6 +1411,32 @@ describePg("nested Scout delegation: disposable Worker and PostgreSQL", () => {
       await waitForMainMarker(ids, restarted, "P1143_CHILD_SCOUT_RECLAIMED", 30_000)
       const reclaimedOwner = await waitForReclaimedCrashChild(ids, crashedChild.id, crashedChild.leaseOwner!, 30_000)
       const resumedWaits = await waitForFinalWaitAfterTimeout(ids, parent.rows[0]!.id, initialWaitId, 60_000, restarted)
+      expect(restarted.output.filter(value => value === "P1143_PARENT_SERVER_FINAL_WAIT_REQUESTED")).toHaveLength(1)
+      expect(restarted.output).not.toContain("P1143_PARENT_RESUME_FINAL_CANDIDATE")
+      await waitForMainMarkerCount(ids, restarted, "P1143_CHILD_ROLE_RESULT_HELD_FOR_FINAL_WAIT", 2, 30_000)
+      const secondWait = resumedWaits.find(row => row.id !== initialWaitId)!
+      const heldState = await pool.query<{ parentStatus: string; waitStatus: string; waitTargets: unknown; childIds: string[];
+        runningChildren: number; finalEventCount: number }>(`SELECT parent."status" AS "parentStatus", wait."status" AS "waitStatus",
+          wait."targetTaskIds" AS "waitTargets", array_agg(child."id" ORDER BY child."id") AS "childIds",
+          count(*) FILTER (WHERE child."status" = 'running' AND child."leaseOwner" IS NOT NULL
+            AND child."leaseExpiresAt" > clock_timestamp())::int AS "runningChildren",
+          (SELECT count(*)::int FROM "agent_events" event WHERE event."sessionId" = parent."sessionId"
+            AND event."turnId" = parent."turnId" AND event."taskId" = parent."id" AND event."type" = 'task.completed') AS "finalEventCount"
+        FROM "agent_wait_conditions" wait JOIN "sub_agent_tasks" parent ON parent."id" = wait."parentTaskId"
+          AND parent."sessionId" = wait."sessionId" AND parent."turnId" = wait."turnId"
+        JOIN "sub_agent_tasks" child ON child."parentTaskId" = parent."id" AND child."sessionId" = parent."sessionId"
+          AND child."turnId" = parent."turnId" AND child."rootTaskId" = parent."rootTaskId" AND child."depth" = 2
+          AND child."role" = 'scout' AND child."taskType" = 'job_discovery'
+        WHERE wait."id" = $1 AND wait."sessionId" = $2 AND wait."turnId" = $3 AND parent."id" = $4
+        GROUP BY parent."status", parent."sessionId", parent."turnId", parent."id", wait."status", wait."targetTaskIds"`,
+      [secondWait!.id, ids.sessionId, ids.turnId, parent.rows[0]!.id])
+      expect(heldState.rows).toHaveLength(1)
+      expect(heldState.rows[0]).toMatchObject({ parentStatus: "waiting", waitStatus: "waiting", runningChildren: 2, finalEventCount: 0 })
+      expect([...heldState.rows[0]!.childIds].sort()).toEqual(targets.sort())
+      expect([...(heldState.rows[0]!.waitTargets as string[])].sort()).toEqual(targets.sort())
+      restarted.sendLine("release-resumed-child-results")
+      restarted.sendLine("release-resumed-child-results")
+      await waitForMainMarkerCount(ids, restarted, "P1143_CHILD_ROLE_RESULT_STREAMED", 2, 60_000)
       await waitForMainMarker(ids, restarted, "P1143_TWO_CHILDREN_RUNNING_IN_PARALLEL", 240_000)
       await waitForMainMarker(ids, restarted, "P1143_ROOT_GRAPH_COMPLETED", 240_000)
 
@@ -1424,6 +1467,18 @@ describePg("nested Scout delegation: disposable Worker and PostgreSQL", () => {
       expect(new Set(waitHistory.rows.map(row => row.idempotencyKey)).size).toBe(2)
       expect(waitHistory.rows.map(row => row.targetTaskIds).map(value => Array.isArray(value) ? [...value].sort() : []))
         .toEqual([targets.sort(), targets.sort()])
+      const waitCalls = await pool.query<{ input: unknown; status: string; toolCallId: string }>(`SELECT "content"->'input' AS "input", "status", "content"->>'toolCallId' AS "toolCallId"
+        FROM "agent_items" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "type" = 'tool_call'
+          AND "content"->>'toolName' = 'wait_subagents' ORDER BY "createdAt", "id"`,
+      [ids.sessionId, ids.turnId, parent.rows[0]!.id])
+      expect(waitCalls.rows).toHaveLength(2)
+      expect(waitCalls.rows.every(row => row.status === "completed")).toBe(true)
+      const waitInputs = waitCalls.rows.map(row => row.input as Record<string, unknown>)
+      expect(waitInputs.every(input => input.mode === "all" && input.timeoutMs === 30_000
+        && typeof input.idempotencyKey === "string" && /^final-dependency-wait:[a-f0-9]{64}$/.test(input.idempotencyKey)
+        && Array.isArray(input.taskIds) && isDeepStrictEqual(input.taskIds, [...targets].sort()))).toBe(true)
+      expect(waitCalls.rows[1]?.toolCallId).toBe(waitInputs[1]?.idempotencyKey)
+      expect(new Set(waitInputs.map(input => input.idempotencyKey)).size).toBe(2)
       const waitLifecycleRows = await pool.query<{ idempotencyKey: string; payload: unknown }>(
         `SELECT "idempotencyKey", "payload" FROM "agent_events"
          WHERE "sessionId" = $1 AND "turnId" = $2 AND "itemId" = $3 AND "taskId" = $4
