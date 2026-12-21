@@ -1309,11 +1309,22 @@ describePg("root task history objective snapshot PostgreSQL durability", () => {
         terminalLocatorOptions: { persistTerminalLocator: true, maintainEligibleDirectory: true } })
       const historicalSessionId = await addSession(userId)
       const historical = await web.start(userId, historicalSessionId, OBJECTIVE)
-      await commitOwnerBuildHistoricalRoot(pool!, historical)
-      const eligibleSources = await pool!.query<{ count: string }>(
-        'SELECT COUNT(*)::text AS "count" FROM "agent_root_history_eligible_candidates" WHERE "userId"=$1 AND "sessionId"=$2',
-        [userId, historicalSessionId])
-      ownerBuildCheck(Number(eligibleSources.rows[0]?.count) > 0, "eligible_history_fixture_missing")
+      // The bootstrap intent scans this durable source; its candidate index does not exist until the build runs.
+      const historicalSource = await commitOwnerBuildHistoricalRoot(pool!, historical)
+      ownerBuildCheck(historicalSource.userId === userId && historicalSource.sessionId === historicalSessionId,
+        "historical_root_source_scope_unproved")
+      const sourceReadback = await pool!.query<{ rootTaskId: string; witnessId: string; xid8: string }>(
+        'SELECT turn."rootTaskId", turn."terminalWitnessEventId" AS "witnessId",'
+        + ' turn."terminalWitnessXid8"::text AS "xid8" FROM "agent_turns" AS turn'
+        + ' JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"'
+        + ' AND root."turnId"=turn."id" AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL'
+        + ' WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."status"=\'completed\''
+        + ' AND root."status"=\'completed\' AND root."role"=\'orchestrator\'',
+      [historicalSource.turnId, historicalSessionId, userId])
+      ownerBuildCheck(sourceReadback.rows.length === 1
+        && sourceReadback.rows[0]?.rootTaskId === historicalSource.rootTaskId
+        && sourceReadback.rows[0]?.witnessId === historicalSource.witnessId
+        && sourceReadback.rows[0]?.xid8 === historicalSource.xid8, "historical_root_source_unproved")
       const initialGeneration = await pool!.query<{ generation: string }>(
         'SELECT "generation"::text AS "generation" FROM "agent_root_history_eligible_source_generations"'
         + ' WHERE "userId"=$1 AND "semanticsVersion"=$2', [userId, ownerBuildSemantics])
