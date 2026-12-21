@@ -123,7 +123,7 @@ async function stageExplicitObjectiveHistoryIntent(client: QueryClient, owner: T
   if (!intent) return false
   const scope = { userId: owner.userId }
   const anchor = await readRootTaskHistoryOwnerBuildStartAnchor(client, scope, { sessionId: owner.sessionId,
-    turnId: owner.turnId, rootTaskId: owner.rootTaskId, nativeStartEventId }, lock)
+    turnId: owner.turnId, rootTaskId: owner.rootTaskId, nativeStartEventId }, lock, "explicit-objective-v3")
   if (!anchor) return false
   const stored = await persistExplicitObjectiveRootTaskHistoryEligibleOwnerBuildIntent(client, scope, owner.sessionId, intent, anchor)
   return stored.status === "exact"
