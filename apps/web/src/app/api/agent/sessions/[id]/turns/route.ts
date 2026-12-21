@@ -17,6 +17,7 @@ import {
   sessionNotFound,
 } from "../../query-helpers"
 import { turnDto, type TurnQueryRow } from "../../query-dto"
+import { readScheduledSourceRecoveryReason } from "./scheduled-source-recovery"
 
 interface RouteContext {
   params: Promise<{ id: string }>
@@ -198,6 +199,9 @@ export async function GET(request: NextRequest, context: RouteContext) {
   const activeProjection = activeTurnProjection(snapshot.activeRow, snapshot.locationScope)
   const currentRootWait = currentRootWaitTarget(snapshot.activeRow)
   const currentRunningRoot = currentObjectiveRootTarget(snapshot.activeRow, "in_progress")
+  const scheduledPipelineRecoveryReason = await readScheduledSourceRecoveryReason({
+    userId: auth.userId, sessionId, activeTurnId: snapshot.activeRow?.id ?? null,
+  }).catch(() => null)
   return ok({
     schemaVersion,
     turns: snapshot.turns,
@@ -209,6 +213,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
       ...(currentRunningRoot ? { currentRunningRootTarget: currentRunningRoot } : {}),
       ...(snapshot.pausedRoot ? { currentPausedRootTarget: snapshot.pausedRoot } : {}),
       queuedInputCount,
+      scheduledPipelineRecoveryReason,
     },
   })
 }
