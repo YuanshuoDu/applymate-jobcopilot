@@ -1,5 +1,5 @@
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
-import { carryTrustedWorkerBudgetDenial } from "../../queue/ai-usage-bridge.js"
+import { carryTrustedWorkerBudgetDenial, negotiatedRootOutputBudgetDisposition, rootOutputBudgetFailure } from "../../queue/ai-usage-bridge.js"
 import { BudgetExceededError, type TurnUsage } from "../budget.js"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
 import { finalizeTurn, serializeFinalResponse } from "../finalizer.js"
@@ -105,12 +105,10 @@ export async function commitTurnNoProgress(
     const start = await client.query<TurnEngineRow>(`SELECT "id" FROM "agent_events" WHERE "sessionId"=$1 AND "turnId"=$2 AND "idempotencyKey"=$3`,
       [owner.sessionId, owner.turnId, `${prefix}step-started:${denial.stepId}`])
     if (!start.rows[0]) throw conflict(`no-progress Step start ${denial.stepId}`)
-
     const item = await client.query(`INSERT INTO "agent_items" ("id","sessionId","turnId","stepId","taskId","type","status","phase","revision","content","startedAt","completedAt","updatedAt")
       VALUES ($1,$2,$3,$4,$5,'agent_message','completed','final_answer',1,$6::jsonb,$7,$7,$7) ON CONFLICT ("id") DO NOTHING RETURNING "id"`,
     [denial.finalItemId, owner.sessionId, owner.turnId, denial.stepId, owner.taskId, json(terminal.denial.finalContent), now])
     if (item.rowCount !== 1) throw conflict(`no-progress final item ${denial.finalItemId}`)
-
     const closed = await client.query(`UPDATE "agent_steps" SET "status"='failed',"finishReason"=NULL,"errorCode"='no_progress',
       "inputTokens"=0,"outputTokens"=0,"estimatedCostUsd"=0,"completedAt"=$1
       WHERE "id"=$2 AND "sessionId"=$3 AND "turnId"=$4 AND "taskId"=$5 AND "status"='streaming'`,
@@ -205,7 +203,9 @@ export async function terminalizeTurnExecutionError(input: Readonly<{
     return { status: "interrupted", stepCount: input.stepCount, toolCallCount: input.toolCallCount, errorCode: code }
   }
   if (isSessionPauseRequestedError(error) || signal.aborted) throw error
-  const code = turnErrorCode(error)
+  const identity = options.identity, root = identity.kind === "turn" && identity.taskId === identity.rootTaskId
+  const rootBudgetFailure = root ? rootOutputBudgetFailure(negotiatedRootOutputBudgetDisposition(error)) : undefined
+  const code = rootBudgetFailure?.code ?? turnErrorCode(error)
   if (error instanceof NoProgressError) {
     const result = await terminalizeNoProgressFailure({ error, options, writer, step: input.lastStep, stepOpen: input.stepOpen,
       stepCount: input.stepCount, toolCallCount: input.toolCallCount, usage: input.usage, now,
@@ -222,10 +222,10 @@ export async function terminalizeTurnExecutionError(input: Readonly<{
     ? "Confirmed Persona facts exceed the discovery memory limit. Narrow the facts shared for discovery in Persona settings, then start a new Turn." : null
   const terminalReason = error instanceof BudgetExceededError ? "budget_exhausted" : error instanceof NoProgressError ? "no_progress"
     : code === "final_unverified" || code.startsWith("evidence_") || code === "business_precondition_failed" ? "final_unverified" : "unrecoverable_error"
-  const finalResponse = finalizeTurn({ goal: options.goal, terminalReason, blocker: discoveryOverflow ?? (error instanceof Error ? error.message : code),
+  const finalResponse = finalizeTurn({ goal: options.goal, terminalReason, blocker: rootBudgetFailure?.message ?? discoveryOverflow ?? (error instanceof Error ? error.message : code),
     usage: totalTurnUsage(options.resume?.usage, input.usage), stepCount: input.stepCount, toolCallCount: input.toolCallCount,
-    next: discoveryOverflow ? ["Narrow the confirmed facts shared for discovery in Persona settings, then start a new Turn"] : ["Review the blocker and resume the Turn"],
-    ...(discoveryOverflow ? { response: discoveryOverflow, summaryOverride: discoveryOverflow } : {}) })
+    next: rootBudgetFailure ? [rootBudgetFailure.next] : discoveryOverflow ? ["Narrow the confirmed facts shared for discovery in Persona settings, then start a new Turn"] : ["Review the blocker and resume the Turn"],
+    ...(rootBudgetFailure ? { response: rootBudgetFailure.message, summaryOverride: rootBudgetFailure.message } : discoveryOverflow ? { response: discoveryOverflow, summaryOverride: discoveryOverflow } : {}) })
   if (options.isOwnershipLost?.(error, signal)) throw error
   const finalItem = await publishFinalResponse(writer, options, input.lastStep, finalResponse, now).catch(() => null)
   if (finalItem && canPersistFinalResponse(options)) await options.store.recordFinalResponse?.({ identity: options.identity,
