@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import type { TaskGraphProposal } from "../planning/task-graph.js"
 import {
   createTaskGraphRepairRetryError,
@@ -9,6 +10,21 @@ import { projectTaskGraphPlanningError, taskGraphPlanningErrorCode } from "./tas
 const proposal: TaskGraphProposal = { expectedRevision: 4, nodes: [{ key: "repair", templateId: "scout", goal: "Research",
   successCriteria: ["Find roles"], dependsOn: [], repairOf: { graphRootTaskId: "root", nodeKey: "target", taskId: "task",
     criterionIds: ["count"] } }] }
+const independentWaveProposal: TaskGraphProposal = { expectedRevision: 7, nodes: [
+  { key: "blocked-repair", templateId: "scout", goal: "Repair failed source", successCriteria: ["Find roles"], dependsOn: [],
+    verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
+      criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] },
+    repairOf: { graphRootTaskId: "root", nodeKey: "target", taskId: "target-task", criterionIds: ["candidate-count"] } },
+  { key: "independent-scout", templateId: "scout", goal: "Search another source", successCriteria: ["Find roles"], dependsOn: [],
+    verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
+      criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } },
+  { key: "independent-analyst", templateId: "analyst", goal: "Analyze the new source", successCriteria: ["Find evidence"], dependsOn: ["independent-scout"],
+    verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",
+      criteria: [{ id: "finding-count", check: { kind: "findings_from_scout_dependency", dependencyNodeKey: "independent-scout" } }] } },
+  { key: "blocked-descendant", templateId: "scout", goal: "Use blocked repair", successCriteria: ["Find more roles"], dependsOn: ["blocked-repair"],
+    verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
+      criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } },
+] }
 
 describe("TaskGraph planning safe error projection", () => {
   it("keeps ordinary errors code only and does not invoke an accessor code", () => {
@@ -34,6 +50,18 @@ describe("TaskGraph planning safe error projection", () => {
     const next = createTaskGraphRepairRetryError(proposal, [{ nodeIndex: 0, criterionIndexes: [0] }])
     expect(projectTaskGraphPlanningError(next, TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, { ...proposal })).toEqual({
       code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED,
+    })
+  })
+
+  it("includes independent dependency waves only when the canonical caller allows them", () => {
+    const blocks = [{ nodeIndex: 0, criterionIndexes: [0] }]
+    const allowed = createTaskGraphRepairRetryError(independentWaveProposal, blocks)
+    expect(projectTaskGraphPlanningError(allowed, TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, independentWaveProposal, undefined, true)).toEqual({
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: blocks, deferredNodeIndexes: [3], independentNodeWaves: [[1], [2]],
+    })
+    const denied = createTaskGraphRepairRetryError(independentWaveProposal, blocks)
+    expect(projectTaskGraphPlanningError(denied, TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, independentWaveProposal, undefined, false)).toEqual({
+      code: TASK_GRAPH_REPAIR_RETRY_EXHAUSTED, repairBlocks: blocks, deferredNodeIndexes: [3],
     })
   })
 

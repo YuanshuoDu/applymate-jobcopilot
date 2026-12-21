@@ -6338,6 +6338,12 @@ const objectiveTailorWaveSourceFixturePath = fileURLToPath(new URL("./objective-
 const processRestartWorkerCwd = fileURLToPath(new URL("../../../", import.meta.url))
 const DISCOVERY_TURN_WORKER_MARKER = "P3_DISCOVERY_TURN_WORKER "
 const SCOUT_HISTORY_RESUME_FAILURE_PREFIX = "P3_DISCOVERY_SCOUT_RESUME_FAILURE "
+const SCOUT_POOL_NONCE_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_NONCE"
+const SCOUT_POOL_NONCE_PATTERN = /^[a-f0-9]{12}$/
+const SCOUT_BLOCKER_POOL_ORIGINS = new Set(["fixture_parent", "fixture_worker", "fixture_diagnostic", "unattributed"])
+function scoutPoolApplicationName(role: "parent" | "worker" | "diagnostic", nonce: string): string {
+  return `applymate-p3-${role}-${nonce}`
+}
 const SCOUT_HISTORY_RESUME_STAGES = new Set([
   "repair_consumed_wait_sources", "read_durable_wait", "load_attempt_history",
 ])
@@ -6440,6 +6446,58 @@ function boundedWorkerDiagnosticNumber(value: unknown, minimum: number, maximum:
     ? value : null
 }
 
+const SCOUT_BLOCKER_STATES = new Set(["active", "idle", "idle_in_transaction", "idle_in_transaction_aborted",
+  "fastpath_function_call", "disabled", "unknown", "other"])
+const SCOUT_BLOCKER_WAIT_TYPES = new Set(["none", "lock", "client", "io", "ipc", "activity", "extension",
+  "buffer_pin", "lwlock", "timeout", "other"])
+const SCOUT_BLOCKER_WAIT_EVENTS = new Set(["none", "transaction_id", "tuple", "relation", "virtual_xid",
+  "other_lock", "other"])
+const SCOUT_BLOCKER_AGES = new Set(["none", "unknown", "under_1s", "1_5s", "5_30s", "30_120s", "over_120s"])
+const SCOUT_BLOCKER_STATEMENT_CLASSES = new Set(["unknown", "begin", "commit", "rollback", "session_lock",
+  "turn_lock", "task_lock", "outbox", "task_update", "recovery_scan", "session_read", "other"])
+
+function scoutClaimBlockerDiagnostic(value: unknown): RecordValue {
+  const source = record(value)
+  if (!source || source.scope !== "exact_scout_claim_wait" || typeof source.available !== "boolean") return { available: false }
+  if (!source.available) {
+    const keys = ["available", "scope", "reason"]
+    const reason = diagnosticEnum(source.reason, new Set(["not_exact_wait", "backend_unavailable", "query_unavailable", "waiter_not_visible"]))
+    return Object.keys(source).length === keys.length && keys.every(key => Object.hasOwn(source, key)) && reason
+      ? { available: false, scope: "exact_scout_claim_wait", reason } : { available: false }
+  }
+  const keys = ["available", "scope", "waiterState", "waiterWaitType", "waiterWaitEvent", "waiterTransactionAge",
+    "blockerCount", "blockers", "blockersTruncated"]
+  if (Object.keys(source).length !== keys.length || !keys.every(key => Object.hasOwn(source, key))) return { available: false }
+  const waiterState = diagnosticEnum(source.waiterState, SCOUT_BLOCKER_STATES)
+  const waiterWaitType = diagnosticEnum(source.waiterWaitType, SCOUT_BLOCKER_WAIT_TYPES)
+  const waiterWaitEvent = diagnosticEnum(source.waiterWaitEvent, SCOUT_BLOCKER_WAIT_EVENTS)
+  const waiterTransactionAge = diagnosticEnum(source.waiterTransactionAge, SCOUT_BLOCKER_AGES)
+  const blockerCount = diagnosticBoundedCount(source.blockerCount)
+  const blockers = Array.isArray(source.blockers) ? source.blockers : null
+  if (!waiterState || !waiterWaitType || !waiterWaitEvent || !waiterTransactionAge || blockerCount === null
+    || blockerCount > 8 || !blockers || blockers.length > 4 || typeof source.blockersTruncated !== "boolean"
+    || source.blockersTruncated !== (blockerCount > 4)
+    || (source.blockersTruncated ? blockers.length !== 4 : blockers.length !== blockerCount)) return { available: false }
+  const projectedBlockers: RecordValue[] = []
+  for (const value of blockers) {
+    const blocker = record(value)
+    const blockerKeys = ["state", "waitType", "waitEvent", "transactionAge", "statementClass", "poolOrigin"]
+    if (!blocker || Object.keys(blocker).length !== blockerKeys.length || !blockerKeys.every(key => Object.hasOwn(blocker, key))) {
+      return { available: false }
+    }
+    const state = diagnosticEnum(blocker.state, SCOUT_BLOCKER_STATES)
+    const waitType = diagnosticEnum(blocker.waitType, SCOUT_BLOCKER_WAIT_TYPES)
+    const waitEvent = diagnosticEnum(blocker.waitEvent, SCOUT_BLOCKER_WAIT_EVENTS)
+    const transactionAge = diagnosticEnum(blocker.transactionAge, SCOUT_BLOCKER_AGES)
+    const statementClass = diagnosticEnum(blocker.statementClass, SCOUT_BLOCKER_STATEMENT_CLASSES)
+    const poolOrigin = diagnosticEnum(blocker.poolOrigin, SCOUT_BLOCKER_POOL_ORIGINS)
+    if (!state || !waitType || !waitEvent || !transactionAge || !statementClass || !poolOrigin) return { available: false }
+    projectedBlockers.push({ state, waitType, waitEvent, transactionAge, statementClass, poolOrigin })
+  }
+  return { available: true, scope: "exact_scout_claim_wait", waiterState, waiterWaitType, waiterWaitEvent,
+    waiterTransactionAge, blockerCount, blockers: projectedBlockers, blockersTruncated: source.blockersTruncated }
+}
+
 function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): RecordValue {
   const prefix = "P3_DISCOVERY_SCOUT_RECOVERY_TRACE "
   const lines = worker.output.filter(value => value.startsWith(prefix))
@@ -6452,10 +6510,11 @@ function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): Recor
     const operationKeys = ["scanCallCount", "lastScanEntered", "lastScanReturned", "lastScanPhase",
       "lastScanTargetRecovered", "scanHorizonComparable", "claimLookupCount",
       "claimCallCount", "lastClaimPhase", "lastClaimOutcome",
-      "executeCallCount", "lastExecutePhase", "claimObservation"]
+      "executeCallCount", "lastExecutePhase", "claimObservation", "claimBlockerDiagnostic"]
     const exactOperations = !!operations && Object.keys(operations).length === operationKeys.length
       && operationKeys.every(key => Object.hasOwn(operations, key))
     const claimObservation = scoutClaimObservationDiagnostic(operations?.claimObservation)
+    const claimBlocker = scoutClaimBlockerDiagnostic(operations?.claimBlockerDiagnostic)
     const expectedKeys = ["scanCount", "candidateNotSeenScanCount", "candidateSeenScanCount",
       "maxRecoveryPageCount", "maxFirstPageCandidateCount", "singleFullPageScanCount", "pagesTruncatedScanCount", "targetSeen",
       "firstTargetSeenRejectionStage", "waitProjectionDisposition", "waitProjectionStage", "childWaitResumable",
@@ -6511,6 +6570,7 @@ function scoutHistoryRecoveryTraceDiagnostic(worker: ProcessFixtureChild): Recor
         lastExecutePhase: diagnosticEnum(operations!.lastExecutePhase,
           new Set(["not_started", "entered", "returned", "rejected"])) ?? "other",
         claimObservation,
+        claimBlockerDiagnostic: claimBlocker,
       },
     }
   } catch {
@@ -9934,6 +9994,7 @@ describe("compact TaskGraph wait failure diagnostics", () => {
           unknownStatementCount: 0, lastRejectedStage: null, clientAcquired: false, clientReleased: false,
           pool: { max: 5, total: 2, idle: 1, waiting: 0 },
         },
+        claimBlockerDiagnostic: { available: false, scope: "exact_scout_claim_wait", reason: "not_exact_wait" },
       },
     }
     const worker = { output: [`P3_DISCOVERY_SCOUT_RECOVERY_TRACE ${JSON.stringify(trace)}`] } as ProcessFixtureChild
@@ -9996,6 +10057,7 @@ describe("compact TaskGraph wait failure diagnostics", () => {
           lastScanTargetRecovered: null, scanHorizonComparable: false, claimLookupCount: 0, claimCallCount: 1,
           lastClaimPhase: "store_claim_entered", lastClaimOutcome: "none", executeCallCount: 0,
           lastExecutePhase: "not_started", claimObservation,
+          claimBlockerDiagnostic: { available: false, scope: "exact_scout_claim_wait", reason: "not_exact_wait" },
         },
       }
       const line = `P3_DISCOVERY_SCOUT_RECOVERY_TRACE ${JSON.stringify(trace)}`
@@ -10042,6 +10104,50 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(claimProjection(observation(), true)).toBeNull()
     const privateValue = observation({ privateId: "private-value" })
     expect(scoutHistoryRecoveryTraceDiagnostic(workerFor(privateValue))).toEqual({ available: false })
+  })
+
+  it("projects exact claim blockers through bounded categories without backend or SQL identity", () => {
+    const raw = {
+      available: true, scope: "exact_scout_claim_wait", waiterState: "active", waiterWaitType: "lock",
+      waiterWaitEvent: "transaction_id", waiterTransactionAge: "over_120s", blockerCount: 1,
+      blockers: [{ state: "idle_in_transaction", waitType: "none", waitEvent: "none",
+        transactionAge: "over_120s", statementClass: "session_lock", poolOrigin: "fixture_parent" }], blockersTruncated: false,
+    }
+    const projected = scoutClaimBlockerDiagnostic(raw)
+    expect(projected).toEqual(raw)
+    expect(JSON.stringify(projected)).not.toContain("SELECT")
+    expect(JSON.stringify(projected)).not.toContain("agent_sessions")
+    expect(JSON.stringify(projected)).not.toContain("applymate-p3-")
+    expect(JSON.stringify(projected)).not.toContain("12345")
+    for (const poolOrigin of ["fixture_parent", "fixture_worker", "fixture_diagnostic", "unattributed"] as const) {
+      expect(scoutClaimBlockerDiagnostic({ ...raw, blockers: [{ ...raw.blockers[0], poolOrigin }] }))
+        .toMatchObject({ available: true, blockers: [{ poolOrigin }] })
+    }
+
+    const cappedBlockers = Array.from({ length: 4 }, () => raw.blockers[0])
+    expect(scoutClaimBlockerDiagnostic({ ...raw, blockerCount: 8, blockers: cappedBlockers, blockersTruncated: true }))
+      .toMatchObject({ available: true, blockerCount: 8, blockersTruncated: true })
+
+    const privateField = { ...raw, pid: 12345 }
+    const foreignScope = { ...raw, scope: "foreign_attempt" }
+    const unknownCategory = { ...raw, waiterWaitType: "private wait type" }
+    const unknownPoolOrigin = { ...raw, blockers: [{ ...raw.blockers[0], poolOrigin: "applymate-p3-parent-foreign" }] }
+    const rawPoolName = { ...raw, blockers: [{ ...raw.blockers[0], applicationName: "applymate-p3-parent-foreign" }] }
+    const overLimit = { ...raw, blockerCount: 9 }
+    const inconsistentTruncation = { ...raw, blockerCount: 5, blockers: cappedBlockers, blockersTruncated: false }
+    const underfilledTruncation = { ...raw, blockerCount: 8, blockers: cappedBlockers.slice(0, 3), blockersTruncated: true }
+    const malformedBlocker = { ...raw, blockers: [{ ...raw.blockers[0], query: "SELECT secret" }] }
+    const missingPoolOrigin = { ...raw, blockers: [{ state: "active", waitType: "none", waitEvent: "none",
+      transactionAge: "over_120s", statementClass: "other" }] }
+    const duplicateBlocker = { ...raw, blockers: [raw.blockers[0], raw.blockers[0]], blockerCount: 1 }
+    for (const invalid of [privateField, foreignScope, unknownCategory, unknownPoolOrigin, rawPoolName, overLimit,
+      inconsistentTruncation, underfilledTruncation, malformedBlocker, missingPoolOrigin, duplicateBlocker]) {
+      expect(scoutClaimBlockerDiagnostic(invalid)).toEqual({ available: false })
+    }
+    expect(scoutClaimBlockerDiagnostic({ available: false, scope: "exact_scout_claim_wait", reason: "query_unavailable" }))
+      .toEqual({ available: false, scope: "exact_scout_claim_wait", reason: "query_unavailable" })
+    expect(scoutClaimBlockerDiagnostic({ available: false, scope: "exact_scout_claim_wait", reason: "private error" }))
+      .toEqual({ available: false })
   })
 
   it("classifies the Scout history waiter timeout by its fixed marker", () => {
@@ -11887,16 +11993,21 @@ describe("Scout restart timeout recovery fixture boundary", () => {
 
   it("allows one new wait only after the exact durable timeout and rejects repeat, foreign, or stale evidence", async () => {
     const owner = fixture()
+    const nonce = randomUUID().replaceAll("-", "").slice(0, 12)
+    expect(SCOUT_POOL_NONCE_PATTERN.test(nonce)).toBe(true)
     const worker = startTaskGraphRestartWorker("scout-restart-timeout-self-test", {
       ...owner,
       rootTaskId: `p3-scout-timeout-root-${owner.suffix}`,
       scoutTaskId: `p3-scout-timeout-scout-${owner.suffix}`,
       scoutHistoryWitness: true,
-    })
+    }, { [SCOUT_POOL_NONCE_ENV]: nonce })
     await waitForProcessExit(worker, 45_000)
     expect(worker.exitCode).toBe(0)
     expect(worker.signalCode).toBeNull()
     expect(worker.output).toContain("P3_SCOUT_RESTART_TIMEOUT_SELF_TEST_OK")
+    expect(worker.output).toContain("P3_SCOUT_POOL_ORIGIN_SELF_TEST_OK")
+    expect(worker.output.join("\n")).not.toContain(nonce)
+    expect(worker.errors.join("\n")).not.toContain(nonce)
     expect(worker.errors).toEqual([])
   }, 60_000)
 })
@@ -12813,12 +12924,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
   let childQueueName: string | undefined
   let selectedJobQueueName: string | undefined
   let correctionWriterQueueName: string | undefined
+  let scoutHistoryPoolNonce: string | undefined
 
   beforeAll(async () => {
     // Keep in-process fixture Workers aligned with restart subprocesses. A closed Worker can leave its queue-wide
     // stalled-check lock alive, so a 120-second parent interval can defer a 30-second subprocess recovery scan.
     process.env.BULLMQ_STALLED_INTERVAL_MS = "30000"
-    pool = new Pool({ connectionString: databaseUrl!, max: 6 })
+    scoutHistoryPoolNonce = randomUUID().replaceAll("-", "").slice(0, 12)
+    pool = new Pool({ connectionString: databaseUrl!, max: 6,
+      application_name: scoutPoolApplicationName("parent", scoutHistoryPoolNonce) })
     redis = new Redis(redisUrl!, {
       maxRetriesPerRequest: null,
       connectTimeout: 2_000,
@@ -18524,7 +18638,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
     const checkpoints = createScoutHistoryCheckpoints(line => console.info(line))
     const jobId = fixtureJobId(value.suffix)
     const paddingJobId = fixtureJobId(value.suffix, 1)
-    const restartWorkerEnv = { BULLMQ_STALLED_INTERVAL_MS: "30000" }
+    const scoutPoolNonce = scoutHistoryPoolNonce
+    if (!scoutPoolNonce || !SCOUT_POOL_NONCE_PATTERN.test(scoutPoolNonce)) {
+      throw new Error("Scout restart fixture pool attribution is unavailable")
+    }
+    const restartWorkerEnv = {
+      BULLMQ_STALLED_INTERVAL_MS: "30000",
+      [SCOUT_POOL_NONCE_ENV]: scoutPoolNonce,
+    }
     type ScoutHistoryCheckpoint =
       | "waiting_for_parent_suspend"
       | "parent_worker_exited"

@@ -15,7 +15,7 @@ import { canonicalJson } from "@jobcopilot/shared"
 import { createCanonicalTurnContextBuilder } from "../canonical-turn-context-builder.js"
 import type { DirectRootTaskHistoryReader } from "../canonical-turn-root-task-history.js"
 import { TurnEngine } from "../turns/turn-engine.js"
-import type { TurnEngineOptions, TurnEngineStore } from "../turns/turn-engine-types.js"
+import type { TurnEngineEventInput, TurnEngineOptions, TurnEngineStore } from "../turns/turn-engine-types.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE } from "../turns/cognitive-agenda-receipt.js"
 import type { TurnLease } from "../turns/lease.js"
 import {
@@ -642,10 +642,12 @@ async function workerAExecutionDiagnostic(pool: Pool, turnId: string) {
        EXISTS(SELECT 1 FROM "agent_events" WHERE "turnId"=$1 AND "type"='model.failed') AS "modelFailed",
        EXISTS(SELECT 1 FROM "agent_events" WHERE "turnId"=$1 AND "type"='turn.failed') AS "hasTurnFailedEvent",
        (SELECT "payload"->>'errorCode' FROM "agent_events" WHERE "turnId"=$1 AND "type"='turn.failed' ORDER BY "sequence" DESC LIMIT 1) AS "turnFailureCode",
-       (SELECT "payload"->>'reason_code' FROM "agent_outbox" WHERE "topic"='agent.turn.dlq' AND "aggregateId"=$1
-         AND "payload"->>'turnId'=$1 LIMIT 1) AS "dlqReasonCode",
-       (SELECT "payload"->>'error_code' FROM "agent_outbox" WHERE "topic"='agent.turn.dlq' AND "aggregateId"=$1
-         AND "payload"->>'turnId'=$1 LIMIT 1) AS "dlqErrorCode"
+       (SELECT "payload"->>'reason_code' FROM "agent_outbox" WHERE "topic"='agent.turn.dlq'
+         AND ("aggregateId"=turn."id" OR "aggregateId"=turn."sessionId")
+         AND "payload"->>'turnId'=turn."id" AND "payload"->>'sessionId'=turn."sessionId" LIMIT 1) AS "dlqReasonCode",
+       (SELECT "payload"->>'error_code' FROM "agent_outbox" WHERE "topic"='agent.turn.dlq'
+         AND ("aggregateId"=turn."id" OR "aggregateId"=turn."sessionId")
+         AND "payload"->>'turnId'=turn."id" AND "payload"->>'sessionId'=turn."sessionId" LIMIT 1) AS "dlqErrorCode"
      FROM "agent_turns" turn LEFT JOIN "sub_agent_tasks" root ON root."id"=turn."rootTaskId"
        AND root."sessionId"=turn."sessionId" AND root."turnId"=turn."id"
        LEFT JOIN "agent_wait_conditions" objective_wait ON objective_wait."turnId"=turn."id"
@@ -1210,6 +1212,230 @@ describePg("root task history objective snapshot PostgreSQL durability", () => {
     it("automatically discovers a committed native v2 owner build intent", runOwnerBuildAutomaticDiscoveryWitness, 120_000)
     it("resumes one linked native v3 build and reuses certified history on an explicit Objective", runOwnerBuildRestartWitness, 150_000)
   })
+
+  it("keeps a native Objective start moving while a real consent update waits on the advisory lock", async () => {
+    const userIds: string[] = [], sessionIds: string[] = []
+    const settingsApplication = "owner-build-settings-" + randomUUID()
+    const nativeApplication = "owner-build-native-" + randomUUID()
+    let web: Awaited<ReturnType<typeof createOwnerBuildWeb>> | undefined
+    let settingsClient: { $disconnect(): Promise<void> } | undefined
+    let nativePool: Pool | undefined
+    let blocker: PoolClient | undefined
+    let blockerReleased = false
+    let settingsUpdate: Promise<{ kind: string; consent?: { enabled: boolean; version: number } }> | undefined
+    let nativeStart: Promise<{ id: string }> | undefined
+    const cleanupFailures: string[] = []
+    const addUser = async () => {
+      const id = "owner-build-race-user-" + randomUUID()
+      userIds.push(id)
+      await pool!.query('INSERT INTO "User" ("id","email","updatedAt") VALUES ($1,$2,CURRENT_TIMESTAMP)',
+        [id, id + "@example.invalid"])
+      return id
+    }
+    const addSession = async (userId: string) => {
+      const id = "owner-build-race-session-" + randomUUID()
+      sessionIds.push(id)
+      await pool!.query('INSERT INTO "agent_sessions" ("id","userId","goal","status","source","eventSequence","updatedAt")'
+        + ' VALUES ($1,$2,$3,\'running\',\'user\',0,CURRENT_TIMESTAMP)', [id, userId, OBJECTIVE])
+      return id
+    }
+    const prepareStart = async (userId: string, sessionId: string) => {
+      const anchor = await web!.start(userId, sessionId, OBJECTIVE)
+      const dispatch = { sessionId, turnId: anchor.turnId, ownerId: "web:" + anchor.turnId }
+      const lease = await claimTurnLease(pool!, dispatch)
+      const { markTurnDispatchClaimed } = await import("../turns/turn-queue.js")
+      await markTurnDispatchClaimed(pool!, dispatch)
+      const root = await createPgRootTaskStore(nativePool!).ensure({ lease, goal: OBJECTIVE, now: new Date(),
+        allowedActions: [], modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} })
+      const owner = executionOwnerFence({ kind: "turn", lease, taskId: root.id })
+      const eventId = `turn:${anchor.turnId}:event:turn-started`
+      const event: TurnEngineEventInput = { owner, id: eventId, itemId: null, type: "turn.started",
+        correlationId: anchor.turnId, causationId: null, idempotencyKey: eventId,
+        payload: { goal: OBJECTIVE, taskId: root.id, rootTaskId: root.id } }
+      return { anchor: { ...anchor, rootTaskId: root.id }, owner, event }
+    }
+    const countIntentOutbox = async (sessionId: string) => (await pool!.query<{ id: string }>(
+      'SELECT intent."id" FROM "agent_outbox" AS intent JOIN "agent_sessions" AS session'
+      + ' ON session."id"=intent."aggregateId" AND session."userId"=$1'
+      + ' WHERE intent."aggregateId"=$2 AND intent."topic"=$3 ORDER BY intent."id"',
+      [userIds[0], sessionId, ownerBuildTopic])).rows
+    const readSettingsWaiter = async (blockerPid: number) => {
+      const result = await pool!.query<{ pid: number }>(`SELECT waiter."pid"::int AS "pid" FROM pg_stat_activity AS waiter
+        WHERE waiter."application_name"=$1 AND waiter."datname"=current_database()
+          AND waiter."wait_event_type"='Lock' AND waiter."wait_event"='advisory'
+          AND $2::int=ANY(pg_blocking_pids(waiter."pid")) AND waiter."query" LIKE '%pg_advisory_xact_lock%' LIMIT 2`,
+      [settingsApplication, blockerPid])
+      ownerBuildCheck(result.rows.length <= 1, "settings_waiter_ambiguous")
+      return result.rows[0]?.pid
+    }
+    const waitForSettingsWaiter = async (blockerPid: number) => {
+      const deadline = Date.now() + 10_000
+      while (Date.now() < deadline) {
+        const waiterPid = await readSettingsWaiter(blockerPid)
+        if (waiterPid !== undefined) return waiterPid
+        await new Promise(resolve => setTimeout(resolve, 20))
+      }
+      throw new OwnerBuildWitnessError("settings_update_not_blocked_by_consent_lock")
+    }
+    const waitForStartBeforeRelease = async (pending: Promise<{ id: string }>) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        return await Promise.race([
+          pending.then(value => ({ kind: "done" as const, value }), error => ({ kind: "failed" as const, error })),
+          new Promise<{ kind: "timeout" }>(resolve => { timer = setTimeout(() => resolve({ kind: "timeout" }), 10_000) }),
+        ])
+      } finally { if (timer !== undefined) clearTimeout(timer) }
+    }
+    try {
+      web = await createOwnerBuildWeb(databaseUrl!)
+      const userId = await addUser(), initialConsent = await web.enable(userId)
+      const settingsModulePath = "@/lib/agent-task-history-memory-consent"
+      const settingsModule = await import(settingsModulePath) as {
+        setAgentTaskHistoryMemoryConsent(userId: string, input: { enabled: boolean; expectedVersion: number }, client: object):
+          Promise<{ kind: string; consent?: { enabled: boolean; version: number } }>
+      }
+      const { PrismaClient } = createRequire(new URL("../../../../web/package.json", import.meta.url))("@prisma/client") as {
+        PrismaClient: new (options: { datasourceUrl: string }) => { $disconnect(): Promise<void> }
+      }
+      const settingsUrl = new URL(databaseUrl!)
+      settingsUrl.searchParams.set("application_name", settingsApplication)
+      const settingsPrisma = new PrismaClient({ datasourceUrl: settingsUrl.toString() })
+      settingsClient = settingsPrisma
+      const setConsent = (enabled: boolean, expectedVersion: number) => settingsModule.setAgentTaskHistoryMemoryConsent(
+        userId, { enabled, expectedVersion }, settingsPrisma)
+
+      nativePool = new Pool({ connectionString: databaseUrl!, application_name: nativeApplication, max: 1 })
+      const nativeStore = createPgTurnEngineStore(nativePool, undefined, { objectiveHistoryBuildIntent: true,
+        terminalLocatorOptions: { persistTerminalLocator: true, maintainEligibleDirectory: true } })
+      const historicalSessionId = await addSession(userId)
+      const historical = await web.start(userId, historicalSessionId, OBJECTIVE)
+      // The bootstrap intent scans this durable source; its candidate index does not exist until the build runs.
+      const historicalSource = await commitOwnerBuildHistoricalRoot(pool!, historical)
+      ownerBuildCheck(historicalSource.userId === userId && historicalSource.sessionId === historicalSessionId,
+        "historical_root_source_scope_unproved")
+      const sourceReadback = await pool!.query<{ rootTaskId: string; witnessId: string; xid8: string }>(
+        'SELECT turn."rootTaskId", turn."terminalWitnessEventId" AS "witnessId",'
+        + ' turn."terminalWitnessXid8"::text AS "xid8" FROM "agent_turns" AS turn'
+        + ' JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId"'
+        + ' AND root."turnId"=turn."id" AND root."rootTaskId"=root."id" AND root."parentTaskId" IS NULL'
+        + ' WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."status"=\'completed\''
+        + ' AND root."status"=\'completed\' AND root."role"=\'orchestrator\'',
+      [historicalSource.turnId, historicalSessionId, userId])
+      ownerBuildCheck(sourceReadback.rows.length === 1
+        && sourceReadback.rows[0]?.rootTaskId === historicalSource.rootTaskId
+        && sourceReadback.rows[0]?.witnessId === historicalSource.witnessId
+        && sourceReadback.rows[0]?.xid8 === historicalSource.xid8, "historical_root_source_unproved")
+      const initialGeneration = await pool!.query<{ generation: string }>(
+        'SELECT "generation"::text AS "generation" FROM "agent_root_history_eligible_source_generations"'
+        + ' WHERE "userId"=$1 AND "semanticsVersion"=$2', [userId, ownerBuildSemantics])
+      expect(initialGeneration.rows).toEqual([])
+      const firstSessionId = await addSession(userId), first = await prepareStart(userId, firstSessionId)
+      const nativePid = Number((await nativePool.query<{ pid: number }>("SELECT pg_backend_pid()::int AS pid")).rows[0]?.pid)
+      ownerBuildCheck(Number.isInteger(nativePid) && nativePid > 0, "native_backend_pid_unconfirmed")
+
+      blocker = await pool!.connect()
+      await blocker.query("BEGIN")
+      await blocker.query("SELECT pg_advisory_xact_lock(hashtextextended('applymate:agent-task-history-memory:' || $1::text,0))",
+        [userId])
+      const blockerPid = Number((await blocker.query<{ pid: number }>("SELECT pg_backend_pid()::int AS pid")).rows[0]?.pid)
+      const lockHeld = async () => (await blocker!.query<{ held: boolean }>(`SELECT EXISTS (
+        SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted) AS "held"`)).rows[0]?.held === true
+      ownerBuildCheck(Number.isInteger(blockerPid) && blockerPid > 0 && await lockHeld(), "consent_blocker_lock_unproved")
+
+      settingsUpdate = setConsent(false, initialConsent)
+      void settingsUpdate.catch(() => undefined)
+      const settingsPid = await waitForSettingsWaiter(blockerPid)
+      ownerBuildCheck(settingsPid !== blockerPid && settingsPid !== nativePid, "settings_connection_not_independent")
+
+      nativeStart = nativeStore.appendEvent(first.event)
+      const raced = await waitForStartBeforeRelease(nativeStart)
+      if (raced.kind === "timeout") throw new OwnerBuildWitnessError("native_start_waited_for_consent_lock")
+      if (raced.kind === "failed") throw raced.error
+      expect(raced.value.id).toBe(first.event.id)
+      const nativePidAfter = Number((await nativePool.query<{ pid: number }>("SELECT pg_backend_pid()::int AS pid")).rows[0]?.pid)
+      expect(nativePidAfter).toBe(nativePid)
+      expect(new Set([blockerPid, settingsPid, nativePidAfter]).size).toBe(3)
+      expect(await lockHeld()).toBe(true)
+      expect(await readSettingsWaiter(blockerPid)).toBe(settingsPid)
+
+      const firstStarts = await pool!.query<{ id: string }>(`SELECT "id" FROM "agent_events" WHERE "sessionId"=$1
+        AND "turnId"=$2 AND "type"='turn.started' AND "idempotencyKey"=$3`,
+      [first.anchor.sessionId, first.anchor.turnId, first.event.idempotencyKey])
+      expect(firstStarts.rows).toEqual([{ id: first.event.id }])
+      const firstWitness = await buildWitnessTransaction(nativePool, userId, client => readRootTaskHistoryChronologyWitness(client,
+        { userId, sessionId: first.anchor.sessionId, turnId: first.anchor.turnId, rootTaskId: first.anchor.rootTaskId,
+          boundary: "turn_start", boundaryEventId: first.event.id }))
+      expect(firstWitness?.eventId).toBeTruthy()
+      expect(await countIntentOutbox(firstSessionId)).toEqual([])
+
+      await blocker.query("COMMIT")
+      blockerReleased = true
+      blocker.release()
+      blocker = undefined
+      const disabled = await settingsUpdate
+      ownerBuildCheck(disabled.kind === "updated" && disabled.consent?.enabled === false
+        && disabled.consent.version === initialConsent + 1, "blocked_settings_update_not_committed")
+      const reenabled = await setConsent(true, disabled.consent.version)
+      ownerBuildCheck(reenabled.kind === "updated" && reenabled.consent?.enabled === true
+        && reenabled.consent.version === disabled.consent.version + 1, "settings_reenable_unconfirmed")
+
+      const replay = await nativeStore.appendEvent(first.event)
+      expect(replay.id).toBe(first.event.id)
+      const replayedStarts = await pool!.query<{ id: string }>(`SELECT "id" FROM "agent_events" WHERE "sessionId"=$1
+        AND "turnId"=$2 AND "type"='turn.started' AND "idempotencyKey"=$3`,
+      [first.anchor.sessionId, first.anchor.turnId, first.event.idempotencyKey])
+      expect(replayedStarts.rows).toEqual([{ id: first.event.id }])
+      const replayWitness = await buildWitnessTransaction(nativePool, userId, client => readRootTaskHistoryChronologyWitness(client,
+        { userId, sessionId: first.anchor.sessionId, turnId: first.anchor.turnId, rootTaskId: first.anchor.rootTaskId,
+          boundary: "turn_start", boundaryEventId: first.event.id }))
+      expect(replayWitness?.eventId).toBe(firstWitness?.eventId)
+      expect(await countIntentOutbox(firstSessionId)).toEqual([])
+
+      const laterSessionId = await addSession(userId), later = await prepareStart(userId, laterSessionId)
+      const laterStart = await nativeStore.appendEvent(later.event)
+      expect(laterStart.id).toBe(later.event.id)
+      const intent = await ownerBuildIntent(pool!, later.anchor)
+      expect(intent.publication).toBe("pending")
+      expect(intent.binding.data).toMatchObject({ schemaVersion: ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2,
+        kind: "bootstrap", userId, expectedConsentVersion: reenabled.consent.version,
+        sourceSessionId: laterSessionId, sourceTurnId: later.anchor.turnId, sourceRootTaskId: later.anchor.rootTaskId,
+        nativeStartEventId: later.event.id, nativeStartEventIdempotencyKey: later.event.idempotencyKey })
+      const laterReplay = await nativeStore.appendEvent(later.event)
+      expect(laterReplay.id).toBe(later.event.id)
+      expect(await countIntentOutbox(laterSessionId)).toEqual([expect.objectContaining({ id: `agent-outbox-${intent.binding.id}` })])
+      const intentAfterReplay = await ownerBuildIntent(pool!, later.anchor)
+      expect(sameV2OwnerBuildIntent(intentAfterReplay, intent)).toBe(true)
+    } finally {
+      if (blocker && !blockerReleased) {
+        try {
+          ownerBuildCheck((await blocker.query("ROLLBACK")).command === "ROLLBACK", "consent_blocker_rollback_unconfirmed")
+          blockerReleased = true
+        } catch {
+          cleanupFailures.push("consent_blocker_release")
+          blocker.release(true)
+          blocker = undefined
+        }
+      }
+      await Promise.allSettled([...(settingsUpdate ? [settingsUpdate] : []), ...(nativeStart ? [nativeStart] : [])])
+      blocker?.release()
+      try { await settingsClient?.$disconnect() } catch { cleanupFailures.push("settings_client_close") }
+      try { await nativePool?.end() } catch { cleanupFailures.push("native_pool_close") }
+      try { await web?.close() } catch { cleanupFailures.push("web_client_close") }
+      if (userIds.length) {
+        try { await pool!.query('DELETE FROM "agent_outbox" WHERE "aggregateId"=ANY($1::text[])', [sessionIds]) }
+        catch { cleanupFailures.push("outbox_cleanup") }
+        try { await pool!.query('DELETE FROM "User" WHERE "id"=ANY($1::text[])', [userIds]) }
+        catch { cleanupFailures.push("user_cleanup") }
+        try {
+          const remaining = await pool!.query<{ present: boolean }>(
+            'SELECT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "aggregateId"=ANY($1::text[]))'
+            + ' OR EXISTS (SELECT 1 FROM "User" WHERE "id"=ANY($2::text[])) AS "present"', [sessionIds, userIds])
+          ownerBuildCheck(remaining.rows.length === 1 && remaining.rows[0]?.present === false, "synthetic_owner_cleanup_unconfirmed")
+        } catch { cleanupFailures.push("cleanup_readback") }
+      }
+      if (cleanupFailures.length) throw new Error("owner_build_consent_race_cleanup " + cleanupFailures.join(","))
+    }
+  }, 60_000)
 })
 
 const ownerBuildFixturePath = fileURLToPath(new URL("./root-task-history-owner-build-process-restart.fixture.mjs", import.meta.url))
