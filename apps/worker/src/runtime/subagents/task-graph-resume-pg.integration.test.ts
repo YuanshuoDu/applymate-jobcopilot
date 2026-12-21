@@ -6339,8 +6339,13 @@ const processRestartWorkerCwd = fileURLToPath(new URL("../../../", import.meta.u
 const DISCOVERY_TURN_WORKER_MARKER = "P3_DISCOVERY_TURN_WORKER "
 const SCOUT_HISTORY_RESUME_FAILURE_PREFIX = "P3_DISCOVERY_SCOUT_RESUME_FAILURE "
 const SCOUT_POOL_NONCE_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_NONCE"
+const SCOUT_POOL_INSTANCE_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_INSTANCE"
 const SCOUT_POOL_NONCE_PATTERN = /^[a-f0-9]{12}$/
-const SCOUT_BLOCKER_POOL_ORIGINS = new Set(["fixture_parent", "fixture_worker", "fixture_diagnostic", "unattributed"])
+const SCOUT_BLOCKER_POOL_ORIGINS = new Set(["fixture_parent", "fixture_worker", "fixture_worker_one", "fixture_worker_two",
+  "fixture_worker_three", "fixture_diagnostic", "unattributed"])
+const SCOUT_BLOCKER_OPERATIONS = new Set(["subagent_create", "subagent_spawn", "subagent_claim", "subagent_dispatch_check",
+  "subagent_heartbeat", "subagent_finish", "subagent_release", "subagent_close", "subagent_interrupt",
+  "subagent_recovery", "subagent_lookup", "unobserved"])
 function scoutPoolApplicationName(role: "parent" | "worker" | "diagnostic", nonce: string): string {
   return `applymate-p3-${role}-${nonce}`
 }
@@ -6481,7 +6486,7 @@ function scoutClaimBlockerDiagnostic(value: unknown): RecordValue {
   const projectedBlockers: RecordValue[] = []
   for (const value of blockers) {
     const blocker = record(value)
-    const blockerKeys = ["state", "waitType", "waitEvent", "transactionAge", "statementClass", "poolOrigin"]
+    const blockerKeys = ["state", "waitType", "waitEvent", "transactionAge", "statementClass", "poolOrigin", "operation"]
     if (!blocker || Object.keys(blocker).length !== blockerKeys.length || !blockerKeys.every(key => Object.hasOwn(blocker, key))) {
       return { available: false }
     }
@@ -6491,8 +6496,9 @@ function scoutClaimBlockerDiagnostic(value: unknown): RecordValue {
     const transactionAge = diagnosticEnum(blocker.transactionAge, SCOUT_BLOCKER_AGES)
     const statementClass = diagnosticEnum(blocker.statementClass, SCOUT_BLOCKER_STATEMENT_CLASSES)
     const poolOrigin = diagnosticEnum(blocker.poolOrigin, SCOUT_BLOCKER_POOL_ORIGINS)
-    if (!state || !waitType || !waitEvent || !transactionAge || !statementClass || !poolOrigin) return { available: false }
-    projectedBlockers.push({ state, waitType, waitEvent, transactionAge, statementClass, poolOrigin })
+    const operation = diagnosticEnum(blocker.operation, SCOUT_BLOCKER_OPERATIONS)
+    if (!state || !waitType || !waitEvent || !transactionAge || !statementClass || !poolOrigin || !operation) return { available: false }
+    projectedBlockers.push({ state, waitType, waitEvent, transactionAge, statementClass, poolOrigin, operation })
   }
   return { available: true, scope: "exact_scout_claim_wait", waiterState, waiterWaitType, waiterWaitEvent,
     waiterTransactionAge, blockerCount, blockers: projectedBlockers, blockersTruncated: source.blockersTruncated }
@@ -10111,7 +10117,8 @@ describe("compact TaskGraph wait failure diagnostics", () => {
       available: true, scope: "exact_scout_claim_wait", waiterState: "active", waiterWaitType: "lock",
       waiterWaitEvent: "transaction_id", waiterTransactionAge: "over_120s", blockerCount: 1,
       blockers: [{ state: "idle_in_transaction", waitType: "none", waitEvent: "none",
-        transactionAge: "over_120s", statementClass: "session_lock", poolOrigin: "fixture_parent" }], blockersTruncated: false,
+        transactionAge: "over_120s", statementClass: "session_lock", poolOrigin: "fixture_worker_three",
+        operation: "subagent_recovery" }], blockersTruncated: false,
     }
     const projected = scoutClaimBlockerDiagnostic(raw)
     expect(projected).toEqual(raw)
@@ -10119,9 +10126,14 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(JSON.stringify(projected)).not.toContain("agent_sessions")
     expect(JSON.stringify(projected)).not.toContain("applymate-p3-")
     expect(JSON.stringify(projected)).not.toContain("12345")
-    for (const poolOrigin of ["fixture_parent", "fixture_worker", "fixture_diagnostic", "unattributed"] as const) {
+    for (const poolOrigin of ["fixture_parent", "fixture_worker", "fixture_worker_one", "fixture_worker_two",
+      "fixture_worker_three", "fixture_diagnostic", "unattributed"] as const) {
       expect(scoutClaimBlockerDiagnostic({ ...raw, blockers: [{ ...raw.blockers[0], poolOrigin }] }))
         .toMatchObject({ available: true, blockers: [{ poolOrigin }] })
+    }
+    for (const operation of SCOUT_BLOCKER_OPERATIONS) {
+      expect(scoutClaimBlockerDiagnostic({ ...raw, blockers: [{ ...raw.blockers[0], operation }] }))
+        .toMatchObject({ available: true, blockers: [{ operation }] })
     }
 
     const cappedBlockers = Array.from({ length: 4 }, () => raw.blockers[0])
@@ -10133,15 +10145,19 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     const unknownCategory = { ...raw, waiterWaitType: "private wait type" }
     const unknownPoolOrigin = { ...raw, blockers: [{ ...raw.blockers[0], poolOrigin: "applymate-p3-parent-foreign" }] }
     const rawPoolName = { ...raw, blockers: [{ ...raw.blockers[0], applicationName: "applymate-p3-parent-foreign" }] }
+    const unknownOperation = { ...raw, blockers: [{ ...raw.blockers[0], operation: "private-operation" }] }
     const overLimit = { ...raw, blockerCount: 9 }
     const inconsistentTruncation = { ...raw, blockerCount: 5, blockers: cappedBlockers, blockersTruncated: false }
     const underfilledTruncation = { ...raw, blockerCount: 8, blockers: cappedBlockers.slice(0, 3), blockersTruncated: true }
     const malformedBlocker = { ...raw, blockers: [{ ...raw.blockers[0], query: "SELECT secret" }] }
     const missingPoolOrigin = { ...raw, blockers: [{ state: "active", waitType: "none", waitEvent: "none",
-      transactionAge: "over_120s", statementClass: "other" }] }
+      transactionAge: "over_120s", statementClass: "other", operation: "subagent_recovery" }] }
+    const missingOperation = { ...raw, blockers: [{ state: "active", waitType: "none", waitEvent: "none",
+      transactionAge: "over_120s", statementClass: "other", poolOrigin: "fixture_worker" }] }
     const duplicateBlocker = { ...raw, blockers: [raw.blockers[0], raw.blockers[0]], blockerCount: 1 }
-    for (const invalid of [privateField, foreignScope, unknownCategory, unknownPoolOrigin, rawPoolName, overLimit,
-      inconsistentTruncation, underfilledTruncation, malformedBlocker, missingPoolOrigin, duplicateBlocker]) {
+    for (const invalid of [privateField, foreignScope, unknownCategory, unknownPoolOrigin, rawPoolName, unknownOperation,
+      overLimit, inconsistentTruncation, underfilledTruncation, malformedBlocker, missingPoolOrigin, missingOperation,
+      duplicateBlocker]) {
       expect(scoutClaimBlockerDiagnostic(invalid)).toEqual({ available: false })
     }
     expect(scoutClaimBlockerDiagnostic({ available: false, scope: "exact_scout_claim_wait", reason: "query_unavailable" }))
@@ -18646,6 +18662,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       BULLMQ_STALLED_INTERVAL_MS: "30000",
       [SCOUT_POOL_NONCE_ENV]: scoutPoolNonce,
     }
+    const scoutWorkerEnv = (instance: "worker_one" | "worker_two" | "worker_three") => ({
+      ...restartWorkerEnv, [SCOUT_POOL_INSTANCE_ENV]: instance,
+    })
     type ScoutHistoryCheckpoint =
       | "waiting_for_parent_suspend"
       | "parent_worker_exited"
@@ -19232,7 +19251,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         jobId, value.userId,
       ])
       checkpoints.fixture("waiting_for_root_suspension")
-      workerOne = startTaskGraphRestartWorker("park-discovery", { ...value, jobId }, restartWorkerEnv)
+      workerOne = startTaskGraphRestartWorker("park-discovery", { ...value, jobId }, scoutWorkerEnv("worker_one"))
       checkpoint("waiting_for_parent_suspend")
       await waitForProcessLine(workerOne, "P3_DISCOVERY_PARENT_SUSPENDED ", 45_000)
       const turn = await pool!.query<{ status: string; rootTaskId: string | null }>(
@@ -19266,7 +19285,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       workerTwo = startTaskGraphRestartWorker("resume-discovery", {
         ...value, jobId, paddingJobId, scoutHistoryWitness: true, pauseScoutHistoryBeforeNextStep: true,
         rootTaskId, scoutTaskId: scoutTaskIdForCleanup,
-      }, restartWorkerEnv, line => checkpoints.worker("before_scout_kill", line))
+      }, scoutWorkerEnv("worker_two"), line => checkpoints.worker("before_scout_kill", line))
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       checkpoint("waiting_for_scout_history")
       let committedLine: string
@@ -19316,7 +19335,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         rootTaskId, scoutTaskId: scoutTaskIdForCleanup,
         observeScoutQueue: true, scoutRootTaskId: rootTaskIdForCleanup,
         scoutOriginalDispatchGeneration: originalDispatchGeneration, scoutRetryDispatchGeneration: retryDispatchGeneration,
-      }, { ...restartWorkerEnv, NODE_ENV: "test", AGENT_RUNTIME_PG_TEST_RECOVERY_TRACE_TASK_ID: scoutTaskIdForCleanup! },
+      }, { ...scoutWorkerEnv("worker_three"), NODE_ENV: "test",
+        AGENT_RUNTIME_PG_TEST_RECOVERY_TRACE_TASK_ID: scoutTaskIdForCleanup! },
       line => checkpoints.worker("after_scout_kill", line))
       checkpoint("waiting_for_recovery_worker")
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
@@ -19602,7 +19622,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
                 const history = await collectHistory(scoutTaskIdForCleanup)
                 workerThree = startTaskGraphRestartWorker("resume-discovery", {
                   ...value, jobId, paddingJobId, scoutHistoryWitness: true, historyReference: history.reference,
-                }, restartWorkerEnv)
+                }, scoutWorkerEnv("worker_three"))
                 await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
               }
               await waitForScoutHistoryTurnCleanup()
