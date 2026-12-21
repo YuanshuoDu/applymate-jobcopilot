@@ -5,7 +5,7 @@ const mockUpsertFormPattern = vi.fn().mockResolvedValue(undefined);
 const mockIncrementBudget = vi.fn().mockResolvedValue(undefined);
 const mockInsertApplyResult = vi.fn().mockResolvedValue(1);
 const mockCompleteFillForReview = vi.fn().mockResolvedValue(undefined);
-const mockFinishApplicationTask = vi.fn().mockResolvedValue(undefined);
+const mockFinishApplicationTask = vi.fn().mockResolvedValue("current");
 const mockClaimApplicationTask = vi.fn().mockResolvedValue(true);
 const mockHarnessRun = vi.fn();
 const mockWithCloakContext = vi.fn();
@@ -17,6 +17,7 @@ const mockClaimUnattendedSubmission = vi.fn().mockResolvedValue("claimed");
 const mockReleaseUncertainSubmission = vi.fn().mockResolvedValue({ kind: "current", value: true });
 const mockUpdateJobForSubmission = vi.fn().mockResolvedValue({ kind: "current", value: true });
 const mockRecordSubmissionExecutionSettled = vi.hoisted(() => vi.fn().mockResolvedValue(true));
+const mockWithExactSubmissionSourceWrite = vi.hoisted(() => vi.fn());
 const mockWorkerListeners = vi.hoisted(() => new Map<string, (job?: unknown) => Promise<void>>());
 const mockRedisExists = vi.hoisted(() => vi.fn().mockResolvedValue(0));
 const mockReconcileClaimedSubmissionUncertain = vi.hoisted(() => vi.fn().mockResolvedValue(true));
@@ -31,6 +32,41 @@ const expectedSubmissionIdentity = {
   approvalId: "approval-1",
   constraintHash: "c".repeat(64),
 };
+
+function recordedApplyResults() {
+  return mockTurnClient.query.mock.calls.flatMap(([sql, values]) => {
+    if (!sql.includes("INSERT INTO apply_results") || !values) return [];
+    const [userId, jobId, mode, atsType, flowUsed, status, error, durationMs] = values;
+    return [{ userId, jobId, mode, atsType, flowUsed, status, error, durationMs }];
+  });
+}
+
+function expectSubmitApplyResult(expected: Record<string, unknown>): void {
+  expect(recordedApplyResults()).toContainEqual(expect.objectContaining({
+    userId: "user-1", jobId: "job-1", ...expected,
+  }));
+}
+
+function expectSubmitApplyResultCount(count: number): void {
+  expect(recordedApplyResults()).toHaveLength(count);
+}
+
+function hasCommittedSubmitOutcome(taskStatus: string, checkpoint: string, jobStatus: string, workflowState: string): boolean {
+  const calls = mockTurnClient.query.mock.calls;
+  const taskWrite = calls.findIndex(([sql, values]) => sql.includes('UPDATE application_tasks SET status = $2, "checkpoint" = $3, error = $4')
+    && values?.[1] === taskStatus && values[2] === checkpoint);
+  if (taskWrite < 0) return false;
+  const jobWrite = calls.findIndex(([sql, values], index) => index > taskWrite
+    && sql.includes('UPDATE "Job" SET status = $1::"JobStatus"')
+    && values?.[0] === jobStatus && values[1] === workflowState);
+  if (jobWrite < 0) return false;
+  return calls.some(([sql], index) => index > jobWrite && sql === "COMMIT");
+}
+
+function expectCommittedSubmitOutcome(taskStatus: string, checkpoint: string, jobStatus: string, workflowState: string): void {
+  expect(hasCommittedSubmitOutcome(taskStatus, checkpoint, jobStatus, workflowState)).toBe(true);
+}
+
 const mockProviderSubmitClick = vi.fn();
 const mockPageRouting = vi.hoisted(() => ({
   matcher: undefined as ((url: { href: string }) => boolean) | undefined,
@@ -52,13 +88,13 @@ const mockContext = vi.hoisted(() => ({
   }),
   unroute: vi.fn().mockResolvedValue(undefined),
 }));
-const mockTurnState = vi.hoisted(() => ({ sessionStatus: "running", turnStatus: "in_progress", interrupted: false }));
+const mockTurnState = vi.hoisted(() => ({ sessionStatus: "running", turnStatus: "in_progress", interrupted: false, applicationTaskFillTurnId: "agent-turn-1" as string | null }));
 const mockPoolQuery = vi.hoisted(() => vi.fn().mockResolvedValue({ rowCount: 1, rows: [] }));
 const mockTurnClient = vi.hoisted(() => {
   const transaction = { nextId: 1000, currentId: null as string | null };
   return {
     transaction,
-    query: vi.fn(async (sql: string) => {
+    query: vi.fn(async (sql: string, _values?: unknown[]) => {
       if (sql === "BEGIN") {
         transaction.currentId = String(transaction.nextId++);
         return { rows: [], rowCount: 1 };
@@ -71,11 +107,13 @@ const mockTurnClient = vi.hoisted(() => {
         return { rows: [], rowCount: 1 };
       }
       if (sql.includes('SELECT "sessionId" FROM application_tasks')) return { rows: [{ sessionId: "agent-session-1" }], rowCount: 1 };
-      if (sql.includes('SELECT "id", "fillTurnId", "sessionId"')) return { rows: [{ id: "application-task-1", fillTurnId: null, sessionId: "agent-session-1", status: "filling", checkpoint: "form_fill_queued" }], rowCount: 1 };
+      if (sql.includes('SELECT "id", "fillTurnId", "sessionId"')) return { rows: [{ id: "application-task-1", fillTurnId: mockTurnState.applicationTaskFillTurnId, sessionId: "agent-session-1", status: "filling", checkpoint: "form_fill_queued" }], rowCount: 1 };
+      if (sql.includes('UPDATE application_tasks SET status = $2, "checkpoint" = $3, error = $4')) return { rows: [{ sessionId: "agent-session-1" }], rowCount: 1 };
       if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ id: "filler-1" }], rowCount: 1 };
       if (sql.includes('SELECT "sessionId", "fillTurnId", "fillTurnSessionId", "fillTurnUserId"')) {
         return { rows: [{ sessionId: "agent-session-1", fillTurnId: "agent-turn-1", fillTurnSessionId: "agent-session-1", fillTurnUserId: "user-1" }], rowCount: 1 };
       }
+      if (sql.includes('UPDATE "Job" SET status = $1::"JobStatus"')) return { rows: [{ id: "job-1" }], rowCount: 1 };
       if (sql.includes('FROM "Job"')) return { rows: [{ id: "job-1" }], rowCount: 1 };
       if (sql.includes("INSERT INTO apply_results")) return { rows: [{ id: 1 }], rowCount: 1 };
       if (sql.includes('FROM "agent_sessions"')) return { rows: [{ status: mockTurnState.sessionStatus }], rowCount: 1 };
@@ -183,13 +221,20 @@ vi.mock("./application-submit-fence.js", async importOriginal => ({
   recordSubmissionExecutionSettled: mockRecordSubmissionExecutionSettled,
 }));
 
-vi.mock("../db/submission-guard.js", () => ({
-  claimUnattendedSubmission: mockClaimUnattendedSubmission,
-  reconcileClaimedSubmissionUncertain: mockReconcileClaimedSubmissionUncertain,
-  releaseUncertainSubmission: mockReleaseUncertainSubmission,
-  updateJobForSubmission: mockUpdateJobForSubmission,
-  UNCONFIRMED_SUBMISSION_MESSAGE: "The previous background attempt was interrupted after it started. ApplyMate did not retry it to avoid sending a duplicate application.",
-}));
+vi.mock("../db/submission-guard.js", async importOriginal => {
+  const original = await importOriginal<typeof import("../db/submission-guard.js")>();
+  mockWithExactSubmissionSourceWrite.mockImplementation((...args: Parameters<typeof original.withExactSubmissionSourceWrite>) =>
+    original.withExactSubmissionSourceWrite(...args));
+  return {
+    ...original,
+    withExactSubmissionSourceWrite: mockWithExactSubmissionSourceWrite,
+    claimUnattendedSubmission: mockClaimUnattendedSubmission,
+    reconcileClaimedSubmissionUncertain: mockReconcileClaimedSubmissionUncertain,
+    releaseUncertainSubmission: mockReleaseUncertainSubmission,
+    updateJobForSubmission: mockUpdateJobForSubmission,
+    UNCONFIRMED_SUBMISSION_MESSAGE: "The previous background attempt was interrupted after it started. ApplyMate did not retry it to avoid sending a duplicate application.",
+  };
+});
 
 vi.mock("../db/budget.js", () => ({
   checkBudget: vi.fn().mockResolvedValue({ allowed: true, used: 0, limit: 100 }),
@@ -358,7 +403,7 @@ describe("apply-queue (unit — mocked)", () => {
         ? "started"
         : "inactive"
     );
-    mockFinishApplicationTask.mockReset().mockResolvedValue(undefined);
+    mockFinishApplicationTask.mockReset().mockResolvedValue("current");
     mockClaimUnattendedSubmission.mockReset().mockResolvedValue("claimed");
     mockReleaseUncertainSubmission.mockReset().mockResolvedValue({ kind: "current", value: true });
     mockUpdateJobForSubmission.mockReset().mockResolvedValue({ kind: "current", value: true });
@@ -377,6 +422,7 @@ describe("apply-queue (unit — mocked)", () => {
     mockTurnState.sessionStatus = "running";
     mockTurnState.turnStatus = "in_progress";
     mockTurnState.interrupted = false;
+    mockTurnState.applicationTaskFillTurnId = "agent-turn-1";
     mockTurnClient.transaction.nextId = 1000;
     mockTurnClient.transaction.currentId = null;
     mockTurnClient.query.mockClear();
@@ -611,10 +657,10 @@ describe("apply-queue (unit — mocked)", () => {
       urlPattern: "jobs/123/",
       fieldMapping: { "#name": "fullName" },
     });
-    expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
+    expectSubmitApplyResult({
       status: "submitted",
       flowUsed: "application.submit",
-    }));
+    });
   });
 
   it("routes a receipt-backed submit through application.submit before the browser flow", async () => {
@@ -647,7 +693,7 @@ describe("apply-queue (unit — mocked)", () => {
     }));
     expect(mockProviderSubmitClick).toHaveBeenCalledOnce();
     expect(mockHarnessRun).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ allowSubmit: true }));
-    expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({ status: "submitted", flowUsed: "application.submit" }));
+    expectSubmitApplyResult({ status: "submitted", flowUsed: "application.submit" });
     expect(mockPage.close).toHaveBeenCalledOnce();
     expect(mockContext.close).not.toHaveBeenCalled();
   });
@@ -691,6 +737,7 @@ describe("apply-queue (unit — mocked)", () => {
     expect(mockProviderSubmitClick).not.toHaveBeenCalled();
     expect(mockMarkSubmissionRequestStarted).not.toHaveBeenCalled();
     expect(mockInsertApplyResult).not.toHaveBeenCalled();
+    expectSubmitApplyResultCount(0);
     expect(mockFinishApplicationTask).not.toHaveBeenCalled();
   });
 
@@ -736,9 +783,8 @@ describe("apply-queue (unit — mocked)", () => {
 
     expect(mockMarkSubmissionRequestStarted).not.toHaveBeenCalled();
     expect(mockProviderSubmitClick).not.toHaveBeenCalled();
-    expect(mockFinishApplicationTask).toHaveBeenCalledWith(
-      expect.anything(), "application-task-1", "waiting_for_user", "user_takeover", expect.any(String), "submit", expectedSubmissionIdentity,
-    );
+    expectCommittedSubmitOutcome("waiting_for_user", "user_takeover", "saved", "submitting");
+    expectSubmitApplyResult({ status: "manual", error: "browser_manual", flowUsed: "application.submit" });
   });
 
   it("keeps post-start uncertainty pending until context close is confirmed", async () => {
@@ -750,9 +796,7 @@ describe("apply-queue (unit — mocked)", () => {
     const contextCloseStarted = new Promise<void>((resolve) => { signalContextCloseStarted = resolve; });
     let processorSettled = false;
     mockContext.close.mockImplementationOnce(async () => {
-      uncertaintyWasPersistedAtClose = mockFinishApplicationTask.mock.calls.some(([, taskId, status, checkpoint]) =>
-        taskId === "application-task-1" && status === "waiting_for_user" && checkpoint === "submission_uncertain"
-      );
+      uncertaintyWasPersistedAtClose = hasCommittedSubmitOutcome("waiting_for_user", "submission_uncertain", "saved", "submitting");
       signalContextCloseStarted();
       await contextCloseGate;
     });
@@ -778,17 +822,16 @@ describe("apply-queue (unit — mocked)", () => {
       expect(uncertaintyWasPersistedAtClose).toBe(true);
       expect(processorSettled).toBe(false);
       expect(mockContext.close).toHaveBeenCalledOnce();
-      expect(mockFinishApplicationTask).toHaveBeenCalledTimes(1);
-      expect(mockFinishApplicationTask).toHaveBeenCalledWith(
-        expect.anything(), "application-task-1", "waiting_for_user", "submission_uncertain", expect.any(String), "submit", expectedSubmissionIdentity,
-      );
+      expectCommittedSubmitOutcome("waiting_for_user", "submission_uncertain", "saved", "submitting");
+      expectSubmitApplyResultCount(0);
     } finally {
       resolveContextClose();
       await processor;
     }
 
     expect(processorSettled).toBe(true);
-    expect(mockFinishApplicationTask).toHaveBeenCalledTimes(1);
+    expectCommittedSubmitOutcome("waiting_for_user", "submission_uncertain", "saved", "submitting");
+    expectSubmitApplyResultCount(0);
   });
 
   it("confirms context closure when post-start finalization is superseded", async () => {
@@ -797,7 +840,7 @@ describe("apply-queue (unit — mocked)", () => {
     const contextCloseGate = new Promise<void>((resolve) => { resolveContextClose = resolve; });
     let processorSettled = false;
     mockContext.close.mockImplementationOnce(async () => { await contextCloseGate; });
-    mockFinishApplicationTask.mockImplementationOnce(async () => "superseded");
+    mockWithExactSubmissionSourceWrite.mockResolvedValueOnce({ kind: "superseded" });
     mockHarnessRun.mockImplementation(async (_page: unknown, task: { beforeSubmit?: (intent?: { url: string; method: string }) => Promise<boolean> }) => {
       const intent = { url: "https://example.com/jobs/123/apply", method: "POST" };
       const allowed = task.beforeSubmit ? await task.beforeSubmit(intent) : false;
@@ -817,9 +860,9 @@ describe("apply-queue (unit — mocked)", () => {
 
     try {
       await vi.waitFor(() => expect(mockContext.close).toHaveBeenCalledOnce(), { timeout: 2_000 });
-      expect(mockFinishApplicationTask).toHaveBeenCalledWith(
-        expect.anything(), "application-task-1", "waiting_for_user", "submission_uncertain", expect.any(String), "submit", expectedSubmissionIdentity,
-      );
+      expect(mockWithExactSubmissionSourceWrite).toHaveBeenCalledOnce();
+      expect(mockWithExactSubmissionSourceWrite.mock.calls[0]?.[1]).toEqual(expectedSubmissionIdentity);
+      expectSubmitApplyResultCount(0);
       expect(processorSettled).toBe(false);
     } finally {
       resolveContextClose();
@@ -861,10 +904,10 @@ describe("apply-queue (unit — mocked)", () => {
     expect(mockContext.route).not.toHaveBeenCalled();
     expect(mockMarkSubmissionRequestStarted).not.toHaveBeenCalled();
     expect(mockProviderSubmitClick).not.toHaveBeenCalled();
-    expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
+    expectSubmitApplyResult({
       status: "failed",
       error: "Agent turn state could not be verified, so the application was not submitted.",
-    }));
+    });
   });
 
   it("cancels an approved submission when Stop wins before the ATS request starts", async () => {
@@ -937,8 +980,8 @@ describe("apply-queue (unit — mocked)", () => {
     expect(mockProviderSubmitClick).not.toHaveBeenCalled();
     expect(mockPageRouting.matcher?.(new URL("https://example.com/telemetry"))).toBe(true);
     expect(mockContext.route).toHaveBeenCalledOnce();
-    expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({ status: "failed", error: "Agent turn was stopped before the application submission request started." }));
-    expect(mockFinishApplicationTask).toHaveBeenCalledWith(expect.anything(), "application-task-1", "failed", "turn_stopped_before_submit", expect.stringContaining("stopped before"), "submit", expectedSubmissionIdentity);
+    expectCommittedSubmitOutcome("failed", "turn_stopped_before_submit", "saved", "submitting");
+    expectSubmitApplyResult({ status: "failed", error: "Agent turn was stopped before the application submission request started." });
     expect(mockPage.close).toHaveBeenCalled();
     expect(mockContext.close).not.toHaveBeenCalled();
   });
@@ -977,10 +1020,10 @@ describe("apply-queue (unit — mocked)", () => {
     }
     expect(mockMarkSubmissionRequestStarted).not.toHaveBeenCalled();
     expect(mockProviderSubmitClick).not.toHaveBeenCalled();
-    expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
+    expectSubmitApplyResult({
       status: "manual",
       error: "browser_manual",
-    }));
+    });
   });
 
   it.each(["GET", "HEAD", "OPTIONS"] as const)(
@@ -1032,10 +1075,10 @@ describe("apply-queue (unit — mocked)", () => {
       expect(confirmationReads).toHaveLength(1);
       expect(confirmationReads[0]?.fallback).toHaveBeenCalledOnce();
       expect(mockContext.close).toHaveBeenCalledOnce();
-      expect(mockFinishApplicationTask).toHaveBeenCalledWith(
-        expect.anything(), "application-task-1", "waiting_for_user", "submission_uncertain", expect.any(String), "submit",
-        expectedSubmissionIdentity,
-      );
+      expectCommittedSubmitOutcome("waiting_for_user", "submission_uncertain", "saved", "submitting");
+      expect(mockWithExactSubmissionSourceWrite).toHaveBeenCalledOnce();
+      expect(mockWithExactSubmissionSourceWrite.mock.calls[0]?.[1]).toEqual(expectedSubmissionIdentity);
+      expectSubmitApplyResultCount(0);
     },
   );
 
@@ -1084,10 +1127,8 @@ describe("apply-queue (unit — mocked)", () => {
     expect(mockContext.close).toHaveBeenCalledOnce();
     expect(mockMarkSubmissionRequestStarted).toHaveBeenCalledOnce();
     expect(mockProviderSubmitClick).toHaveBeenCalledOnce();
-    expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
-      status: "manual",
-      error: expect.not.stringMatching(/withdraw/i),
-    }));
+    expectCommittedSubmitOutcome("waiting_for_user", "submission_uncertain", "saved", "submitting");
+    expectSubmitApplyResultCount(0);
   });
 
   it("holds the exact submission fence until the route continuation is acknowledged", async () => {
@@ -1155,9 +1196,9 @@ describe("apply-queue (unit — mocked)", () => {
       await routeDispatch;
 
       expect(releasedBeforeAcknowledgement).toBe(false);
-      expect(mockTurnClient.release).toHaveBeenCalledTimes(releasesWhenContinuationStarted + 1);
+      expect(mockTurnClient.release).toHaveBeenCalledTimes(releasesWhenContinuationStarted + 2);
       expect(mockMarkSubmitted).toHaveBeenCalledOnce();
-      expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({ status: "submitted" }));
+      expectSubmitApplyResult({ status: "submitted" });
     } finally {
       continuationAcknowledged = true;
       resolveContinuation();
@@ -1229,13 +1270,11 @@ describe("apply-queue (unit — mocked)", () => {
 
       expect(mockMarkSubmissionRequestStarted).toHaveBeenCalledOnce();
       expect(mockProviderSubmitClick).toHaveBeenCalledOnce();
-      expect(mockTurnClient.release).toHaveBeenCalledTimes(releasesWhenContinuationStarted + 1);
+      expect(mockTurnClient.release).toHaveBeenCalledTimes(releasesWhenContinuationStarted + 2);
       expect(mockTurnClient.query).toHaveBeenCalledWith("COMMIT");
       expect(mockTurnClient.query).not.toHaveBeenCalledWith("ROLLBACK");
-      expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
-        status: "manual",
-        error: expect.stringContaining("started"),
-      }));
+      expectCommittedSubmitOutcome("waiting_for_user", "submission_uncertain", "saved", "submitting");
+      expectSubmitApplyResultCount(0);
       expect(mockFinishApplicationTask.mock.calls.filter(([, , status, checkpoint]) =>
         status === "waiting_for_user" && checkpoint === "submission_uncertain",
       )).toHaveLength(1);
@@ -1285,7 +1324,7 @@ describe("apply-queue (unit — mocked)", () => {
         events.push("uncertain-write");
         signalUncertainWritten();
       }
-      return undefined;
+      return "current";
     });
     mockProviderSubmitClick.mockImplementationOnce(() => {
       releasesWhenContinuationStarted = mockTurnClient.release.mock.calls.length;
@@ -1333,18 +1372,19 @@ describe("apply-queue (unit — mocked)", () => {
       await Promise.all([contextCloseStarted, fenceReleased, uncertainWritten]);
       expect(events.indexOf("context-close-start")).toBeLessThan(events.indexOf("fence-release"));
       expect(events.indexOf("fence-release")).toBeLessThan(events.indexOf("uncertain-write"));
-      expect(mockTurnClient.release).toHaveBeenCalledTimes(releasesWhenContinuationStarted + 1);
+      expect(mockTurnClient.release).toHaveBeenCalledTimes(releasesWhenContinuationStarted + 2);
       expect(mockInsertApplyResult).not.toHaveBeenCalled();
+      expectSubmitApplyResultCount(0);
 
       resolveContextClose();
       await processor;
       await routeDispatch;
       expect(mockMarkSubmitted).not.toHaveBeenCalled();
-      expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({ status: "manual" }));
+      expectSubmitApplyResultCount(0);
       expect(mockFinishApplicationTask.mock.calls.filter(([, , status, checkpoint]) =>
         status === "waiting_for_user" && checkpoint === "submission_uncertain",
       )).toHaveLength(1);
-      expect(mockTurnClient.release).toHaveBeenCalledTimes(releasesWhenContinuationStarted + 1);
+      expect(mockTurnClient.release).toHaveBeenCalledTimes(releasesWhenContinuationStarted + 2);
     } finally {
       resolveContextClose();
       resolveContinuation();
@@ -1372,6 +1412,7 @@ describe("apply-queue (unit — mocked)", () => {
         task.status = status;
         task.checkpoint = checkpoint;
       }
+      return "current";
     });
     mockMarkSubmissionRequestStarted.mockImplementationOnce(async () => {
       task.checkpoint = "submission_request_started";
@@ -1434,7 +1475,7 @@ describe("apply-queue (unit — mocked)", () => {
         expect.anything(), "application-task-1", "waiting_for_user", "submission_uncertain", expect.any(String), "submit",
         expectedSubmissionIdentity,
       );
-      expect(mockInsertApplyResult).toHaveBeenCalledTimes(1);
+      expectSubmitApplyResultCount(0);
 
       await mockFinishApplicationTask(undefined, "application-task-1", "failed", "execution_failed", "Late cleanup callback");
       expect(task).toEqual({ status: "waiting_for_user", checkpoint: "submission_uncertain" });
@@ -1451,14 +1492,14 @@ describe("apply-queue (unit — mocked)", () => {
     mockTurnClient.query.mockImplementation(async (sql: string) => {
       if (sql === "ROLLBACK") order.push("fence-release");
       if (sql === "COMMIT") commitCount += 1;
-      if (sql === "COMMIT" && commitCount === 2 && !markerCommitFailed) {
+      if (sql === "COMMIT" && commitCount === 3 && !markerCommitFailed) {
         markerCommitFailed = true;
         throw new Error("injected ambiguous marker commit");
       }
       return baseQuery!(sql);
     });
     configureMockBrowserSubmitTool();
-    mockFinishApplicationTask.mockImplementationOnce(async () => { order.push("finish-uncertain"); });
+    mockFinishApplicationTask.mockImplementationOnce(async () => { order.push("finish-uncertain"); return "current"; });
     mockHarnessRun.mockImplementation(async (_page: unknown, task: { beforeSubmit?: (intent?: { url: string; method: string }) => Promise<boolean> }) => {
       const intent = { url: "https://example.com/jobs/123/apply", method: "POST" };
       if (!await task.beforeSubmit?.(intent)) {
@@ -1486,7 +1527,7 @@ describe("apply-queue (unit — mocked)", () => {
         expect.anything(), "application-task-1", "waiting_for_user", "submission_uncertain", expect.any(String), "submit",
         expectedSubmissionIdentity,
       );
-      expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({ status: "manual" }));
+      expectSubmitApplyResultCount(0);
       expect(order).toEqual(["fence-release", "finish-uncertain"]);
       const rollbackIndex = mockTurnClient.query.mock.calls.findIndex(([sql]) => sql === "ROLLBACK");
       const rollbackOrder = mockTurnClient.query.mock.invocationCallOrder[rollbackIndex];
@@ -1519,6 +1560,7 @@ describe("apply-queue (unit — mocked)", () => {
     expect(mockFinishApplicationTask).not.toHaveBeenCalled();
     expect(mockUpdateJobForSubmission).not.toHaveBeenCalled();
     expect(mockInsertApplyResult).not.toHaveBeenCalled();
+    expectSubmitApplyResultCount(0);
 
     mockPoolQuery.mockResolvedValueOnce({ rowCount: 1, rows: [{ status: task.status, checkpoint: task.checkpoint }] });
     await mockProcessor({ data: payload });
@@ -1527,6 +1569,7 @@ describe("apply-queue (unit — mocked)", () => {
     expect(mockWithCloakContext).not.toHaveBeenCalled();
     expect(mockProviderSubmitClick).not.toHaveBeenCalled();
     expect(mockInsertApplyResult).not.toHaveBeenCalled();
+    expectSubmitApplyResultCount(0);
   });
 
   it("retries approval inspection errors without changing the queued task or Job", async () => {
@@ -1544,6 +1587,7 @@ describe("apply-queue (unit — mocked)", () => {
 
     expect(mockClaimUnattendedSubmission).not.toHaveBeenCalled();
     expect(mockInsertApplyResult).not.toHaveBeenCalled();
+    expectSubmitApplyResultCount(0);
     expect(mockUpdateJobForSubmission).not.toHaveBeenCalled();
     expect(mockFinishApplicationTask).not.toHaveBeenCalled();
     expect(mockWithCloakContext).not.toHaveBeenCalled();
@@ -1562,6 +1606,7 @@ describe("apply-queue (unit — mocked)", () => {
     });
     mockFinishApplicationTask.mockImplementation(async (_pool: unknown, _id: string, status: string, checkpoint: string) => {
       current.task = { status, checkpoint };
+      return "current";
     });
     await import("./apply-queue.js");
 
@@ -1584,6 +1629,7 @@ describe("apply-queue (unit — mocked)", () => {
       job: { status: "saved", workflowState: "submitting" },
     });
     expect(mockInsertApplyResult).not.toHaveBeenCalled();
+    expectSubmitApplyResultCount(0);
     expect(mockUpdateJobForSubmission).not.toHaveBeenCalled();
     expect(mockFinishApplicationTask).not.toHaveBeenCalled();
   });
@@ -1606,6 +1652,7 @@ describe("apply-queue (unit — mocked)", () => {
     expect(mockFinishApplicationTask).not.toHaveBeenCalled();
     expect(mockUpdateJobForSubmission).not.toHaveBeenCalled();
     expect(mockInsertApplyResult).not.toHaveBeenCalled();
+    expectSubmitApplyResultCount(0);
   });
 
   it("marks a suspended submit task failed without opening a browser", async () => {
@@ -1628,6 +1675,7 @@ describe("apply-queue (unit — mocked)", () => {
     expect(mockWithCloakContext).not.toHaveBeenCalled();
     expect(mockProviderSubmitClick).not.toHaveBeenCalled();
     expect(mockInsertApplyResult).not.toHaveBeenCalled();
+    expectSubmitApplyResultCount(0);
   });
 
   it("releases the timed-out route fence once while context closure remains pending", async () => {
@@ -1702,7 +1750,7 @@ describe("apply-queue (unit — mocked)", () => {
       expect(processorSettled).toBe(true);
       expect(mockTurnClient.release).toHaveBeenCalledTimes(releasesWhenContinuationStarted + 1);
       expect(mockContext.unroute).toHaveBeenCalledOnce();
-      expect(mockInsertApplyResult).toHaveBeenCalledTimes(1);
+      expectSubmitApplyResultCount(0);
     } finally {
       resolveContextClose();
       resolveContinuation();
@@ -1721,7 +1769,7 @@ describe("apply-queue (unit — mocked)", () => {
     mockTurnClient.query.mockImplementation(async (sql: string) => {
       if (sql === "BEGIN") {
         beginCount += 1;
-        if (beginCount === 2) {
+        if (beginCount === 3) {
           commitCountBeforeFence = mockTurnClient.query.mock.calls.filter(([query]) => query === "COMMIT").length;
           await fenceAcquisitionGate;
         }
@@ -1752,12 +1800,11 @@ describe("apply-queue (unit — mocked)", () => {
           receiptId: "approval-1", constraintHash: "c".repeat(64),
         },
       }));
-      await vi.waitFor(() => expect(beginCount).toBe(2), { timeout: 2_000 });
+      await vi.waitFor(() => expect(beginCount).toBe(3), { timeout: 2_000 });
       await vi.waitFor(() => {
-        expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
-          status: "manual",
-          error: expect.stringContaining("Apply timeout"),
-        }));
+        expect(mockFinishApplicationTask).toHaveBeenCalledWith(
+          expect.anything(), "application-task-1", "waiting_for_user", "submission_uncertain", expect.stringContaining("Apply timeout"), "submit", expectedSubmissionIdentity,
+        );
       }, { timeout: 2_000 });
     } finally {
       releaseFenceAcquisition();
@@ -1774,10 +1821,9 @@ describe("apply-queue (unit — mocked)", () => {
     expect(mockMarkSubmissionRequestStarted).toHaveBeenCalledOnce();
     expect(mockTurnClient.query).toHaveBeenCalledWith("ROLLBACK");
     expect(mockTurnClient.query.mock.calls.filter(([sql]) => sql === "COMMIT")).toHaveLength(commitCountBeforeFence + 1);
-    expect(mockTurnClient.release).toHaveBeenCalledTimes(3);
-    expect(mockFinishApplicationTask).toHaveBeenCalledWith(
-      expect.anything(), "application-task-1", "waiting_for_user", "submission_uncertain", expect.stringContaining("Apply timeout"), "submit", expectedSubmissionIdentity,
-    );
+    expect(beginCount).toBe(4);
+    expect(mockTurnClient.release).toHaveBeenCalledTimes(beginCount);
+    expectSubmitApplyResultCount(0);
   });
 
   it("preserves uncertainty in catch finalization after the request-start fence", async () => {
@@ -1806,10 +1852,7 @@ describe("apply-queue (unit — mocked)", () => {
     expect(mockMarkSubmissionRequestStarted).toHaveBeenCalledOnce();
     expect(mockProviderSubmitClick).toHaveBeenCalledOnce();
     expect(mockContext.close).toHaveBeenCalledOnce();
-    expect(mockInsertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
-      status: "manual",
-      error: expect.stringContaining("after it started"),
-    }));
+    expectSubmitApplyResultCount(0);
     expect(mockFinishApplicationTask).toHaveBeenCalledWith(
       expect.anything(), "application-task-1", "waiting_for_user", "submission_uncertain", expect.stringContaining("after it started"), "submit", expectedSubmissionIdentity,
     );
@@ -1817,6 +1860,7 @@ describe("apply-queue (unit — mocked)", () => {
   });
 
   it("fills without submission, then creates the durable final-review checkpoint", async () => {
+    mockTurnState.applicationTaskFillTurnId = null;
     mockPage.evaluate.mockResolvedValue({ missing: [], sensitive: [], selectors: [] });
     await import("./apply-queue.js");
     await mockProcessor({

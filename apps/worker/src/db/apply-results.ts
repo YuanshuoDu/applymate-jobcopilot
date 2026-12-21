@@ -1,6 +1,5 @@
 import pg from "pg";
 import type { ApplicationSubmitIdentity } from "../queue/application-submit-fence.js";
-import { withExactSubmissionWrite } from "./submission-guard.js";
 
 const { Pool } = pg;
 
@@ -47,7 +46,7 @@ export interface InsertApplyResult {
   status: string;
   error?: string | null;
   durationMs?: number | null;
-  /** Present for every canonical submit result; omitted for fill-only outcomes. */
+  /** Accepted only as a fail-closed compatibility signal; submit results use the paired outcome transaction. */
   submissionIdentity?: ApplicationSubmitIdentity;
 }
 
@@ -55,15 +54,10 @@ export interface InsertApplyResult {
 export async function insertApplyResult(
   result: InsertApplyResult
 ): Promise<number | null> {
-  if (result.flowUsed === "application.submit" && !result.submissionIdentity) {
-    throw new Error("Canonical submit results require an exact application attempt identity.");
+  if (result.submissionIdentity || result.flowUsed === "application.submit") {
+    throw new Error("Canonical submit results require a confirmed Task and Job outcome transaction.");
   }
   const pool = getPool();
-  if (result.submissionIdentity) {
-    const fenced = await withExactSubmissionWrite(pool, result.submissionIdentity, "insert_apply_result", client =>
-      insertApplyResultWithClient(client, result));
-    return fenced.kind === "current" ? fenced.value : null;
-  }
   const client = await pool.connect();
   try {
     return await insertApplyResultWithClient(client, result);

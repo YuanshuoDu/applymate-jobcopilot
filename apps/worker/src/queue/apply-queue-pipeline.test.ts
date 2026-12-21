@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => {
   const agentRun = vi.fn().mockResolvedValue({ status: "submitted", durationMs: 11 });
   const outcomeTransaction = { nextId: 1000, currentId: null as string | null };
-  const outcomeQuery = vi.fn(async (sql: string) => {
+  const outcomeQuery = vi.fn(async (sql: string, _values?: readonly unknown[]) => {
     if (sql === "BEGIN") {
       outcomeTransaction.currentId = String(outcomeTransaction.nextId++);
       return { rows: [], rowCount: 1 };
@@ -16,14 +16,22 @@ const mocks = vi.hoisted(() => {
       return { rows: [], rowCount: 1 };
     }
     if (sql.includes('SELECT "sessionId" FROM application_tasks')) return { rows: [{ sessionId: "session-1" }], rowCount: 1 };
-    if (sql.includes('FROM agent_sessions')) return { rows: [{ id: "session-1" }], rowCount: 1 };
-    if (sql.includes('FROM agent_turns')) return { rows: [{ id: "turn-1" }], rowCount: 1 };
-    if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ id: "filler-1" }], rowCount: 1 };
+    if (sql.includes('FROM "agent_sessions"')) return _values?.[0] === "agent-session-1" && _values[1] === "user-1"
+      ? { rows: [{ id: "agent-session-1" }], rowCount: 1 } : { rows: [], rowCount: 0 };
+    if (sql.includes('FROM "agent_turns"')) return _values?.[0] === "agent-turn-1" && _values[1] === "agent-session-1" && _values[2] === "user-1"
+      ? { rows: [{ id: "agent-turn-1" }], rowCount: 1 } : { rows: [], rowCount: 0 };
+    if (sql.includes('FROM "sub_agent_tasks"')) return _values?.[0] === "agent-session-1" && _values[1] === "agent-turn-1" && _values[2] === "user-1"
+      ? { rows: [{ id: "filler-1" }], rowCount: 1 } : { rows: [], rowCount: 0 };
     if (sql.includes('SELECT "sessionId", "fillTurnId", "fillTurnSessionId", "fillTurnUserId"')) {
-      return { rows: [{ sessionId: "agent-session-1", fillTurnId: "agent-turn-1", fillTurnSessionId: "agent-session-1", fillTurnUserId: "user-1" }], rowCount: 1 };
+      return _values?.[0] === "application-task-1" && _values[1] === "user-1" && _values[2] === "job-1"
+        ? { rows: [{ sessionId: "agent-session-1", fillTurnId: "agent-turn-1", fillTurnSessionId: "agent-session-1", fillTurnUserId: "user-1" }], rowCount: 1 }
+        : { rows: [], rowCount: 0 };
     }
-    if (sql.includes('FROM "Job"')) return { rows: [{ id: "job-1" }], rowCount: 1 };
+    if (sql.includes('FROM "Job"')) return _values?.[0] === "job-1" && _values[1] === "user-1"
+      ? { rows: [{ id: "job-1" }], rowCount: 1 } : { rows: [], rowCount: 0 };
     if (sql.includes('SELECT "id", "fillTurnId", "sessionId"')) return { rows: [{ id: "application-task-1", fillTurnId: null, sessionId: "session-1", status: "filling", checkpoint: "form_fill_queued" }], rowCount: 1 };
+    if (sql.startsWith("UPDATE application_tasks SET status =")) return { rows: [{ sessionId: "agent-session-1" }], rowCount: 1 };
+    if (sql.startsWith('UPDATE "Job" SET status =')) return { rows: [{ id: "job-1" }], rowCount: 1 };
     if (sql.includes("INSERT INTO apply_results")) return { rows: [{ id: 1 }], rowCount: 1 };
     return { rows: [], rowCount: 1 };
   });
@@ -61,6 +69,7 @@ const mocks = vi.hoisted(() => {
     outcomeQuery,
     outcomeTransaction,
     outcomeClient,
+    stopProbePollNow: vi.fn().mockResolvedValue(undefined),
     loadTaskContext: vi.fn(),
     detectCaptcha: vi.fn().mockResolvedValue(false),
     detectFlow: vi.fn().mockReturnValue(null),
@@ -79,7 +88,7 @@ const mocks = vi.hoisted(() => {
     isUserActive: vi.fn().mockResolvedValue(true),
     applicationTaskStillActive: vi.fn().mockResolvedValue(true),
     completeFillForReview: vi.fn().mockResolvedValue(true),
-    finishApplicationTask: vi.fn().mockResolvedValue(undefined),
+    finishApplicationTask: vi.fn().mockResolvedValue("current"),
     claimUnattendedSubmission: vi.fn().mockResolvedValue("claimed"),
     releaseUncertainSubmission: vi.fn().mockResolvedValue({ kind: "current", value: true }),
     updateJobForSubmission: vi.fn().mockResolvedValue({ kind: "current", value: true }),
@@ -181,20 +190,23 @@ vi.mock("../db/application-task-state.js", () => ({
   pauseForFormInput: mocks.pauseForFormInput,
   needsUserTakeover: vi.fn(() => false),
 }));
-vi.mock("../db/submission-guard.js", () => ({
-  claimUnattendedSubmission: mocks.claimUnattendedSubmission,
-  reconcileClaimedSubmissionUncertain: mocks.reconcileClaimedSubmissionUncertain,
-  releaseUncertainSubmission: mocks.releaseUncertainSubmission,
-  updateJobForSubmission: mocks.updateJobForSubmission,
-  UNCONFIRMED_SUBMISSION_MESSAGE: "The previous background attempt was interrupted after it started. ApplyMate did not retry it to avoid sending a duplicate application.",
-}));
+vi.mock("../db/submission-guard.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../db/submission-guard.js")>();
+  return {
+    ...actual,
+    claimUnattendedSubmission: mocks.claimUnattendedSubmission,
+    reconcileClaimedSubmissionUncertain: mocks.reconcileClaimedSubmissionUncertain,
+    releaseUncertainSubmission: mocks.releaseUncertainSubmission,
+    updateJobForSubmission: mocks.updateJobForSubmission,
+  };
+});
 vi.mock("../runtime/approval/pg-store.js", () => ({
   createPgApprovalStore: vi.fn(() => ({ inspectSubmission: approvalMocks.inspectSubmission })),
 }));
 vi.mock("../runtime/interrupt/application-submission-probe.js", () => ({
   acquireApplicationSubmissionStartFence: vi.fn(),
   isApplicationSubmissionStopped: vi.fn().mockResolvedValue(false),
-  startApplicationSubmissionStopProbe: vi.fn(() => ({ stop: vi.fn() })),
+  startApplicationSubmissionStopProbe: vi.fn(() => ({ pollNow: mocks.stopProbePollNow, stop: vi.fn() })),
 }));
 vi.mock("../runtime/tools/application-submit-tool.js", () => ({
   createPgApplicationSubmitTool: submitToolMocks.create.mockImplementation((
@@ -246,12 +258,48 @@ async function runApplyJob() {
   await mocks.workerHandler?.({ id: "worker-task-pipeline-1", data: payload });
 }
 
+function outcomeValues(fragment: string): readonly unknown[] | undefined {
+  const matching = mocks.outcomeQuery.mock.calls.filter(([sql]) => sql.includes(fragment));
+  expect(matching).toHaveLength(1);
+  return matching[0]?.[1];
+}
+
+function expectTaskOutcome(status: string, checkpoint: string, error: string | null): void {
+  expect(outcomeValues("UPDATE application_tasks SET status = $2")).toEqual([
+    payload.applicationTaskId, status, checkpoint, error, payload.userId, payload.jobId, payload.sessionId, payload.fillTurnId,
+  ]);
+}
+
+function expectJobOutcome(status: string, workflowState: string, applied: boolean, expectedWorkflowStates = ["submitting"]): void {
+  expect(outcomeValues('UPDATE "Job" SET status = $1::"JobStatus"')).toEqual([
+    status, workflowState, applied, payload.jobId, payload.userId, expectedWorkflowStates, ["saved"],
+  ]);
+}
+
+function expectApplyResult(status: string, error: string | null, atsType: string | null, flowUsed: string | null): void {
+  expect(outcomeValues("INSERT INTO apply_results")).toEqual([
+    payload.userId, payload.jobId, "unattended", atsType, flowUsed, status, error, expect.any(Number),
+  ]);
+}
+
+function expectNoSubmitOutcomeWrites(): void {
+  expect(mocks.outcomeQuery.mock.calls.some(([sql]) => /^(UPDATE application_tasks SET status =|UPDATE "Job" SET status =|INSERT INTO apply_results)/.test(sql))).toBe(false);
+}
+
+function expectSubmitClaimBeforeContextLoad(): void {
+  const claimOrder = mocks.claimUnattendedSubmission.mock.invocationCallOrder[0];
+  const contextOrder = mocks.loadTaskContext.mock.invocationCallOrder[0];
+  expect(claimOrder).toBeDefined();
+  expect(contextOrder).toBeDefined();
+  expect(claimOrder).toBeLessThan(contextOrder!);
+}
+
 describe("apply-queue Phase 5 pipeline", () => {
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
     mocks.claimApplicationTask.mockReset().mockResolvedValue(true);
-    mocks.finishApplicationTask.mockReset().mockResolvedValue(undefined);
+    mocks.finishApplicationTask.mockReset().mockResolvedValue("current");
     mocks.claimUnattendedSubmission.mockReset().mockResolvedValue("claimed");
     mocks.releaseUncertainSubmission.mockReset().mockResolvedValue({ kind: "current", value: true });
     mocks.updateJobForSubmission.mockReset().mockResolvedValue({ kind: "current", value: true });
@@ -259,6 +307,7 @@ describe("apply-queue Phase 5 pipeline", () => {
     mocks.outcomeTransaction.currentId = null;
     mocks.outcomeQuery.mockClear();
     mocks.outcomeClient.release.mockClear();
+    mocks.stopProbePollNow.mockReset().mockResolvedValue(undefined);
     mocks.workerHandler = undefined;
     mocks.workerEvents = {};
     mocks.currentSubmitJob = undefined;
@@ -340,16 +389,9 @@ describe("apply-queue Phase 5 pipeline", () => {
     );
     expect(mocks.AgentHarness).not.toHaveBeenCalled();
     expect(mocks.incrementBudget).not.toHaveBeenCalled();
-    expect(mocks.insertApplyResult).toHaveBeenCalledWith(
-      expect.objectContaining({
-        userId: "user-1",
-        jobId: "job-1",
-        status: "submitted",
-        atsType: "unknown",
-        flowUsed: "application.submit",
-        error: null,
-      })
-    );
+    expectTaskOutcome("submitted", "submission_verified", null);
+    expectJobOutcome("applied", "submitted", true);
+    expectApplyResult("submitted", null, "unknown", "application.submit");
     expect(mocks.claimApplicationTask).not.toHaveBeenCalled();
     expect(mocks.claimUnattendedSubmission).toHaveBeenCalledWith(
       expect.anything(),
@@ -359,6 +401,7 @@ describe("apply-queue Phase 5 pipeline", () => {
       }),
       "worker-task-pipeline-1",
     );
+    expectSubmitClaimBeforeContextLoad();
     expect(mocks.withCloakContext).toHaveBeenCalledOnce();
   }, 15_000);
 
@@ -380,39 +423,39 @@ describe("apply-queue Phase 5 pipeline", () => {
     await expect(runApplyJob()).resolves.toBeUndefined();
 
     expect(mocks.claimUnattendedSubmission).toHaveBeenCalledTimes(2);
+    expectSubmitClaimBeforeContextLoad();
     expect(mocks.withCloakContext).toHaveBeenCalledOnce();
     expect(mocks.fakePage.goto).not.toHaveBeenCalled();
     expect(mocks.updateJobForSubmission).not.toHaveBeenCalled();
     expect(mocks.releaseUncertainSubmission).not.toHaveBeenCalled();
     expect(mocks.finishApplicationTask).not.toHaveBeenCalled();
     expect(mocks.insertApplyResult).not.toHaveBeenCalled();
+    expectNoSubmitOutcomeWrites();
 
     allowBrowserSetup();
     await expect(owner).resolves.toBeUndefined();
-    expect(mocks.updateJobForSubmission).toHaveBeenCalledWith(
-      expect.anything(), expect.objectContaining({ applicationTaskId: "application-task-1" }),
-      expect.objectContaining({ status: "applied", workflowState: "submitted", applied: true }), "finish_apply_job_state",
-    );
-    expect(mocks.updateJobForSubmission.mock.calls.some(([, , state]) =>
-      (state as { workflowState?: string }).workflowState === "ready_to_apply")).toBe(false);
+    expect(outcomeValues('UPDATE "Job" SET status = $1::"JobStatus"')).toEqual([
+      "applied", "submitted", true, payload.jobId, payload.userId, ["submitting"], ["saved"],
+    ]);
+    expectTaskOutcome("submitted", "submission_verified", null);
+    expectApplyResult("submitted", null, "unknown", "application.submit");
     expect(mocks.withCloakContext).toHaveBeenCalledOnce();
   }, 15_000);
 
-  it("keeps a claimed task terminal and uncertain when browser setup fails", async () => {
+  it("records a known pre-browser failure after the exact claim without replaying it", async () => {
     mocks.withCloakContext.mockRejectedValueOnce(new Error("Cloak context failed to start"));
 
     await expect(runApplyJob()).resolves.toBeUndefined();
 
     expect(mocks.withCloakContext).toHaveBeenCalledOnce();
+    expectSubmitClaimBeforeContextLoad();
     expect(mocks.releaseUncertainSubmission).not.toHaveBeenCalled();
     expect(mocks.updateJobForSubmission).not.toHaveBeenCalled();
-    expect(mocks.insertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
-      status: "manual", error: expect.stringContaining("did not retry"),
-    }));
-    expect(mocks.finishApplicationTask).toHaveBeenCalledWith(
-      expect.anything(), "application-task-1", "waiting_for_user", "submission_uncertain",
-      expect.stringContaining("did not retry"), "submit", expect.objectContaining({ fillTurnId: "agent-turn-1" }),
-    );
+    expect(mocks.fakePage.goto).not.toHaveBeenCalled();
+    expect(submitToolMocks.create).not.toHaveBeenCalled();
+    expectTaskOutcome("failed", "worker_failed", "Cloak context failed to start");
+    expectJobOutcome("saved", "ready_to_apply", false);
+    expectApplyResult("failed", "Cloak context failed to start", null, null);
   }, 15_000);
 
   it("rejects a stale legacy fill delivery for a TaskGraph-bound task before starting a browser", async () => {
@@ -455,6 +498,7 @@ describe("apply-queue Phase 5 pipeline", () => {
     mocks.finishApplicationTask.mockImplementationOnce(async (_pool, _taskId, nextStatus, nextCheckpoint) => {
       status = nextStatus;
       checkpoint = nextCheckpoint;
+      return "current";
     });
 
     const owner = runApplyJob();
@@ -495,13 +539,9 @@ describe("apply-queue Phase 5 pipeline", () => {
     expect(mocks.AgentHarness).not.toHaveBeenCalled();
     expect(mocks.agentRun).not.toHaveBeenCalled();
     expect(mocks.recordPatternFailure).not.toHaveBeenCalled();
-    expect(mocks.insertApplyResult).toHaveBeenCalledWith(
-      expect.objectContaining({
-        status: "submission_blocked",
-        flowUsed: "application.submit",
-        error: "browser_412",
-      }),
-    );
+    expectTaskOutcome("waiting_for_authorization", "submission_blocked", "browser_412");
+    expectJobOutcome("saved", "submitting", false);
+    expectApplyResult("submission_blocked", "browser_412", "unknown", "application.submit");
     expect(mocks.createNotification).toHaveBeenCalledWith(
       "user-1",
       expect.objectContaining({
@@ -512,15 +552,7 @@ describe("apply-queue Phase 5 pipeline", () => {
     expect(mocks.notifyApplyResult).toHaveBeenCalledWith(
       expect.objectContaining({ status: "submission_blocked" }),
     );
-    expect(mocks.finishApplicationTask).toHaveBeenCalledWith(
-      expect.anything(),
-      "application-task-1",
-      "waiting_for_authorization",
-      "submission_blocked",
-      "browser_412",
-      "submit",
-      expect.objectContaining({ fillTurnId: "agent-turn-1" }),
-    );
+    expect(mocks.finishApplicationTask).not.toHaveBeenCalled();
   });
 
   it("pattern cache miss -> AI fallback -> budget incremented on success", async () => {
@@ -548,13 +580,9 @@ describe("apply-queue Phase 5 pipeline", () => {
       })
     );
     expect(mocks.incrementBudget).toHaveBeenCalledWith("user-1");
-    expect(mocks.insertApplyResult).toHaveBeenCalledWith(
-      expect.objectContaining({
-        status: "submitted",
-        flowUsed: "application.submit",
-        error: null,
-      })
-    );
+    expectTaskOutcome("submitted", "submission_verified", null);
+    expectJobOutcome("applied", "submitted", true);
+    expectApplyResult("submitted", null, "unknown", "application.submit");
   });
 
   it("budget exceeded -> manual status without AI call", async () => {
@@ -567,13 +595,9 @@ describe("apply-queue Phase 5 pipeline", () => {
     expect(mocks.findFormPattern).not.toHaveBeenCalled();
     expect(mocks.replayPattern).not.toHaveBeenCalled();
     expect(mocks.incrementBudget).not.toHaveBeenCalled();
-    expect(mocks.insertApplyResult).toHaveBeenCalledWith(
-      expect.objectContaining({
-        status: "manual",
-        flowUsed: "application.submit",
-        error: "browser_manual",
-      })
-    );
+    expectTaskOutcome("waiting_for_user", "user_takeover", "browser_manual");
+    expectJobOutcome("saved", "submitting", false);
+    expectApplyResult("manual", "browser_manual", "unknown", "application.submit");
   });
 
   it("does not mutate state or open a browser when the exact submit claim is unavailable", async () => {
@@ -588,9 +612,11 @@ describe("apply-queue Phase 5 pipeline", () => {
     expect(mocks.withCloakContext).not.toHaveBeenCalled();
     expect(mocks.AgentHarness).not.toHaveBeenCalled();
     expect(mocks.insertApplyResult).not.toHaveBeenCalled();
+    expect(mocks.loadTaskContext).not.toHaveBeenCalled();
     expect(mocks.finishApplicationTask).not.toHaveBeenCalled();
     expect(mocks.updateJobForSubmission).not.toHaveBeenCalled();
     expect(mocks.releaseUncertainSubmission).not.toHaveBeenCalled();
+    expectNoSubmitOutcomeWrites();
   });
 
   it("reconciles a stranded claim only after terminal delivery and exact lock release", async () => {
@@ -645,6 +671,7 @@ describe("apply-queue Phase 5 pipeline", () => {
     expect(mocks.getJob).not.toHaveBeenCalled();
     expect(mocks.reconcileClaimedSubmissionUncertain).not.toHaveBeenCalled();
     expect(mocks.withCloakContext).not.toHaveBeenCalled();
+    expectNoSubmitOutcomeWrites();
   });
 
   it("does not open a browser when a known ATS policy blocks unattended work", async () => {
@@ -655,24 +682,10 @@ describe("apply-queue Phase 5 pipeline", () => {
 
     expect(mocks.fakePage.goto).not.toHaveBeenCalled();
     expect(mocks.withCloakContext).not.toHaveBeenCalled();
-    expect(mocks.insertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
-      status: "manual",
-      atsType: "greenhouse",
-      error: expect.stringContaining("temporarily unavailable"),
-    }));
-    expect(mocks.finishApplicationTask).toHaveBeenCalledWith(
-      expect.anything(),
-      "application-task-1",
-      "waiting_for_authorization",
-      "form_filled",
-      expect.stringContaining("temporarily unavailable"),
-      "submit",
-      expect.objectContaining({ fillTurnId: "agent-turn-1" }),
-    );
-    expect(mocks.updateJobForSubmission).toHaveBeenCalledWith(
-      expect.anything(), expect.objectContaining({ fillTurnId: "agent-turn-1" }),
-      expect.objectContaining({ status: "saved", workflowState: "ready_to_apply" }), "handoff_unavailable_submit",
-    );
+    expectTaskOutcome("waiting_for_authorization", "form_filled", "Unattended applications are temporarily unavailable. Please continue manually.");
+    expectJobOutcome("saved", "ready_to_apply", false, ["queued"]);
+    expectApplyResult("manual", "Unattended applications are temporarily unavailable. Please continue manually.", "greenhouse", null);
+    expect(mocks.claimUnattendedSubmission).not.toHaveBeenCalled();
   });
 
   it("does not open a browser when the platform unattended-apply control is disabled", async () => {
@@ -682,19 +695,10 @@ describe("apply-queue Phase 5 pipeline", () => {
 
     expect(mocks.fakePage.goto).not.toHaveBeenCalled();
     expect(mocks.withCloakContext).not.toHaveBeenCalled();
-    expect(mocks.insertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
-      status: "manual",
-      error: expect.stringContaining("temporarily unavailable"),
-    }));
-    expect(mocks.finishApplicationTask).toHaveBeenCalledWith(
-      expect.anything(),
-      "application-task-1",
-      "waiting_for_authorization",
-      "form_filled",
-      expect.stringContaining("temporarily unavailable"),
-      "submit",
-      expect.objectContaining({ fillTurnId: "agent-turn-1" }),
-    );
+    expectTaskOutcome("waiting_for_authorization", "form_filled", "Unattended applications are temporarily unavailable. Please continue manually.");
+    expectJobOutcome("saved", "ready_to_apply", false, ["queued"]);
+    expectApplyResult("manual", "Unattended applications are temporarily unavailable. Please continue manually.", null, null);
+    expect(mocks.claimUnattendedSubmission).not.toHaveBeenCalled();
   });
 
   it("returns a blocked fill task to the user without creating a browser", async () => {
@@ -740,10 +744,10 @@ describe("apply-queue Phase 5 pipeline", () => {
 
     expect(mocks.fakePage.goto).not.toHaveBeenCalled();
     expect(mocks.withCloakContext).not.toHaveBeenCalled();
-    expect(mocks.insertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
-      status: "manual",
-      error: expect.stringContaining("temporarily unavailable"),
-    }));
+    expectTaskOutcome("waiting_for_authorization", "form_filled", "Unattended applications are temporarily unavailable. Please continue manually.");
+    expectJobOutcome("saved", "ready_to_apply", false, ["queued"]);
+    expectApplyResult("manual", "Unattended applications are temporarily unavailable. Please continue manually.", null, null);
+    expect(mocks.claimUnattendedSubmission).not.toHaveBeenCalled();
   });
 
   it("fails closed without opening a browser when the known ATS policy cannot be loaded", async () => {
@@ -754,11 +758,10 @@ describe("apply-queue Phase 5 pipeline", () => {
 
     expect(mocks.fakePage.goto).not.toHaveBeenCalled();
     expect(mocks.withCloakContext).not.toHaveBeenCalled();
-    expect(mocks.insertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
-      status: "manual",
-      atsType: "greenhouse",
-      error: expect.stringContaining("temporarily unavailable"),
-    }));
+    expectTaskOutcome("waiting_for_authorization", "form_filled", "Unattended applications are temporarily unavailable. Please continue manually.");
+    expectJobOutcome("saved", "ready_to_apply", false, ["queued"]);
+    expectApplyResult("manual", "Unattended applications are temporarily unavailable. Please continue manually.", "greenhouse", null);
+    expect(mocks.claimUnattendedSubmission).not.toHaveBeenCalled();
   });
 
   it("gives every active ATS flow a fresh submission authorization callback", async () => {
