@@ -61,7 +61,7 @@ const storedTurnExpiry = new Date(owner.leaseExpiresAt.getTime() + 15_000)
 const oldRootExpiry = new Date(now.getTime() - 15_000)
 const idleRoot = { status: "waiting_for_user", leaseOwner: null, leaseExpiresAt: null }
 const expiredRoot = { status: "running", leaseOwner: "old-owner", leaseExpiresAt: oldRootExpiry }
-const isRebind = ({ sql }: Call) => sql.includes('"leaseOwner"=turn."leaseOwnerId"')
+const isRebind = ({ sql }: Call) => sql.includes('UPDATE "sub_agent_tasks"') && sql.includes('"leaseOwner"=turn."leaseOwnerId"')
 const isWrite = ({ sql }: Call) => /(?:^|\n)\s*(INSERT INTO|UPDATE) "/.test(sql)
 
 function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, options: {
@@ -116,7 +116,7 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
         const beforeRebind = sql.includes('SELECT root."id", wall_clock."at"')
         const validRoot = beforeRebind ? canRebind() : root.status === "running" && root.leaseOwner === owner.ownerId
           && root.leaseExpiresAt instanceof Date && root.leaseExpiresAt > now
-        return { rows: !blocked && validRoot ? [beforeRebind ? { ...root, checkedAt: now } : { id: owner.turnId, checkedAt: now }] : [] }
+        return { rows: !blocked && validRoot ? [beforeRebind ? { ...root, checkedAt: now, turnRevision: turn.revision } : { id: owner.turnId, checkedAt: now }] : [] }
       }
       if (options.approvedFill && sql.includes('"leaseOwner"=turn."leaseOwnerId"')) {
         const lateBlock = options.approvedFill.lateBlock

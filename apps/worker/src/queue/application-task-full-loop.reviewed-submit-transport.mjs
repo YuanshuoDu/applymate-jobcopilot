@@ -29,18 +29,24 @@ function selectedHeaders(entries, wanted) {
   return values
 }
 
-async function nativeAttachment(body, contentType) {
+async function nativeAttachment(body, contentType, diagnostic) {
   try {
     const form = await new Response(body, { headers: { "content-type": contentType } }).formData()
     const letters = form.getAll("cover_letter"), files = form.getAll("resume"), firstNames = form.getAll("first_name")
-    if (letters.length !== 1 || letters[0] !== REVIEWED_COVER_LETTER || firstNames.length !== 1
-      || typeof firstNames[0] !== "string" || !firstNames[0] || [...form.keys()].length !== 3) return null
+    if (diagnostic) diagnostic.formParsed = true
+    const fieldsValid = letters.length === 1 && letters[0] === REVIEWED_COVER_LETTER && firstNames.length === 1
+      && typeof firstNames[0] === "string" && Boolean(firstNames[0]) && [...form.keys()].length === 3
+    if (diagnostic) diagnostic.formFieldsValid = fieldsValid
     const file = files[0]
-    if (files.length !== 1 || !file || typeof file === "string" || file.type !== "application/pdf"
-      || !file.size || file.size > MAX_BODY_BYTES) return null
+    const filePresent = files.length === 1 && Boolean(file) && typeof file !== "string"
+    const fileMetadataValid = filePresent && file.type === "application/pdf" && Boolean(file.size) && file.size <= MAX_BODY_BYTES
+    if (diagnostic) { diagnostic.filePartPresent = filePresent; diagnostic.fileMetadataValid = fileMetadataValid }
+    if (!fieldsValid || !fileMetadataValid) return null
     const bytes = Buffer.from(await file.arrayBuffer())
-    return bytes.subarray(0, 5).toString("ascii") === "%PDF-" ? { name: file.name, bytes, firstName: firstNames[0] } : null
-  } catch { return null }
+    const filePdfMagicValid = bytes.subarray(0, 5).toString("ascii") === "%PDF-"
+    if (diagnostic) diagnostic.filePdfMagicValid = filePdfMagicValid
+    return filePdfMagicValid ? { name: file.name, bytes, firstName: firstNames[0] } : null
+  } catch { if (diagnostic) diagnostic.formParsed = false; return null }
 }
 
 async function readBounded(stream, limit) {
@@ -125,20 +131,29 @@ export async function createReviewedFixtureQueueWorker(queue, reviewedTransport)
 
 async function captureMultipart(request, approvedAttachment, fileName, expectedFirstName) {
   const raw = request.postDataBuffer()
-  if (!Buffer.isBuffer(raw) || !raw.length || raw.length > MAX_BODY_BYTES) return { status: "attachment_unavailable" }
+  const diagnostic = { requestBodyBuffer: Buffer.isBuffer(raw), requestBodyNonempty: Buffer.isBuffer(raw) && raw.length > 0,
+    requestBodyWithinLimit: Buffer.isBuffer(raw) && raw.length > 0 && raw.length <= MAX_BODY_BYTES, multipartContentTypeValid: false,
+    identityContentEncoding: false, formParsed: false, formFieldsValid: false, filePartPresent: false,
+    fileMetadataValid: false, filePdfMagicValid: false, attachmentNameMatches: false, attachmentBytesMatch: false, firstNameMatches: false }
+  if (!diagnostic.requestBodyWithinLimit) return { status: "attachment_unavailable", diagnostic }
   const body = Buffer.from(raw)
   const headers = selectedHeaders(await request.headersArray(), NATIVE_HEADERS)
   const contentType = headers?.get("content-type")
-  if (!headers || !multipartType(contentType) || !identityEncoding(headers.get("content-encoding"))) return { status: "headers_unavailable" }
-  const attachment = await nativeAttachment(body, contentType)
-  if (!attachment) return { status: "attachment_unavailable" }
-  if (attachment.name !== fileName || !attachment.bytes.equals(approvedAttachment)) return { status: "attachment_mismatch" }
-  if (attachment.firstName !== expectedFirstName) return { status: "first_name_mismatch" }
+  diagnostic.multipartContentTypeValid = multipartType(contentType)
+  diagnostic.identityContentEncoding = identityEncoding(headers?.get("content-encoding"))
+  if (!headers || !diagnostic.multipartContentTypeValid || !diagnostic.identityContentEncoding) return { status: "headers_unavailable", diagnostic }
+  const attachment = await nativeAttachment(body, contentType, diagnostic)
+  if (!attachment) return { status: "attachment_unavailable", diagnostic }
+  diagnostic.attachmentNameMatches = attachment.name === fileName
+  diagnostic.attachmentBytesMatch = attachment.bytes.equals(approvedAttachment)
+  diagnostic.firstNameMatches = attachment.firstName === expectedFirstName
+  if (!diagnostic.attachmentNameMatches || !diagnostic.attachmentBytesMatch) return { status: "attachment_mismatch", diagnostic }
+  if (!diagnostic.firstNameMatches) return { status: "first_name_mismatch", diagnostic }
   // Chromium may omit the wire length while a request is paused. The complete bounded
   // form is required here, including its validated file part and all fixture controls.
   const length = headers.get("content-length")
-  if (length !== undefined && length !== String(body.length)) return { status: "length_mismatch" }
-  return { status: "bound", body, headers: Object.fromEntries(headers),
+  if (length !== undefined && length !== String(body.length)) return { status: "length_mismatch", diagnostic }
+  return { status: "bound", diagnostic, body, headers: Object.fromEntries(headers),
     bodySha256: hash(body), resumeSha256: hash(approvedAttachment) }
 }
 
@@ -182,7 +197,11 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
         || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return
       const proof = captureMultipart(request, approvedAttachment, basename(resumePath), expectedFirstName)
         .catch(() => ({ status: "attachment_unavailable" }))
-        .then(capture => { report("REVIEWED_MULTIPART_CAPTURE " + capture.status); return capture })
+        .then(capture => {
+          report("REVIEWED_MULTIPART_CAPTURE " + capture.status)
+          if (capture.diagnostic) report("REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC " + JSON.stringify(capture.diagnostic))
+          return capture
+        })
       observed = { request, proof }
     }
     page.on("request", inspect)
