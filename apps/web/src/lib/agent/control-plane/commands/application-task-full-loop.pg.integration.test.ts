@@ -1351,6 +1351,55 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
   return { state: "observed" as const, observations }
 }
 
+const MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX = "REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC "
+const MULTIPART_CAPTURE_STAGES = ["request_body", "request_headers", "multipart_form", "attachment_binding", "bound"]
+const MULTIPART_CAPTURE_BOOLEAN_KEYS = ["captureThrew", "requestBodyBuffer", "requestBodyNonempty", "requestBodyWithinLimit",
+  "multipartContentTypeValid", "identityContentEncoding", "formParsed", "formFieldsValid", "filePartPresent", "fileMetadataValid",
+  "filePdfMagicValid", "attachmentNameMatches", "attachmentBytesMatch", "firstNameMatches"]
+
+function multipartCaptureDiagnosticProjection(lines: readonly string[] | undefined) {
+  if (!lines) return { state: "unavailable" as const }
+  const records = lines.filter(line => line.startsWith(MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX))
+  if (records.length === 0) return { state: "missing" as const }
+  if (records.length > 1) return { state: "ambiguous" as const }
+  try {
+    const row = jsonRecord(JSON.parse(records[0]!.slice(MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX.length)))
+    if (!row || Object.keys(row).sort().join(",") !== [...MULTIPART_CAPTURE_BOOLEAN_KEYS, "captureStage"].sort().join(",")
+      || MULTIPART_CAPTURE_BOOLEAN_KEYS.some(key => typeof row[key] !== "boolean")
+      || typeof row.captureStage !== "string" || !MULTIPART_CAPTURE_STAGES.includes(row.captureStage)) return { state: "invalid" as const }
+    return { state: "observed" as const, captureStage: row.captureStage,
+      checks: Object.fromEntries(MULTIPART_CAPTURE_BOOLEAN_KEYS.map(key => [key, row[key] === true])) }
+  } catch { return { state: "invalid" as const } }
+}
+
+describe("multipart capture diagnostic projection", () => {
+  const diagnostic = { captureThrew: false, captureStage: "multipart_form", requestBodyBuffer: true, requestBodyNonempty: true,
+    requestBodyWithinLimit: true, multipartContentTypeValid: true, identityContentEncoding: true, formParsed: false, formFieldsValid: false,
+    filePartPresent: false, fileMetadataValid: false, filePdfMagicValid: false, attachmentNameMatches: false,
+    attachmentBytesMatch: false, firstNameMatches: false }
+
+  it("keeps only the fixed capture stage and boolean checks", () => {
+    const projected = multipartCaptureDiagnosticProjection([MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX + JSON.stringify(diagnostic)])
+    expect(projected).toEqual({ state: "observed", captureStage: "multipart_form", checks: {
+      captureThrew: false, requestBodyBuffer: true, requestBodyNonempty: true, requestBodyWithinLimit: true,
+      multipartContentTypeValid: true, identityContentEncoding: true, formParsed: false, formFieldsValid: false,
+      filePartPresent: false, fileMetadataValid: false, filePdfMagicValid: false, attachmentNameMatches: false,
+      attachmentBytesMatch: false, firstNameMatches: false,
+    } })
+  })
+
+  it("rejects extra fields, invalid stages, duplicates, and missing records", () => {
+    expect(multipartCaptureDiagnosticProjection([])).toEqual({ state: "missing" })
+    expect(multipartCaptureDiagnosticProjection(["unrelated child output"])).toEqual({ state: "missing" })
+    expect(multipartCaptureDiagnosticProjection([MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX + JSON.stringify({ ...diagnostic, message: "private" })]))
+      .toEqual({ state: "invalid" })
+    expect(multipartCaptureDiagnosticProjection([MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX + JSON.stringify({ ...diagnostic, captureStage: "private" })]))
+      .toEqual({ state: "invalid" })
+    const line = MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX + JSON.stringify(diagnostic)
+    expect(multipartCaptureDiagnosticProjection([line, line])).toEqual({ state: "ambiguous" })
+  })
+})
+
 describe("multipart runtime observation projection", () => {
   it("keeps only the fixed phase and machine category", () => {
     const privateText = "private error text, material, body, and identity"
@@ -3020,7 +3069,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       submitWorkerCommands.write("start-reviewed-multipart-apply\n")
 
       const capture = await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
-      expect(capture).toBe("REVIEWED_MULTIPART_CAPTURE bound")
+      if (capture !== "REVIEWED_MULTIPART_CAPTURE bound") {
+        await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC", 2_000).catch(() => undefined)
+        throw new Error(`Reviewed multipart capture was not bound: ${JSON.stringify(multipartCaptureDiagnosticProjection(submitWorker.lines))}`)
+      }
       await Promise.all([waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
         waitLine(submitWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
       expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 1, reviewedReceiverAcceptedCount: 1, reviewedReceiverReceiptCount: 0 })

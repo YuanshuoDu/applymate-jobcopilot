@@ -130,20 +130,27 @@ export async function createReviewedFixtureQueueWorker(queue, reviewedTransport)
 }
 
 async function captureMultipart(request, approvedAttachment, fileName, expectedFirstName) {
+  const diagnostic = { captureThrew: false, captureStage: "request_body", requestBodyBuffer: false, requestBodyNonempty: false,
+    requestBodyWithinLimit: false, multipartContentTypeValid: false, identityContentEncoding: false, formParsed: false,
+    formFieldsValid: false, filePartPresent: false, fileMetadataValid: false, filePdfMagicValid: false,
+    attachmentNameMatches: false, attachmentBytesMatch: false, firstNameMatches: false }
+  try {
   const raw = request.postDataBuffer()
-  const diagnostic = { requestBodyBuffer: Buffer.isBuffer(raw), requestBodyNonempty: Buffer.isBuffer(raw) && raw.length > 0,
-    requestBodyWithinLimit: Buffer.isBuffer(raw) && raw.length > 0 && raw.length <= MAX_BODY_BYTES, multipartContentTypeValid: false,
-    identityContentEncoding: false, formParsed: false, formFieldsValid: false, filePartPresent: false,
-    fileMetadataValid: false, filePdfMagicValid: false, attachmentNameMatches: false, attachmentBytesMatch: false, firstNameMatches: false }
+  diagnostic.requestBodyBuffer = Buffer.isBuffer(raw)
+  diagnostic.requestBodyNonempty = Buffer.isBuffer(raw) && raw.length > 0
+  diagnostic.requestBodyWithinLimit = Buffer.isBuffer(raw) && raw.length > 0 && raw.length <= MAX_BODY_BYTES
   if (!diagnostic.requestBodyWithinLimit) return { status: "attachment_unavailable", diagnostic }
   const body = Buffer.from(raw)
+  diagnostic.captureStage = "request_headers"
   const headers = selectedHeaders(await request.headersArray(), NATIVE_HEADERS)
   const contentType = headers?.get("content-type")
   diagnostic.multipartContentTypeValid = multipartType(contentType)
   diagnostic.identityContentEncoding = identityEncoding(headers?.get("content-encoding"))
   if (!headers || !diagnostic.multipartContentTypeValid || !diagnostic.identityContentEncoding) return { status: "headers_unavailable", diagnostic }
+  diagnostic.captureStage = "multipart_form"
   const attachment = await nativeAttachment(body, contentType, diagnostic)
   if (!attachment) return { status: "attachment_unavailable", diagnostic }
+  diagnostic.captureStage = "attachment_binding"
   diagnostic.attachmentNameMatches = attachment.name === fileName
   diagnostic.attachmentBytesMatch = attachment.bytes.equals(approvedAttachment)
   diagnostic.firstNameMatches = attachment.firstName === expectedFirstName
@@ -153,8 +160,13 @@ async function captureMultipart(request, approvedAttachment, fileName, expectedF
   // form is required here, including its validated file part and all fixture controls.
   const length = headers.get("content-length")
   if (length !== undefined && length !== String(body.length)) return { status: "length_mismatch", diagnostic }
+  diagnostic.captureStage = "bound"
   return { status: "bound", diagnostic, body, headers: Object.fromEntries(headers),
     bodySha256: hash(body), resumeSha256: hash(approvedAttachment) }
+  } catch {
+    diagnostic.captureThrew = true
+    return { status: "attachment_unavailable", diagnostic }
+  }
 }
 
 function startProtectedPost(socketPath, ca, capture, attemptToken, signal) {
@@ -196,7 +208,6 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
       if (observed || request.method() !== "POST" || request.url() !== intent.url || request.redirectedFrom() !== null
         || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return
       const proof = captureMultipart(request, approvedAttachment, basename(resumePath), expectedFirstName)
-        .catch(() => ({ status: "attachment_unavailable" }))
         .then(capture => {
           report("REVIEWED_MULTIPART_CAPTURE " + capture.status)
           if (capture.diagnostic) report("REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC " + JSON.stringify(capture.diagnostic))
