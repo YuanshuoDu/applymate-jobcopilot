@@ -255,21 +255,23 @@ describe("reviewed submission request boundary", () => {
 
   it("commits the first marker before verifying the same proof on the boundary connection", async () => {
     const { pool, clients } = fakePool();
+    const observer = vi.fn()
     const inspect = vi.spyOn(reviewedFence, "inspectApplicationSubmitRequestFence")
       .mockResolvedValueOnce(current)
-      .mockImplementationOnce(async (_pool, client, identity, phase) => {
+      .mockImplementationOnce(async (_pool, client, identity, phase, receivedObserver) => {
         expect(client).toBe(clients[1]);
         expect(identity).toBe(scope);
         expect(phase).toEqual({ kind: "boundary", marker: proof });
+        expect(receivedObserver).toBe(observer)
         expect(clients[0]?.query).toHaveBeenLastCalledWith("COMMIT");
         expect(clients[0]?.release).toHaveBeenCalledOnce();
         return current;
       });
 
-    const fence = await acquireApplicationSubmissionStartFence(pool, scope);
+    const fence = await acquireApplicationSubmissionStartFence(pool, scope, observer);
     try {
       expect(fence.state).toBe("ready");
-      expect(inspect).toHaveBeenNthCalledWith(1, pool, clients[0], scope, { kind: "marker" });
+      expect(inspect).toHaveBeenNthCalledWith(1, pool, clients[0], scope, { kind: "marker" }, observer);
       expect(clients[1]?.release).not.toHaveBeenCalled();
     } finally { await fence.release(true); }
     expect(clients[1]?.query).toHaveBeenLastCalledWith("COMMIT");

@@ -131,7 +131,7 @@ describe("paused reviewed request before the database start fence", () => {
     await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
     expect(verify).toHaveBeenCalledExactlyOnceWith(fixture.request);
     expect(release).toHaveBeenCalledExactlyOnceWith(fixture.request, expect.any(AbortSignal));
-    expect(mocks.acquire).toHaveBeenCalledExactlyOnceWith(expect.anything(), scope);
+    expect(mocks.acquire).toHaveBeenCalledExactlyOnceWith(expect.anything(), scope, expect.any(Function));
     expect(verify.mock.invocationCallOrder[0]).toBeLessThan(mocks.acquire.mock.invocationCallOrder[0]!);
     expect(mocks.acquire.mock.invocationCallOrder[0]).toBeLessThan(release.mock.invocationCallOrder[0]!);
     expect(observeRoutePhase.mock.calls.map(([phase]) => phase)).toEqual([

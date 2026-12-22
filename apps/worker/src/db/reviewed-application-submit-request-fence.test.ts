@@ -14,7 +14,9 @@ import { readSelectedJobReviewedArtifactWithClient, type SelectedJobReviewedArti
 import { hashArtifactContent } from "../runtime/subagents/artifact-adapters.js"
 const persistReviewedSubmissionStopBeforeRelease = vi.hoisted(() => vi.fn().mockResolvedValue(false))
 vi.mock("./reviewed-application-submit-stop.js", () => ({ persistReviewedSubmissionStopBeforeRelease }))
-import { inspectApplicationSubmitRequestFence, type SubmissionRequestProof } from "./reviewed-application-submit-request-fence.js"
+import {
+  inspectApplicationSubmitRequestFence, type ReviewedSubmitFenceDiagnosticObserver, type SubmissionRequestProof,
+} from "./reviewed-application-submit-request-fence.js"
 
 vi.mock("../runtime/selected-job-reviewed-artifact-read.js", () => ({ readSelectedJobReviewedArtifactWithClient: vi.fn() }))
 afterEach(() => {
@@ -155,8 +157,8 @@ async function fixture(options: Options = {}) {
     query, client, connect, scope,
     expected: { kind: "reviewed", sourceTurnId: source.sourceTurnId, reservationId: attempt.id,
       artifactHash: approvalScope.resourceHash, consumedAt: consumedTime.toISOString() } as const,
-    inspect: (marker?: SubmissionRequestProof) => inspectApplicationSubmitRequestFence(pool, client, scope,
-      marker ? { kind: "boundary", marker } : { kind: "marker" }),
+    inspect: (marker?: SubmissionRequestProof, observer?: ReviewedSubmitFenceDiagnosticObserver) =>
+      inspectApplicationSubmitRequestFence(pool, client, scope, marker ? { kind: "boundary", marker } : { kind: "marker" }, observer),
   }
 }
 
@@ -189,6 +191,17 @@ describe("reviewed application submit request proof", () => {
       })
       expect(phase.connect).not.toHaveBeenCalled()
     }
+  })
+
+  it("reports only a fixed fence denial and cannot change the gate result", async () => {
+    const request = await fixture({ attempt: "settled" })
+    const observer = vi.fn()
+    await expect(request.inspect(undefined, observer)).resolves.toEqual({ kind: "inactive" })
+    expect(observer).toHaveBeenCalledWith({ phase: "marker", denial: "attempt_invalid" })
+
+    const throwing = await fixture()
+    await expect(throwing.inspect(undefined, () => { throw new Error("private diagnostic failure") }))
+      .resolves.toEqual({ kind: "current", proof: throwing.expected })
   })
 
   it.each([

@@ -1,6 +1,7 @@
 import type { Request } from "playwright-core"
+import type { ReviewedSubmitFenceDiagnostic } from "../db/reviewed-application-submit-request-fence.js"
 
-export const REVIEWED_SUBMISSION_ROUTE_PHASES = [
+const BASE_ROUTE_PHASES = [
   "candidate_request", "foreign_page", "foreign_frame", "already_started", "unmatched_request",
   "armed_intent_mismatch", "duplicate_candidate", "candidate_selected", "verification_accepted",
   "verification_rejected", "interrupted_before_fence", "fence_requested", "fence_uncertain",
@@ -8,7 +9,24 @@ export const REVIEWED_SUBMISSION_ROUTE_PHASES = [
   "fence_error", "release_error", "queue_catch_started",
 ] as const
 
-export type ReviewedSubmissionRoutePhase = typeof REVIEWED_SUBMISSION_ROUTE_PHASES[number]
+const FENCE_ROUTE_PHASES = [
+  "fence_marker_current", "fence_marker_scope_invalid", "fence_marker_selection_invalid", "fence_marker_selection_changed",
+  "fence_marker_reviewed_evidence_without_selection", "fence_marker_source_mismatch", "fence_marker_task_inactive",
+  "fence_marker_attempt_invalid", "fence_marker_approval_invalid", "fence_marker_approval_window_invalid",
+  "fence_marker_start_marker_mismatch", "fence_marker_material_invalid", "fence_marker_stopped", "fence_marker_stopped_unproven",
+  "fence_marker_superseded", "fence_marker_marker_write_inactive", "fence_boundary_current", "fence_boundary_scope_invalid",
+  "fence_boundary_selection_invalid", "fence_boundary_selection_changed", "fence_boundary_reviewed_evidence_without_selection",
+  "fence_boundary_source_mismatch", "fence_boundary_task_inactive", "fence_boundary_attempt_invalid",
+  "fence_boundary_approval_invalid", "fence_boundary_approval_window_invalid", "fence_boundary_start_marker_mismatch",
+  "fence_boundary_material_invalid", "fence_boundary_stopped", "fence_boundary_stopped_unproven", "fence_boundary_superseded",
+  "fence_boundary_marker_write_inactive",
+] as const
+
+export const REVIEWED_SUBMISSION_ROUTE_PHASES = [...BASE_ROUTE_PHASES, ...FENCE_ROUTE_PHASES] as const
+export type ReviewedSubmissionRoutePhase = typeof BASE_ROUTE_PHASES[number] | typeof FENCE_ROUTE_PHASES[number]
+export function reviewedSubmissionFenceRoutePhase(diagnostic: ReviewedSubmitFenceDiagnostic): ReviewedSubmissionRoutePhase {
+  return ("fence_" + diagnostic.phase + "_" + diagnostic.denial) as ReviewedSubmissionRoutePhase
+}
 export type ReviewedSubmissionRoutePhaseObserver = (phase: ReviewedSubmissionRoutePhase) => void
 export type ReviewedSubmissionStartAck = Readonly<{ status: "started" | "not_started" | "uncertain"; attemptToken: string }>
 export type ReviewedSubmissionRelease = ((request: Request, signal: AbortSignal) => Promise<ReviewedSubmissionStartAck>) & Readonly<{

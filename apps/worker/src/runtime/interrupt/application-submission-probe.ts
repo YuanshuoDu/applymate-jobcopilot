@@ -1,7 +1,8 @@
 import type { Pool, PoolClient } from "pg"
 import { markSubmissionRequestStarted, type ApplicationSubmissionStartScope } from "../../db/application-task-state.js"
 import {
-  inspectApplicationSubmitRequestFence, readApplicationSubmissionStoppedWithClient, type SubmissionRequestProof,
+  inspectApplicationSubmitRequestFence, readApplicationSubmissionStoppedWithClient, reportReviewedSubmitFenceDiagnostic,
+  type ReviewedSubmitFenceDiagnosticObserver, type SubmissionRequestProof,
 } from "../../db/reviewed-application-submit-request-fence.js"
 import { appendFencedSubmitAudit } from "../../queue/application-submit-fence.js"
 
@@ -38,6 +39,7 @@ async function acquireSubmissionFencePermit(): Promise<() => void> {
 export async function acquireApplicationSubmissionStartFence(
   pool: Pool,
   scope: ApplicationSubmissionStartScope,
+  observe?: ReviewedSubmitFenceDiagnosticObserver,
 ): Promise<ApplicationSubmissionStartFence> {
   const releasePermit = await acquireSubmissionFencePermit()
   let permitReleased = false
@@ -68,7 +70,7 @@ export async function acquireApplicationSubmissionStartFence(
     await markerConnection.query("BEGIN")
     open = true
     await markerConnection.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    const markerAttempt = await inspectApplicationSubmitRequestFence(pool, markerConnection, scope, { kind: "marker" })
+    const markerAttempt = await inspectFence(pool, markerConnection, scope, { kind: "marker" }, observe)
     if (markerAttempt.kind === "superseded") {
       await appendFencedSubmitAudit(markerConnection, scope, "submission_start_marker")
       await markerConnection.query("COMMIT")
@@ -76,11 +78,18 @@ export async function acquireApplicationSubmissionStartFence(
       releaseReservedMarkerClient()
       return declined("inactive", releasePermitOnce)
     }
-    if (markerAttempt.kind !== "current" || await markSubmissionRequestStarted(markerConnection, scope) !== "started") {
+    if (markerAttempt.kind !== "current") {
       await markerConnection.query("ROLLBACK")
       open = false
       releaseReservedMarkerClient()
       return declined(markerAttempt.kind === "stopped" ? "stopped" : "inactive", releasePermitOnce)
+    }
+    if (await markSubmissionRequestStarted(markerConnection, scope) !== "started") {
+      reportReviewedSubmitFenceDiagnostic(observe, { phase: "marker", denial: "marker_write_inactive" })
+      await markerConnection.query("ROLLBACK")
+      open = false
+      releaseReservedMarkerClient()
+      return declined("inactive", releasePermitOnce)
     }
     try {
       await markerConnection.query("COMMIT")
@@ -105,9 +114,7 @@ export async function acquireApplicationSubmissionStartFence(
     await boundary.query("BEGIN")
     open = true
     await boundary.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    const boundaryAttempt = await inspectApplicationSubmitRequestFence(pool, boundary, scope, {
-      kind: "boundary", marker: committedMarker,
-    })
+    const boundaryAttempt = await inspectFence(pool, boundary, scope, { kind: "boundary", marker: committedMarker }, observe)
     if (boundaryAttempt.kind === "superseded") {
       await appendFencedSubmitAudit(boundary, scope, "submission_request_boundary")
       await boundary.query("COMMIT")
@@ -154,6 +161,16 @@ export async function acquireApplicationSubmissionStartFence(
     if (committedMarker?.kind === "reviewed") return declined("uncertain", releasePermitOnce)
     throw error
   }
+}
+
+function inspectFence(
+  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope,
+  phase: { kind: "marker" } | { kind: "boundary"; marker: SubmissionRequestProof },
+  observe?: ReviewedSubmitFenceDiagnosticObserver,
+) {
+  return observe
+    ? inspectApplicationSubmitRequestFence(pool, client, scope, phase, observe)
+    : inspectApplicationSubmitRequestFence(pool, client, scope, phase)
 }
 
 async function declined(state: "stopped" | "inactive" | "uncertain", releasePermit: () => void): Promise<ApplicationSubmissionStartFence> {

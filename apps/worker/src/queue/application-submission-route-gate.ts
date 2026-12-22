@@ -8,7 +8,7 @@ import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/app
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import {
-  isReviewedSubmissionStartAck, reportReviewedSubmissionRoutePhase, waitForSubmissionAcknowledgement,
+  isReviewedSubmissionStartAck, reportReviewedSubmissionRoutePhase, reviewedSubmissionFenceRoutePhase, waitForSubmissionAcknowledgement,
   type ReviewedSubmissionRelease, type ReviewedSubmissionRoutePhase, type ReviewedSubmissionRoutePhaseObserver,
   type ReviewedSubmissionStartAck,
 } from "./application-submission-route-protocol.js";
@@ -157,7 +157,8 @@ export function createApplicationSubmissionRouteHandler(
         }
         state.submissionExecutionStartAttempted = true;
         reportPhase("fence_requested");
-        const fence = await acquireApplicationSubmissionStartFence(getPool(), state.approvedTurnScope!);
+        const fence = await acquireApplicationSubmissionStartFence(getPool(), state.approvedTurnScope!,
+          routeObserver ? diagnostic => reportPhase(reviewedSubmissionFenceRoutePhase(diagnostic)) : undefined);
         if (fence.state === "uncertain") {
           reportPhase("fence_uncertain");
           state.pendingSubmissionFence = fence;

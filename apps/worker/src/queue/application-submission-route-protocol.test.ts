@@ -3,6 +3,7 @@ import {
   isReviewedSubmissionRoutePhase,
   isReviewedSubmissionStartAck,
   reportReviewedSubmissionRoutePhase,
+  reviewedSubmissionFenceRoutePhase,
   waitForSubmissionAcknowledgement,
 } from "./application-submission-route-protocol.js"
 
@@ -10,6 +11,8 @@ describe("reviewed submission route protocol", () => {
   it("accepts only the fixed route phase vocabulary", () => {
     expect(isReviewedSubmissionRoutePhase("candidate_request")).toBe(true)
     expect(isReviewedSubmissionRoutePhase("release_invoked")).toBe(true)
+    expect(isReviewedSubmissionRoutePhase(reviewedSubmissionFenceRoutePhase({ phase: "marker", denial: "material_invalid" }))).toBe(true)
+    expect(reviewedSubmissionFenceRoutePhase({ phase: "boundary", denial: "source_mismatch" })).toBe("fence_boundary_source_mismatch")
     expect(isReviewedSubmissionRoutePhase("private request body")).toBe(false)
     expect(isReviewedSubmissionRoutePhase(null)).toBe(false)
   })

@@ -1365,7 +1365,11 @@ const MULTIPART_ROUTE_GATE_PHASE_PREFIX = "REVIEWED_MULTIPART_GATE_PHASE "
 const MULTIPART_ROUTE_GATE_PHASES = ["candidate_request", "foreign_page", "foreign_frame", "already_started", "unmatched_request",
   "armed_intent_mismatch", "duplicate_candidate", "candidate_selected", "verification_accepted", "verification_rejected",
   "interrupted_before_fence", "fence_requested", "fence_uncertain", "fence_stopped", "fence_inactive", "fence_ready",
-  "interrupted_after_fence", "release_invoked", "fence_error", "release_error", "queue_catch_started"]
+  "interrupted_after_fence", "release_invoked", "fence_error", "release_error", "queue_catch_started",
+  ...(["marker", "boundary"] as const).flatMap(phase => ["current", "scope_invalid", "selection_invalid", "selection_changed",
+    "reviewed_evidence_without_selection", "source_mismatch", "task_inactive", "attempt_invalid", "approval_invalid",
+    "approval_window_invalid", "start_marker_mismatch", "material_invalid", "stopped", "stopped_unproven", "superseded",
+    "marker_write_inactive"].map(denial => "fence_" + phase + "_" + denial))]
 const MULTIPART_CAPTURE_STAGES = ["request_body", "request_headers", "multipart_form", "attachment_binding", "bound"]
 const MULTIPART_CAPTURE_ROUTE_PROJECTIONS = ["unavailable", "accepted", "length_mismatch", "rejected"]
 const MULTIPART_CAPTURE_BOOLEAN_KEYS = ["captureThrew", "requestBodyBuffer", "requestBodyNonempty", "requestBodyWithinLimit",
