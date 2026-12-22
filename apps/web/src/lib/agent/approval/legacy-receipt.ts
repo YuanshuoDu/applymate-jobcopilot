@@ -178,8 +178,7 @@ export async function resolveLegacyApproval(
   const replay = await db.agentEvent.findFirst({
     where: { sessionId: input.sessionId, idempotencyKey: `agent-wait-command:${commandId}` }, select: { payload: true },
   })
-  const nextRevision = replay?.payload && typeof replay.payload === "object" && !Array.isArray(replay.payload)
-    ? (replay.payload as Record<string, unknown>).nextTurnRevision : null
+  const nextRevision = replay?.payload && typeof replay.payload === "object" && !Array.isArray(replay.payload) ? (replay.payload as Record<string, unknown>).nextTurnRevision : null
   const result = await decideApproval(db, {
     waitId: approval.id,
     sessionId: input.sessionId,
