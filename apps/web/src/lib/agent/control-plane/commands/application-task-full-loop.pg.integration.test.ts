@@ -1354,8 +1354,8 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
 const MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX = "REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC "
 const MULTIPART_CAPTURE_STAGES = ["request_body", "request_headers", "multipart_form", "attachment_binding", "bound"]
 const MULTIPART_CAPTURE_BOOLEAN_KEYS = ["captureThrew", "requestBodyBuffer", "requestBodyNonempty", "requestBodyWithinLimit",
-  "multipartContentTypeValid", "identityContentEncoding", "formParsed", "formFieldsValid", "filePartPresent", "fileMetadataValid",
-  "filePdfMagicValid", "attachmentNameMatches", "attachmentBytesMatch", "firstNameMatches"]
+  "multipartContentTypeValid", "identityContentEncoding", "formParsed", "formFieldsValid", "filePartPresent", "fileMimeValid",
+  "fileSizeNonempty", "fileSizeWithinLimit", "fileMetadataValid", "filePdfMagicValid", "attachmentNameMatches", "attachmentBytesMatch", "firstNameMatches"]
 
 function multipartCaptureDiagnosticProjection(lines: readonly string[] | undefined) {
   if (!lines) return { state: "unavailable" as const }
@@ -1375,7 +1375,7 @@ function multipartCaptureDiagnosticProjection(lines: readonly string[] | undefin
 describe("multipart capture diagnostic projection", () => {
   const diagnostic = { captureThrew: false, captureStage: "multipart_form", requestBodyBuffer: true, requestBodyNonempty: true,
     requestBodyWithinLimit: true, multipartContentTypeValid: true, identityContentEncoding: true, formParsed: false, formFieldsValid: false,
-    filePartPresent: false, fileMetadataValid: false, filePdfMagicValid: false, attachmentNameMatches: false,
+    filePartPresent: false, fileMimeValid: false, fileSizeNonempty: false, fileSizeWithinLimit: false, fileMetadataValid: false, filePdfMagicValid: false, attachmentNameMatches: false,
     attachmentBytesMatch: false, firstNameMatches: false }
 
   it("keeps only the fixed capture stage and boolean checks", () => {
@@ -1383,7 +1383,7 @@ describe("multipart capture diagnostic projection", () => {
     expect(projected).toEqual({ state: "observed", captureStage: "multipart_form", checks: {
       captureThrew: false, requestBodyBuffer: true, requestBodyNonempty: true, requestBodyWithinLimit: true,
       multipartContentTypeValid: true, identityContentEncoding: true, formParsed: false, formFieldsValid: false,
-      filePartPresent: false, fileMetadataValid: false, filePdfMagicValid: false, attachmentNameMatches: false,
+      filePartPresent: false, fileMimeValid: false, fileSizeNonempty: false, fileSizeWithinLimit: false, fileMetadataValid: false, filePdfMagicValid: false, attachmentNameMatches: false,
       attachmentBytesMatch: false, firstNameMatches: false,
     } })
   })
