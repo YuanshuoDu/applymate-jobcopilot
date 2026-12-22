@@ -49,7 +49,8 @@ type Options = {
   stopped?: boolean
   superseded?: boolean
   wrongWorker?: boolean
-  attempt?: "wrong-receipt" | "wrong-hash" | "settled" | "missing" | "duplicate"
+  attempt?: "wrong-user" | "wrong-job" | "wrong-receipt" | "wrong-constraint" | "wrong-hash" | "missing-id"
+    | "settled" | "failed" | "missing" | "duplicate"
   approval?: "unconsumed" | "wrong-scope" | "wrong-tool" | "consumed-at-expiry"
   browser?: "absent" | "wrong-filler" | "expired-claim"
   artifact?: "legacy" | "tampered"
@@ -88,9 +89,13 @@ async function fixture(options: Options = {}) {
     confirmedAnswers: { eligible: options.staleAnswers ? "no" : "yes" },
   }
   const attempt = {
-    id: "reserved-attempt", userId, jobId, constraintHash, receiptId: options.attempt === "wrong-receipt" ? "old-receipt" : approvalId,
+    id: options.attempt === "missing-id" ? "" : "reserved-attempt",
+    userId: options.attempt === "wrong-user" ? "other-user" : userId,
+    jobId: options.attempt === "wrong-job" ? "other-job" : jobId,
+    constraintHash: options.attempt === "wrong-constraint" ? "e".repeat(64) : constraintHash,
+    receiptId: options.attempt === "wrong-receipt" ? "old-receipt" : approvalId,
     artifactHash: options.attempt === "wrong-hash" ? "f".repeat(64) : approvalScope.resourceHash,
-    state: options.attempt === "settled" ? "submitted" : "reserved",
+    state: options.attempt === "settled" ? "submitted" : options.attempt === "failed" ? "failed" : "reserved",
   }
   const start = {
     id: options.marker === "wrong-key" ? "evt_other" : `evt_${scope.executionId}`,
@@ -197,11 +202,33 @@ describe("reviewed application submit request proof", () => {
     const request = await fixture({ attempt: "settled" })
     const observer = vi.fn()
     await expect(request.inspect(undefined, observer)).resolves.toEqual({ kind: "inactive" })
-    expect(observer).toHaveBeenCalledWith({ phase: "marker", denial: "attempt_invalid" })
+    expect(observer).toHaveBeenCalledWith({ phase: "marker", denial: "attempt_state_not_reserved" })
 
-    const throwing = await fixture()
+    const throwing = await fixture({ attempt: "settled" })
     await expect(throwing.inspect(undefined, () => { throw new Error("private diagnostic failure") }))
-      .resolves.toEqual({ kind: "current", proof: throwing.expected })
+      .resolves.toEqual({ kind: "inactive" })
+  })
+
+  it.each([
+    ["zero rows", { attempt: "missing" }, "attempt_rows_missing"],
+    ["multiple rows", { attempt: "duplicate" }, "attempt_rows_multiple"],
+    ["missing row id", { attempt: "missing-id" }, "attempt_id_missing"],
+    ["wrong owner", { attempt: "wrong-user" }, "attempt_identity_mismatch"],
+    ["wrong job", { attempt: "wrong-job" }, "attempt_identity_mismatch"],
+    ["wrong receipt", { attempt: "wrong-receipt" }, "attempt_identity_mismatch"],
+    ["wrong constraint", { attempt: "wrong-constraint" }, "attempt_constraint_mismatch"],
+    ["submitted state", { attempt: "settled" }, "attempt_state_not_reserved"],
+    ["failed state", { attempt: "failed" }, "attempt_state_not_reserved"],
+  ] satisfies Array<[string, Options, string]>) ("reports %s while remaining inactive", async (_label, options, denial) => {
+    const request = await fixture(options)
+    const observer = vi.fn()
+    await expect(request.inspect(undefined, observer)).resolves.toEqual({ kind: "inactive" })
+    expect(observer).toHaveBeenCalledWith({ phase: "marker", denial })
+
+    const boundary = await fixture({ ...options, checkpoint: "submission_request_started", marker: "exact" })
+    const boundaryObserver = vi.fn()
+    await expect(boundary.inspect(boundary.expected, boundaryObserver)).resolves.toEqual({ kind: "inactive" })
+    expect(boundaryObserver).toHaveBeenCalledWith({ phase: "boundary", denial })
   })
 
   it.each([

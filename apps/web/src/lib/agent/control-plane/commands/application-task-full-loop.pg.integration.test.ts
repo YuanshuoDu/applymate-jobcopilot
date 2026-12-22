@@ -1367,7 +1367,8 @@ const MULTIPART_ROUTE_GATE_PHASES = ["candidate_request", "foreign_page", "forei
   "interrupted_before_fence", "fence_requested", "fence_uncertain", "fence_stopped", "fence_inactive", "fence_ready",
   "interrupted_after_fence", "release_invoked", "fence_error", "release_error", "queue_catch_started",
   ...(["marker", "boundary"] as const).flatMap(phase => ["current", "scope_invalid", "selection_invalid", "selection_changed",
-    "reviewed_evidence_without_selection", "source_mismatch", "task_inactive", "attempt_invalid", "approval_invalid",
+    "reviewed_evidence_without_selection", "source_mismatch", "task_inactive", "attempt_rows_missing", "attempt_rows_multiple",
+    "attempt_id_missing", "attempt_identity_mismatch", "attempt_constraint_mismatch", "attempt_state_not_reserved", "approval_invalid",
     "approval_window_invalid", "start_marker_mismatch", "material_invalid", "stopped", "stopped_unproven", "superseded",
     "marker_write_inactive"].map(denial => "fence_" + phase + "_" + denial))]
 const MULTIPART_CAPTURE_STAGES = ["request_body", "request_headers", "multipart_form", "attachment_binding", "bound"]

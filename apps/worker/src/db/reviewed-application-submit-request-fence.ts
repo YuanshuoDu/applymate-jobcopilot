@@ -26,7 +26,8 @@ type RequestProofResult = Readonly<{ kind: "current"; proof: SubmissionRequestPr
   | Readonly<{ kind: "stopped" | "inactive" | "superseded" }>
 export const REVIEWED_SUBMIT_FENCE_DENIALS = [
   "current", "scope_invalid", "selection_invalid", "selection_changed", "reviewed_evidence_without_selection",
-  "source_mismatch", "task_inactive", "attempt_invalid", "approval_invalid", "approval_window_invalid",
+  "source_mismatch", "task_inactive", "attempt_rows_missing", "attempt_rows_multiple", "attempt_id_missing",
+  "attempt_identity_mismatch", "attempt_constraint_mismatch", "attempt_state_not_reserved", "approval_invalid", "approval_window_invalid",
   "start_marker_mismatch", "material_invalid", "stopped", "stopped_unproven", "superseded", "marker_write_inactive",
 ] as const
 export type ReviewedSubmitFenceDenial = typeof REVIEWED_SUBMIT_FENCE_DENIALS[number]
@@ -128,9 +129,15 @@ async function readCurrentReviewedRequest(
        FROM "submission_attempt" WHERE "receiptId" = $1 AND "userId" = $2 AND "jobId" = $3 LIMIT 2 FOR UPDATE`,
     [scope.approvalId, scope.userId, scope.jobId],
   )
+  if (attempts.rows.length === 0) return { proof: null, denial: "attempt_rows_missing" }
+  if (attempts.rows.length > 1) return { proof: null, denial: "attempt_rows_multiple" }
   const attempt = attempts.rows[0]
-  if (attempts.rows.length !== 1 || !attempt?.id || attempt.userId !== scope.userId || attempt.jobId !== scope.jobId
-    || attempt.receiptId !== scope.approvalId || attempt.constraintHash !== scope.constraintHash || attempt.state !== "reserved") return { proof: null, denial: "attempt_invalid" }
+  if (!attempt?.id) return { proof: null, denial: "attempt_id_missing" }
+  if (attempt.userId !== scope.userId || attempt.jobId !== scope.jobId || attempt.receiptId !== scope.approvalId) {
+    return { proof: null, denial: "attempt_identity_mismatch" }
+  }
+  if (attempt.constraintHash !== scope.constraintHash) return { proof: null, denial: "attempt_constraint_mismatch" }
+  if (attempt.state !== "reserved") return { proof: null, denial: "attempt_state_not_reserved" }
 
   const approvals = createPgApprovalStore(pool, { userId: scope.userId })
   const approval = await approvals.inspectSubmissionInTransaction(client, scope.approvalId, scope)
