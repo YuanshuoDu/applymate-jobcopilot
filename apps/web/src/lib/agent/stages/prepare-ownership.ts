@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client'
 import { db } from '@/lib/db'
 import { AgentExecutionCancelledError, refreshAgentExecutionAttempt } from '../execution-control'
+import { acquireSourceMaterialFence } from '../source-material-fence'
 import type { PipelineCtx, ScoredJob } from '../types'
 
 export const PREPARE_CHECKPOINT = 'tailoring_and_cover_letter'
@@ -159,10 +160,12 @@ export async function withPrepareOwnership<T>(
   sj: ScoredJob,
   ctx: PipelineCtx,
   write: (tx: Prisma.TransactionClient) => Promise<T>,
+  options: Readonly<{ fenceResumeSourceMaterial?: boolean }> = {},
 ): Promise<T> {
   assertPrepareNotAborted(ctx)
   if (!analysisFenceDate(sj) && !canReenterTokenlessPrepare(sj, ctx)) throw new PrepareOwnershipLostError()
   const result = await db.$transaction(async tx => {
+    if (options.fenceResumeSourceMaterial) await acquireSourceMaterialFence(tx, [ctx.userId])
     assertPrepareNotAborted(ctx)
     const attemptCurrent = await refreshExecutionAttempt(tx, ctx)
     assertPrepareNotAborted(ctx)

@@ -238,6 +238,8 @@ describe("runAgentPipeline", () => {
         dailyLimit: 4, autoApply: true, requireApproval: false,
       }),
     }));
+    expect(mocks.findResume).toHaveBeenCalledOnce();
+    expect(mocks.findResume).toHaveBeenCalledWith({ where: { userId: "user_1", isDefault: true } });
     expect(mocks.finalize).toHaveBeenCalledWith(expect.objectContaining({ status: "completed" }));
     expect(mocks.executionUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ attemptCount: 1, status: "running" }),
@@ -342,6 +344,9 @@ describe("runAgentPipeline", () => {
       schemaVersion: "agent-harness.v2.scheduled-pipeline-claim.v1", key: continuationKey, claimToken: scheduledClaimToken, owner: scheduledOwner,
     } };
     await expect(runAgentPipeline(scheduledRunInput(initialState))).resolves.toEqual(scheduledProof);
+    expect(mocks.findResume).toHaveBeenCalledOnce();
+    expect(mocks.findResume).toHaveBeenCalledWith({ where: { userId: "user_1" },
+      orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }, { id: "desc" }] });
     expect(mocks.runScheduledTaskGraphAnalyzeOnly).toHaveBeenCalledWith(expect.objectContaining({
       owner: scheduledOwner, continuationKey, claimToken: scheduledClaimToken, state: initialState,
       context: expect.objectContaining({ executionAttempt: { id: "execution_1", attemptCount: 0 } }),

@@ -23,7 +23,10 @@ export async function withApplicationAuditLock<T>(
 ): Promise<T | null> {
   try {
     return await db.$transaction(async tx => {
-      if (options?.sourceMaterialFence === true) await acquireSourceMaterialFence(tx, [scope.userId])
+      if (options?.sourceMaterialFence === true) {
+        // Keep audit Job/Resume locks in the same order as scheduled Gate source reads.
+        await acquireSourceMaterialFence(tx, [scope.userId])
+      }
       const jobs = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
         SELECT "id" FROM "Job" WHERE "id" = ${scope.jobId} AND "userId" = ${scope.userId} FOR UPDATE
       `)

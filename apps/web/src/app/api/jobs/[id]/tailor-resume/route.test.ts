@@ -73,7 +73,6 @@ vi.mock('@/lib/application-audit-transaction', () => ({
   lockApplicationAuditMaterials: mocks.lockMaterials,
   AuditMaterialBusyError: class AuditMaterialBusyError extends Error {},
 }))
-
 function fixtureTx() {
   return {
     job: { findFirst: async () => fixtureJob },
@@ -171,6 +170,7 @@ describe('tailor resume API', () => {
     expect(response.status).toBe(200)
     expect(mocks.modelChat).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ content: expect.stringContaining('CONFIRMED PERSONA') })]), expect.any(Object), 2000)
     expect(mocks.resumeCreate).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ parentResumeId: 'resume_base', content: { summary: 'Backend engineer building TypeScript systems' } }) }))
+    expect(mocks.withAuditLock).toHaveBeenNthCalledWith(1, { userId: 'user_1', jobId: 'job_1' }, expect.any(Function), { sourceMaterialFence: true })
     expect(mocks.withAuditLock).toHaveBeenLastCalledWith({ userId: 'user_1', jobId: 'job_1' }, expect.any(Function), { sourceMaterialFence: true })
     expect(mocks.modelChat.mock.invocationCallOrder[0]).toBeLessThan(mocks.withAuditLock.mock.invocationCallOrder.at(-1)!)
     expect(mocks.resumeUpdate).not.toHaveBeenCalled()
@@ -365,6 +365,7 @@ describe('tailor resume API', () => {
     expect(mocks.modelChat.mock.calls[0][0][0].content).toContain(`ORIGINAL RESUME EVIDENCE:\n${JSON.stringify(source, null, 2)}`)
     expect(mocks.resumeVersionCreate).toHaveBeenCalledWith({ data: { resumeId: 'resume_tailored', userId: 'user_1', content: current, name: 'Tailored' } })
     expect(mocks.resumeUpdateMany).toHaveBeenCalledWith({ where: { id: 'resume_tailored', userId: 'user_1', targetJobId: 'job_1', kind: 'adapted', origin: 'ai-adapted', parentResumeId: 'resume_base', updatedAt: new Date('2026-01-01T00:00:00Z'), content: { equals: current } }, data: { content: { ...current, experience: [{ role: 'Developer' }, { role: 'Supported second role' }] } } })
+    expect(mocks.withAuditLock).toHaveBeenNthCalledWith(1, { userId: 'user_1', jobId: 'job_1' }, expect.any(Function), { sourceMaterialFence: true })
     expect(mocks.withAuditLock).toHaveBeenLastCalledWith({ userId: 'user_1', jobId: 'job_1' }, expect.any(Function), { sourceMaterialFence: true })
     expect(mocks.modelChat.mock.invocationCallOrder[0]).toBeLessThan(mocks.withAuditLock.mock.invocationCallOrder.at(-1)!)
     expect(mocks.resumeCreate).not.toHaveBeenCalled()

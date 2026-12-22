@@ -1,56 +1,65 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const mocks = vi.hoisted(() => ({ transaction: vi.fn(), query: vi.fn(), acquireFence: vi.fn() }))
+const mocks = vi.hoisted(() => ({ transaction: vi.fn(), query: vi.fn() }))
 vi.mock('@/lib/db', () => ({ db: { $transaction: mocks.transaction } }))
-vi.mock('@/lib/agent/source-material-fence', () => ({ acquireSourceMaterialFence: mocks.acquireFence }))
 import { AuditMaterialBusyError, lockApplicationAuditMaterials, withApplicationAuditLock } from './application-audit-transaction'
 
 const scope = { userId: 'user_1', jobId: 'job_1' }
-let transactionClient: { $queryRaw: typeof mocks.query }
+
+function rawQueryText(value: unknown): string {
+  if (Array.isArray(value)) return value.filter((part): part is string => typeof part === 'string').join('?')
+  if (!value || typeof value !== 'object') return ''
+  const record = value as Record<string, unknown>
+  if (Array.isArray(record.strings)) return record.strings.filter((part): part is string => typeof part === 'string').join('?')
+  return typeof record.sql === 'string' ? record.sql : ''
+}
+
+function rawQueryValues(args: unknown[]): unknown[] {
+  const templateValues = args.slice(1)
+  if (templateValues.length > 0) return templateValues
+  const first = args[0]
+  if (!first || typeof first !== 'object' || Array.isArray(first)) return []
+  const values = (first as Record<string, unknown>).values
+  return Array.isArray(values) ? values : []
+}
 
 describe('application audit transaction', () => {
   beforeEach(() => {
     vi.resetAllMocks()
-    transactionClient = { $queryRaw: mocks.query }
-    mocks.transaction.mockImplementation((callback: (tx: unknown) => unknown) => callback(transactionClient))
+    mocks.transaction.mockImplementation((callback: (tx: unknown) => unknown) => callback({ $queryRaw: mocks.query }))
   })
 
-  it('runs a decision only after locking the owned job', async () => {
-    mocks.query.mockResolvedValue([{ id: 'job_1' }])
+  it('runs a decision after locking the owned job without opting into the source fence', async () => {
+    mocks.query.mockResolvedValueOnce([{ id: 'job_1' }])
     const decision = vi.fn().mockResolvedValue('locked')
     await expect(withApplicationAuditLock(scope, decision)).resolves.toBe('locked')
-    expect(mocks.query.mock.calls[0][0].strings.join('?')).toContain('FOR UPDATE')
-    expect(mocks.query.mock.calls[0][0].values).toEqual(['job_1', 'user_1'])
-    expect(decision).toHaveBeenCalledTimes(1)
-    expect(mocks.acquireFence).not.toHaveBeenCalled()
-  })
-
-  it('takes the explicit source fence before the owned Job lock in the same transaction', async () => {
-    const order: string[] = []
-    mocks.acquireFence.mockImplementation(async () => { order.push('source fence') })
-    mocks.query.mockImplementation(async () => { order.push('Job lock'); return [{ id: 'job_1' }] })
-    const decision = vi.fn(async () => { order.push('decision'); return 'locked' })
-
-    await expect(withApplicationAuditLock(scope, decision, { sourceMaterialFence: true })).resolves.toBe('locked')
-
-    expect(mocks.acquireFence).toHaveBeenCalledWith(transactionClient, ['user_1'])
     expect(mocks.query).toHaveBeenCalledTimes(1)
-    expect(order).toEqual(['source fence', 'Job lock', 'decision'])
+    expect(rawQueryText(mocks.query.mock.calls[0]?.[0])).toContain('FOR UPDATE')
+    expect(rawQueryText(mocks.query.mock.calls[0]?.[0])).not.toContain('pg_advisory_xact_lock')
+    expect(rawQueryValues(mocks.query.mock.calls[0] ?? [])).toEqual(['job_1', 'user_1'])
+    expect(decision).toHaveBeenCalledTimes(1)
   })
 
-  it('does not proceed to the Job lock or decision when the explicit fence fails', async () => {
-    const error = new Error('source fence failed')
-    mocks.acquireFence.mockRejectedValueOnce(error)
-
-    await expect(withApplicationAuditLock(scope, vi.fn(), { sourceMaterialFence: true })).rejects.toBe(error)
-
-    expect(mocks.query).not.toHaveBeenCalled()
+  it('takes the source fence before the owned Job lock when requested', async () => {
+    mocks.query
+      .mockResolvedValueOnce([{ transaction_id: '31', lock_acquired: '' }])
+      .mockResolvedValueOnce([{ transaction_id: '31' }])
+      .mockResolvedValueOnce([{ id: 'job_1' }])
+    const decision = vi.fn().mockResolvedValue('locked')
+    await expect(withApplicationAuditLock(scope, decision, { sourceMaterialFence: true })).resolves.toBe('locked')
+    expect(mocks.query).toHaveBeenCalledTimes(3)
+    expect(rawQueryText(mocks.query.mock.calls[0]?.[0])).toContain('pg_advisory_xact_lock')
+    expect(rawQueryText(mocks.query.mock.calls[1]?.[0])).toContain('pg_current_xact_id')
+    expect(rawQueryText(mocks.query.mock.calls[2]?.[0])).toContain('FOR UPDATE')
+    expect(rawQueryValues(mocks.query.mock.calls[2] ?? [])).toEqual(['job_1', 'user_1'])
+    expect(decision).toHaveBeenCalledTimes(1)
   })
 
   it('does not run a decision for an absent or foreign job', async () => {
-    mocks.query.mockResolvedValue([])
+    mocks.query.mockResolvedValueOnce([])
     const decision = vi.fn()
     await expect(withApplicationAuditLock(scope, decision)).resolves.toBeNull()
+    expect(mocks.query).toHaveBeenCalledTimes(1)
     expect(decision).not.toHaveBeenCalled()
   })
 
@@ -58,10 +67,10 @@ describe('application audit transaction', () => {
     mocks.query.mockResolvedValueOnce([{ id: 'resume_1' }]).mockResolvedValueOnce([{ id: 'letter_1' }])
     const tx = { $queryRaw: mocks.query } as never
     await expect(lockApplicationAuditMaterials(tx, scope, 'resume_1', 'letter_1')).resolves.toBe(true)
-    expect(mocks.query.mock.calls[0][0].values).toEqual(['resume_1', 'user_1'])
-    expect(mocks.query.mock.calls[1][0].values).toEqual(['letter_1', 'user_1', 'job_1'])
-    expect(mocks.query.mock.calls[0][0].strings.join('?')).toContain('FOR UPDATE NOWAIT')
-    expect(mocks.query.mock.calls[1][0].strings.join('?')).toContain('FOR UPDATE NOWAIT')
+    expect(rawQueryValues(mocks.query.mock.calls[0] ?? [])).toEqual(['resume_1', 'user_1'])
+    expect(rawQueryValues(mocks.query.mock.calls[1] ?? [])).toEqual(['letter_1', 'user_1', 'job_1'])
+    expect(rawQueryText(mocks.query.mock.calls[0]?.[0])).toContain('FOR UPDATE NOWAIT')
+    expect(rawQueryText(mocks.query.mock.calls[1]?.[0])).toContain('FOR UPDATE NOWAIT')
     mocks.query.mockReset().mockResolvedValueOnce([])
     await expect(lockApplicationAuditMaterials(tx, scope, 'resume_1', 'letter_1')).resolves.toBe(false)
     expect(mocks.query).toHaveBeenCalledTimes(1)

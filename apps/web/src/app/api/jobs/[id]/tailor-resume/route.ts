@@ -16,6 +16,8 @@ import { requireLegacyPolicy } from '@/lib/agent/policy/legacy'
 import { auditJobBasisHash } from '@/lib/application-audit-operation'
 import { AuditMaterialBusyError, withApplicationAuditLock } from '@/lib/application-audit-transaction'
 import { guardedRepairBasis, persistAdaptedResume } from './persist-adapted-resume'
+import { cloneResumeRepairContent, parseResumeAfterValue, sameResumeSectionShape,
+  sectionsForAuditRepair, stringifyResumeSection, TAILORABLE_RESUME_SECTIONS } from '@/lib/application-tailor-resume-repair'
 
 type Params = { params: Promise<{ id: string }> }
 
@@ -30,57 +32,6 @@ type ChangeDetail = {
 type TailoredSection = {
   after?: unknown
   reason?: string
-}
-
-const SECTIONS = ['summary', 'skills', 'experience', 'education', 'projects', 'certifications'] as const
-
-function cloneJson<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T
-}
-
-function stringifySection(value: unknown): string {
-  if (typeof value === 'string') return value
-  return JSON.stringify(value ?? null, null, 2)
-}
-
-function parseAfterValue(after: unknown): unknown {
-  if (typeof after !== 'string') return after
-  try {
-    return JSON.parse(after)
-  } catch {
-    return after
-  }
-}
-
-function sameSectionShape(before: unknown, after: unknown): boolean {
-  if (Array.isArray(before)) return Array.isArray(after)
-  if (before && typeof before === 'object') return Boolean(after && typeof after === 'object' && !Array.isArray(after))
-  return after !== null && typeof before === typeof after
-}
-
-function sectionsForAuditRepair(findings: ApplicationAuditFinding[]) {
-  const matches: Array<typeof SECTIONS[number]> = []
-  for (const finding of findings.filter(item => item && item.area === 'resume' && item.severity !== 'pass')) {
-    if (finding.target) {
-      if (!SECTIONS.includes(finding.target as typeof SECTIONS[number])) return null
-      matches.push(finding.target as typeof SECTIONS[number])
-      continue
-    }
-    const text = `${finding.title} ${finding.evidence} ${finding.action}`.toLowerCase()
-    const inferred: Array<typeof SECTIONS[number]> = []
-    const add = (section: typeof SECTIONS[number], terms: string[]) => {
-      if (terms.some(term => text.includes(term))) inferred.push(section)
-    }
-    add('experience', ['experience', 'employer', 'employment', 'company', 'role', 'title', 'date', 'duration'])
-    add('summary', ['summary', 'profile', 'headline'])
-    add('skills', ['skill', 'technology', 'tooling'])
-    add('education', ['education', 'degree', 'university'])
-    add('projects', ['project', 'portfolio'])
-    add('certifications', ['certification', 'certificate', 'credential'])
-    if (inferred.length !== 1) return null
-    matches.push(inferred[0])
-  }
-  return matches.length ? [...new Set(matches)] : null
 }
 
 export async function POST(req: NextRequest, { params }: Params) {
@@ -124,7 +75,8 @@ export async function POST(req: NextRequest, { params }: Params) {
   if (forceRetailor) {
     if (typeof auditReceiptSignature !== 'string' || !/^[a-f0-9]{64}$/.test(auditReceiptSignature)
       || typeof auditOperationId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(auditOperationId)) return err('Run the independent audit again before applying a correction.', 409)
-    try { repairBasis = await withApplicationAuditLock(scope, tx => guardedRepairBasis(tx, scope, resumeId, auditReceiptSignature, auditOperationId)) }
+    try { repairBasis = await withApplicationAuditLock(scope,
+      tx => guardedRepairBasis(tx, scope, resumeId, auditReceiptSignature, auditOperationId), { sourceMaterialFence: true }) }
     catch (error) { return error instanceof AuditMaterialBusyError ? err('The application materials are being changed. Refresh before applying a correction.', 409) : err('The review status could not be read. Refresh before applying a correction.', 503) }
     if (!repairBasis || repairBasis.resume.updatedAt.getTime() !== resume.updatedAt.getTime()
       || auditJobBasisHash(repairBasis.job) !== auditJobBasisHash(job) || repairBasis.job.keywords !== job.keywords) return err('The audit or application materials changed. Run the audit again.', 409)
@@ -155,21 +107,21 @@ export async function POST(req: NextRequest, { params }: Params) {
   if (!resumeContent || typeof resumeContent !== 'object' || Array.isArray(resumeContent)) return err('The selected resume content is unavailable.', 409)
   const persona = await buildPersona(prep.userId, 'tailor')
   const evidence = await personaEvidenceContext(prep.userId, 'tailor', `${job.role} ${job.description}`).catch(() => '')
-  const adaptedContent = cloneJson(resumeContent)
+  const adaptedContent = cloneResumeRepairContent(resumeContent)
   const changes: ChangeDetail[] = []
   const resumeFindings: ApplicationAuditFinding[] = repairBasis
     ? repairBasis.operation.audit.audit.findings.filter(finding => finding.area === 'resume' && finding.severity !== 'pass' && finding.resolution !== 'evidence_needed' && !finding.applied) : []
   if (forceRetailor && !resumeFindings.length) return err('Select a resume review issue before applying an automatic correction.', 400)
   if (forceRetailor && resumeFindings.length > 6) return err('Too many resume issues to correct at once. Open the resume and review them manually.', 422)
   const corrections = resumeFindings.map(finding => `- ${finding.area}: ${finding.title}. Required correction: ${finding.action}`)
-  const sectionsToTailor = forceRetailor ? sectionsForAuditRepair(resumeFindings) : SECTIONS
+  const sectionsToTailor = forceRetailor ? sectionsForAuditRepair(resumeFindings) : TAILORABLE_RESUME_SECTIONS
   if (!sectionsToTailor) return err('The affected resume section is unclear. Open the resume and edit it manually.', 422)
 
   for (const section of sectionsToTailor) {
     const currentValue = resumeContent[section]
     if (currentValue === undefined || currentValue === null) continue
 
-    const before = stringifySection(currentValue)
+    const before = stringifyResumeSection(currentValue)
     const prompt = [
       'You are an expert ATS resume editor.',
       'Tailor the provided resume section to the target job while preserving truthful candidate facts.',
@@ -196,14 +148,14 @@ export async function POST(req: NextRequest, { params }: Params) {
       const parsed = parseAiJson<TailoredSection>(result.text)
       if (parsed.after === undefined) continue
 
-      const afterValue = parseAfterValue(parsed.after)
-      if (forceRetailor && !sameSectionShape(currentValue, afterValue)) continue
+      const afterValue = parseResumeAfterValue(parsed.after)
+      if (forceRetailor && !sameResumeSectionShape(currentValue, afterValue)) continue
       adaptedContent[section] = afterValue
       changes.push({
         section,
         field: section,
         before,
-        after: stringifySection(afterValue),
+        after: stringifyResumeSection(afterValue),
         reason: parsed.reason || 'Tailored to better match the target job description.',
       })
     } catch (e) {

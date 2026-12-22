@@ -24,9 +24,11 @@ import { runScheduledGatePrepareRootQuestion } from "./scheduled-gate-prepare-ro
 const DB_PATH = "@/lib/db"
 const GATE_SERVICE_PATH = "@/lib/agent/scheduled-taskgraph-run-service"
 
-export type ScheduledGatePrepareFixtureOptions = Readonly<{ jobCount?: number; scoutCount?: number; selectedJobCount?: number }>
+export type ScheduledGatePrepareFixtureOptions = Readonly<{ jobCount?: number; scoutCount?: number; selectedJobCount?: number;
+  resumeSelection?: "default" | "same_timestamp_no_default"; includeTailorWriterInput?: boolean }>
 export type ScheduledGatePrepareFixture = Readonly<{
   ids: ScheduledGatePrepareSeedFixture["ids"] & { prepareTaskId: string; gateTaskId?: string }
+  analyzeResumeId: string
   jobIds: readonly string[]; selectedJobIds: readonly string[]; jobRecords: ScheduledGatePrepareSeedFixture["jobRecords"]
   snapshot: ScheduledGatePrepareSeedFixture["snapshot"]; scheduleSnapshot: ScheduledGatePrepareSeedFixture["scheduleSnapshot"]
   graphScope: ScheduledGatePrepareSeedFixture["graphScopeV1"]
@@ -51,8 +53,7 @@ export async function createScheduledGatePrepareFixture(pool: Pool, redisUrl: st
   const seed = await seedScheduledGatePrepareFixture(pool, { jobCount: options.jobCount ?? 1,
     ...(options.scoutCount === undefined ? {} : { scoutCount: options.scoutCount }),
     ...(options.selectedJobCount === undefined ? {} : { selectedJobCount: options.selectedJobCount }) })
-  const bridge = createBridge(pool, seed)
-  const analyze = await bridge(seed.ownerV1)
+  const bridge = createBridge(pool, seed), analyze = await bridge(seed.ownerV1)
   if (analyze.status !== "ready") throw new Error(`scheduled_gate_prepare_analyze_${analyze.reasonCode}`)
   const attestationV1 = analyze.attestation, executionOwner = seed.executionOwner
   const initialContinuationKey = scheduledTaskGraphContinuationKey(seed.ownerV1, attestationV1,
@@ -60,10 +61,28 @@ export async function createScheduledGatePrepareFixture(pool: Pool, redisUrl: st
   const claimToken = `scheduled-gate-prepare-claim-${randomUUID()}`
   const claimOwner = { ...seed.ownerV1, ...executionOwner }
   const resumeId = `scheduled-gate-resume-${seed.ids.turnId}`
-  await pool.query(`INSERT INTO "Resume" ("id", "userId", "name", "content", "kind", "origin", "isDefault", "createdAt", "updatedAt")
-    VALUES ($1, $2, 'Fixture Base Resume', $3::jsonb, 'base', 'manual', true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-  [resumeId, seed.ids.userId, JSON.stringify(SCHEDULED_GATE_BASE_RESUME)])
-  const sourceFingerprintsByJob = await readAnalyzeSourceFingerprints(pool, seed, resumeId)
+  const tiedAt = "2026-12-01T12:00:00.000Z"
+  const sameTimestampNoDefault = options.resumeSelection === "same_timestamp_no_default"
+  if (sameTimestampNoDefault) {
+    await pool.query(`INSERT INTO "Resume" ("id", "userId", "name", "content", "kind", "origin", "isDefault", "createdAt", "updatedAt")
+      VALUES ($1, $2, 'Fixture Base Resume', $3::jsonb, 'base', 'manual', false, $4::timestamptz, $4::timestamptz),
+        ($5, $2, 'Fixture Tied Resume', $6::jsonb, 'base', 'manual', false, $4::timestamptz, $4::timestamptz)`,
+    [resumeId, seed.ids.userId, JSON.stringify(SCHEDULED_GATE_BASE_RESUME), tiedAt, `0-${resumeId}`, JSON.stringify({ summary: "Other tied resume" })])
+  } else {
+    if (options.resumeSelection !== undefined && options.resumeSelection !== "default") throw new RangeError("scheduled_gate_resume_selection_invalid")
+    await pool.query(`INSERT INTO "Resume" ("id", "userId", "name", "content", "kind", "origin", "isDefault", "createdAt", "updatedAt")
+      VALUES ($1, $2, 'Fixture Base Resume', $3::jsonb, 'base', 'manual', true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+    [resumeId, seed.ids.userId, JSON.stringify(SCHEDULED_GATE_BASE_RESUME)])
+  }
+  if (options.includeTailorWriterInput) await pool.query(`INSERT INTO "Resume" ("id", "userId", "name", "content", "kind", "origin", "isDefault", "createdAt", "updatedAt")
+    VALUES ($1, $2, 'Fixture Tailor Input', $3::jsonb, 'base', 'manual', false,
+      COALESCE($4::timestamptz, CURRENT_TIMESTAMP - INTERVAL '1 day'), COALESCE($4::timestamptz, CURRENT_TIMESTAMP - INTERVAL '1 day'))`,
+  [`scheduled-tailor-input-${seed.ids.turnId}`, seed.ids.userId,
+    JSON.stringify({ summary: "Grounded fixture summary for a route-level tailor request" }),
+    sameTimestampNoDefault ? new Date(Date.parse(tiedAt) - 1) : null])
+  const analyzeResumeId = sameTimestampNoDefault ? await selectedAnalyzeResumeId(pool, seed.ids.userId) : resumeId
+  if (sameTimestampNoDefault && analyzeResumeId !== resumeId) throw new Error("scheduled_gate_prepare_analyze_resume_selection_mismatch")
+  const sourceFingerprintsByJob = await readAnalyzeSourceFingerprints(pool, seed, analyzeResumeId, !sameTimestampNoDefault)
   const checkpointState = analyzeCheckpoint(seed, claimOwner, claimToken, initialContinuationKey, attestationV1, sourceFingerprintsByJob)
   const checkpointDigest = await digestScheduledAnalyzeCheckpoint(checkpointState)
   await pool.query(`INSERT INTO "agent_executions"
@@ -85,7 +104,7 @@ export async function createScheduledGatePrepareFixture(pool: Pool, redisUrl: st
     resumed.handoff, resumed.claimToken, ready.prepareProof, prepare.choiceWaitId)
   const preparedIds = scheduledGatePreparedJobIds(ready.prepareProof)
   if (!preparedIds) throw new Error("scheduled_gate_prepare_prepared_job_ids_invalid")
-  return { ids: { ...seed.ids, prepareTaskId: ready.prepareTaskId }, jobIds: seed.jobIds, selectedJobIds: seed.selectedJobIds,
+  return { ids: { ...seed.ids, prepareTaskId: ready.prepareTaskId }, analyzeResumeId, jobIds: seed.jobIds, selectedJobIds: seed.selectedJobIds,
     jobRecords: seed.jobRecords,
     snapshot: seed.snapshot, scheduleSnapshot: seed.scheduleSnapshot, graphScope: currentScope, owner: currentOwner,
     turnLease: resumed.turnLease, turnExecutionOwner: resumed.turnExecutionOwner, executionOwner,
@@ -130,7 +149,7 @@ function analyzeCheckpoint(seed: ScheduledGatePrepareSeedFixture, owner: Schedul
     scoutedJobs: selectedJobRecords, scoredJobs: seed.scoredJobs, analysisFailed: 0,
     scheduledTaskGraphAnalyzeSourceFingerprints: sourceFingerprintsByJob }
 }
-async function readAnalyzeSourceFingerprints(pool: Pool, seed: ScheduledGatePrepareSeedFixture, resumeId: string):
+async function readAnalyzeSourceFingerprints(pool: Pool, seed: ScheduledGatePrepareSeedFixture, resumeId: string, isDefault: boolean):
   Promise<Readonly<Record<string, Readonly<{ version: string; digest: string }>>>> {
   const scoredJobIds = seed.scoredJobs.map(scored => scored.job.id)
   if (new Set(scoredJobIds).size !== scoredJobIds.length) throw new Error("scheduled_gate_prepare_scored_job_ids_invalid")
@@ -140,9 +159,9 @@ async function readAnalyzeSourceFingerprints(pool: Pool, seed: ScheduledGatePrep
   const sourceJobsById = new Map(sourceJobsResult.rows.map(job => [job.id, job]))
   if (sourceJobsById.size !== scoredJobIds.length) throw new Error("scheduled_gate_prepare_scored_job_source_missing")
   const resumeResult = await pool.query<{ id: string; content: unknown }>(`SELECT "id", "content" FROM "Resume"
-    WHERE "id"=$1 AND "userId"=$2 AND "isDefault"=true`, [resumeId, seed.ids.userId])
+    WHERE "id"=$1 AND "userId"=$2 AND "isDefault"=$3`, [resumeId, seed.ids.userId, isDefault])
   const resume = resumeResult.rows[0]
-  if (!resume) throw new Error("scheduled_gate_prepare_default_resume_missing")
+  if (!resume) throw new Error("scheduled_gate_prepare_selected_resume_missing")
   const analyzeSourceModulePath = "@/lib/agent/stages/analyze-model-input"
   const analyzeSourceModule = await import(analyzeSourceModulePath) as unknown as {
     createAnalyzeSourceFingerprint(input: { userId: string; jobId: string
@@ -159,6 +178,20 @@ async function readAnalyzeSourceFingerprints(pool: Pool, seed: ScheduledGatePrep
       job: { company: job.company, role: job.role, location: job.location, description: job.description, source: job.source, url: job.url },
       resumeId: resume.id, resumeText })]
   }))
+}
+async function selectedAnalyzeResumeId(pool: Pool, userId: string): Promise<string> {
+  const modulePath = "@/lib/agent/stages/analyze-model-input"
+  const analyze = await import(modulePath) as unknown as { analyzeResumeSelectionOrderBy(): ReadonlyArray<Readonly<Record<string, unknown>>> }
+  const allowed = new Set(["isDefault", "createdAt", "id"])
+  const order = analyze.analyzeResumeSelectionOrderBy().flatMap(entry => Object.entries(entry).map(([field, direction]) => {
+    if (!allowed.has(field) || direction !== "desc") throw new Error("scheduled_gate_analyze_resume_order_invalid")
+    return `"${field}" DESC`
+  }))
+  if (order.length !== 3 || new Set(order).size !== 3) throw new Error("scheduled_gate_analyze_resume_order_invalid")
+  const result = await pool.query<{ id: string }>(`SELECT "id" FROM "Resume" WHERE "userId"=$1 ORDER BY ${order.join(", ")} LIMIT 1`, [userId])
+  const id = result.rows[0]?.id
+  if (typeof id !== "string") throw new Error("scheduled_gate_analyze_resume_missing")
+  return id
 }
 async function runPrepare(pool: Pool, redisUrl: string, seed: ScheduledGatePrepareSeedFixture,
   owner: ScheduledAutomationPipelineOwner, turnOwner: TurnExecutionOwnerFence,
