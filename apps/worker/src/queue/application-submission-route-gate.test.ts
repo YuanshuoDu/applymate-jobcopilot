@@ -86,6 +86,7 @@ describe("paused reviewed request before the database start fence", () => {
       fallback: vi.fn().mockResolvedValue(undefined), request: () => request,
     };
     const state = {
+      queueCatchStarted: false,
       approvedTurnScope: scope, armedSubmissionIntent: intent as typeof intent | null, stopController: new AbortController(),
       submissionCandidateSeen: false, submissionRequestStarted: false, submissionExecutionStartAttempted: false,
       submissionFenceUnavailable: false, submissionAcknowledgementUncertain: false,
@@ -121,8 +122,10 @@ describe("paused reviewed request before the database start fence", () => {
   it("passes the exact still-paused request to the sole release while holding the fence, and requires its acknowledgement", async () => {
     const verify = vi.fn().mockResolvedValue(true);
     const afterFenceCommitted = vi.fn();
+    const observeRoutePhase = vi.fn();
     let acknowledge!: () => void;
-    const release = vi.fn<ReviewedSubmissionRelease>(() => new Promise(resolve => { acknowledge = () => resolve({ status: "started", attemptToken: START_TOKEN }); }));
+    const release = Object.assign(vi.fn<ReviewedSubmissionRelease>(() => new Promise(resolve => { acknowledge = () => resolve({ status: "started", attemptToken: START_TOKEN }); })),
+      { observeRoutePhase });
     const fixture = paused({ kind: "reviewed-required", verify, release, afterFenceCommitted });
     const work = fixture.handle();
     await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
@@ -131,6 +134,9 @@ describe("paused reviewed request before the database start fence", () => {
     expect(mocks.acquire).toHaveBeenCalledExactlyOnceWith(expect.anything(), scope);
     expect(verify.mock.invocationCallOrder[0]).toBeLessThan(mocks.acquire.mock.invocationCallOrder[0]!);
     expect(mocks.acquire.mock.invocationCallOrder[0]).toBeLessThan(release.mock.invocationCallOrder[0]!);
+    expect(observeRoutePhase.mock.calls.map(([phase]) => phase)).toEqual([
+      "candidate_request", "candidate_selected", "verification_accepted", "fence_requested", "fence_ready", "release_invoked",
+    ]);
     expect(fixture.state.pendingSubmissionFence).toMatchObject({ state: "ready" });
     expect(fixture.state.submissionRequestStarted).toBe(false);
     expect(fixture.lifecycle.releaseSubmissionFence).not.toHaveBeenCalled();
@@ -139,6 +145,7 @@ describe("paused reviewed request before the database start fence", () => {
     const duplicate = { ...fixture.controls, abort: vi.fn().mockResolvedValue(undefined) };
     await fixture.handle(duplicate);
     expect(duplicate.abort).toHaveBeenCalledExactlyOnceWith("aborted");
+    expect(observeRoutePhase.mock.calls.map(([phase]) => phase).slice(-2)).toEqual(["candidate_request", "duplicate_candidate"]);
     acknowledge();
     await work;
     expect(fixture.state.submissionRequestStarted).toBe(true);
@@ -176,6 +183,29 @@ describe("paused reviewed request before the database start fence", () => {
       expect(fixture.controls.fallback).not.toHaveBeenCalled();
     },
   );
+
+  it("reports a closed verification denial before acquiring the submit fence", async () => {
+    const observeRoutePhase = vi.fn();
+    const release = Object.assign(fakeRelease(), { observeRoutePhase });
+    const fixture = paused({ kind: "reviewed-required", verify: vi.fn().mockResolvedValue(false), release });
+    await fixture.handle();
+    expect(observeRoutePhase.mock.calls.map(([phase]) => phase)).toEqual([
+      "candidate_request", "candidate_selected", "verification_rejected",
+    ]);
+    expect(mocks.acquire).not.toHaveBeenCalled();
+  });
+
+  it("reports the queue catch gate before aborting the exact reviewed request", async () => {
+    const observeRoutePhase = vi.fn();
+    const release = Object.assign(fakeRelease(), { observeRoutePhase });
+    const fixture = paused({ kind: "reviewed-required", verify: vi.fn().mockReturnValue(true), release });
+    fixture.state.queueCatchStarted = true;
+    await fixture.handle();
+    expect(observeRoutePhase.mock.calls.map(([phase]) => phase)).toEqual(["queue_catch_started"]);
+    expect(fixture.controls.abort).toHaveBeenCalledExactlyOnceWith("aborted");
+    expect(mocks.acquire).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
+  });
 
   it("honors Stop while the matching reviewed request is being checked", async () => {
     const verify = vi.fn(async () => { fixture.state.stopController.abort(); return true; });

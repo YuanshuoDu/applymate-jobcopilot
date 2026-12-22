@@ -7,11 +7,14 @@ import { UNCONFIRMED_SUBMISSION_MESSAGE } from "../db/submission-guard.js";
 import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/application-submission-probe.js";
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
-const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
-
+import {
+  isReviewedSubmissionStartAck, reportReviewedSubmissionRoutePhase, waitForSubmissionAcknowledgement,
+  type ReviewedSubmissionRelease, type ReviewedSubmissionRoutePhase, type ReviewedSubmissionRoutePhaseObserver,
+  type ReviewedSubmissionStartAck,
+} from "./application-submission-route-protocol.js";
 /** Acknowledge only dispatch of this exact paused request through the protected single hop. */
-export type ReviewedSubmissionStartAck = Readonly<{ status: "started" | "not_started" | "uncertain"; attemptToken: string }>;
-export type ReviewedSubmissionRelease = (request: Request, signal: AbortSignal) => Promise<ReviewedSubmissionStartAck>;
+export type { ReviewedSubmissionRelease, ReviewedSubmissionRoutePhase, ReviewedSubmissionRoutePhaseObserver, ReviewedSubmissionStartAck };
+export { waitForSubmissionAcknowledgement };
 export type SubmissionRequestProtection =
   | Readonly<{ kind: "ordinary" }>
   | Readonly<{ kind: "reviewed-required"; release: ReviewedSubmissionRelease; verify: ((request: Request) => boolean | Promise<boolean>) | null; attemptToken: string; afterFenceCommitted?: () => void }>;
@@ -48,17 +51,26 @@ export function createApplicationSubmissionRouteHandler(
     const { state, payload, lifecycle } = context;
     const { applicationTaskId } = payload;
     const abort = (code = "aborted") => route.abort(code).catch(() => undefined);
-    if (state.queueCatchStarted) return abort();
     const request = route.request();
+    const routeObserver = protection.kind === "reviewed-required" && typeof protection.release === "function"
+      ? protection.release.observeRoutePhase : undefined;
+    let protectedCandidate = false;
+    let requestMethod: string;
+    try {
+      requestMethod = request.method().toUpperCase();
+      protectedCandidate = protection.kind === "reviewed-required" && requestMethod === requestIntent.method && request.url() === requestIntent.url;
+    } catch { return abort(); }
+    const reportPhase = (phase: ReviewedSubmissionRoutePhase): void => {
+      if (protectedCandidate) reportReviewedSubmissionRoutePhase(routeObserver, phase);
+    };
+    if (state.queueCatchStarted) { reportPhase("queue_catch_started"); return abort(); }
     const armedIntent = state.armedSubmissionIntent;
     let requestFrame: Frame;
     let requestPage: Page;
-    let requestMethod: string;
     let isNavigationRequest: boolean;
     try {
       requestFrame = request.frame();
       requestPage = requestFrame.page();
-      requestMethod = request.method().toUpperCase();
       isNavigationRequest = request.isNavigationRequest();
     } catch { return abort(); }
     const isSafeRead = requestMethod === "GET" || requestMethod === "HEAD" || requestMethod === "OPTIONS";
@@ -71,6 +83,7 @@ export function createApplicationSubmissionRouteHandler(
     } catch { return abort(); }
     // A pre-existing tab is unrelated. Only the source page can start the approved write.
     if (requestPage !== page) {
+      reportPhase("foreign_page");
       if (pagesPresentWhenArmed.has(requestPage)) {
         if (requestTargetsArmedAction) await route.abort("aborted").catch(() => undefined);
         else await route.fallback().catch(() => undefined);
@@ -85,6 +98,7 @@ export function createApplicationSubmissionRouteHandler(
     }
     // An iframe may not change the armed action or navigate while submit is armed.
     if (requestFrame !== submissionFrame) {
+      reportPhase("foreign_frame");
       if (requestTargetsArmedAction || !isSafeRead || isNavigationRequest) {
         await route.abort("aborted").catch(() => undefined);
       } else {
@@ -93,26 +107,32 @@ export function createApplicationSubmissionRouteHandler(
       return;
     }
     if (state.submissionRequestStarted) {
+      reportPhase("already_started");
       if (requestTargetsArmedAction || !isSafeRead) await route.abort("aborted").catch(() => undefined);
       else await route.fallback().catch(() => undefined);
       return;
     }
+    if (requestTargetsArmedAction) reportPhase("candidate_request");
     if (!requestTargetsArmedAction) {
+      reportPhase("unmatched_request");
       if (isNavigationRequest || !isSafeRead) await route.abort("aborted").catch(() => undefined);
       else await route.fallback().catch(() => undefined);
       return;
     }
     if (!armedIntent || !matchesSubmissionRequest(armedIntent, request)) {
+      reportPhase("armed_intent_mismatch");
       await route.abort("aborted").catch(() => undefined);
       return;
     }
     if (state.submissionCandidateSeen || state.submissionRequestStarted) {
+      reportPhase("duplicate_candidate");
       await route.abort("aborted").catch(() => undefined);
       return;
     }
     // Hold the exact Session -> Turn -> ApplicationTask fence while the named request is paused.
     const reviewed = protection.kind === "reviewed-required" ? { ...protection } : null;
     state.submissionCandidateSeen = true;
+    reportPhase("candidate_selected");
     if (state.submissionFenceTimer) clearTimeout(state.submissionFenceTimer);
     state.submissionFenceTimer = null;
     const work = (async () => {
@@ -122,6 +142,7 @@ export function createApplicationSubmissionRouteHandler(
           const verified = typeof reviewed.release === "function" && isNavigationRequest && await Promise.resolve()
             .then(() => request.redirectedFrom() === null && reviewed.verify?.(request))
             .catch(() => false);
+          reportPhase(verified === true ? "verification_accepted" : "verification_rejected");
           if (verified !== true) {
             state.submissionFenceUnavailable = true;
             await abort("failed");
@@ -130,12 +151,15 @@ export function createApplicationSubmissionRouteHandler(
           }
         }
         if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable) {
+          reportPhase("interrupted_before_fence");
           await abort();
           return;
         }
         state.submissionExecutionStartAttempted = true;
+        reportPhase("fence_requested");
         const fence = await acquireApplicationSubmissionStartFence(getPool(), state.approvedTurnScope!);
         if (fence.state === "uncertain") {
+          reportPhase("fence_uncertain");
           state.pendingSubmissionFence = fence;
           if (reviewed) state.submissionAcknowledgementUncertain = true;
           else state.submissionRequestStarted = true;
@@ -150,13 +174,16 @@ export function createApplicationSubmissionRouteHandler(
           return;
         }
         if (fence.state !== "ready") {
+          reportPhase(fence.state === "stopped" ? "fence_stopped" : "fence_inactive");
           if (fence.state === "stopped") await lifecycle!.interruptStoppedTurn();
           else state.submissionTaskInactive = true;
           await abort();
           return;
         }
+        reportPhase("fence_ready");
         state.pendingSubmissionFence = fence;
         if (state.stopController.signal.aborted || state.turnStopped || state.queueCatchStarted) {
+          reportPhase("interrupted_after_fence");
           await abort();
           await lifecycle!.releaseSubmissionFence(false);
           return;
@@ -164,8 +191,9 @@ export function createApplicationSubmissionRouteHandler(
         continuationAttempted = true;
         const stop = state.stopController.signal;
         if (reviewed) {
+          reportPhase("release_invoked");
           const outcome = await waitForSubmissionAcknowledgement(signal => reviewed.release(request, signal), stop);
-          if (!isStartAck(outcome, reviewed.attemptToken) || outcome.status !== "started") throw new Error("Reviewed request start was not acknowledged.");
+          if (!isReviewedSubmissionStartAck(outcome, reviewed.attemptToken) || outcome.status !== "started") throw new Error("Reviewed request start was not acknowledged.");
           state.submissionRequestStarted = true;
         } else {
           state.submissionRequestStarted = true;
@@ -176,6 +204,7 @@ export function createApplicationSubmissionRouteHandler(
         // The browser route still must not send a second copy after the protected start.
         if (reviewed) await abort();
       } catch (error: unknown) {
+        reportPhase(continuationAttempted ? "release_error" : "fence_error");
         state.submissionFenceUnavailable = true;
         if (continuationAttempted) {
           state.submissionAcknowledgementUncertain = true;
@@ -217,34 +246,4 @@ export function createApplicationSubmissionRouteHandler(
       if (state.submissionRouteState.work === work) state.submissionRouteState.work = null;
     }
   };
-}
-export async function waitForSubmissionAcknowledgement<T>(start: (signal: AbortSignal) => Promise<T>, stop: AbortSignal): Promise<T> {
-  const deadline = new AbortController();
-  const signal = AbortSignal.any([stop, deadline.signal]);
-  const timeout = setTimeout(() => deadline.abort(new Error("Submission route acknowledgement timed out.")), ROUTE_CONTINUATION_ACK_TIMEOUT_MS);
-  timeout.unref?.();
-  let onAbort: (() => void) | null = null;
-  try {
-    signal.throwIfAborted();
-    const interrupted = new Promise<never>((_, reject) => {
-      onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("Submission continuation was interrupted."));
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-    const acknowledged = await Promise.race([interrupted, Promise.resolve().then(() => {
-      signal.throwIfAborted();
-      return start(signal);
-    })]);
-    signal.throwIfAborted();
-    return acknowledged;
-  } finally {
-    clearTimeout(timeout);
-    if (onAbort) signal.removeEventListener("abort", onAbort);
-  }
-}
-function isStartAck(value: unknown, attemptToken: string): value is ReviewedSubmissionStartAck {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  return Object.keys(record).length === 2 && Object.hasOwn(record, "status") && Object.hasOwn(record, "attemptToken")
-    && typeof record.status === "string" && ["started", "not_started", "uncertain"].includes(record.status)
-    && attemptToken.length > 0 && attemptToken.length <= 64 && typeof record.attemptToken === "string" && record.attemptToken.length <= 64 && record.attemptToken === attemptToken;
 }

@@ -1352,6 +1352,11 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
 }
 
 const MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX = "REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC "
+const MULTIPART_ROUTE_GATE_PHASE_PREFIX = "REVIEWED_MULTIPART_GATE_PHASE "
+const MULTIPART_ROUTE_GATE_PHASES = ["candidate_request", "foreign_page", "foreign_frame", "already_started", "unmatched_request",
+  "armed_intent_mismatch", "duplicate_candidate", "candidate_selected", "verification_accepted", "verification_rejected",
+  "interrupted_before_fence", "fence_requested", "fence_uncertain", "fence_stopped", "fence_inactive", "fence_ready",
+  "interrupted_after_fence", "release_invoked", "fence_error", "release_error", "queue_catch_started"]
 const MULTIPART_CAPTURE_STAGES = ["request_body", "request_headers", "multipart_form", "attachment_binding", "bound"]
 const MULTIPART_CAPTURE_ROUTE_PROJECTIONS = ["unavailable", "accepted", "length_mismatch", "rejected"]
 const MULTIPART_CAPTURE_BOOLEAN_KEYS = ["captureThrew", "requestBodyBuffer", "requestBodyNonempty", "requestBodyWithinLimit",
@@ -1374,6 +1379,14 @@ function multipartCaptureDiagnosticProjection(lines: readonly string[] | undefin
     return { state: "observed" as const, captureStage: row.captureStage, routeProjection: row.routeProjection,
       checks: Object.fromEntries(MULTIPART_CAPTURE_BOOLEAN_KEYS.map(key => [key, row[key] === true])) }
   } catch { return { state: "invalid" as const } }
+}
+
+function multipartRouteGatePhaseProjection(lines: readonly string[] | undefined) {
+  const phases = (lines ?? []).filter(line => line.startsWith(MULTIPART_ROUTE_GATE_PHASE_PREFIX))
+    .map(line => line.slice(MULTIPART_ROUTE_GATE_PHASE_PREFIX.length))
+  if (!phases.length) return { state: "unobserved" as const }
+  if (phases.some(phase => !MULTIPART_ROUTE_GATE_PHASES.includes(phase))) return { state: "invalid" as const }
+  return { state: "observed" as const, phases }
 }
 
 describe("multipart capture diagnostic projection", () => {
@@ -1403,6 +1416,17 @@ describe("multipart capture diagnostic projection", () => {
       .toEqual({ state: "invalid" })
     const line = MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX + JSON.stringify(diagnostic)
     expect(multipartCaptureDiagnosticProjection([line, line])).toEqual({ state: "ambiguous" })
+  })
+})
+
+describe("multipart route gate phase projection", () => {
+  it("keeps only the fixed route handler phase vocabulary", () => {
+    expect(multipartRouteGatePhaseProjection([
+      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}candidate_request`,
+      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}verification_rejected`,
+    ])).toEqual({ state: "observed", phases: ["candidate_request", "verification_rejected"] })
+    expect(multipartRouteGatePhaseProjection([])).toEqual({ state: "unobserved" })
+    expect(multipartRouteGatePhaseProjection([`${MULTIPART_ROUTE_GATE_PHASE_PREFIX}private input`])).toEqual({ state: "invalid" })
   })
 })
 
@@ -3096,10 +3120,15 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const receiverPhases = receiver.lines.filter(line => line.startsWith(receiverPhasePrefix)).map(line => line.slice(receiverPhasePrefix.length))
           .filter(phase => ["seen", "error"].includes(phase))
         const captureProjection = multipartCaptureDiagnosticProjection(submitWorker.lines)
+        const routeGateProjection = multipartRouteGatePhaseProjection(submitWorker.lines)
         throw new Error(`Reviewed multipart receiver did not accept: ${categories.at(-1) ?? "no_receiver_outcome"}; `
           + `release=${releases.at(-1) ?? "unobserved"}; releasePhases=${JSON.stringify(releasePhases)}; `
-          + `receiverPhases=${JSON.stringify(receiverPhases)}; capture=${JSON.stringify(captureProjection)}`)
+          + `receiverPhases=${JSON.stringify(receiverPhases)}; capture=${JSON.stringify(captureProjection)}; routeGate=${JSON.stringify(routeGateProjection)}`)
       }
+      const routeGateProjection = multipartRouteGatePhaseProjection(submitWorker.lines)
+      expect(routeGateProjection.state).toBe("observed")
+      if (routeGateProjection.state !== "observed") throw new Error("reviewed_multipart_route_gate_unobserved")
+      expect(routeGateProjection.phases).toContain("release_invoked")
       await Promise.all([waitLine(submitWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
       expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 1, reviewedReceiverAcceptedCount: 1, reviewedReceiverReceiptCount: 0 })
       const locked = await testDb.$queryRaw<Array<{ checkpoint: string }>>`

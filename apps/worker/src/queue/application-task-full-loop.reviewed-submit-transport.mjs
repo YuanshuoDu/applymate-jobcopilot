@@ -3,6 +3,7 @@ import { readFile, stat } from "node:fs/promises"
 import { createServer, request as httpsRequest } from "node:https"
 import { basename } from "node:path"
 import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-support.mjs"
+import { isReviewedSubmissionRoutePhase } from "./application-submission-route-protocol.js"
 import { bindReviewedMultipartBody, parseReviewedMultipartReceiverAttachment, reviewedRequestProjectionOutcome } from "./application-task-full-loop.reviewed-multipart-body.mjs"
 
 const HOST = "boards.greenhouse.io"
@@ -196,6 +197,9 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
     page.once("close", () => page.off("request", inspect))
 
     return {
+      observeRoutePhase(phase) {
+        if (isReviewedSubmissionRoutePhase(phase)) report("REVIEWED_MULTIPART_GATE_PHASE " + phase)
+      },
       async release(request, signal) {
         const notStarted = () => { report("REVIEWED_MULTIPART_RELEASE_OUTCOME not_started"); return { status: "not_started", attemptToken } }
         if (used || signal.aborted) return notStarted()

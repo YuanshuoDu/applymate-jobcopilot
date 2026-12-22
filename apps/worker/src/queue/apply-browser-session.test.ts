@@ -126,9 +126,10 @@ describe("reviewed private transport handoff", () => {
     let attemptToken = "";
     const release = vi.fn<ReviewedSubmissionRelease>().mockImplementation(async () => ({ status: "started", attemptToken }));
     const observeReceipt = vi.fn(async () => ({ status: "uncertain" as const, attemptToken }));
+    const observeRoutePhase = vi.fn();
     const protect = vi.fn<ProtectReviewedSubmitTransport>().mockImplementation(async (_page, _intent, token) => {
       attemptToken = token;
-      return { release, observeReceipt };
+      return { release, observeReceipt, observeRoutePhase };
     });
     const approve = vi.fn().mockResolvedValue(true);
     vi.mocked(runGreenhouseFlow).mockImplementation(async (_page, task, reviewed) => {
@@ -147,6 +148,7 @@ describe("reviewed private transport handoff", () => {
     vi.mocked(runApplySubmitStrategy).mockImplementation(async (_context, _page, _ordinary, reviewed) => {
       expect(protect).toHaveBeenCalledExactlyOnceWith(page, form.intent, expect.any(String));
       if (!reviewed) throw new Error("Missing reviewed provider");
+      expect(reviewed.release.observeRoutePhase).toBe(observeRoutePhase);
       return (await reviewed.run({
         approvedApplyUrl: applyUrl, reviewedCoverLetter: text, beforeSubmit: approve, signal: new AbortController().signal,
       }, reviewed.release)).result;
