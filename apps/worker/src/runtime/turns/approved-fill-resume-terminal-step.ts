@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
 import type { PoolClient } from "pg"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { canonicalJson } from "@jobcopilot/shared"
@@ -6,10 +7,11 @@ import {
   readCanonicalApprovedApplicationSubmitResumeProof, sameCanonicalApprovedApplicationSubmitResumeProof,
   type CanonicalApprovedApplicationSubmitResumeProof,
 } from "../canonical-approved-application-submit-resume-proof.js"
+import { readApprovedFillSettledTerminalProof, type ApprovedFillSettledTerminalProof, type ApprovedFillSettledApprovalInspector } from "./approved-fill-settled-terminal-proof.js"
 import { readRootTaskHistoryChronologyWitness, type RootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { matchesAgentOutboxIdentity } from "../outbox-identity.js"
-import { getApprovedFillTerminalClaim } from "./approved-fill-terminal-claim.js"
+import { getApprovedFillTerminalClaim, type ApprovedFillTerminalProof } from "./approved-fill-terminal-claim.js"
 import type { TurnLease } from "./lease.js"
 import { enforceRootStepAndUsageBudgets } from "./turn-engine-root-budget.js"
 import type { AtomicTurnCompletionInput, TurnEngineEvent, TurnEngineEventInput } from "./turn-engine-types.js"
@@ -18,12 +20,16 @@ type Client = PoolClient
 type Row = Record<string, unknown>
 const descriptorBrand: unique symbol = Symbol("ApprovedFillResumeTerminalStep")
 export type ApprovedFillResumeTerminalStepDescriptor = Readonly<{ [descriptorBrand]: true }>
-type DescriptorInput = Readonly<{
-  proof: CanonicalApprovedApplicationSubmitResumeProof; lease: TurnLease; rootTaskId: string
+type CommonDescriptorInput = Readonly<{
+  lease: TurnLease; rootTaskId: string
   ordinal: number; inputThroughSequence: bigint; modelProfileSnapshot: RepositoryJsonValue
   stepCount: number; toolCallCount: number
 }>
-type DescriptorData = Readonly<Omit<DescriptorInput, "modelProfileSnapshot"> & { stepId: string; modelProfileSnapshot: string }>
+type DescriptorInput = CommonDescriptorInput & Readonly<{ proof: CanonicalApprovedApplicationSubmitResumeProof; approvals?: never }>
+  | CommonDescriptorInput & Readonly<{ proof: ApprovedFillSettledTerminalProof; approvals: ApprovedFillSettledApprovalInspector }>
+type DescriptorData = Omit<CommonDescriptorInput, "modelProfileSnapshot"> & Readonly<{ stepId: string; modelProfileSnapshot: string }>
+  & (Readonly<{ proof: CanonicalApprovedApplicationSubmitResumeProof; approvals?: never }>
+    | Readonly<{ proof: ApprovedFillSettledTerminalProof; approvals: ApprovedFillSettledApprovalInspector }>)
 const descriptors = new WeakMap<object, DescriptorData>()
 
 export function approvedFillResumeTerminalStepId(lease: TurnLease, ordinal: number): string {
@@ -34,8 +40,7 @@ export function approvedFillResumeTerminalStepId(lease: TurnLease, ordinal: numb
 /** Plans one terminal Step using only the receipt on the exact in-process claimed lease. */
 export function createApprovedFillResumeTerminalStepDescriptor(input: DescriptorInput): ApprovedFillResumeTerminalStepDescriptor {
   const { proof, lease, rootTaskId, ordinal, inputThroughSequence, stepCount, toolCallCount } = input
-  if (!proof || getApprovedFillTerminalClaim(lease) !== proof || proof.userId !== lease.userId || proof.sessionId !== lease.sessionId
-    || proof.turnId !== lease.turnId || proof.turnOwnerId !== lease.ownerId || proof.turnLeaseVersion !== lease.leaseVersion
+  if (!proof || getApprovedFillTerminalClaim(lease) !== proof || !sameLease(proof, lease)
     || proof.rootTaskId !== rootTaskId || !validId(rootTaskId) || !Number.isSafeInteger(ordinal) || ordinal < 1
     || typeof inputThroughSequence !== "bigint" || inputThroughSequence < 0n
     || !Number.isSafeInteger(stepCount) || stepCount < 1 || !Number.isSafeInteger(toolCallCount) || toolCallCount < 0) {
@@ -65,8 +70,8 @@ export async function writeApprovedFillResumeTerminalStep(input: Readonly<{
   if (transaction.rows.length !== 1 || transaction.rows[0]?.xid8 !== chronologyLock.xid8 || transaction.rows[0]?.userId !== owner.userId) throw conflict()
   if (!input.alreadyCommitted) {
     const checkedAt = await liveOwnerTime(client, owner)
-    const current = await readCanonicalApprovedApplicationSubmitResumeProof(client, { lease: data.lease, rootTaskId: data.rootTaskId, now: checkedAt })
-    if (!current || !sameCanonicalApprovedApplicationSubmitResumeProof(data.proof, current)) throw conflict()
+    const current = await readCurrentProof(client, data, checkedAt)
+    if (!current || !sameApprovedFillTerminalProof(data.proof, current)) throw conflict()
   }
 
   const start = await readTurnStarted(client, owner)
@@ -105,9 +110,31 @@ export async function writeApprovedFillResumeTerminalStep(input: Readonly<{
 
 function matchesOwner(data: DescriptorData, owner: TurnExecutionOwnerFence, terminal: AtomicTurnCompletionInput): boolean {
   return getApprovedFillTerminalClaim(data.lease) === data.proof && owner.kind === "turn" && owner.taskId === data.rootTaskId
-    && owner.rootTaskId === data.rootTaskId && owner.userId === data.proof.userId && owner.sessionId === data.proof.sessionId
-    && owner.turnId === data.proof.turnId && owner.ownerId === data.proof.turnOwnerId && owner.leaseVersion === data.proof.turnLeaseVersion
+    && owner.rootTaskId === data.rootTaskId && sameLease(data.proof, data.lease)
+    && owner.userId === data.proof.userId && owner.sessionId === data.proof.sessionId
+    && owner.turnId === data.lease.turnId && owner.ownerId === data.proof.turnOwnerId && owner.leaseVersion === data.proof.turnLeaseVersion
     && terminal.stepId === data.stepId && terminal.stepCount === data.stepCount && terminal.toolCallCount === data.toolCallCount
+}
+
+export function sameApprovedFillTerminalProof(left: ApprovedFillTerminalProof, right: ApprovedFillTerminalProof): boolean {
+  if ("schemaVersion" in left || "schemaVersion" in right) return isDeepStrictEqual(left, right)
+  return sameCanonicalApprovedApplicationSubmitResumeProof(left as CanonicalApprovedApplicationSubmitResumeProof,
+    right as CanonicalApprovedApplicationSubmitResumeProof)
+}
+
+async function readCurrentProof(client: Client, data: DescriptorData, now: Date): Promise<ApprovedFillTerminalProof | null> {
+  if ("schemaVersion" in data.proof) {
+    if (!data.approvals) return null
+    return readApprovedFillSettledTerminalProof(client, { lease: data.lease, rootTaskId: data.rootTaskId,
+      applicationTaskId: data.proof.applicationTaskId, approvalId: data.proof.approvalId, approvals: data.approvals })
+  }
+  return readCanonicalApprovedApplicationSubmitResumeProof(client, { lease: data.lease, rootTaskId: data.rootTaskId, now })
+}
+
+function sameLease(proof: ApprovedFillTerminalProof, lease: TurnLease): boolean {
+  return proof.userId === lease.userId && proof.sessionId === lease.sessionId
+    && ("schemaVersion" in proof ? proof.fillTurnId === lease.turnId : proof.turnId === lease.turnId)
+    && proof.turnOwnerId === lease.ownerId && proof.turnLeaseVersion === lease.leaseVersion
 }
 
 async function liveOwnerTime(client: Client, owner: TurnExecutionOwnerFence): Promise<Date> {

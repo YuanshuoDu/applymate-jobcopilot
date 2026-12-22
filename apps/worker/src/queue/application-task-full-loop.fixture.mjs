@@ -7,6 +7,7 @@ import { chmod, readFile, unlink } from "node:fs/promises"
 import { HOST, REVIEWED_COVER_LETTER, REVIEWED_FILL_BRIDGE_PATH, REVIEWED_SOURCE_GOAL,
   fixtureModel, required, reviewedChildModel, reviewedMultipartFinalGate, reviewedPlanModel, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
 import { applicationFillStageTrace, traceApplicationFillExecutor } from "./application-task-full-loop.trace-support.mjs"
+import { createSettledMultipartFixtureSupport } from "./application-task-full-loop.multipart-settled.fixture-support.mjs"
 import { createReviewedFixtureQueueWorker, createReviewedSubmitReceiver, provisionReviewedSubmitTransport,
   REVIEWED_MULTIPART_PATH, REVIEWED_MULTIPART_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
 
@@ -275,7 +276,7 @@ async function runUnroutedReviewedPostProbe() {
   say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
 }
 
-async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false } = {}) {
+async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, reviewedSettled = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
@@ -302,7 +303,8 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
   ])
   if (reviewedPreIntent && !await queue.applyQueue.isPaused()) throw new Error("reviewed_pre_intent_queue_not_paused")
   const approvedFillTerminalAdmission = reviewedPreIntent
-    ? (await import("../runtime/turns/turn-queue-admission.ts")).protectedApprovedFillTerminalAdmission : undefined
+    ? (await import("../runtime/turns/turn-queue-admission.ts")).protectedApprovedFillTerminalAdmission
+    : reviewedSettled ? (await import("../runtime/turns/approved-fill-settled-terminal-claim.ts")).protectedApprovedFillSettledTerminalAdmission : undefined
   const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: true,
     coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
   const taskGraphCommandPort = flags.taskGraphPlanningEnabled
@@ -315,8 +317,10 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
   })
   let bootstrap
   const multipartGate = reviewedSubmit ? reviewedMultipartFinalGate(userId, say) : undefined,
+    settledMultipart = reviewedSettled ? createSettledMultipartFixtureSupport(say) : undefined,
     observer = createMultipartRuntimeObserver(reviewedSubmit, userId, say, createCanonicalTurnRuntime,
       loadCanonicalTurnState, loadApplicationFillPreparation)
+  const runtimeFactory = settledMultipart ? settledMultipart.wrapRuntimeFactory(observer.factory) : observer.factory
   await withCloakContext(userId, async page => {
     const response = await page.goto("https://boards.greenhouse.io/example/jobs/1")
     if (response?.status() !== 200) throw new Error("application_task_full_loop_browser_warmup_http_status_unexpected")
@@ -327,7 +331,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     createOptionalProductionChildExecutor: options => traceApplicationFillExecutor(options.enabled
       ? createOptionalProductionChildExecutor({ ...options, authorizeUsage, modelRuntimeFactory: ({ task }) => reviewedChildModel(task, pool, userId),
         ...(stageObserver ? { applicationFillStageObserver: stageObserver } : {}) }) : undefined),
-    createCanonicalTurnRuntime: (runtimePool, productionOptions) => observer.factory(runtimePool, {
+    createCanonicalTurnRuntime: (runtimePool, productionOptions) => runtimeFactory(runtimePool, {
       ...productionOptions, ...taskGraphTemplatesModule.taskGraphRuntimeOptions(taskGraphCommandPort),
       modelRuntimeFactory: ({ state }) => state.goal === REVIEWED_SOURCE_GOAL ? reviewedPlanModel() : fixtureModel({ beforeFinalResponse: multipartGate?.beforeFinalResponse }), authorizeUsage,
     }),
@@ -362,7 +366,8 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     ])
     const socketPath = required("APPLICATION_TASK_FULL_LOOP_SOCKET_PATH") + ".rs"
     applyWorker = await createReviewedFixtureQueueWorker(queue, (scope, task) =>
-      multipartGate.holding && multipartGate.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId) && task.applyUrl === REVIEWED_MULTIPART_URL
+      ((multipartGate.holding && multipartGate.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId))
+        || settledMultipart?.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId)) && task.applyUrl === REVIEWED_MULTIPART_URL
         ? provisionReviewedSubmitTransport({ socketPath, ca, resumePath: task.resumeTempPath,
           expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say }) : undefined,
     )
@@ -384,7 +389,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
   subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
   if (!turns || !subagents) throw new Error("canonical_turn_or_subagent_consumer_missing")
   const startApplyWorker = () => { void applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")) }
-  if (!multipartGate && !reviewedPreIntent) startApplyWorker()
+  if (!multipartGate && !reviewedPreIntent && !reviewedSettled) startApplyWorker()
   say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")
   process.stdin.setEncoding("utf8")
@@ -402,10 +407,13 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
       return
     }
     armMultipartRuntimeObservation(commands, observer.observation, say)
+    settledMultipart?.armFromCommands(commands)
+    settledMultipart?.armTerminalFromCommands(commands)
+    settledMultipart?.releaseFromCommands(commands)
     if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
-    if (commands.includes("shutdown")) { multipartGate?.release(); process.stdin.pause(); resolve(false); return }
+    if (commands.includes("shutdown")) { multipartGate?.release(); settledMultipart?.release(); process.stdin.pause(); resolve(false); return }
     armMultipartFinalGate(commands, multipartGate)
-    if (multipartGate?.holding && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()
+    if ((multipartGate?.holding || settledMultipart?.transportArmed) && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()
     if (!reviewedWakeups && commands.includes("start-reviewed-wakeups")) {
       reviewedWakeups = import("../runtime/wakeup/consumer.ts").then(({ startAgentWakeupConsumer }) => {
         const consumer = startAgentWakeupConsumer(pool)
@@ -430,6 +438,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
 else if (mode === "reviewed-submit-worker") await startWorker({ reviewedSubmit: true })
+else if (mode === "reviewed-settled-multipart-worker") await startWorker({ reviewedSubmit: true, reviewedSettled: true })
 else if (mode === "reviewed-pre-intent-worker") await startWorker({ reviewedPreIntent: true })
 else if (mode === "reviewed-browser-probe") {
   try { await runUnroutedReviewedPostProbe() }

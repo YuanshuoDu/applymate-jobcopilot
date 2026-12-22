@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from "node:util"
 import type pg from "pg"
+import { getApprovedFillSettledTerminalClaim } from "./approved-fill-settled-terminal-claim.js"
+import type { ApprovedFillSettledTerminalProof } from "./approved-fill-settled-terminal-proof.js"
 import { acquireSourceMaterialFence } from "../../db/source-material-fence.js"
 import {
   readCanonicalApprovedApplicationSubmitResumeProof,
@@ -12,11 +14,12 @@ import { payloadJson, TURN_DISPATCH_TOPIC, turnDispatchKey } from "./recovery-sc
 type Client = pg.PoolClient
 type Row = Record<string, unknown>
 type Claimed = Readonly<{ lease: TurnLease; proof: CanonicalApprovedApplicationSubmitResumeProof }>
+export type ApprovedFillTerminalProof = CanonicalApprovedApplicationSubmitResumeProof | ApprovedFillSettledTerminalProof
 const claims = new WeakMap<TurnLease, CanonicalApprovedApplicationSubmitResumeProof>()
 
 /** The exact lease object is the process-local receipt for completion-only execution. */
-export function getApprovedFillTerminalClaim(lease: TurnLease): CanonicalApprovedApplicationSubmitResumeProof | undefined {
-  return claims.get(lease)
+export function getApprovedFillTerminalClaim(lease: TurnLease): ApprovedFillTerminalProof | undefined {
+  return claims.get(lease) ?? getApprovedFillSettledTerminalClaim(lease)
 }
 
 /** Claims a queued Fill in a running or derived waiting Session only after proving its approved wake. */

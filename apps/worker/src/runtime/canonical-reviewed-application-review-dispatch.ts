@@ -2,6 +2,7 @@ import type pg from "pg"
 import { validate, type TurnSource } from "@jobcopilot/agent-protocol"
 import { TextPartSchema } from "@jobcopilot/agent-protocol/input"
 import { prepareApprovedApplicationFillTerminal } from "./canonical-approved-application-submit-resume.js"
+import { prepareCanonicalApprovedApplicationSubmitSettledResume } from "./canonical-approved-application-submit-settled-resume.js"
 import type { CanonicalTurnState } from "./canonical-turn-state.js"
 import type { CanonicalTurnSetupResult, prepareCanonicalTurnSetup } from "./canonical-turn-runtime-turn-setup.js"
 import { createCanonicalTurnContextBuilder } from "./canonical-turn-context-builder.js"
@@ -74,8 +75,11 @@ export async function prepareCanonicalTurnWithReview(
     const state = await defaultStateLoader(input.pool, input.lease, input.now(), {
       consumeWaitOutcomes: false, durableWaitControlReader: stateWaitControlReader,
     })
-    const terminal = await prepareApprovedApplicationFillTerminal({ pool: input.pool, lease: input.lease, proof: approvedClaim,
-      state, rootTasks: input.rootTasks, signal: input.signal, now: input.now })
+    const terminal = "schemaVersion" in approvedClaim
+      ? await prepareCanonicalApprovedApplicationSubmitSettledResume({ pool: input.pool, lease: input.lease, proof: approvedClaim,
+        state, rootTasks: input.rootTasks, signal: input.signal, now: input.now })
+      : await prepareApprovedApplicationFillTerminal({ pool: input.pool, lease: input.lease, proof: approvedClaim,
+        state, rootTasks: input.rootTasks, signal: input.signal, now: input.now })
     const { status } = await terminal.commit()
     return { earlyResult: { status }, stateWaitControlReader }
   }

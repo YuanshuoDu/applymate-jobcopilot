@@ -12,10 +12,11 @@ import { APPLICATION_FILLER_TEMPLATE_ID } from "../subagents/role-policy.js"
 import { claimApprovedFillTerminalLease, getApprovedFillTerminalClaim } from "./approved-fill-terminal-claim.js"
 import type { LeasePool, TurnJobPayload, TurnLease } from "./lease.js"
 
-const { readProof, loadGraph, readReviewedArtifact } = vi.hoisted(() => ({
-  readProof: vi.fn(), loadGraph: vi.fn(), readReviewedArtifact: vi.fn(),
+const { readProof, loadGraph, readReviewedArtifact, settledClaim } = vi.hoisted(() => ({
+  readProof: vi.fn(), loadGraph: vi.fn(), readReviewedArtifact: vi.fn(), settledClaim: vi.fn(),
 }))
 vi.mock("../canonical-approved-application-submit-resume-proof.js", () => ({ readCanonicalApprovedApplicationSubmitResumeProof: readProof }))
+vi.mock("./approved-fill-settled-terminal-claim.js", () => ({ getApprovedFillSettledTerminalClaim: settledClaim }))
 vi.mock("../subagents/task-graph-pg-state.js", async importOriginal => ({
   ...await importOriginal<typeof import("../subagents/task-graph-pg-state.js")>(), loadTaskGraph: loadGraph,
 }))
@@ -189,6 +190,18 @@ describe("approved Fill terminal claim", () => {
     readProof.mockReset().mockResolvedValue(proof)
     loadGraph.mockReset()
     readReviewedArtifact.mockReset()
+    settledClaim.mockReset().mockReturnValue(undefined)
+  })
+
+  it("routes only the settled process claim through the shared terminal receipt getter", () => {
+    const lease: TurnLease = { ...payload, userId: proof.userId, leaseVersion: proof.turnLeaseVersion,
+      leaseStartedAt: now, leaseExpiresAt: new Date(now.getTime() + leaseMs) }
+    const settled = { schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1", userId: lease.userId,
+      sessionId: lease.sessionId, fillTurnId: lease.turnId, rootTaskId: proof.rootTaskId, applicationTaskId: proof.applicationTaskId,
+      approvalId: proof.approvalId, turnOwnerId: lease.ownerId, turnLeaseVersion: lease.leaseVersion }
+    settledClaim.mockReturnValueOnce(settled)
+    expect(getApprovedFillTerminalClaim(lease)).toBe(settled)
+    expect(settledClaim).toHaveBeenCalledExactlyOnceWith(lease)
   })
 
   it.each([{ label: "unacknowledged", row: dispatch }, { label: "acknowledged", row: { ...dispatch, publishedAt: now, attemptCount: 7 } }])

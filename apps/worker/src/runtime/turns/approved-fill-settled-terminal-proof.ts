@@ -9,7 +9,7 @@ import { ApplicationSubmitFenceError, isValidApplicationSubmitTerminalObservatio
 import { ApprovalStoreError } from "../approval/types.js"
 import type { TurnLease } from "./lease.js"
 type Row = Record<string, unknown>
-type ApprovalInspector = Readonly<{ inspectSubmissionInTransaction(client: PoolClient, id: string, expected: ApplicationSubmitIdentity, now?: Date): Promise<AgentApproval | null> }>
+export type ApprovedFillSettledApprovalInspector = Readonly<{ inspectSubmissionInTransaction(client: PoolClient, id: string, expected: ApplicationSubmitIdentity, now?: Date): Promise<AgentApproval | null> }>
 export type ApprovedFillSettledTerminalProof = Readonly<{
   schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1"
   userId: string; sessionId: string; fillTurnId: string; rootTaskId: string; applicationTaskId: string; jobId: string
@@ -22,9 +22,8 @@ export type ApprovedFillSettledTerminalProof = Readonly<{
   queuedEventId: string; executionId: string; startedEventId: string; settledEventId: string; terminalEventId: string
   terminalState: "completed"; attemptsMade: number; attempts: number; submittedResponsePresent: true
 }>
-type Input = Readonly<{ lease: TurnLease; rootTaskId: string; applicationTaskId: string; approvalId: string; approvals: ApprovalInspector }>
-const HEX = /^[a-f0-9]{64}$/
-const EVENT_TYPES = ["submission_queued", "submission_execution_started", "submission_execution_settled", "submission_terminal_observed", "reviewed_application_fill_browser_started"]
+type Input = Readonly<{ lease: TurnLease; rootTaskId: string; applicationTaskId: string; approvalId: string; approvals: ApprovedFillSettledApprovalInspector }>
+const HEX = /^[a-f0-9]{64}$/; const EVENT_TYPES = ["submission_queued", "submission_execution_started", "submission_execution_settled", "submission_terminal_observed", "reviewed_application_fill_browser_started"]
 /** Reads an exact, durable success proof; it never consumes or changes submission state. */
 export async function readApprovedFillSettledTerminalProof(
   client: PoolClient, input: Input,
@@ -111,13 +110,14 @@ async function readLockedScope(client: PoolClient, input: Input, identity: Appli
   const turns = await client.query<Row>(`WITH wall_clock AS MATERIALIZED (SELECT clock_timestamp() AS "at")
     SELECT turn."id", turn."source", turn."executionMode", turn."status", turn."rootTaskId", turn."leaseOwnerId", turn."leaseVersion",
       turn."leaseStartedAt", turn."leaseExpiresAt", session."status" AS "sessionStatus", wall_clock."at" AS "checkedAt",
-      NOT EXISTS (SELECT 1 FROM "agent_events" AS stopped WHERE stopped."sessionId"=turn."sessionId" AND stopped."turnId"=turn."id" AND stopped."type"='turn.interrupted') AS "notStopped",
+      NOT EXISTS (SELECT 1 FROM "agent_events" AS stopped WHERE stopped."sessionId"=turn."sessionId" AND stopped."turnId"=turn."id" AND stopped."type"='turn.interrupted')
+        AND NOT EXISTS (SELECT 1 FROM "agent_outbox" AS stop_intent WHERE stop_intent."idempotencyKey"=$4) AS "notStopped",
       NOT EXISTS (SELECT 1 FROM "agent_events" AS pause WHERE pause."sessionId"=turn."sessionId" AND pause."turnId"=turn."id" AND pause."type"='session.pause_requested'
         AND NOT EXISTS (SELECT 1 FROM "agent_events" AS resumed WHERE resumed."sessionId"=pause."sessionId" AND resumed."turnId"=pause."turnId"
           AND resumed."type"='session.resume_requested' AND resumed."sequence">pause."sequence")) AS "notPaused"
     FROM wall_clock JOIN "agent_turns" AS turn ON turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3
     JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"`,
-  [lease.turnId, lease.sessionId, lease.userId])
+  [lease.turnId, lease.sessionId, lease.userId, `agent-task-graph-stop:${lease.sessionId}:${lease.turnId}`])
   const turn = turns.rows[0], checkedAt = date(turn?.checkedAt)
   if (turns.rows.length !== 1 || !turn || !checkedAt || turn.id !== lease.turnId || turn.rootTaskId !== rootTaskId
     || turn.source !== "user" || (turn.executionMode !== "canonical_task_graph" && turn.executionMode !== null)

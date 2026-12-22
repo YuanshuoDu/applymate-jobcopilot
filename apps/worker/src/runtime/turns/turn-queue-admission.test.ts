@@ -1,13 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { claimCanonicalTurnQueueLease, protectedApprovedFillTerminalAdmission } from "./turn-queue-admission.js"
+import { protectedApprovedFillSettledTerminalAdmission } from "./approved-fill-settled-terminal-claim.js"
 import { TurnLeaseError, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { turnJobId } from "./recovery-scanner-common.js"
 
-const { claimOrdinary, claimApproved } = vi.hoisted(() => ({ claimOrdinary: vi.fn(), claimApproved: vi.fn() }))
+const { claimOrdinary, claimApproved, claimSettled, hasSettledCandidate } = vi.hoisted(() => ({
+  claimOrdinary: vi.fn(), claimApproved: vi.fn(), claimSettled: vi.fn(), hasSettledCandidate: vi.fn(),
+}))
 vi.mock("./lease.js", async importOriginal => ({
   ...await importOriginal<typeof import("./lease.js")>(), claimTurnLease: claimOrdinary,
 }))
 vi.mock("./approved-fill-terminal-claim.js", () => ({ claimApprovedFillTerminalLease: claimApproved, getApprovedFillTerminalClaim: vi.fn() }))
+vi.mock("./approved-fill-settled-terminal-claim.js", () => ({
+  claimApprovedFillSettledTerminalLease: claimSettled, hasSettledApprovedFillCandidate: hasSettledCandidate,
+  protectedApprovedFillSettledTerminalAdmission: Symbol("protectedApprovedFillSettledTerminalAdmission"),
+}))
 
 const payload: TurnJobPayload = { turnId: "canonical-fill/turn-1", sessionId: "session-1", ownerId: "worker-1" }
 const startedAt = new Date("2026-11-22T10:00:00Z")
@@ -19,10 +26,14 @@ const pool = { connect: vi.fn() } as unknown as LeasePool
 const currentJobId = turnJobId(payload.turnId, 17)
 const claim = (jobId = currentJobId) => claimCanonicalTurnQueueLease({ pool, payload, jobId, leaseMs,
   now: vi.fn().mockReturnValueOnce(startedAt).mockReturnValue(approvedAt), approvedFillTerminalAdmission: protectedApprovedFillTerminalAdmission })
+const claimWithSettled = (jobId = currentJobId) => claimCanonicalTurnQueueLease({ pool, payload, jobId, leaseMs,
+  now: vi.fn().mockReturnValueOnce(startedAt).mockReturnValue(approvedAt), approvedFillTerminalAdmission: protectedApprovedFillSettledTerminalAdmission })
 
 beforeEach(() => {
   claimOrdinary.mockReset().mockRejectedValue(new TurnLeaseError("lease_not_available", "fixture lease unavailable"))
   claimApproved.mockReset().mockResolvedValue(null)
+  claimSettled.mockReset().mockResolvedValue(null)
+  hasSettledCandidate.mockReset().mockResolvedValue(false)
 })
 
 describe("canonical Turn queue admission", () => {
@@ -49,6 +60,40 @@ describe("canonical Turn queue admission", () => {
     expect(claimApproved).toHaveBeenCalledExactlyOnceWith({ pool, payload, now: startedAt, leaseMs, dispatchGeneration: 17 })
     expect(claimOrdinary).toHaveBeenCalledExactlyOnceWith(pool, payload, approvedAt, leaseMs)
     expect(claimApproved.mock.invocationCallOrder[0]).toBeLessThan(claimOrdinary.mock.invocationCallOrder[0]!)
+  })
+
+  it("routes an exact settled-only token through its own claim and never the pre-submit claim", async () => {
+    claimSettled.mockResolvedValueOnce(lease)
+    await expect(claimWithSettled()).resolves.toBe(lease)
+    expect(claimSettled).toHaveBeenCalledExactlyOnceWith({ pool, payload, now: startedAt, leaseMs, dispatchGeneration: 17 })
+    expect(claimApproved).not.toHaveBeenCalled()
+    expect(claimOrdinary).not.toHaveBeenCalled()
+    expect(hasSettledCandidate).not.toHaveBeenCalled()
+  })
+
+  it("does not fall through to ordinary fresh-fill admission while a settled Fill candidate is fenced", async () => {
+    hasSettledCandidate.mockResolvedValueOnce(true)
+    await expect(claimWithSettled()).resolves.toBeNull()
+    expect(claimSettled).toHaveBeenCalledOnce()
+    expect(hasSettledCandidate).toHaveBeenCalledExactlyOnceWith(pool, payload)
+    expect(claimOrdinary).not.toHaveBeenCalled()
+    expect(claimApproved).not.toHaveBeenCalled()
+  })
+
+  it("fails closed for a settled candidate when the exact queue generation is missing", async () => {
+    hasSettledCandidate.mockResolvedValueOnce(true)
+    await expect(claimCanonicalTurnQueueLease({ pool, payload, jobId: undefined, leaseMs, now: () => startedAt,
+      approvedFillTerminalAdmission: protectedApprovedFillSettledTerminalAdmission })).resolves.toBeNull()
+    expect(claimSettled).not.toHaveBeenCalled()
+    expect(hasSettledCandidate).toHaveBeenCalledExactlyOnceWith(pool, payload)
+    expect(claimOrdinary).not.toHaveBeenCalled()
+  })
+
+  it("preserves ordinary admission when the settled-only token finds no Fill candidate", async () => {
+    claimOrdinary.mockResolvedValueOnce(lease)
+    await expect(claimWithSettled()).resolves.toBe(lease)
+    expect(hasSettledCandidate).toHaveBeenCalledOnce()
+    expect(claimOrdinary).toHaveBeenCalledExactlyOnceWith(pool, payload, approvedAt, leaseMs)
   })
 
   it.each([

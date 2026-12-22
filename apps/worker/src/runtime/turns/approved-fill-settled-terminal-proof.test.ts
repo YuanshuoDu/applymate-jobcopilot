@@ -72,7 +72,7 @@ const outboxPayload = () => ({ applicationTaskId: ids.applicationTaskId, userId:
 const outbox = () => ({ id: ids.outboxId, topic: "application.submit.dispatch", aggregateId: lease.sessionId,
   idempotencyKey: `application-submit:${dispatchDigest}`, payload: outboxPayload(), publishedAt: times.published, createdAt: times.outbox, attemptCount: 1 })
 
-function fixture(options: { events?: Record<string, unknown>[]; approval?: ReturnType<typeof approval> | null; attempt?: Record<string, unknown>; outbox?: Record<string, unknown>; turn?: Record<string, unknown>; task?: Record<string, unknown>; failAt?: string } = {}) {
+function fixture(options: { events?: Record<string, unknown>[]; approval?: ReturnType<typeof approval> | null; attempt?: Record<string, unknown>; outbox?: Record<string, unknown>; turn?: Record<string, unknown>; task?: Record<string, unknown>; failAt?: string; pendingStop?: boolean } = {}) {
   const calls: string[] = [], order: string[] = [], eventQueries: Array<{ sql: string; params: unknown[] }> = []
   const taskHint = { id: ids.applicationTaskId, userId: lease.userId, jobId: ids.jobId, sessionId: lease.sessionId,
     fillTurnId: lease.turnId, fillTurnSessionId: lease.sessionId, fillTurnUserId: lease.userId }
@@ -85,7 +85,7 @@ function fixture(options: { events?: Record<string, unknown>[]; approval?: Retur
   const turn = { id: lease.turnId, source: "user", executionMode: "canonical_task_graph", status: "in_progress",
     rootTaskId: ids.rootTaskId, leaseOwnerId: lease.ownerId, leaseVersion: lease.leaseVersion,
     leaseStartedAt: lease.leaseStartedAt, leaseExpiresAt: lease.leaseExpiresAt, sessionStatus: "running",
-    checkedAt, notStopped: true, notPaused: true, ...options.turn }
+    checkedAt, notStopped: options.pendingStop ? false : true, notPaused: true, ...options.turn }
   const values = vi.fn(async (sql: string, params?: unknown[]) => {
     calls.push(sql)
     if (options.failAt && sql.includes(options.failAt)) throw new Error("database read failed")
@@ -194,6 +194,12 @@ describe("approved Fill settled terminal proof", () => {
     await expect(fixture({ turn: { leaseVersion: lease.leaseVersion + 1 } }).read()).resolves.toBeNull()
     await expect(fixture({ turn: { notStopped: false } }).read()).resolves.toBeNull()
     await expect(fixture({ turn: { notPaused: false } }).read()).resolves.toBeNull()
+    const pendingStop = fixture({ pendingStop: true })
+    await expect(pendingStop.read()).resolves.toBeNull()
+    expect(pendingStop.calls.find(sql => sql.includes('AS "notStopped"'))).toContain('FROM "agent_outbox" AS stop_intent')
+    expect(pendingStop.client.query).toHaveBeenCalledWith(expect.stringContaining('AS "notStopped"'),
+      [lease.turnId, lease.sessionId, lease.userId, `agent-task-graph-stop:${lease.sessionId}:${lease.turnId}`])
+    expect(pendingStop.eventQueries).toHaveLength(0)
     await expect(fixture({ task: { checkpoint: "submission_uncertain" } }).read()).resolves.toBeNull()
   })
 
