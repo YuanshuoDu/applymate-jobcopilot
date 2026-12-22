@@ -3078,8 +3078,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const stats = await requestFixtureStats(), resumeInput = [...stats.browserTrace].reverse().find(value => value.startsWith("resume_input_")) ?? "resume_input_unobserved"
         throw new Error(`Reviewed multipart capture was not bound: ${JSON.stringify(multipartCaptureDiagnosticProjection(submitWorker.lines))}; ${resumeInput}`)
       }
-      await Promise.all([waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
-        waitLine(submitWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
+      const receiverAccepted = await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED", 30_000).catch(() => undefined)
+      if (!receiverAccepted) {
+        const prefix = "REVIEWED_MULTIPART_RECEIVER_DENIED "
+        const categories = receiver.lines.filter(line => line.startsWith(prefix)).map(line => line.slice(prefix.length))
+          .filter(category => ["route", "headers", "body", "attachment"].includes(category))
+        throw new Error(`Reviewed multipart receiver did not accept: ${categories.at(-1) ?? "no_receiver_outcome"}`)
+      }
+      await Promise.all([waitLine(submitWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
       expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 1, reviewedReceiverAcceptedCount: 1, reviewedReceiverReceiptCount: 0 })
       const locked = await testDb.$queryRaw<Array<{ checkpoint: string }>>`
         SELECT task."checkpoint" FROM "application_tasks" AS task

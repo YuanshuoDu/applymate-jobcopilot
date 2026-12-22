@@ -64,13 +64,14 @@ async function readBounded(stream, limit) {
 export function createReviewedSubmitReceiver(certificates, report) {
   let armed = false, spent = false, pending = null
   let reviewedReceiverRequestCount = 0, reviewedReceiverAcceptedCount = 0, reviewedReceiverReceiptCount = 0
-  const deny = (incoming, outgoing) => {
+  const deny = (incoming, outgoing, reason) => {
+    report("REVIEWED_MULTIPART_RECEIVER_DENIED " + reason)
     incoming.resume()
     if (!outgoing.destroyed) outgoing.writeHead(403, { connection: "close" }).end()
   }
   const receive = async (incoming, outgoing) => {
     reviewedReceiverRequestCount += 1
-    if (!armed || spent || incoming.method !== "POST" || incoming.url !== REVIEWED_MULTIPART_PATH) return deny(incoming, outgoing)
+    if (!armed || spent || incoming.method !== "POST" || incoming.url !== REVIEWED_MULTIPART_PATH) return deny(incoming, outgoing, "route")
     const entries = []
     for (let i = 0; i < incoming.rawHeaders.length; i += 2) {
       entries.push({ name: incoming.rawHeaders[i], value: incoming.rawHeaders[i + 1] })
@@ -79,12 +80,12 @@ export function createReviewedSubmitReceiver(certificates, report) {
     const contentType = headers?.get("content-type"), length = Number(headers?.get("content-length"))
     if (headers?.get("host") !== HOST || !exactToken(attemptToken) || !multipartType(contentType)
       || headers.has("transfer-encoding") || !identityEncoding(headers.get("content-encoding"))
-      || !Number.isSafeInteger(length) || length < 1 || length > MAX_BODY_BYTES || headers.get("content-length") !== String(length)) return deny(incoming, outgoing)
+      || !Number.isSafeInteger(length) || length < 1 || length > MAX_BODY_BYTES || headers.get("content-length") !== String(length)) return deny(incoming, outgoing, "headers")
     spent = true
     const body = await readBounded(incoming, MAX_BODY_BYTES)
-    if (body?.length !== length) return deny(incoming, outgoing)
+    if (body?.length !== length) return deny(incoming, outgoing, "body")
     const attachment = await nativeAttachment(body, contentType)
-    if (!attachment || outgoing.destroyed) return deny(incoming, outgoing)
+    if (!attachment || outgoing.destroyed) return deny(incoming, outgoing, "attachment")
     const data = JSON.stringify({ attemptToken, bodySha256: hash(body), resumeSha256: hash(attachment.bytes) })
     pending = { outgoing, data }
     reviewedReceiverAcceptedCount += 1
