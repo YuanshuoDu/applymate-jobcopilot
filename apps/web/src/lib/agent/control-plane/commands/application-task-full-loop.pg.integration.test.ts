@@ -3083,7 +3083,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const prefix = "REVIEWED_MULTIPART_RECEIVER_DENIED "
         const categories = receiver.lines.filter(line => line.startsWith(prefix)).map(line => line.slice(prefix.length))
           .filter(category => ["route", "headers", "body", "attachment"].includes(category))
-        throw new Error(`Reviewed multipart receiver did not accept: ${categories.at(-1) ?? "no_receiver_outcome"}`)
+        const releasePrefix = "REVIEWED_MULTIPART_RELEASE_OUTCOME "
+        const releases = submitWorker.lines.filter(line => line.startsWith(releasePrefix)).map(line => line.slice(releasePrefix.length))
+          .filter(outcome => ["started", "uncertain", "not_started"].includes(outcome))
+        const captureProjection = multipartCaptureDiagnosticProjection(submitWorker.lines)
+        throw new Error(`Reviewed multipart receiver did not accept: ${categories.at(-1) ?? "no_receiver_outcome"}; `
+          + `release=${releases.at(-1) ?? "unobserved"}; capture=${JSON.stringify(captureProjection)}`)
       }
       await Promise.all([waitLine(submitWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
       expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 1, reviewedReceiverAcceptedCount: 1, reviewedReceiverReceiptCount: 0 })

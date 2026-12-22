@@ -215,15 +215,17 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
 
     return {
       async release(request, signal) {
-        if (used || signal.aborted) return { status: "not_started", attemptToken }
+        const notStarted = () => { report("REVIEWED_MULTIPART_RELEASE_OUTCOME not_started"); return { status: "not_started", attemptToken } }
+        if (used || signal.aborted) return notStarted()
         used = true
         page.off("request", inspect)
-        if (!observed || observed.request !== request) return { status: "not_started", attemptToken }
+        if (!observed || observed.request !== request) return notStarted()
         const capture = await observed.proof
-        if (capture.status !== "bound" || signal.aborted) return { status: "not_started", attemptToken }
+        if (capture.status !== "bound" || signal.aborted) return notStarted()
         flight = { ...startProtectedPost(socketPath, ca, capture, attemptToken, signal), capture }
         const status = await flight.started
         started = status === "started"
+        report("REVIEWED_MULTIPART_RELEASE_OUTCOME " + status)
         if (started) report("REVIEWED_MULTIPART_START_ACKNOWLEDGED")
         return { status, attemptToken }
       },
