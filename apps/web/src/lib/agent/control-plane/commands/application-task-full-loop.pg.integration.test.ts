@@ -3071,7 +3071,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const capture = await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
       if (capture !== "REVIEWED_MULTIPART_CAPTURE bound") {
         await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC", 2_000).catch(() => undefined)
-        throw new Error(`Reviewed multipart capture was not bound: ${JSON.stringify(multipartCaptureDiagnosticProjection(submitWorker.lines))}`)
+        const stats = await requestFixtureStats(), resumeInput = [...stats.browserTrace].reverse().find(value => value.startsWith("resume_input_")) ?? "resume_input_unobserved"
+        throw new Error(`Reviewed multipart capture was not bound: ${JSON.stringify(multipartCaptureDiagnosticProjection(submitWorker.lines))}; ${resumeInput}`)
       }
       await Promise.all([waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
         waitLine(submitWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])

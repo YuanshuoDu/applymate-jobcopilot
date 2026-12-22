@@ -85,6 +85,9 @@ async function startSite() {
         } else if (event === "input" && field === "cover_letter" && trace.valueHash === reviewedHash) {
           reviewedMaterialExactCount += 1
           browserTrace.push("input:cover_letter")
+        } else if (event === "resume_input" && field === "resume" && ["true", "false"].includes(trace.present)
+          && ["true", "false"].includes(trace.nonempty)) {
+          browserTrace.push(trace.present !== "true" ? "resume_input_missing" : trace.nonempty === "true" ? "resume_input_nonempty" : "resume_input_empty")
         } else if (event === "input" && ["first_name", "work_authorization"].includes(field)) {
           browserTrace.push(`input:${field}`)
           if (Number.isFinite(elapsedMs) && elapsedMs >= 0 && Number.isSafeInteger(length) && length >= 0) {
@@ -112,6 +115,11 @@ async function startSite() {
             const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(event.target.value));
             const valueHash = [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, '0')).join('');
             const trace = new URLSearchParams({ event: 'input', field: 'cover_letter', valueHash });
+            fetch('/__trace?' + trace, { method: 'POST', keepalive: true }).catch(() => {});
+          });
+          document.getElementById('resume')?.addEventListener('change', event => {
+            const file = event.target?.files?.[0];
+            const trace = new URLSearchParams({ event: 'resume_input', field: 'resume', present: String(Boolean(file)), nonempty: String(Boolean(file && file.size > 0)) });
             fetch('/__trace?' + trace, { method: 'POST', keepalive: true }).catch(() => {});
           });
         </script>`)
