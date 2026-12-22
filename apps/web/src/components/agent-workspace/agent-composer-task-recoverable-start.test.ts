@@ -68,7 +68,12 @@ function readySnapshot(scope: string, attemptKey?: string, state: AgentComposerT
   return { kind: 'ready' as const, accountScope: scope, attempts: attemptKey ? [{ attemptKey, state }] : [] }
 }
 
-function successFetcher(log: string[], options: { failStartFor?: string; expectedKey?: string; expectedObjective?: string } = {}): typeof fetch {
+function successFetcher(log: string[], options: {
+  failStartFor?: string
+  expectedKey?: string
+  expectedObjective?: string
+  expectedSponsorshipTargetCountryCode?: string | null
+} = {}): typeof fetch {
   return async (input, init) => {
     const path = new URL(input instanceof Request ? input.url : String(input), 'http://localhost').pathname
     if (path === '/api/agent/objective-start-attempts?limit=20' || path === '/api/agent/objective-start-attempts') {
@@ -80,6 +85,7 @@ function successFetcher(log: string[], options: { failStartFor?: string; expecte
       expect(new Headers(init.headers).get('X-Expected-Account-Scope')).toBe(scopeA)
       if (options.expectedKey) expect(new Headers(init.headers).get('Idempotency-Key')).toBe(options.expectedKey)
       if (options.expectedObjective) expect(JSON.parse(String(init.body))).toMatchObject({ goal: options.expectedObjective })
+      if (options.expectedSponsorshipTargetCountryCode !== undefined) expect(JSON.parse(String(init.body))).not.toHaveProperty('sponsorshipTargetCountry')
       return scoped({ session: { id: 'session-new' } })
     }
     const start = path.match(/^\/api\/agent\/sessions\/([^/]+)\/start-objective$/)
@@ -90,6 +96,13 @@ function successFetcher(log: string[], options: { failStartFor?: string; expecte
       if (options.expectedObjective) expect(JSON.parse(String(init.body))).toMatchObject({
         clientMessageId: options.expectedKey, objective: options.expectedObjective,
         content: [{ type: 'text', text: options.expectedObjective }],
+      })
+      if (options.expectedSponsorshipTargetCountryCode === null) expect(JSON.parse(String(init.body))).not.toHaveProperty('sponsorshipTargetCountry')
+      else if (options.expectedSponsorshipTargetCountryCode !== undefined) expect(JSON.parse(String(init.body))).toMatchObject({
+        sponsorshipTargetCountry: {
+          schemaVersion: 'agent-harness.v2.objective-sponsorship-target-country.v1',
+          countryCode: options.expectedSponsorshipTargetCountryCode,
+        },
       })
       if (options.failStartFor === decodeURIComponent(start[1]!)) throw new TypeError('Network outcome unknown')
       return scoped({ inputId: 'input-1', turnId: 'turn-1', disposition: 'started', sequence: '1' })
@@ -126,7 +139,7 @@ describe('recoverable Composer Task admission', () => {
   it('commits opaque metadata before both scoped POSTs and binds the Session before start', async () => {
     const log: string[] = []
     const store = fakeStore(log)
-    const fetcher = successFetcher(log, { expectedKey: 'attempt-1', expectedObjective: 'Find roles' })
+    const fetcher = successFetcher(log, { expectedKey: 'attempt-1', expectedObjective: 'Find roles', expectedSponsorshipTargetCountryCode: null })
     const controller = { load: vi.fn(async () => readySnapshot(scopeA)) }
     const outcome = await startRecoverableComposerTask({ target: { kind: 'new-session' }, objective: 'Find roles', store,
       controller, fetcher, makeAttemptKey: () => 'attempt-1', isCurrent: () => true })
@@ -138,6 +151,25 @@ describe('recoverable Composer Task admission', () => {
     expect(log.indexOf('phase:start-requested')).toBeLessThan(log.indexOf('post:start:session-new'))
     expect(log.indexOf('phase:accepted')).toBeGreaterThan(log.indexOf('post:start:session-new'))
     expect(store.current()?.phase).toBe('accepted')
+    expect(store.current()).not.toHaveProperty('sponsorshipTargetCountryCode')
+    expect(store.current()).not.toHaveProperty('sponsorshipTargetCountry')
+  })
+
+  it.each([
+    { name: 'new Session', target: { kind: 'new-session' } as const },
+    { name: 'selected Session', target: selected('session-existing') },
+  ])('sends the explicit country in the Objective start request for a $name', async ({ target }) => {
+    const log: string[] = []
+    const store = fakeStore(log)
+    const outcome = await startRecoverableComposerTask({ target, objective: 'Find roles', sponsorshipTargetCountryCode: 'IE', store,
+      controller: { load: vi.fn(async () => readySnapshot(scopeA)) },
+      fetcher: successFetcher(log, { expectedKey: 'attempt-country', expectedObjective: 'Find roles', expectedSponsorshipTargetCountryCode: 'IE' }),
+      makeAttemptKey: () => 'attempt-country', isCurrent: () => true })
+
+    expect(outcome.kind).toBe('accepted')
+    expect(log.filter(call => call.startsWith('post:start:'))).toHaveLength(1)
+    expect(store.current()).not.toHaveProperty('sponsorshipTargetCountryCode')
+    expect(store.current()).not.toHaveProperty('sponsorshipTargetCountry')
   })
 
   it('does not send any POST when durable reservation fails', async () => {
@@ -179,7 +211,7 @@ describe('recoverable Composer Task admission', () => {
       current = false
       return result
     })
-    const outcome = await startRecoverableComposerTask({ target: selected('session-a'), objective: 'Find roles', store,
+    const outcome = await startRecoverableComposerTask({ target: selected('session-a'), objective: 'Find roles', sponsorshipTargetCountryCode: 'IE', store,
       controller: { load: vi.fn(async () => readySnapshot(scopeA)) }, fetcher: successFetcher(log),
       makeAttemptKey: () => 'attempt-1', isCurrent: () => current })
     expect(outcome).toEqual({ kind: 'stale' })
@@ -198,18 +230,20 @@ describe('recoverable Composer Task admission', () => {
     expect(log.some(call => call.startsWith('post:start:'))).toBe(false)
   })
 
-  it('reconciles an existing marker without replaying create or task start', async () => {
+  it('reconciles an existing marker without replaying after the selected country changes', async () => {
     const log: string[] = []
     const existing: AgentComposerTaskAttemptMetadata = { accountScope: scopeA, attemptKey: 'attempt-original', targetSlot: JSON.stringify(['session', 'session-a']),
       targetKind: 'selected-session', sessionId: 'session-a', createKey: null, phase: 'start-requested', createdAt: 1, updatedAt: 1, expiresAt: 1000 }
     const store = fakeStore(log, existing)
     const controller = { load: vi.fn(async () => readySnapshot(scopeA, existing.attemptKey)) }
     const makeAttemptKey = vi.fn(() => 'must-not-be-used')
-    const outcome = await startRecoverableComposerTask({ target: selected('session-a'), objective: 'Changed draft', store,
+    const outcome = await startRecoverableComposerTask({ target: selected('session-a'), objective: 'Find roles', sponsorshipTargetCountryCode: 'US', store,
       controller, fetcher: successFetcher(log), makeAttemptKey, isCurrent: () => true })
     expect(outcome).toMatchObject({ kind: 'recovery', attemptKey: 'attempt-original', state: { kind: 'unknown' } })
     expect(makeAttemptKey).not.toHaveBeenCalled()
     expect(log.some(call => call.startsWith('post:'))).toBe(false)
+    expect(store.current()).not.toHaveProperty('sponsorshipTargetCountryCode')
+    expect(store.current()).not.toHaveProperty('sponsorshipTargetCountry')
   })
 
   it('aliases an uncertain new-Session attempt to its created Session for a later selected-session check', async () => {
@@ -236,7 +270,7 @@ describe('recoverable Composer Task admission', () => {
   it('keeps A identity when B succeeds, then routes A retry to read-only recovery', async () => {
     const log: string[] = []
     const store = fakeStore(log)
-    const fetcher = successFetcher(log, { failStartFor: 'session-a' })
+    const fetcher = successFetcher(log, { failStartFor: 'session-a', expectedSponsorshipTargetCountryCode: null })
     const controller = { load: vi.fn(async () => {
       const row = store.current()
       return row ? readySnapshot(scopeA, row.attemptKey) : readySnapshot(scopeA)

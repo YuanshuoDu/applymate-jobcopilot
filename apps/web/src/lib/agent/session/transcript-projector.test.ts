@@ -83,6 +83,13 @@ describe("V2 transcript projector", () => {
     })).toThrow("private_native_verification_event_not_projectable")
   })
 
+  it("rejects the private provider-result receipt from the legacy transcript", () => {
+    expect(() => projectV2EventToTranscript({ ...baseEvent, type: "agent.plan.provider_result_unknown_receipt", itemId: null,
+      payload: { userId: "PRIVATE_USER", sessionId: "PRIVATE_SESSION", turnId: "PRIVATE_TURN", rootTaskId: "PRIVATE_ROOT",
+        stepId: "PRIVATE_STEP", terminalOwnerId: "PRIVATE_OWNER", modelStartedEventId: "PRIVATE_START_EVENT" } }))
+      .toThrow("private_native_verification_event_not_projectable")
+  })
+
   it("rejects direct transcript projection of private denial checkpoints", () => {
     expect(() => projectV2EventToTranscript({
       ...baseEvent,
@@ -102,6 +109,8 @@ describe("V2 transcript projector", () => {
   it.each([
     ["agent.plan.discovery_persona_snapshot", { projection: { facts: [{ value: "PRIVATE_DISCOVERY_FACT_VALUE" }] } }],
     ["agent.plan.discovery_persona_overflow", { rawValue: "PRIVATE_OVERFLOW_VALUE", observedFactCount: 33 }],
+    ["agent.plan.objective_planning_persona_snapshot", { projection: { facts: [{ value: "PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE" }] } }],
+    ["agent.plan.objective_planning_persona_overflow", { rawValue: "PRIVATE_OBJECTIVE_OVERFLOW_SENTINEL", reason: "fact_limit" }],
     ["agent.plan.root_task_history_session_authorization", { consentVersion: 12, enabled: true, snapshotKey: "PRIVATE_HISTORY_AUTHORIZATION_KEY" }],
     ["agent.plan.root_task_history_memory_snapshot", { snapshot: { id: "root-task-history", value: "PRIVATE_ROOT_TASK_HISTORY_VALUE" } }],
     ["agent.plan.root_task_history_chronology_witness", {
@@ -208,6 +217,16 @@ describe("V2 transcript projector", () => {
       type: "agent.plan.discovery_persona_overflow",
       payload: { observedFactCount: 33, rawValue: "PRIVATE_OVERFLOW_VALUE" },
     }
+    const objectivePlanningSnapshotEvent = {
+      ...baseEvent, id: "private-objective-planning-snapshot-event", itemId: null,
+      type: "agent.plan.objective_planning_persona_snapshot",
+      payload: { schemaVersion: "applymate.objective-planning-persona.v1", projection: { facts: [{ value: "PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE" }] } },
+    }
+    const objectivePlanningOverflowEvent = {
+      ...baseEvent, id: "private-objective-planning-overflow-event", itemId: null,
+      type: "agent.plan.objective_planning_persona_overflow",
+      payload: { schemaVersion: "applymate.objective-planning-persona.v1", observedFactCount: 33, reason: "fact_limit", rawValue: "PRIVATE_OBJECTIVE_OVERFLOW_SENTINEL" },
+    }
     const rootTaskHistoryAuthorizationEvent = {
       ...baseEvent, id: "private-root-task-history-authorization-event", itemId: null,
       type: "agent.plan.root_task_history_session_authorization",
@@ -245,14 +264,20 @@ describe("V2 transcript projector", () => {
         taskId: "public-root-task",
       },
     }
+    const similarObjectivePlanningEvent = {
+      ...baseEvent, id: "similar-objective-planning-event", itemId: null,
+      type: "agent.plan.objective_planning_persona_snapshot.detail",
+      payload: { detail: "similar objective persona transcript remains visible" },
+    }
     const transcriptCreate = vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({ data }))
     const tx = {
       $queryRaw: vi.fn().mockResolvedValue([{ id: "session_1" }]),
       agentEvent: { findMany: vi.fn().mockResolvedValue([
         privateEvent, clarificationEvent, reconciliationEvent, denialCheckpointEvent,
-        discoverySnapshotEvent, discoveryOverflowEvent, rootTaskHistoryAuthorizationEvent,
+        discoverySnapshotEvent, discoveryOverflowEvent, objectivePlanningSnapshotEvent, objectivePlanningOverflowEvent,
+        rootTaskHistoryAuthorizationEvent,
         rootTaskHistorySnapshotEvent, rootTaskHistoryChronologyEvent, rootTaskHistorySearchFootprintEvent,
-        finalRejectionEvent, ordinaryEvent,
+        finalRejectionEvent, ordinaryEvent, similarObjectivePlanningEvent,
       ]) },
       agentTranscriptEvent: {
         findMany: vi.fn().mockResolvedValue([]),
@@ -261,8 +286,8 @@ describe("V2 transcript projector", () => {
     }
     const db = { $transaction: vi.fn(async <T>(work: (transaction: typeof tx) => Promise<T>) => work(tx)) }
 
-    await expect(projectV2EventsToTranscript(db as never, { sessionId: "session_1", userId: "user_1" })).resolves.toBe(2)
-    expect(transcriptCreate).toHaveBeenCalledTimes(2)
+    await expect(projectV2EventsToTranscript(db as never, { sessionId: "session_1", userId: "user_1" })).resolves.toBe(3)
+    expect(transcriptCreate).toHaveBeenCalledTimes(3)
     expect(transcriptCreate).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ type: "job_results", speaker: "Analyst", body: "N26" }),
     }))
@@ -271,6 +296,8 @@ describe("V2 transcript projector", () => {
     expect(serializedTranscriptRows).toContain("final.rejected")
     expect(serializedTranscriptRows).toContain("task_graph_verification_unverified")
     expect(serializedTranscriptRows).toContain("Current task graph requirements are incomplete")
+    expect(serializedTranscriptRows).toContain("similar objective persona transcript remains visible")
+    expect(serializedTranscriptRows).toContain("agent.plan.objective_planning_persona_snapshot.detail")
     expect(serializedTranscriptRows).not.toContain("agent.plan.denial_checkpoint")
     expect(serializedTranscriptRows).not.toContain("private-denial-checkpoint-event")
     expect(serializedTranscriptRows).not.toContain("private-denial-task")
@@ -278,6 +305,8 @@ describe("V2 transcript projector", () => {
     expect(serializedTranscriptRows).not.toContain("private-denial-digest-sentinel")
     expect(serializedTranscriptRows).not.toContain("agent.plan.discovery_persona_snapshot")
     expect(serializedTranscriptRows).not.toContain("agent.plan.discovery_persona_overflow")
+    expect(serializedTranscriptRows).not.toContain("PRIVATE_OBJECTIVE_PLANNING_FACT_VALUE")
+    expect(serializedTranscriptRows).not.toContain("PRIVATE_OBJECTIVE_OVERFLOW_SENTINEL")
     expect(serializedTranscriptRows).not.toContain("agent.plan.root_task_history_session_authorization")
     expect(serializedTranscriptRows).not.toContain("agent.plan.root_task_history_memory_snapshot")
     expect(serializedTranscriptRows).not.toContain("agent.plan.root_task_history_chronology_witness")

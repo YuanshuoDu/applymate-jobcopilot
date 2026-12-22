@@ -2,58 +2,53 @@ import { NextRequest } from "next/server"
 import { db } from "@/lib/db"
 import { err, isErrorResponse, ok, requireAuth } from "@/lib/api-helpers"
 import { applicationFillTaskGraphEnabled, queueApplicationFill, queueAutonomousApplication } from "@/lib/auto-apply"
-import { resolveLegacyApproval } from "@/lib/agent/approval/legacy-receipt"
+import { resolveLegacyApproval, resolveWorkbenchApprovalAtRevision } from "@/lib/agent/approval/legacy-receipt"
+import { parseWorkbenchApprovalRequest, verifyWorkbenchSubmitReplayFence, workbenchFenceMatchesApproval, type WorkbenchApprovalFence } from "./workbench-approval-fence"
 import { updateAgentSession } from "@/lib/agent/session/repository"
 import { resumeLegacyApprovalTurnInTransaction } from "@/lib/agent/approval/legacy-approval-fence"
 import { captureSubmitQueueRetryAttempt, markSubmitQueueRetry } from "@/lib/agent/session-actions/submit-queue-retry"
 import { isFeatureAllowed, resolveAiAccess } from "@/lib/entitlements"
-import {
-  approvalActionPolicyError, applicationPayload, approvalTitle, canonicalApprovalResponse, legacyApprovalErrorResponse,
-  readBody, replayConsumedSubmitApproval, safeEventFields, serializeEvent, type ScopedApproval,
-} from "@/lib/agent/session-actions/support"
-import {
-  consumeReceiptForApproval, handleApprovedResumeTailoring, handleConfirmedTailoredResume,
-  handleCreateAutomationAction, handleRetryApplicationFillAction, handleConfirmSubmissionNotReceivedAction, handleReviewApplicationApproval,
-  validateReceiptForApproval,
-} from "@/lib/agent/session-actions/handlers"
+import { approvalActionPolicyError, applicationPayload, approvalTitle, canonicalApprovalResponse, legacyApprovalErrorResponse,
+  readBody, replayConsumedSubmitApproval, safeEventFields, serializeEvent, type ScopedApproval } from "@/lib/agent/session-actions/support"
+import { consumeReceiptForApproval, handleApprovedResumeTailoring, handleConfirmedTailoredResume, handleCreateAutomationAction,
+  handleRetryApplicationFillAction, handleConfirmSubmissionNotReceivedAction, handleReviewApplicationApproval, validateReceiptForApproval } from "@/lib/agent/session-actions/handlers"
 
 type RouteCtx = { params: Promise<{ id: string }> }
 
 export async function POST(req: NextRequest, ctx: RouteCtx) {
   const auth = await requireAuth(req)
   if (isErrorResponse(auth)) return auth
-
   const { id } = await ctx.params
   const session = await db.agentSession.findFirst({ where: { id, userId: auth.userId }, select: { id: true } })
   if (!session) return err("Session not found", 404)
-
-  const action = readBody(await req.json().catch(() => null))
-  if (!action) return err("Unsupported action type", 400)
-  if (action.type === "approval_response" && action.reviewedSourceTurnId && !action.approvalId) {
-    return err("A reviewed source selector requires an approval", 400)
-  }
+  const parsed = parseWorkbenchApprovalRequest(await req.json().catch(() => null), readBody)
+  if (!parsed.ok) return err(parsed.message, parsed.status)
+  const { action, fence: workbenchFence } = parsed
   if (action.type === "create_automation") return handleCreateAutomationAction(id, auth.userId, action)
   if (action.type === "retry_application_fill") return handleRetryApplicationFillAction(id, auth.userId, action)
   if (action.type === "confirm_submission_not_received") return handleConfirmSubmissionNotReceivedAction(id, auth.userId, action)
 
-  let approval: (ScopedApproval & { taskId: string | null }) | null = null
+  let approval: (ScopedApproval & { taskId: string | null; scopeHash: string | null; nonceHash: string | null }) | null = null
   let canonicalSubmissionApproved = false
   if (action.approvalId) {
     approval = await db.agentApproval.findFirst({
       where: { id: action.approvalId, sessionId: id, userId: auth.userId, status: "pending" },
       select: {
         id: true, type: true, payload: true, taskId: true, turnId: true, toolCallId: true, jobId: true,
-        revision: true, expiresAt: true, resourceHash: true, materialHash: true, answersHash: true,
+        revision: true, expiresAt: true, resourceHash: true, materialHash: true, answersHash: true, scopeHash: true, nonceHash: true,
       },
     })
     if (!approval) {
       if (action.decision === "approved" && action.receiptNonce) {
-        const replay = await replayConsumedSubmitApproval({
-          sessionId: id, userId: auth.userId, approvalId: action.approvalId, receiptNonce: action.receiptNonce,
+        const replayProof = await verifyWorkbenchSubmitReplayFence(db, {
+          fence: workbenchFence, sessionId: id, userId: auth.userId, approvalId: action.approvalId, nonce: action.receiptNonce,
         })
+        const replay = replayProof ? await replayConsumedSubmitApproval({
+          sessionId: id, userId: auth.userId, approvalId: action.approvalId, receiptNonce: action.receiptNonce,
+        }) : null
         if (replay) return replay
       }
-      if (action.decision === "approved" && applicationFillTaskGraphEnabled()) {
+      if (!workbenchFence && action.decision === "approved" && applicationFillTaskGraphEnabled()) {
         const prior = await db.agentApproval.findFirst({
           where: { id: action.approvalId, sessionId: id, userId: auth.userId, status: "approved", type: "review_application" },
           select: { payload: true },
@@ -86,6 +81,7 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
       return err("A reviewed source selector is only valid for an approved review application", 400)
     }
 
+    if (!workbenchFenceMatchesApproval(workbenchFence, approval, action.decision)) return err("Workbench submission receipt no longer matches the selected action", 409)
     const policyError = approvalActionPolicyError(approval, action.decision, Boolean(action.receiptNonce), auth.userId, id)
     if (policyError) return policyError
     if (action.decision === "approved" && !action.receiptNonce) return err("A scoped receipt is required to approve this action", 428)
@@ -97,22 +93,17 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
     }
     try {
       const resolutionOptions = {
-        beforeResolve: action.decision === "approved"
-          ? () => validateReceiptForApproval(approval!, action.receiptNonce!, auth.userId, id)
-          : undefined,
-        ...(approval.type === "review_application" && action.decision === "approved"
-          ? {
-              ...(action.receiptNonce ? { receiptNonce: action.receiptNonce } : {}),
-              ...(action.reviewedSourceTurnId ? { requestedSourceTurnId: action.reviewedSourceTurnId } : {}),
-            }
-          : {}),
+        beforeResolve: action.decision === "approved" ? () => validateReceiptForApproval(approval!, action.receiptNonce!, auth.userId, id) : undefined,
+        ...(approval.type === "review_application" && action.decision === "approved" ? {
+          ...(action.receiptNonce ? { receiptNonce: action.receiptNonce } : {}),
+          ...(action.reviewedSourceTurnId ? { requestedSourceTurnId: action.reviewedSourceTurnId } : {}),
+        } : {}),
       }
-      const resolution = await resolveLegacyApproval(db, {
-        approval,
-        userId: auth.userId,
-        sessionId: id,
-        decision: action.decision === "approved" ? "approved" : "rejected",
-      }, resolutionOptions)
+      const decision = action.decision === "approved" ? "approved" : "rejected"
+      const resolution = workbenchFence && approval.type === "submit_application"
+        ? await resolveWorkbenchApprovalAtRevision(db, { approval, userId: auth.userId, sessionId: id, expectedTurnId: workbenchFence.expectedTurnId,
+            expectedRevision: workbenchFence.expectedRevision, decision, nonce: action.receiptNonce })
+        : await resolveLegacyApproval(db, { approval, userId: auth.userId, sessionId: id, decision }, resolutionOptions)
       if (resolution?.disposition === "canonical_wait") {
         const canonicalSubmissionDeclined = approval.type === "submit_application"
           && (action.decision === "rejected" || action.decision === "cancelled")
@@ -203,10 +194,10 @@ export async function POST(req: NextRequest, ctx: RouteCtx) {
         },
       })
       projectedEvent = serializeEvent(event)
-      await updateAgentSession(db, { sessionId: id, status: "running", completedAt: null })
-      return ok({ event: projectedEvent })
+      await db.agentSession.updateMany({ where: { id, userId: auth.userId, status: { notIn: ["aborted", "archived"] } }, data: { status: "running", completedAt: null } })
+      return ok({ event: projectedEvent, queued: true, taskId: queued.taskId, duplicate: false })
     } catch {
-      return ok({ event: projectedEvent, queued: true, taskId: queued.taskId, projectionPending: true })
+      return ok({ event: projectedEvent, queued: true, taskId: queued.taskId, duplicate: false, projectionPending: true })
     }
   }
 

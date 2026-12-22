@@ -35,6 +35,7 @@ export { credentialContext, decryptSecret, encryptSecret, isEncryptedSecret, mas
 export { pinnedFetch, validatePinnedUrl, type PinnedFetchOptions } from "./pinned-outbound.js";
 export { redactAgentEvent, redactSensitiveText, redactSensitiveValue } from "./agent-redaction.js";
 export { hashAgentReceiptValue } from "./agent-receipt.js";
+export { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION, ROOT_TASK_HISTORY_CHRONOLOGY_LOCK_NAMESPACE } from "./agent-root-history-chronology.js";
 export {
   REVIEWED_FILL_HANDOFF_SCHEMA,
   REVIEWED_FILL_HANDOFF_TOPIC,
@@ -78,6 +79,14 @@ export {
   sortUniqueAgentSourceMaterialFenceUserIds,
 } from "./agent-source-material-fence.js";
 export { normalizeAgentLocation, normalizeAgentLocationAllowlist } from "./agent-location-normalization.js";
+export {
+  ISO_3166_1_ALPHA_2_CODES,
+  OBJECTIVE_SPONSORSHIP_TARGET_COUNTRY_SCHEMA_VERSION,
+  isIso3166Alpha2CountryCode,
+  parseObjectiveSponsorshipTargetCountry,
+  type Iso3166Alpha2CountryCode,
+  type ObjectiveSponsorshipTargetCountry,
+} from "./objective-sponsorship-target-country.js";
 export { normalizeExternalApiErrorCode, sharedExternalApiErrorCode, type ExternalApiErrorCode, type SharedExternalApiUsage, recordSharedExternalApiUsage } from "./external-api-usage.js";
 export { getAzureManagementToken, type AzureManagementTokenCredential } from "./azure-management.js";
 export { canonicalJson, CanonicalJsonError, hashContent } from "./canonical-json.js";
@@ -96,6 +105,12 @@ export {
   type AgentSelectedJobSourceMaterial,
 } from "./agent-selected-job-material.js";
 export {
+  SELECTED_JOB_BATCH_REVIEWED_PROOF_SCHEMA,
+  hashSelectedJobBatchReviewedProof,
+  parseSelectedJobBatchReviewedProof,
+  type SelectedJobBatchReviewedProof,
+} from "./agent-selected-job-batch-reviewed-proof.js";
+export {
   DISCOVERY_PERSONA_BYTE_LIMIT,
   DISCOVERY_PERSONA_FACT_LIMIT,
   DISCOVERY_PERSONA_PROJECTION_SCHEMA,
@@ -109,6 +124,24 @@ export {
   type DiscoveryPersonaProjection,
   type DiscoveryPersonaProjectionBuildResult,
 } from "./discovery-persona-projection.js";
+export {
+  OBJECTIVE_PLANNING_PERSONA_BYTE_LIMIT,
+  OBJECTIVE_PLANNING_PERSONA_EVENT_SCHEMA,
+  OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT,
+  OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT,
+  OBJECTIVE_PLANNING_PERSONA_PROJECTION_SCHEMA,
+  OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT,
+  canonicalObjectivePlanningPersonaProjection,
+  parseObjectivePlanningPersonaOverflowPayload,
+  parseObjectivePlanningPersonaSnapshotPayload,
+  projectObjectivePlanningPersonaFacts,
+  type ObjectivePlanningPersonaFact,
+  type ObjectivePlanningPersonaFactRow,
+  type ObjectivePlanningPersonaOverflowPayload,
+  type ObjectivePlanningPersonaProjection,
+  type ObjectivePlanningPersonaProjectionResult,
+  type ObjectivePlanningPersonaSnapshotPayload,
+} from "./objective-planning-persona-snapshot.js";
 export { canonicalJsonFixtures, type CanonicalJsonFixture } from "./fixtures/canonical-json-fixtures.js";
 export {
   AGENT_HARNESS_FEATURES,

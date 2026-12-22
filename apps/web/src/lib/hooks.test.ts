@@ -25,6 +25,11 @@ vi.mock('react', async importOriginal => ({
   },
   useCallback: <T>(callback: T) => callback,
   useEffect: (effect: () => void | (() => void)) => { lifecycle.effect = effect },
+  useRef: (initial: unknown) => {
+    const index = lifecycle.cursor++
+    if (!(index in lifecycle.state)) lifecycle.state[index] = { current: initial }
+    return lifecycle.state[index]
+  },
 }))
 
 function deferred<T>() {
@@ -172,6 +177,51 @@ describe('useApi response decoding', () => {
     await Promise.resolve()
     expect(current.read()).toMatchObject({ data: { plans: ['saved'] }, loading: false, error: null })
     expect(getCachedApiResponse('/api/plans', 'account-a')).toEqual({ plans: ['saved'] })
+  })
+
+  it.each(['resolve', 'reject'] as const)('keeps the newest opt-in result when an older detail body later %ss', async completion => {
+    const older = deferred<{ outcome: string }>()
+    const newer = deferred<{ outcome: string }>()
+    const oldJson = vi.fn(() => older.promise)
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: oldJson })
+      .mockResolvedValueOnce({ ok: true, json: () => newer.promise })
+    vi.stubGlobal('fetch', fetchMock)
+    const current = mountApi<{ outcome: string }>('/api/agent/sessions/session-1', { cache: false, latestOnly: true })
+    cleanups.push(current.cleanup)
+    await vi.waitFor(() => expect(oldJson).toHaveBeenCalledOnce())
+
+    const refresh = current.api.refetch()
+    newer.resolve({ outcome: 'submitted' })
+    await refresh
+    if (completion === 'resolve') older.resolve({ outcome: 'uncertain' })
+    else older.reject(new Error('Outdated read failed'))
+    await older.promise.catch(() => undefined)
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(current.read()).toMatchObject({ data: { outcome: 'submitted' }, loading: false, error: null })
+    expect(fetchMock.mock.calls.map(([, options]) => options?.cache)).toEqual(['no-store', 'no-store'])
+  })
+
+  it('discards an old session refetch after an opt-in detail reader changes scope', async () => {
+    const oldRefresh = deferred<{ outcome: string }>()
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ outcome: 'old-initial' }) })
+      .mockResolvedValueOnce({ ok: true, json: () => oldRefresh.promise })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ outcome: 'takeover' }) })
+    vi.stubGlobal('fetch', fetchMock)
+    const options = { cache: false, latestOnly: true }
+    const old = mountApi('/api/agent/sessions/old', options)
+    await vi.waitFor(() => expect(old.read().data).toEqual({ outcome: 'old-initial' }))
+    const refresh = old.api.refetch()
+    old.cleanup()
+    const current = mountApi('/api/agent/sessions/current', options)
+    cleanups.push(current.cleanup)
+    await vi.waitFor(() => expect(current.read().data).toEqual({ outcome: 'takeover' }))
+    oldRefresh.resolve({ outcome: 'uncertain' })
+    await refresh
+    expect(current.read()).toMatchObject({ data: { outcome: 'takeover' }, loading: false, error: null })
   })
 })
 

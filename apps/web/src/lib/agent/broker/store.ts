@@ -5,6 +5,7 @@ import { projectQuestionWaitInTransaction } from "./item-projector"
 import { waitItemId } from "./item-ids"
 import { resolvePendingApprovalInTransaction } from "../approval/decision"
 import { hasExactReviewedFillReplayBinding, lockReviewedApprovalPrefix } from "../approval/reviewed-fill-source-binding"
+import type { PendingApprovalDecisionInput } from "../approval/decision"
 import { ApprovalStoreError } from "../approval/types"
 import { AgentWaitError, invalidAnswer, invalidWaitCommand, waitExpired, waitNotFound, waitNotPending, waitRevisionMismatch, waitScopeMismatch } from "./errors"
 import type { ApprovalDecisionInput, QuestionAnswerInput, QuestionWaitInput, WaitCommandResult } from "./types"
@@ -179,7 +180,7 @@ export async function createQuestionWait(db: PrismaClient, input: QuestionWaitIn
   })
 }
 
-export async function decideApproval(db: PrismaClient, input: ApprovalDecisionInput): Promise<WaitCommandResult> {
+export async function decideApproval(db: PrismaClient, input: ApprovalDecisionInput, options?: { receiptFence?: NonNullable<PendingApprovalDecisionInput["receiptFence"]>; rejectSubmitApproval?: true }): Promise<WaitCommandResult> {
   return db.$transaction(async (tx) => {
     const sourceMaterialFenceAcquired = await lockReviewedApprovalPrefix(tx,
       { approvalId: input.waitId, userId: input.userId, sessionId: input.sessionId }, () => lockSession(tx, input.sessionId, input.userId))
@@ -194,6 +195,8 @@ export async function decideApproval(db: PrismaClient, input: ApprovalDecisionIn
       approval = await resolvePendingApprovalInTransaction(tx, {
         id: input.waitId, userId: input.userId, sessionId: input.sessionId, decision: input.decision, now,
         sourceMaterialFenceAcquired, receiptNonce: input.receiptNonce, requestedSourceTurnId: input.requestedSourceTurnId,
+        ...(options?.receiptFence ? { receiptFence: options.receiptFence } : {}),
+        ...(options?.rejectSubmitApproval ? { rejectSubmitApproval: true } : {}),
       })
     } catch (error) {
       if (error instanceof ApprovalStoreError) {

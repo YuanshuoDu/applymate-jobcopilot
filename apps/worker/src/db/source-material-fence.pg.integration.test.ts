@@ -2,15 +2,27 @@ import { randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { Pool, type PoolClient } from "pg"
+import { buildAgentSourceMaterialFenceKey } from "@jobcopilot/shared"
 
-// Worker Vitest aliases this test-only Web import to apps/web/src.
+// Worker Vitest aliases these test-only Web imports to apps/web/src.
 // @ts-expect-error The Worker TypeScript project does not compile Web path aliases.
 import { acquireSourceMaterialFence as acquireWebSourceMaterialFence } from "@/lib/agent/source-material-fence"
+// @ts-expect-error The Worker TypeScript project does not compile Web path aliases.
+import { withApplicationAuditLock as withWebApplicationAuditLock } from "@/lib/application-audit-transaction"
+// @ts-expect-error The Worker TypeScript project does not compile Web path aliases.
+import { db as webAuditDb } from "@/lib/db"
 import { acquireSourceMaterialFence as acquireWorkerSourceMaterialFence } from "./source-material-fence.js"
 import { updateJobForSubmission } from "./submission-guard.js"
 import type { ApplicationSubmitIdentity } from "../queue/application-submit-fence.js"
 import { createAgentArtifactRepository, type AgentArtifactBaseInsert } from "./agent-artifact-repo.js"
+import { artifactTaskFenceIsCurrent, withArtifactTransaction } from "./agent-artifact-repo-helpers.js"
 import { persistLegacyApplicationTaskOutcome, writeLegacyFillErrorOutcome } from "./legacy-application-task-outcome.js"
+import { createPgInterruptPersistence } from "../runtime/interrupt/persistence.js"
+import type { PersistedInterruptRequest } from "../runtime/interrupt/types.js"
+import { hashArtifactContent } from "../runtime/subagents/artifact-adapters.js"
+import { resolveObjectiveTailorCoverLetterBase } from "../runtime/subagents/objective-tailor-writer-source.js"
+import type { SubagentLease } from "../runtime/subagents/types.js"
+import { PgArtifactToolStore } from "../runtime/tools/artifact-store-pg.js"
 
 type PrismaRawClient = {
   $queryRaw<T = unknown>(strings: TemplateStringsArray, ...values: unknown[]): Promise<T>
@@ -24,12 +36,20 @@ type WebPrismaClient = PrismaRawClient & {
   ): Promise<T>
 }
 type WebSourceMaterialFence = (transaction: unknown, userIds: readonly string[]) => Promise<void>
+type WebApplicationAuditLock = (
+  scope: { userId: string; jobId: string },
+  run: (transaction: PrismaRawClient) => Promise<unknown>,
+  options?: { sourceMaterialFence?: true },
+) => Promise<unknown>
+type WebAuditRuntimeClient = Pick<WebPrismaClient, "$connect" | "$disconnect">
 
 const webRequire = createRequire(new URL("../../../web/package.json", import.meta.url))
 const PrismaClient = (webRequire("@prisma/client") as {
   PrismaClient: new (options: { datasources: { db: { url: string } } }) => WebPrismaClient
 }).PrismaClient
 const acquireWebFence = acquireWebSourceMaterialFence as unknown as WebSourceMaterialFence
+const withWebAuditLock = withWebApplicationAuditLock as unknown as WebApplicationAuditLock
+const webAuditRuntimeClient = webAuditDb as unknown as WebAuditRuntimeClient
 
 const EXPECTED_DATABASE_URL = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
 const WAIT_TIMEOUT_MS = 8_000
@@ -131,6 +151,7 @@ async function rollbackAndReleaseWorkerClient(client: PoolClient, transactionOpe
 type ArtifactWriterGate = {
   readonly writerPid: ReturnType<typeof deferred<number>>
   readonly artifactInsertReached: ReturnType<typeof deferred<void>>
+  artifactInsertAttempts: number
   readonly commitReached: ReturnType<typeof deferred<void>>
   readonly releaseCommit: ReturnType<typeof deferred<void>>
   readonly rollbackReached: ReturnType<typeof deferred<void>>
@@ -144,6 +165,7 @@ function createArtifactWriterGate(options: { failCommit: boolean; holdRollback: 
   return {
     writerPid: deferred<number>(),
     artifactInsertReached: deferred<void>(),
+    artifactInsertAttempts: 0,
     commitReached: deferred<void>(),
     releaseCommit: deferred<void>(),
     rollbackReached: deferred<void>(),
@@ -190,8 +212,10 @@ function withArtifactWriterGate(basePool: Pool, gate: ArtifactWriterGate): Pool 
             gate.rollbackReached.resolve(undefined)
             await gate.releaseRollback.promise
           }
+          const insertsArtifact = sql.startsWith('INSERT INTO "AGENT_ARTIFACT"')
+          if (insertsArtifact) gate.artifactInsertAttempts += 1
           const result = await query(...args)
-          if (sql.startsWith('INSERT INTO "AGENT_ARTIFACT"')) gate.artifactInsertReached.resolve(undefined)
+          if (insertsArtifact) gate.artifactInsertReached.resolve(undefined)
           return result
         },
         release,
@@ -213,6 +237,55 @@ function sourceArtifactBase(userId: string, jobId: string, artifactId: string): 
     provenanceRefs: [],
     evidenceRefs: [],
   }
+}
+
+function objectiveWriterStopFixture() {
+  const suffix = randomUUID()
+  const rootTaskId = `base-stop-root-${suffix}`
+  const jobId = `base-stop-job-${suffix}`
+  const ownerId = `base-stop-worker-${suffix}`
+  const lease = {
+    id: `base-stop-writer-${suffix}`, userId: `base-stop-user-${suffix}`, sessionId: `base-stop-session-${suffix}`,
+    turnId: `base-stop-turn-${suffix}`, rootTaskId, parentTaskId: rootTaskId, ownerId, leaseOwner: ownerId,
+    role: "writer", taskType: "cover_letter_draft", status: "running", path: "/root/writer", depth: 1,
+    goal: "Fixture Writer", constraints: {}, successCriteria: [], allowedActions: ["cover_letter.draft"],
+    context: { selectedJobPreparation: { jobId } }, expectedOutputSchema: {}, budgetSnapshot: {}, toolPolicySnapshot: {},
+    result: null, failureReason: null, attemptCount: 1, maxAttempts: 1,
+    leaseExpiresAt: new Date(Date.now() + 10 * 60_000), interruptRequestedAt: null, signal: new AbortController().signal,
+  } satisfies SubagentLease
+  const stopTarget = { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, requestId: `base-stop-${suffix}` }
+  const fence = { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, parentTaskId: rootTaskId,
+    taskId: lease.id, leaseOwner: ownerId, attemptCount: lease.attemptCount }
+  return { jobId, lease, stopTarget, fence }
+}
+
+async function seedObjectiveWriterStopFixture(database: Pool, fixture: ReturnType<typeof objectiveWriterStopFixture>): Promise<void> {
+  const { jobId, lease } = fixture
+  const { userId, sessionId, turnId, rootTaskId } = lease
+  await database.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+    [userId, `${userId}@example.invalid`])
+  await database.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "status", "updatedAt")
+    VALUES ($1, $2, 'Fixture Company', 'Engineer', 'saved', CURRENT_TIMESTAMP)`, [jobId, userId])
+  await database.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+    VALUES ($1, $2, 'Fixture Objective', 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId])
+  await database.query(`INSERT INTO "agent_turns" ("id", "sessionId", "userId", "status", "source", "executionMode", "input",
+    "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "updatedAt")
+    VALUES ($1, $2, $3, 'in_progress', 'user', 'canonical_task_graph', '{}'::jsonb,
+      '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, CURRENT_TIMESTAMP)`, [turnId, sessionId, userId])
+  const columns = `("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "goal",
+    "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "modelProfileSnapshot", "toolPolicySnapshot",
+    "budgetSnapshot", "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "updatedAt")`
+  await database.query(`INSERT INTO "sub_agent_tasks" ${columns} VALUES
+    ($1, $2, $3, NULL, NULL, '/root', 0, 'orchestrator', 'root', 'running', 'Fixture Root',
+      '{}'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 1, 1, $4, $5, CURRENT_TIMESTAMP)`,
+    [rootTaskId, sessionId, turnId, lease.ownerId, lease.leaseExpiresAt])
+  await database.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = $1 WHERE "id" = $1`, [rootTaskId])
+  await database.query(`UPDATE "agent_turns" SET "rootTaskId" = $1 WHERE "id" = $2`, [rootTaskId, turnId])
+  await database.query(`INSERT INTO "sub_agent_tasks" ${columns} VALUES
+    ($1, $2, $3, $4, $4, '/root/writer', 1, 'writer', 'cover_letter_draft', 'running', 'Fixture Writer',
+      '{}'::jsonb, '[]'::jsonb, '["cover_letter.draft"]'::jsonb, $5::jsonb, '{}'::jsonb,
+      '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 1, 1, $6, $7, CURRENT_TIMESTAMP)`,
+    [lease.id, sessionId, turnId, rootTaskId, JSON.stringify(lease.context), lease.ownerId, lease.leaseExpiresAt])
 }
 
 function startWebFenceWaiter(userId: string) {
@@ -295,6 +368,27 @@ async function waitForBlocker(waiterPid: number, blockerPid: number): Promise<vo
   throw new Error("Timed out waiting for the source material advisory lock")
 }
 
+async function waitForBlockedJobPid(blockerPid: number): Promise<number> {
+  const deadline = Date.now() + WAIT_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    const result = await withTimeout(
+      pool!.query<{ pid: number }>(
+        `SELECT activity.pid::int AS pid FROM pg_stat_activity AS activity
+         WHERE activity.datname = current_database() AND activity.pid <> pg_backend_pid()
+           AND activity.wait_event_type = 'Lock' AND activity.query ILIKE '%FROM "Job"%'
+           AND activity.query ILIKE '%FOR UPDATE%'
+           AND $1::int = ANY(pg_blocking_pids(activity.pid)) LIMIT 1`,
+        [blockerPid],
+      ),
+      "Job lock waiter probe timed out",
+    )
+    const pid = result.rows[0]?.pid
+    if (Number.isSafeInteger(pid) && pid > 0) return pid
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  throw new Error("Timed out waiting for the audit transaction's Job row lock")
+}
+
 describeWithPostgres("Web Prisma and Worker pg source material fence", () => {
   beforeAll(async () => {
     prisma = new PrismaClient({ datasources: { db: { url: databaseUrl! } } })
@@ -307,18 +401,117 @@ describeWithPostgres("Web Prisma and Worker pg source material fence", () => {
     })
     await Promise.all([
       withTimeout(prisma.$connect(), "Prisma connection timed out"),
+      withTimeout(webAuditRuntimeClient.$connect(), "Web audit Prisma connection timed out"),
       withTimeout(pool.query("SELECT 1"), "Worker PostgreSQL connection timed out"),
     ])
   }, TEST_TIMEOUT_MS)
 
   afterAll(async () => {
-    const cleanup = [prisma?.$disconnect(), pool?.end()]
+    const cleanup = [prisma?.$disconnect(), webAuditRuntimeClient.$disconnect(), pool?.end()]
       .filter((operation): operation is Promise<void> => operation !== undefined)
     const closed = await completesWithin(Promise.allSettled(cleanup), "PostgreSQL clients did not close")
     if (!closed) throw new Error("PostgreSQL client cleanup timed out")
   }, CLEANUP_TIMEOUT_MS + 1_000)
 
   afterEach(() => vi.restoreAllMocks())
+
+  it("takes the Web correction source fence before waiting on its Job row", async () => {
+    const suffix = randomUUID()
+    const userId = `source-fence-audit-user-${suffix}`
+    const jobId = `source-fence-audit-job-${suffix}`
+    let blockerClient: PoolClient | undefined
+    let blockerTransactionOpen = false
+    let auditTransaction: Promise<unknown> | undefined
+    let auditCallbackStarted = false
+
+    try {
+      await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+        [userId, `${userId}@example.invalid`])
+      await pool!.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "status", "updatedAt")
+        VALUES ($1, $2, 'Audit Fence Fixture', 'Engineer', 'saved', CURRENT_TIMESTAMP)`, [jobId, userId])
+      blockerClient = await pool!.connect()
+      blockerTransactionOpen = true
+      await withTimeout(blockerClient.query("BEGIN"), "Job blocker transaction begin timed out")
+      await withTimeout(blockerClient.query(`SELECT "id" FROM "Job" WHERE "id" = $1 AND "userId" = $2 FOR UPDATE`, [jobId, userId]),
+        "Job blocker row lock timed out")
+      const blockerPid = await workerBackendPid(blockerClient)
+
+      auditTransaction = withWebAuditLock({ userId, jobId }, async () => {
+        auditCallbackStarted = true
+        return "completed"
+      }, { sourceMaterialFence: true })
+      void auditTransaction.catch(() => undefined)
+      const waiterPid = await waitForBlockedJobPid(blockerPid)
+      expect(await blockingPids(waiterPid)).toContain(blockerPid)
+      expect(auditCallbackStarted).toBe(false)
+      const fenceProbe = await withTimeout(
+        pool!.query<{ acquired: boolean }>(
+          "SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 0)) AS acquired",
+          [buildAgentSourceMaterialFenceKey(userId)],
+        ),
+        "Source fence lock probe timed out",
+      )
+      expect(fenceProbe.rows[0]?.acquired).toBe(false)
+
+      await withTimeout(blockerClient.query("COMMIT"), "Job blocker commit timed out")
+      blockerTransactionOpen = false
+      await expect(withTimeout(auditTransaction, "Fenced audit transaction did not finish")).resolves.toBe("completed")
+      expect(auditCallbackStarted).toBe(true)
+    } finally {
+      if (blockerClient) await rollbackAndReleaseWorkerClient(blockerClient, blockerTransactionOpen)
+      if (auditTransaction) {
+        const settled = await completesWithin(Promise.allSettled([auditTransaction]), "Audit transaction cleanup timed out")
+        if (!settled) throw new Error("Fenced audit transaction cleanup timed out")
+      }
+      await pool!.query(`DELETE FROM "Job" WHERE "id" = $1 AND "userId" = $2`, [jobId, userId])
+      await pool!.query(`DELETE FROM "User" WHERE "id" = $1`, [userId])
+    }
+  }, TEST_TIMEOUT_MS)
+
+  it("rolls back both Resume and ResumeVersion writes when fenced correction persistence fails", async () => {
+    const suffix = randomUUID()
+    const userId = `source-fence-audit-rollback-user-${suffix}`
+    const jobId = `source-fence-audit-rollback-job-${suffix}`
+    const resumeId = `source-fence-audit-resume-${suffix}`
+    const versionId = `source-fence-audit-version-${suffix}`
+    const originalContent = { summary: "Original" }
+    const correctedContent = { summary: "Corrected" }
+
+    try {
+      await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
+        [userId, `${userId}@example.invalid`])
+      await pool!.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "status", "updatedAt")
+        VALUES ($1, $2, 'Audit Rollback Fixture', 'Engineer', 'saved', CURRENT_TIMESTAMP)`, [jobId, userId])
+      await pool!.query(`INSERT INTO "Resume" ("id", "userId", "name", "content", "kind", "origin", "isDefault", "updatedAt")
+        VALUES ($1, $2, 'Final', $3::jsonb, 'base', 'manual', true, CURRENT_TIMESTAMP)`,
+      [resumeId, userId, JSON.stringify(originalContent)])
+
+      await expect(withWebAuditLock({ userId, jobId }, async tx => {
+        const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "Resume"
+          WHERE "id" = ${resumeId} AND "userId" = ${userId} FOR UPDATE`
+        if (locked.length !== 1) throw new Error("Resume fixture row was not locked")
+        const inserted = await tx.$queryRaw<Array<{ id: string }>>`INSERT INTO "ResumeVersion" ("id", "resumeId", "userId", "content", "name")
+          VALUES (${versionId}, ${resumeId}, ${userId}, ${JSON.stringify(originalContent)}::jsonb, 'Final') RETURNING "id"`
+        if (inserted.length !== 1) throw new Error("Resume version fixture row was not inserted")
+        const updated = await tx.$queryRaw<Array<{ id: string }>>`UPDATE "Resume" SET "content" = ${JSON.stringify(correctedContent)}::jsonb,
+          "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = ${resumeId} AND "userId" = ${userId} RETURNING "id"`
+        if (updated.length !== 1) throw new Error("Resume fixture row was not updated")
+        throw new Error("injected correction persistence failure")
+      }, { sourceMaterialFence: true })).rejects.toThrow("injected correction persistence failure")
+
+      const versions = await pool!.query<{ id: string }>(`SELECT "id" FROM "ResumeVersion" WHERE "resumeId" = $1 AND "userId" = $2`,
+        [resumeId, userId])
+      const resumes = await pool!.query<{ content: unknown }>(`SELECT "content" FROM "Resume" WHERE "id" = $1 AND "userId" = $2`,
+        [resumeId, userId])
+      expect(versions.rows).toEqual([])
+      expect(resumes.rows).toEqual([{ content: originalContent }])
+    } finally {
+      await pool!.query(`DELETE FROM "ResumeVersion" WHERE "resumeId" = $1 AND "userId" = $2`, [resumeId, userId])
+      await pool!.query(`DELETE FROM "Resume" WHERE "id" = $1 AND "userId" = $2`, [resumeId, userId])
+      await pool!.query(`DELETE FROM "Job" WHERE "id" = $1 AND "userId" = $2`, [jobId, userId])
+      await pool!.query(`DELETE FROM "User" WHERE "id" = $1`, [userId])
+    }
+  }, TEST_TIMEOUT_MS)
 
   it("holds a Web lock against Worker acquisition until Web commit", async () => {
     const userId = `source-fence-${randomUUID()}`
@@ -674,6 +867,106 @@ describeWithPostgres("Web Prisma and Worker pg source material fence", () => {
       expect(persisted.rows).toEqual([{ id: artifactId }])
     } finally {
       await cleanupArtifactWriterCase(gate, writerOperation, webWaiter?.transaction, artifactId, userId)
+    }
+  }, TEST_TIMEOUT_MS)
+
+  it.each(["Stop first", "Writer first"] as const)("serializes the Objective Writer base with %s", async order => {
+    const database = pool!
+    const fixture = objectiveWriterStopFixture()
+    const { jobId, lease, fence, stopTarget } = fixture
+    const artifactId = `cover-letter-base:${hashArtifactContent({ userId: lease.userId, jobId }).slice(7)}`
+    const gate = createArtifactWriterGate({ failCommit: false, holdRollback: false })
+    const lookupReached = deferred<void>(), releaseLookup = deferred<void>()
+    const store = new PgArtifactToolStore(database)
+    let writerOperation: ReturnType<typeof resolveObjectiveTailorCoverLetterBase> | undefined
+    let stopOperation: Promise<PersistedInterruptRequest> | undefined
+    const readArtifacts = () => withTimeout(database.query(
+      `SELECT "id", "artifactType", "lifecycle", "version", "content", "hash" FROM "agent_artifact"
+        WHERE "userId" = $1 AND "jobId" = $2`, [lease.userId, jobId]), "Objective base readback timed out")
+    const readTurn = () => withTimeout(database.query(
+      `SELECT "status", "rootTaskId" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
+      [lease.turnId, lease.sessionId, lease.userId]), "Stopped Turn readback timed out")
+    try {
+      await seedObjectiveWriterStopFixture(database, fixture)
+      const live = await withTimeout(withArtifactTransaction(database, lease.userId,
+        client => artifactTaskFenceIsCurrent(client, fence, jobId)), "Initial Writer lease check timed out")
+      expect(live).toBe(true)
+      writerOperation = resolveObjectiveTailorCoverLetterBase(withArtifactWriterGate(database, gate), {
+        async listForUser(userId, selectedJobId) {
+          const bases = await store.listForUser(userId, selectedJobId)
+          expect(bases).toEqual([])
+          if (order === "Stop first") {
+            lookupReached.resolve(undefined)
+            await releaseLookup.promise
+          }
+          return bases
+        },
+      }, lease, jobId)
+      void writerOperation.catch(() => undefined)
+
+      if (order === "Stop first") {
+        await withTimeout(lookupReached.promise, "Writer did not finish its base lookup")
+        stopOperation = createPgInterruptPersistence(database).persist(stopTarget)
+        const stopped = await withTimeout(stopOperation, "Stop did not commit before the Writer recheck")
+        expect(stopped.disposition).toBe("accepted")
+        expect((await readTurn()).rows).toEqual([{ status: "interrupted", rootTaskId: lease.rootTaskId }])
+        gate.releaseCommit.resolve(undefined)
+        releaseLookup.resolve(undefined)
+        await expect(withTimeout(writerOperation, "Writer did not recheck after Stop")).rejects.toMatchObject({
+          name: "SubagentLeaseError", code: "lost", message: "objective_tailor_base_task_fenced",
+        })
+        expect(lease.signal.aborted).toBe(false)
+        expect(gate.artifactInsertAttempts).toBe(0)
+        expect((await readArtifacts()).rows).toEqual([])
+      } else {
+        const writerPid = await withTimeout(gate.writerPid.promise, "Writer did not begin its transaction")
+        await withTimeout(gate.artifactInsertReached.promise, "Writer did not execute the real base insert")
+        await withTimeout(gate.commitReached.promise, "Writer did not reach its commit barrier")
+
+        const stopPid = deferred<number>()
+        stopOperation = createPgInterruptPersistence({
+          async connect() {
+            const client = await database.connect()
+            try {
+              stopPid.resolve(await workerBackendPid(client))
+              return client
+            } catch (error: unknown) {
+              client.release()
+              throw error
+            }
+          },
+        }).persist(stopTarget)
+        void stopOperation.catch(() => undefined)
+        const stopper = await withTimeout(stopPid.promise, "Stop did not obtain its PostgreSQL connection")
+        await waitForBlocker(stopper, writerPid)
+        expect((await readArtifacts()).rows).toEqual([])
+        expect((await readTurn()).rows).toEqual([{ status: "in_progress", rootTaskId: lease.rootTaskId }])
+
+        gate.releaseCommit.resolve(undefined)
+        const written = await withTimeout(writerOperation, "Writer did not commit its base")
+        const stopped = await withTimeout(stopOperation, "Stop did not commit after the base")
+        expect(stopped.disposition).toBe("accepted")
+        const content = { kind: "cover_letter_base", jobId }, hash = hashArtifactContent(content)
+        expect(written).toEqual({ artifactId, baseHash: hash })
+        expect(gate.artifactInsertAttempts).toBe(1)
+        expect((await readArtifacts()).rows).toEqual([{ id: artifactId, artifactType: "cover_letter", lifecycle: "base",
+          version: 1, content, hash }])
+        expect((await readTurn()).rows).toEqual([{ status: "interrupted", rootTaskId: lease.rootTaskId }])
+      }
+    } finally {
+      releaseLookup.resolve(undefined)
+      gate.releaseCommit.resolve(undefined)
+      gate.releaseRollback.resolve(undefined)
+      if (!await settleOperations(writerOperation, stopOperation)) {
+        gate.forceReleaseWriterClient?.(new Error("Objective base/Stop cleanup timed out"))
+        if (!await settleOperations(writerOperation, stopOperation)) throw new Error("Objective base/Stop operations did not settle")
+      }
+      await withTimeout(database.query('DELETE FROM "agent_artifact" WHERE "userId" = $1 AND "jobId" = $2',
+        [lease.userId, jobId]), "Objective base cleanup timed out", CLEANUP_TIMEOUT_MS)
+      await withTimeout(database.query('DELETE FROM "agent_outbox" WHERE "aggregateId" = $1', [lease.sessionId]),
+        "Objective Stop outbox cleanup timed out", CLEANUP_TIMEOUT_MS)
+      await withTimeout(database.query('DELETE FROM "User" WHERE "id" = $1', [lease.userId]),
+        "Objective Writer fixture cleanup timed out", CLEANUP_TIMEOUT_MS)
     }
   }, TEST_TIMEOUT_MS)
 

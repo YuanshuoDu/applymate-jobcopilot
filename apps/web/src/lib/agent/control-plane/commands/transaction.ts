@@ -1,23 +1,22 @@
 import { randomUUID } from "node:crypto"
 
 import { Prisma } from "@prisma/client"
-import type { InputContentPart, TurnSource, VerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
+import { type InputContentPart, type TurnSource, type VerifiedShortlistSelectionBinding } from "@jobcopilot/agent-protocol"
+import type { ObjectiveSponsorshipTargetCountry } from "@jobcopilot/shared"
 
 import { appendAgentEventWithOutboxInTransaction } from "../../session/fact-store"
-import { readRootOutputTokenBudgetSnapshot } from "../root-output-token-budget"
+import { readNewRootBudgetSnapshot, type RootTurnCreationOptions } from "./objective-tailor-execution-budget"
 import { activeTurnChanged, sessionNotFound } from "./errors"
 import { rootTurnExecutionData } from "./root-turn-execution-mode"
+import { bindRootTurnInput } from "./objective-turn-country-binding"
 import type { CommandDisposition, CommandIdentity, InterruptDisposition, ObjectiveVerificationRequirements, SelectedJobPreparationScope, ServerAgentTurnIntent } from "./types"
 
 export { fallbackDisposition, findExistingCommand } from "./existing-command"
 export type { ExistingCommand } from "./existing-command"
+export type { RootTurnCreationOptions } from "./objective-tailor-execution-budget"
 
 export const ACTIVE_TURN_STATUSES = [
-  "queued",
-  "in_progress",
-  "waiting_for_dependency",
-  "waiting_for_approval",
-  "waiting_for_user",
+  "queued", "in_progress", "waiting_for_dependency", "waiting_for_approval", "waiting_for_user",
 ] as const
 
 /** Durable topic consumed by the Worker's canonical Turn queue. */
@@ -41,11 +40,6 @@ export interface AcceptedCommandFacts {
   inputId: string
   turnId: string
   sequence: string
-}
-
-export interface RootTurnCreationOptions {
-  /** Retries pass the predecessor's persisted snapshot instead of rereading configuration. */
-  budgetSnapshot?: Prisma.InputJsonValue
 }
 
 function json(value: unknown): Prisma.InputJsonValue {
@@ -92,30 +86,38 @@ function actorFor(source: TurnSource): "user" | "system" { return source === "us
 
 export async function createRootTurn(
   tx: CommandTransaction,
-  command: CommandIdentity,
+  command: CommandIdentity & { targetTurnId?: string },
   content: InputContentPart[],
   explicitGoal?: string,
   selectedJobPreparation?: SelectedJobPreparationScope,
   intent?: ServerAgentTurnIntent,
   verificationRequirements?: ObjectiveVerificationRequirements | null, verifiedShortlistSelection?: VerifiedShortlistSelectionBinding,
+  sponsorshipTargetCountry?: ObjectiveSponsorshipTargetCountry,
   options: RootTurnCreationOptions = {},
 ): Promise<ActiveTurn> {
   const goal = explicitGoal ?? (content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim() || "Process the provided content")
-  const { input, ...mode } = rootTurnExecutionData(command, {
+  const execution = rootTurnExecutionData(command, {
     goal, content, selectedJobPreparation, intent, verificationRequirements, verifiedShortlistSelection,
   })
+  const binding = await bindRootTurnInput(tx, {
+    command, content, explicitGoal, selectedJobPreparation, intent,
+    verificationRequirements, verifiedShortlistSelection, sponsorshipTargetCountry,
+  })
+  const input = { ...binding.input, ...execution.input }
+  const executionMode = execution.executionMode ?? binding.executionMode
   const turn = await tx.agentTurn.create({
     data: {
       id: randomUUID(),
       sessionId: command.sessionId,
       userId: command.userId,
-      ...mode,
+      ...(executionMode ? { executionMode } : {}),
       status: "queued",
       source: command.source,
       input: json(input),
       modelProfileSnapshot: json({}),
       toolPolicySnapshot: json({}),
-      budgetSnapshot: json(options.budgetSnapshot ?? readRootOutputTokenBudgetSnapshot()),
+      budgetSnapshot: options.budgetSnapshot ?? readNewRootBudgetSnapshot(command.source, intent,
+        selectedJobPreparation !== undefined || verifiedShortlistSelection !== undefined),
     },
     select: { id: true },
   })
