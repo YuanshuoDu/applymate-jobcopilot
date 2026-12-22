@@ -183,7 +183,7 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
     const approvedAttachment = await readFile(resumePath)
     if (approvedAttachment.length !== file.size) return null
     let observed, flight, used = false, started = false, observing = false
-    let routeCandidateOrdinal = 0, routePhaseRecordCount = 0, routePhaseTrackingStopped = false
+    let routePhaseRecordCount = 0
     const inspect = request => {
       if (observed || request.method() !== "POST" || request.url() !== intent.url || request.redirectedFrom() !== null
         || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return
@@ -200,11 +200,9 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
 
     return {
       observeRoutePhase(phase) {
-        if (routePhaseTrackingStopped || !isReviewedSubmissionRoutePhase(phase) || routePhaseRecordCount >= MAX_ROUTE_PHASE_RECORDS) return
-        if (phase === "candidate_request" && routeCandidateOrdinal >= 16) { routePhaseTrackingStopped = true; return }
-        if (phase === "candidate_request") routeCandidateOrdinal += 1
+        if (!isReviewedSubmissionRoutePhase(phase) || routePhaseRecordCount >= MAX_ROUTE_PHASE_RECORDS) return
         routePhaseRecordCount += 1
-        report(`REVIEWED_MULTIPART_GATE_PHASE ${routeCandidateOrdinal} ${phase}`)
+        report("REVIEWED_MULTIPART_GATE_PHASE " + phase)
       },
       async release(request, signal) {
         const notStarted = () => { report("REVIEWED_MULTIPART_RELEASE_OUTCOME not_started"); return { status: "not_started", attemptToken } }

@@ -1386,18 +1386,11 @@ function multipartRouteGatePhaseProjection(lines: readonly string[] | undefined)
   const records = (lines ?? []).filter(line => line.startsWith(MULTIPART_ROUTE_GATE_PHASE_PREFIX))
   if (!records.length) return { state: "unobserved" as const }
   if (records.length > 64) return { state: "invalid" as const }
-  const grouped = new Map<number, string[]>()
-  for (const record of records) {
-    const match = /^(0|[1-9][0-9]?) ([a-z_]+)$/.exec(record.slice(MULTIPART_ROUTE_GATE_PHASE_PREFIX.length))
-    if (!match) return { state: "invalid" as const }
-    const ordinal = Number(match[1]), phase = match[2]!
-    if (ordinal > 16 || !MULTIPART_ROUTE_GATE_PHASES.includes(phase)) return { state: "invalid" as const }
-    const phases = grouped.get(ordinal) ?? []
-    phases.push(phase)
-    grouped.set(ordinal, phases)
-  }
-  const attemptOrdinal = Math.max(...grouped.keys())
-  return { state: "observed" as const, attemptOrdinal, phases: grouped.get(attemptOrdinal)! }
+  const phases = records.map(record => record.slice(MULTIPART_ROUTE_GATE_PHASE_PREFIX.length))
+  if (phases.some(phase => !MULTIPART_ROUTE_GATE_PHASES.includes(phase))) return { state: "invalid" as const }
+  const seen = new Set(phases)
+  return { state: "observed" as const, candidateCount: boundedCount(phases.filter(phase => phase === "candidate_request").length),
+    phases: MULTIPART_ROUTE_GATE_PHASES.filter(phase => seen.has(phase)) }
 }
 
 function watchMultipartFenceSnapshot(child: Child, scope: Parameters<typeof multipartSubmitFenceSnapshot>[0]) {
@@ -1543,17 +1536,18 @@ describe("multipart capture diagnostic projection", () => {
 })
 
 describe("multipart route gate phase projection", () => {
-  it("keeps only the fixed phases from the latest bounded candidate", () => {
+  it("keeps the fixed union across a bounded number of observed requests", () => {
     expect(multipartRouteGatePhaseProjection([
-      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}1 candidate_request`,
-      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}1 fence_inactive`,
-      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}2 candidate_request`,
-      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}2 verification_accepted`,
-      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}2 release_invoked`,
-    ])).toEqual({ state: "observed", attemptOrdinal: 2, phases: ["candidate_request", "verification_accepted", "release_invoked"] })
+      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}candidate_request`,
+      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_inactive`,
+      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}candidate_request`,
+      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}verification_accepted`,
+      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}release_invoked`,
+    ])).toEqual({ state: "observed", candidateCount: "multiple",
+      phases: ["candidate_request", "verification_accepted", "fence_inactive", "release_invoked"] })
     expect(multipartRouteGatePhaseProjection([])).toEqual({ state: "unobserved" })
-    expect(multipartRouteGatePhaseProjection([`${MULTIPART_ROUTE_GATE_PHASE_PREFIX}1 private_input`])).toEqual({ state: "invalid" })
-    expect(multipartRouteGatePhaseProjection(Array.from({ length: 65 }, () => `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}1 fence_inactive`)))
+    expect(multipartRouteGatePhaseProjection([`${MULTIPART_ROUTE_GATE_PHASE_PREFIX}private_input`])).toEqual({ state: "invalid" })
+    expect(multipartRouteGatePhaseProjection(Array.from({ length: 65 }, () => `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_inactive`)))
       .toEqual({ state: "invalid" })
   })
 })
