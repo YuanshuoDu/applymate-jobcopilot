@@ -197,6 +197,7 @@ type Child = ChildProcess & {
   readonly lines: string[]
   readonly errors: string[]
   readonly runtimeObservationLines: string[]
+  readonly routePhaseObservers: Set<(phase: string) => void>
 }
 
 function captureMultipartRuntimeObservationLine(target: string[], line: string): void {
@@ -318,7 +319,8 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
     },
     stdio: ["pipe", "pipe", "pipe"],
   }) as Child
-  Object.defineProperties(child, { lines: { value: [] }, errors: { value: [] }, runtimeObservationLines: { value: [] } })
+  Object.defineProperties(child, { lines: { value: [] }, errors: { value: [] }, runtimeObservationLines: { value: [] },
+    routePhaseObservers: { value: new Set<(phase: string) => void>() } })
   for (const [stream, target] of [[child.stdout, child.lines], [child.stderr, child.errors]] as const) {
     let pending = ""
     stream?.setEncoding("utf8")
@@ -329,7 +331,13 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       const lines = parts.map(line => line.trim()).filter(Boolean)
       target.push(...lines)
       if (target === child.lines) {
-        for (const line of lines) captureMultipartRuntimeObservationLine(child.runtimeObservationLines, line)
+        for (const line of lines) {
+          captureMultipartRuntimeObservationLine(child.runtimeObservationLines, line)
+          if (line.startsWith(MULTIPART_ROUTE_GATE_PHASE_PREFIX)) {
+            const phase = line.slice(MULTIPART_ROUTE_GATE_PHASE_PREFIX.length)
+            if (MULTIPART_ROUTE_GATE_PHASES.includes(phase)) for (const observer of child.routePhaseObservers) observer(phase)
+          }
+        }
       }
     })
   }
@@ -1393,19 +1401,34 @@ function multipartRouteGatePhaseProjection(lines: readonly string[] | undefined)
     phases: MULTIPART_ROUTE_GATE_PHASES.filter(phase => seen.has(phase)) }
 }
 
-function watchMultipartFenceSnapshot(child: Child, scope: Parameters<typeof multipartSubmitFenceSnapshot>[0]) {
-  let stopped = false
-  const result = (async () => {
-    while (!stopped) {
-      const projection = multipartRouteGatePhaseProjection(child.lines)
-      if (projection.state === "observed" && projection.phases.includes("fence_inactive")) {
-        return multipartSubmitFenceSnapshot(scope).catch(() => ({ state: "unavailable" as const }))
-      }
-      await delay(10)
-    }
-    return { state: "not_observed" as const }
-  })()
-  return { result, stop: () => { stopped = true } }
+function watchMultipartFenceSnapshot(
+  child: Child, currentScope: () => Parameters<typeof multipartSubmitFenceSnapshot>[0] | undefined,
+) {
+  let stopped = false, started = false
+  let resolveResult!: (snapshot: Awaited<ReturnType<typeof multipartSubmitFenceSnapshot>> | { state: "unavailable" | "not_observed" }) => void
+  const result = new Promise<Awaited<ReturnType<typeof multipartSubmitFenceSnapshot>> | { state: "unavailable" | "not_observed" }>(resolve => {
+    resolveResult = resolve
+  })
+  const capture = async () => {
+    if (started) return
+    started = true
+    while (!stopped && !currentScope()) await delay(1)
+    const scope = currentScope()
+    if (stopped || !scope) { resolveResult({ state: "not_observed" }); return }
+    resolveResult(await multipartSubmitFenceSnapshot(scope).catch(() => ({ state: "unavailable" as const })))
+  }
+  const observer = (phase: string) => { if (phase === "fence_inactive") void capture() }
+  child.routePhaseObservers.add(observer)
+  const projection = multipartRouteGatePhaseProjection(child.lines)
+  if (projection.state === "observed" && projection.phases.includes("fence_inactive")) void capture()
+  return {
+    result,
+    stop: () => {
+      stopped = true
+      child.routePhaseObservers.delete(observer)
+      if (!started) resolveResult({ state: "not_observed" })
+    },
+  }
 }
 
 function boundedCount(count: number): "none" | "one" | "multiple" { return count === 0 ? "none" : count === 1 ? "one" : "multiple" }
@@ -1429,7 +1452,7 @@ async function multipartSubmitFenceSnapshot(scope: {
         select: { status: true, consumedAt: true, decidedAt: true, expiresAt: true, resourceHash: true, scopeHash: true,
           toolCallId: true, payload: true } }),
       tx.submissionAttempt.findMany({ where: { receiptId: scope.approvalId, userId: scope.userId, jobId: scope.jobId }, take: 2,
-        select: { state: true, constraintHash: true, artifactHash: true } }),
+        select: { state: true, constraintHash: true, artifactHash: true, errorCode: true } }),
       tx.applicationTaskEvent.findMany({ where: { taskId: scope.applicationTaskId, type: "reviewed_material_source_bound" }, take: 2,
         select: { actor: true, data: true } }),
       tx.applicationTaskEvent.findMany({ where: { taskId: scope.applicationTaskId, type: "reviewed_application_fill_browser_started" }, take: 2,
@@ -1482,6 +1505,7 @@ async function multipartSubmitFenceSnapshot(scope: {
       && Number.isFinite(expiresAt) && decidedAt <= consumedAt && consumedAt < expiresAt,
     attemptRows: boundedCount(attempts.length),
     attemptState: category(attempt?.state, ["reserved", "submitted", "uncertain", "failed", "cancelled"]),
+    attemptErrorCode: diagnosticSubmissionAttemptErrorCode(attempt?.errorCode),
     attemptConstraintMatches: attempts.length === 1 && attempt?.constraintHash === scope.constraintHash,
     attemptArtifactMatches: attempts.length === 1 && attempt?.artifactHash === approval?.resourceHash,
     sourceBindingRows: boundedCount(bindings.length),
@@ -3172,6 +3196,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (initialTurnQueuePaused) throw new Error("reviewed_multipart_turn_queue_already_paused")
     let turnQueuePaused = false, restartWorker: Child | undefined
     let fenceSnapshotObserver: ReturnType<typeof watchMultipartFenceSnapshot> | undefined
+    let fenceSnapshotScope: Parameters<typeof multipartSubmitFenceSnapshot>[0] | undefined
     try {
       const pendingFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
         select: { status: true, executionMode: true, rootTaskId: true, leaseVersion: true } })
@@ -3208,6 +3233,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(submitWorker.lines.includes("REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")).toBe(true)
       submitWorkerCommands.write("start-reviewed-multipart-apply\n")
       await waitLine(submitWorker, "APPLY_WORKER_AVAILABLE")
+      fenceSnapshotObserver = watchMultipartFenceSnapshot(submitWorker, () => fenceSnapshotScope)
       turnQueuePaused = true
       await turns.pause()
       expect(await turns.isPaused()).toBe(true)
@@ -3218,9 +3244,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const dispatch = dispatches[0]!, workerTaskId = jsonString(dispatch.payload, "workerTaskId"), constraintHash = jsonString(dispatch.payload, "constraintHash")
       if (!workerTaskId || !constraintHash) throw new Error("reviewed_multipart_submit_dispatch_scope_invalid")
       expect(dispatch.payload).toMatchObject({ userId, sessionId, jobId, applicationTaskId, fillTurnId, receiptId: approvalId })
-      fenceSnapshotObserver = watchMultipartFenceSnapshot(submitWorker, {
+      fenceSnapshotScope = {
         userId, sessionId, jobId, applicationTaskId, fillTurnId, workerTaskId, approvalId, constraintHash,
-      })
+      }
 
       receiverCommands.write("arm-reviewed-multipart-receiver\n")
       await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
