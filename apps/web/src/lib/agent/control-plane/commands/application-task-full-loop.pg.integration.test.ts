@@ -12,7 +12,8 @@ import { isDeepStrictEqual } from "node:util"
 import { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope, isApprovalHash } from "@jobcopilot/agent-protocol"
 import { bindReviewedApplicationSubmissionMaterial, canonicalJson, hashApplicationSubmissionMaterial, hashReviewedApplicationMaterialProof, isApplicationSubmissionManifest,
-  matchesApplyTaskSubmitPayload, parseReviewedApplicationFillBrowserStartEvent, REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskSubmitIdentity } from "@jobcopilot/shared"
+  matchesApplyTaskSubmitPayload, parseReviewedApplicationFillBrowserStartEvent, parseReviewedApplicationFillSource,
+  REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskSubmitIdentity } from "@jobcopilot/shared"
 import { SignJWT } from "jose"
 import { NextRequest } from "next/server"
 import { afterAll, beforeAll, describe, expect, it, onTestFailed, vi } from "vitest"
@@ -1387,6 +1388,87 @@ function multipartRouteGatePhaseProjection(lines: readonly string[] | undefined)
   if (!phases.length) return { state: "unobserved" as const }
   if (phases.some(phase => !MULTIPART_ROUTE_GATE_PHASES.includes(phase))) return { state: "invalid" as const }
   return { state: "observed" as const, phases }
+}
+
+function boundedCount(count: number): "none" | "one" | "multiple" { return count === 0 ? "none" : count === 1 ? "one" : "multiple" }
+
+async function multipartSubmitFenceSnapshot(scope: {
+  userId: string; sessionId: string; jobId: string; applicationTaskId: string; fillTurnId: string; workerTaskId: string; approvalId: string; constraintHash: string
+}) {
+  const [tasks, sessions, turns, fillers, approvals, attempts, bindings, browserStarts, startMarkers, artifacts] = await Promise.all([
+    testDb.applicationTask.findMany({ where: { id: scope.applicationTaskId, userId: scope.userId, sessionId: scope.sessionId,
+      jobId: scope.jobId, fillTurnId: scope.fillTurnId }, take: 2, select: { status: true, checkpoint: true, workerTaskId: true,
+        fillTurnSessionId: true, fillTurnUserId: true } }),
+    testDb.agentSession.findMany({ where: { id: scope.sessionId, userId: scope.userId }, take: 2, select: { status: true } }),
+    testDb.agentTurn.findMany({ where: { id: scope.fillTurnId, sessionId: scope.sessionId, userId: scope.userId }, take: 2,
+      select: { status: true, input: true } }),
+    testDb.subAgentTask.findMany({ where: { sessionId: scope.sessionId, turnId: scope.fillTurnId, role: "application_filler",
+      taskType: "application_fill_for_review" }, take: 2, select: { id: true, attemptCount: true, status: true, leaseOwner: true,
+        leaseExpiresAt: true, interruptRequestedAt: true } }),
+    testDb.agentApproval.findMany({ where: { id: scope.approvalId, userId: scope.userId, sessionId: scope.sessionId,
+      turnId: scope.fillTurnId, taskId: scope.applicationTaskId, jobId: scope.jobId, type: "submit_application" }, take: 2,
+      select: { status: true, consumedAt: true, decidedAt: true, expiresAt: true, resourceHash: true, scopeHash: true,
+        toolCallId: true, payload: true } }),
+    testDb.submissionAttempt.findMany({ where: { receiptId: scope.approvalId, userId: scope.userId, jobId: scope.jobId }, take: 2,
+      select: { state: true, constraintHash: true, artifactHash: true } }),
+    testDb.applicationTaskEvent.findMany({ where: { taskId: scope.applicationTaskId, type: "reviewed_material_source_bound" }, take: 2,
+      select: { actor: true, data: true } }),
+    testDb.applicationTaskEvent.findMany({ where: { taskId: scope.applicationTaskId, type: "reviewed_application_fill_browser_started" }, take: 2,
+      select: { actor: true, data: true, createdAt: true } }),
+    testDb.applicationTaskEvent.findMany({ where: { taskId: scope.applicationTaskId, type: "submission_execution_started" }, take: 2,
+      select: { actor: true } }),
+    testDb.agentArtifact.findMany({ where: { id: "application:" + scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId,
+      artifactType: "application", lifecycle: "base" }, take: 2, select: { hash: true, content: true } }),
+  ])
+  const task = tasks[0], session = sessions[0], turn = turns[0], approval = approvals[0], attempt = attempts[0]
+  const selection = turn ? parseReviewedApplicationFillSource(turn.input) : { kind: "invalid" as const }
+  const sourceBinding = bindings[0] ? jsonRecord(bindings[0].data) : null
+  const browserEvent = browserStarts[0]
+  const browserBinding = browserStarts.length === 1 && browserEvent?.actor === "worker"
+    ? parseReviewedApplicationFillBrowserStartEvent(browserEvent.data) : null
+  const approvalPayload = approval ? jsonRecord(approval.payload) : null
+  const decidedAt = approval?.decidedAt?.getTime() ?? Number.NaN
+  const consumedAt = approval?.consumedAt?.getTime() ?? Number.NaN
+  const expiresAt = approval?.expiresAt?.getTime() ?? Number.NaN
+  return {
+    taskRows: boundedCount(tasks.length), taskFilling: task?.status === "filling", browserActive: task?.checkpoint === "browser_active",
+    workerTaskMatches: task?.workerTaskId === scope.workerTaskId,
+    taskTurnOwnerMatches: task?.fillTurnSessionId === scope.sessionId && task.fillTurnUserId === scope.userId,
+    sessionOpen: sessions.length === 1 && !["aborted", "archived", "closed", "completed", "failed", "cancelled"].includes(session?.status ?? "missing"),
+    turnOpen: turns.length === 1 && !["interrupted", "cancelled", "completed", "failed"].includes(turn?.status ?? "missing"),
+    selectedSource: selection.kind,
+    fillerRows: boundedCount(fillers.length),
+    fillerReady: fillers.length === 1 && fillers[0]?.status === "completed" && fillers[0].leaseOwner === null
+      && fillers[0].leaseExpiresAt === null && fillers[0].interruptRequestedAt === null,
+    browserFillerMatches: fillers.length === 1 && !!browserBinding && fillers[0]?.id === browserBinding.fillerTaskId
+      && browserBinding.attemptCount <= (fillers[0]?.attemptCount ?? 0),
+    approvalRows: boundedCount(approvals.length),
+    approvalConsumed: approvals.length === 1 && approval?.status === "consumed" && approval.consumedAt !== null
+      && approval.scopeHash === scope.constraintHash,
+    approvalIdentityExact: approvals.length === 1 && approval?.toolCallId === "application-submit:" + scope.applicationTaskId
+      && approvalPayload?.applicationTaskId === scope.applicationTaskId && approvalPayload.jobId === scope.jobId,
+    approvalWindowValid: approvals.length === 1 && Number.isFinite(decidedAt) && Number.isFinite(consumedAt)
+      && Number.isFinite(expiresAt) && decidedAt <= consumedAt && consumedAt < expiresAt,
+    attemptRows: boundedCount(attempts.length),
+    attemptReserved: attempts.length === 1 && attempt?.state === "reserved" && attempt.constraintHash === scope.constraintHash
+      && attempt.artifactHash === approval?.resourceHash,
+    sourceBindingRows: boundedCount(bindings.length),
+    sourceBindingExact: bindings.length === 1 && bindings[0]?.actor === "user" && selection.kind === "selected"
+      && sourceBinding?.schemaVersion === "agent-harness.v2.reviewed-material-source-binding.v1"
+      && sourceBinding.approvalId === scope.approvalId && sourceBinding.userId === scope.userId
+      && sourceBinding.sessionId === scope.sessionId && sourceBinding.applicationTaskId === scope.applicationTaskId
+      && sourceBinding.jobId === scope.jobId && sourceBinding.sourceTurnId === selection.sourceTurnId,
+    browserStartRows: boundedCount(browserStarts.length),
+    browserStartExact: !!browserBinding && selection.kind === "selected" && browserBinding.userId === scope.userId
+      && browserBinding.sessionId === scope.sessionId && browserBinding.fillTurnId === scope.fillTurnId
+      && browserBinding.applicationTaskId === scope.applicationTaskId && browserBinding.jobId === scope.jobId
+      && browserBinding.proof.sourceTurnId === selection.sourceTurnId,
+    browserStartUnderLease: !!browserBinding && !!browserEvent && browserBinding.leaseOwner.length > 0
+      && browserEvent.createdAt.getTime() <= Date.parse(browserBinding.leaseExpiresAt),
+    startMarkerRows: boundedCount(startMarkers.length), noStartMarker: startMarkers.length === 0,
+    applicationArtifactRows: boundedCount(artifacts.length), applicationArtifactMatchesApproval: artifacts.length === 1
+      && artifacts[0]?.hash === approval?.resourceHash && isApplicationSubmissionManifest(artifacts[0]?.content),
+  }
 }
 
 describe("multipart capture diagnostic projection", () => {
@@ -3121,9 +3203,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           .filter(phase => ["seen", "error"].includes(phase))
         const captureProjection = multipartCaptureDiagnosticProjection(submitWorker.lines)
         const routeGateProjection = multipartRouteGatePhaseProjection(submitWorker.lines)
+        const fenceSnapshot = routeGateProjection.state === "observed" && routeGateProjection.phases.includes("fence_inactive")
+          ? await multipartSubmitFenceSnapshot({ userId, sessionId, jobId, applicationTaskId, fillTurnId, workerTaskId, approvalId, constraintHash })
+            .catch(() => ({ state: "unavailable" as const }))
+          : { state: "not_applicable" as const }
         throw new Error(`Reviewed multipart receiver did not accept: ${categories.at(-1) ?? "no_receiver_outcome"}; `
           + `release=${releases.at(-1) ?? "unobserved"}; releasePhases=${JSON.stringify(releasePhases)}; `
-          + `receiverPhases=${JSON.stringify(receiverPhases)}; capture=${JSON.stringify(captureProjection)}; routeGate=${JSON.stringify(routeGateProjection)}`)
+          + `receiverPhases=${JSON.stringify(receiverPhases)}; capture=${JSON.stringify(captureProjection)}; `
+          + `routeGate=${JSON.stringify(routeGateProjection)}; fenceSnapshot=${JSON.stringify(fenceSnapshot)}`)
       }
       const routeGateProjection = multipartRouteGatePhaseProjection(submitWorker.lines)
       expect(routeGateProjection.state).toBe("observed")
