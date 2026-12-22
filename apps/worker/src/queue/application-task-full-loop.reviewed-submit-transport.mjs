@@ -3,6 +3,7 @@ import { readFile, stat } from "node:fs/promises"
 import { createServer, request as httpsRequest } from "node:https"
 import { basename } from "node:path"
 import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-support.mjs"
+import { bindReviewedMultipartBody } from "./application-task-full-loop.reviewed-multipart-body.mjs"
 
 const HOST = "boards.greenhouse.io"
 export const REVIEWED_MULTIPART_PATH = "/example-reviewed-native/jobs/1"
@@ -128,9 +129,10 @@ export async function createReviewedFixtureQueueWorker(queue, reviewedTransport)
   return worker
 }
 
-async function captureMultipart(request, approvedAttachment, fileName, expectedFirstName) {
+async function captureMultipart(request, page, approvedAttachment, fileName, expectedFirstName) {
   const diagnostic = Object.fromEntries(("captureThrew requestBodyBuffer requestBodyNonempty requestBodyWithinLimit multipartContentTypeValid identityContentEncoding "
-    + "formParsed formFieldsValid filePartPresent fileMimeValid fileSizeNonempty fileSizeWithinLimit fileMetadataValid filePdfMagicValid attachmentNameMatches attachmentBytesMatch firstNameMatches").split(" ").map(key => [key, false]))
+    + "formParsed formFieldsValid filePartPresent fileMimeValid fileSizeNonempty fileSizeWithinLimit fileMetadataValid filePdfMagicValid attachmentNameMatches attachmentBytesMatch firstNameMatches "
+    + "browserFilePresent browserFileMimeValid browserFileSizeNonempty browserFileSizeWithinLimit browserFileNameMatches browserFileBytesMatch multipartBodyReencoded finalBodyValid").split(" ").map(key => [key, false]))
   diagnostic.captureStage = "request_body"
   try {
     const raw = request.postDataBuffer()
@@ -144,19 +146,20 @@ async function captureMultipart(request, approvedAttachment, fileName, expectedF
     diagnostic.identityContentEncoding = identityEncoding(headers?.get("content-encoding"))
     if (!headers || !diagnostic.multipartContentTypeValid || !diagnostic.identityContentEncoding) return { status: "headers_unavailable", diagnostic }
     diagnostic.captureStage = "multipart_form"
-    const attachment = await nativeAttachment(body, contentType, diagnostic)
-    if (!attachment) return { status: "attachment_unavailable", diagnostic }
+    const binding = await bindReviewedMultipartBody({ page, body, contentType, approvedAttachment, fileName,
+      expectedFirstName, expectedCoverLetter: REVIEWED_COVER_LETTER, maxBodyBytes: MAX_BODY_BYTES })
+    Object.assign(diagnostic, binding.checks)
+    if (binding.status !== "bound") return { status: "attachment_unavailable", diagnostic }
     diagnostic.captureStage = "attachment_binding"
-    diagnostic.attachmentNameMatches = attachment.name === fileName
-    diagnostic.attachmentBytesMatch = attachment.bytes.equals(approvedAttachment)
-    diagnostic.firstNameMatches = attachment.firstName === expectedFirstName
-    if (!diagnostic.attachmentNameMatches || !diagnostic.attachmentBytesMatch) return { status: "attachment_mismatch", diagnostic }
+    if (!diagnostic.attachmentNameMatches || (!diagnostic.attachmentBytesMatch && !diagnostic.multipartBodyReencoded)) return { status: "attachment_mismatch", diagnostic }
     if (!diagnostic.firstNameMatches) return { status: "first_name_mismatch", diagnostic }
     // Chromium may omit wire length while paused; still require the complete bounded and validated form.
     const length = headers.get("content-length")
-    if (length !== undefined && length !== String(body.length)) return { status: "length_mismatch", diagnostic }
+    if (!diagnostic.multipartBodyReencoded && length !== undefined && length !== String(body.length)) return { status: "length_mismatch", diagnostic }
     diagnostic.captureStage = "bound"
-    return { status: "bound", diagnostic, body, headers: Object.fromEntries(headers), bodySha256: hash(body), resumeSha256: hash(approvedAttachment) }
+    const nativeHeaders = Object.fromEntries(headers)
+    nativeHeaders["content-type"] = binding.contentType
+    return { status: "bound", diagnostic, body: binding.body, headers: nativeHeaders, bodySha256: hash(binding.body), resumeSha256: hash(approvedAttachment) }
   } catch { diagnostic.captureThrew = true; return { status: "attachment_unavailable", diagnostic } }
 }
 
@@ -198,7 +201,7 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
     const inspect = request => {
       if (observed || request.method() !== "POST" || request.url() !== intent.url || request.redirectedFrom() !== null
         || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return
-      const proof = captureMultipart(request, approvedAttachment, basename(resumePath), expectedFirstName)
+      const proof = captureMultipart(request, page, approvedAttachment, basename(resumePath), expectedFirstName)
         .then(capture => {
           report("REVIEWED_MULTIPART_CAPTURE " + capture.status)
           if (capture.diagnostic) report("REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC " + JSON.stringify(capture.diagnostic))

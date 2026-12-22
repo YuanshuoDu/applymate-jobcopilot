@@ -1355,7 +1355,9 @@ const MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX = "REVIEWED_MULTIPART_CAPTURE_DIAGNOST
 const MULTIPART_CAPTURE_STAGES = ["request_body", "request_headers", "multipart_form", "attachment_binding", "bound"]
 const MULTIPART_CAPTURE_BOOLEAN_KEYS = ["captureThrew", "requestBodyBuffer", "requestBodyNonempty", "requestBodyWithinLimit",
   "multipartContentTypeValid", "identityContentEncoding", "formParsed", "formFieldsValid", "filePartPresent", "fileMimeValid",
-  "fileSizeNonempty", "fileSizeWithinLimit", "fileMetadataValid", "filePdfMagicValid", "attachmentNameMatches", "attachmentBytesMatch", "firstNameMatches"]
+  "fileSizeNonempty", "fileSizeWithinLimit", "fileMetadataValid", "filePdfMagicValid", "attachmentNameMatches", "attachmentBytesMatch", "firstNameMatches",
+  "browserFilePresent", "browserFileMimeValid", "browserFileSizeNonempty", "browserFileSizeWithinLimit", "browserFileNameMatches",
+  "browserFileBytesMatch", "multipartBodyReencoded", "finalBodyValid"]
 
 function multipartCaptureDiagnosticProjection(lines: readonly string[] | undefined) {
   if (!lines) return { state: "unavailable" as const }
@@ -1376,7 +1378,8 @@ describe("multipart capture diagnostic projection", () => {
   const diagnostic = { captureThrew: false, captureStage: "multipart_form", requestBodyBuffer: true, requestBodyNonempty: true,
     requestBodyWithinLimit: true, multipartContentTypeValid: true, identityContentEncoding: true, formParsed: false, formFieldsValid: false,
     filePartPresent: false, fileMimeValid: false, fileSizeNonempty: false, fileSizeWithinLimit: false, fileMetadataValid: false, filePdfMagicValid: false, attachmentNameMatches: false,
-    attachmentBytesMatch: false, firstNameMatches: false }
+    attachmentBytesMatch: false, firstNameMatches: false, browserFilePresent: false, browserFileMimeValid: false, browserFileSizeNonempty: false,
+    browserFileSizeWithinLimit: false, browserFileNameMatches: false, browserFileBytesMatch: false, multipartBodyReencoded: false, finalBodyValid: false }
 
   it("keeps only the fixed capture stage and boolean checks", () => {
     const projected = multipartCaptureDiagnosticProjection([MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX + JSON.stringify(diagnostic)])
@@ -1384,7 +1387,8 @@ describe("multipart capture diagnostic projection", () => {
       captureThrew: false, requestBodyBuffer: true, requestBodyNonempty: true, requestBodyWithinLimit: true,
       multipartContentTypeValid: true, identityContentEncoding: true, formParsed: false, formFieldsValid: false,
       filePartPresent: false, fileMimeValid: false, fileSizeNonempty: false, fileSizeWithinLimit: false, fileMetadataValid: false, filePdfMagicValid: false, attachmentNameMatches: false,
-      attachmentBytesMatch: false, firstNameMatches: false,
+      attachmentBytesMatch: false, firstNameMatches: false, browserFilePresent: false, browserFileMimeValid: false, browserFileSizeNonempty: false,
+      browserFileSizeWithinLimit: false, browserFileNameMatches: false, browserFileBytesMatch: false, multipartBodyReencoded: false, finalBodyValid: false,
     } })
   })
 
