@@ -12,6 +12,7 @@ export const REVIEWED_MULTIPART_URL = "https://" + HOST + REVIEWED_MULTIPART_PAT
 const ATTEMPT = "x-applymate-fixture-attempt"
 const MAX_BODY_BYTES = 5 * 1024 * 1024 + 256 * 1024
 const MAX_RECEIPT_BYTES = 1024
+const MAX_ROUTE_PHASE_RECORDS = 64
 const NATIVE_HEADERS = new Set(["content-type", "content-length", "content-encoding"])
 const RECEIVER_HEADERS = new Set([...NATIVE_HEADERS, "host", ATTEMPT, "transfer-encoding"])
 
@@ -182,6 +183,7 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
     const approvedAttachment = await readFile(resumePath)
     if (approvedAttachment.length !== file.size) return null
     let observed, flight, used = false, started = false, observing = false
+    let routeCandidateOrdinal = 0, routePhaseRecordCount = 0, routePhaseTrackingStopped = false
     const inspect = request => {
       if (observed || request.method() !== "POST" || request.url() !== intent.url || request.redirectedFrom() !== null
         || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return
@@ -198,7 +200,11 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
 
     return {
       observeRoutePhase(phase) {
-        if (isReviewedSubmissionRoutePhase(phase)) report("REVIEWED_MULTIPART_GATE_PHASE " + phase)
+        if (routePhaseTrackingStopped || !isReviewedSubmissionRoutePhase(phase) || routePhaseRecordCount >= MAX_ROUTE_PHASE_RECORDS) return
+        if (phase === "candidate_request" && routeCandidateOrdinal >= 16) { routePhaseTrackingStopped = true; return }
+        if (phase === "candidate_request") routeCandidateOrdinal += 1
+        routePhaseRecordCount += 1
+        report(`REVIEWED_MULTIPART_GATE_PHASE ${routeCandidateOrdinal} ${phase}`)
       },
       async release(request, signal) {
         const notStarted = () => { report("REVIEWED_MULTIPART_RELEASE_OUTCOME not_started"); return { status: "not_started", attemptToken } }
