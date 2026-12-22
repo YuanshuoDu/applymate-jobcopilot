@@ -157,6 +157,12 @@ describe("approved Fill settled terminal proof", () => {
       expect.objectContaining({ applicationTaskId: ids.applicationTaskId, constraintHash: hashes.constraint }), expect.any(Date))
   })
 
+  it("allows a completed Session to provide only a read-only exact proof", async () => {
+    const test = fixture({ turn: { sessionStatus: "completed" } })
+    await expect(test.read()).resolves.not.toBeNull()
+    expect(test.calls.every(sql => !/^\s*(INSERT|UPDATE|DELETE)\b/i.test(sql))).toBe(true)
+  })
+
   it.each([
     ["failed terminal queue receipt", () => events().map(row => row.type === "submission_terminal_observed" ? { ...row, data: { ...(row.data as object), terminalState: "failed", attemptsMade: 3 } } : row)],
     ["duplicate terminal receipt", () => [...events(), events().at(-1)!]],
