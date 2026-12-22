@@ -3,7 +3,7 @@ import { readFile, stat } from "node:fs/promises"
 import { createServer, request as httpsRequest } from "node:https"
 import { basename } from "node:path"
 import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-support.mjs"
-import { bindReviewedMultipartBody } from "./application-task-full-loop.reviewed-multipart-body.mjs"
+import { bindReviewedMultipartBody, parseReviewedMultipartReceiverAttachment, reviewedRequestProjectionOutcome } from "./application-task-full-loop.reviewed-multipart-body.mjs"
 
 const HOST = "boards.greenhouse.io"
 export const REVIEWED_MULTIPART_PATH = "/example-reviewed-native/jobs/1"
@@ -28,26 +28,6 @@ function selectedHeaders(entries, wanted) {
     values.set(key, value)
   }
   return values
-}
-
-async function nativeAttachment(body, contentType, diagnostic) {
-  try {
-    const form = await new Response(body, { headers: { "content-type": contentType } }).formData()
-    const letters = form.getAll("cover_letter"), files = form.getAll("resume"), firstNames = form.getAll("first_name")
-    if (diagnostic) diagnostic.formParsed = true
-    const fieldsValid = letters.length === 1 && letters[0] === REVIEWED_COVER_LETTER && firstNames.length === 1 && typeof firstNames[0] === "string" && Boolean(firstNames[0]) && [...form.keys()].length === 3
-    if (diagnostic) diagnostic.formFieldsValid = fieldsValid
-    const file = files[0]
-    const filePresent = files.length === 1 && Boolean(file) && typeof file !== "string"
-    const fileMimeValid = filePresent && file.type === "application/pdf", fileSizeNonempty = filePresent && Boolean(file.size),
-      fileSizeWithinLimit = filePresent && file.size <= MAX_BODY_BYTES, fileMetadataValid = fileMimeValid && fileSizeNonempty && fileSizeWithinLimit
-    if (diagnostic) { diagnostic.filePartPresent = filePresent; diagnostic.fileMimeValid = fileMimeValid; diagnostic.fileSizeNonempty = fileSizeNonempty; diagnostic.fileSizeWithinLimit = fileSizeWithinLimit; diagnostic.fileMetadataValid = fileMetadataValid }
-    if (!fieldsValid || !fileMetadataValid) return null
-    const bytes = Buffer.from(await file.arrayBuffer())
-    const filePdfMagicValid = bytes.subarray(0, 5).toString("ascii") === "%PDF-"
-    if (diagnostic) diagnostic.filePdfMagicValid = filePdfMagicValid
-    return filePdfMagicValid ? { name: file.name, bytes, firstName: firstNames[0] } : null
-  } catch { if (diagnostic) diagnostic.formParsed = false; return null }
 }
 
 async function readBounded(stream, limit) {
@@ -84,7 +64,7 @@ export function createReviewedSubmitReceiver(certificates, report) {
     spent = true
     const body = await readBounded(incoming, MAX_BODY_BYTES)
     if (body?.length !== length) return deny(incoming, outgoing, "body")
-    const attachment = await nativeAttachment(body, contentType)
+    const attachment = await parseReviewedMultipartReceiverAttachment({ body, contentType, expectedCoverLetter: REVIEWED_COVER_LETTER, maxBodyBytes: MAX_BODY_BYTES })
     if (!attachment || outgoing.destroyed) return deny(incoming, outgoing, "attachment")
     const data = JSON.stringify({ attemptToken, bodySha256: hash(body), resumeSha256: hash(attachment.bytes) })
     pending = { outgoing, data }
@@ -132,8 +112,9 @@ export async function createReviewedFixtureQueueWorker(queue, reviewedTransport)
 
 async function captureMultipart(request, page, approvedAttachment, fileName, expectedFirstName) {
   const diagnostic = Object.fromEntries(("captureThrew requestBodyBuffer requestBodyNonempty requestBodyWithinLimit multipartContentTypeValid identityContentEncoding "
-    + "formParsed formFieldsValid filePartPresent fileMimeValid fileSizeNonempty fileSizeWithinLimit fileMetadataValid filePdfMagicValid attachmentNameMatches attachmentBytesMatch firstNameMatches "
+    + "formParsed formFieldsValid filePartPresent fileMimeValid fileSizeNonempty fileSizeWithinLimit fileMetadataValid filePdfMagicValid attachmentNameMatches attachmentBytesMatch firstNameMatches routeProjection "
     + "browserFilePresent browserFileMimeValid browserFileSizeNonempty browserFileSizeWithinLimit browserFileNameMatches browserFileBytesMatch multipartBodyReencoded finalBodyValid").split(" ").map(key => [key, false]))
+  diagnostic.routeProjection = "unavailable"
   diagnostic.captureStage = "request_body"
   try {
     const raw = request.postDataBuffer()
@@ -146,6 +127,7 @@ async function captureMultipart(request, page, approvedAttachment, fileName, exp
     diagnostic.multipartContentTypeValid = multipartType(contentType)
     diagnostic.identityContentEncoding = identityEncoding(headers?.get("content-encoding"))
     if (!headers || !diagnostic.multipartContentTypeValid || !diagnostic.identityContentEncoding) return { status: "headers_unavailable", diagnostic }
+    diagnostic.routeProjection = reviewedRequestProjectionOutcome({ method: request.method(), contentType, contentEncoding: headers.get("content-encoding"), contentLength: headers.get("content-length"), body, fieldName: "cover_letter", text: REVIEWED_COVER_LETTER })
     diagnostic.captureStage = "multipart_form"
     const binding = await bindReviewedMultipartBody({ page, body, contentType, approvedAttachment, fileName,
       expectedFirstName, expectedCoverLetter: REVIEWED_COVER_LETTER, maxBodyBytes: MAX_BODY_BYTES })
@@ -163,7 +145,6 @@ async function captureMultipart(request, page, approvedAttachment, fileName, exp
     return { status: "bound", diagnostic, body: binding.body, headers: nativeHeaders, bodySha256: hash(binding.body), resumeSha256: hash(approvedAttachment) }
   } catch { diagnostic.captureThrew = true; return { status: "attachment_unavailable", diagnostic } }
 }
-
 function startProtectedPost(socketPath, ca, capture, attemptToken, signal, report) {
   let resolveStarted, resolveResponse
   const started = new Promise(resolve => { resolveStarted = resolve })
@@ -181,8 +162,8 @@ function startProtectedPost(socketPath, ca, capture, attemptToken, signal, repor
   })
   request.once("socket", socket => {
     report("REVIEWED_MULTIPART_RELEASE_PHASE socket_assigned")
-    if (socket.authorized) { authorized = true; report("REVIEWED_MULTIPART_RELEASE_PHASE tls_authorized"); acknowledge() }
-    else socket.once("secureConnect", () => { authorized = socket.authorized === true; report("REVIEWED_MULTIPART_RELEASE_PHASE " + (authorized ? "tls_authorized" : "tls_denied")); acknowledge() })
+    const authorize = () => { authorized = socket.authorized === true; report("REVIEWED_MULTIPART_RELEASE_PHASE " + (authorized ? "tls_authorized" : "tls_denied")); acknowledge() }
+    if (socket.authorized) authorize(); else socket.once("secureConnect", authorize)
   })
   request.once("finish", () => { flushed = true; report("REVIEWED_MULTIPART_RELEASE_PHASE body_flushed"); acknowledge() })
   request.once("error", () => { report("REVIEWED_MULTIPART_RELEASE_PHASE request_error"); resolveStarted("uncertain"); resolveResponse(null) })

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { describe, expect, it, vi } from "vitest"
-import { bindReviewedMultipartBody } from "./application-task-full-loop.reviewed-multipart-body.mjs"
+import { bindReviewedMultipartBody, parseReviewedMultipartReceiverAttachment, reviewedRequestProjectionOutcome } from "./application-task-full-loop.reviewed-multipart-body.mjs"
 
 const fileName = "approved-resume.pdf"
 const coverLetter = "Exact approved cover letter"
@@ -37,6 +37,24 @@ async function capture(body: Buffer, contentType: string, page = pageWithFile())
 }
 
 describe("reviewed multipart body binding", () => {
+  it("validates the complete synthetic receiver attachment with its exact fields", async () => {
+    const complete = await encodedForm(approvedAttachment)
+    const attachment = await parseReviewedMultipartReceiverAttachment({ body: complete.body, contentType: complete.contentType,
+      expectedCoverLetter: coverLetter, maxBodyBytes })
+    expect(attachment?.name === fileName && attachment?.bytes.equals(approvedAttachment)).toBe(true)
+    const malformed = Buffer.concat([complete.body, Buffer.from("extra")])
+    expect(await parseReviewedMultipartReceiverAttachment({ body: malformed, contentType: complete.contentType,
+      expectedCoverLetter: coverLetter, maxBodyBytes }) === null).toBe(true)
+  })
+
+  it("classifies the production paused-request projection without exposing body values", async () => {
+    const projected = await encodedForm(Buffer.alloc(0)), complete = await encodedForm(approvedAttachment)
+    const input = { method: "POST", contentType: projected.contentType, body: projected.body, fieldName: "cover_letter", text: coverLetter }
+    expect(reviewedRequestProjectionOutcome({ ...input, contentLength: String(complete.body.length) })).toBe("length_mismatch")
+    expect(reviewedRequestProjectionOutcome(input)).toBe("accepted")
+    expect(reviewedRequestProjectionOutcome({ ...input, text: "different approved text" })).toBe("rejected")
+  })
+
   it("reconstructs only a CDP-empty file part after exact DOM file proof", async () => {
     const projected = await encodedForm(Buffer.alloc(0))
     const result = await capture(projected.body, projected.contentType)

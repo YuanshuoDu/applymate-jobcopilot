@@ -1353,6 +1353,7 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
 
 const MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX = "REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC "
 const MULTIPART_CAPTURE_STAGES = ["request_body", "request_headers", "multipart_form", "attachment_binding", "bound"]
+const MULTIPART_CAPTURE_ROUTE_PROJECTIONS = ["unavailable", "accepted", "length_mismatch", "rejected"]
 const MULTIPART_CAPTURE_BOOLEAN_KEYS = ["captureThrew", "requestBodyBuffer", "requestBodyNonempty", "requestBodyWithinLimit",
   "multipartContentTypeValid", "identityContentEncoding", "formParsed", "formFieldsValid", "filePartPresent", "fileMimeValid",
   "fileSizeNonempty", "fileSizeWithinLimit", "fileMetadataValid", "filePdfMagicValid", "attachmentNameMatches", "attachmentBytesMatch", "firstNameMatches",
@@ -1366,16 +1367,17 @@ function multipartCaptureDiagnosticProjection(lines: readonly string[] | undefin
   if (records.length > 1) return { state: "ambiguous" as const }
   try {
     const row = jsonRecord(JSON.parse(records[0]!.slice(MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX.length)))
-    if (!row || Object.keys(row).sort().join(",") !== [...MULTIPART_CAPTURE_BOOLEAN_KEYS, "captureStage"].sort().join(",")
+    if (!row || Object.keys(row).sort().join(",") !== [...MULTIPART_CAPTURE_BOOLEAN_KEYS, "captureStage", "routeProjection"].sort().join(",")
       || MULTIPART_CAPTURE_BOOLEAN_KEYS.some(key => typeof row[key] !== "boolean")
-      || typeof row.captureStage !== "string" || !MULTIPART_CAPTURE_STAGES.includes(row.captureStage)) return { state: "invalid" as const }
-    return { state: "observed" as const, captureStage: row.captureStage,
+      || typeof row.captureStage !== "string" || !MULTIPART_CAPTURE_STAGES.includes(row.captureStage)
+      || typeof row.routeProjection !== "string" || !MULTIPART_CAPTURE_ROUTE_PROJECTIONS.includes(row.routeProjection)) return { state: "invalid" as const }
+    return { state: "observed" as const, captureStage: row.captureStage, routeProjection: row.routeProjection,
       checks: Object.fromEntries(MULTIPART_CAPTURE_BOOLEAN_KEYS.map(key => [key, row[key] === true])) }
   } catch { return { state: "invalid" as const } }
 }
 
 describe("multipart capture diagnostic projection", () => {
-  const diagnostic = { captureThrew: false, captureStage: "multipart_form", requestBodyBuffer: true, requestBodyNonempty: true,
+  const diagnostic = { captureThrew: false, captureStage: "multipart_form", routeProjection: "length_mismatch", requestBodyBuffer: true, requestBodyNonempty: true,
     requestBodyWithinLimit: true, multipartContentTypeValid: true, identityContentEncoding: true, formParsed: false, formFieldsValid: false,
     filePartPresent: false, fileMimeValid: false, fileSizeNonempty: false, fileSizeWithinLimit: false, fileMetadataValid: false, filePdfMagicValid: false, attachmentNameMatches: false,
     attachmentBytesMatch: false, firstNameMatches: false, browserFilePresent: false, browserFileMimeValid: false, browserFileSizeNonempty: false,
@@ -1383,7 +1385,7 @@ describe("multipart capture diagnostic projection", () => {
 
   it("keeps only the fixed capture stage and boolean checks", () => {
     const projected = multipartCaptureDiagnosticProjection([MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX + JSON.stringify(diagnostic)])
-    expect(projected).toEqual({ state: "observed", captureStage: "multipart_form", checks: {
+    expect(projected).toEqual({ state: "observed", captureStage: "multipart_form", routeProjection: "length_mismatch", checks: {
       captureThrew: false, requestBodyBuffer: true, requestBodyNonempty: true, requestBodyWithinLimit: true,
       multipartContentTypeValid: true, identityContentEncoding: true, formParsed: false, formFieldsValid: false,
       filePartPresent: false, fileMimeValid: false, fileSizeNonempty: false, fileSizeWithinLimit: false, fileMetadataValid: false, filePdfMagicValid: false, attachmentNameMatches: false,

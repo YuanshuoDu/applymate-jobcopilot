@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { matchesReviewedGreenhouseSubmitRequest } from "./reviewed-greenhouse-submit-request.js"
 
 const CHECK_KEYS = ["formParsed", "formFieldsValid", "filePartPresent", "fileMimeValid", "fileSizeNonempty",
   "fileSizeWithinLimit", "fileMetadataValid", "filePdfMagicValid", "attachmentNameMatches", "attachmentBytesMatch",
@@ -10,6 +11,11 @@ const blankChecks = () => Object.fromEntries(CHECK_KEYS.map(key => [key, false])
 const expectedFields = ["cover_letter", "first_name", "resume"]
 const uniqueExpectedFields = entries => entries.length === 3 && new Set(entries.map(([name]) => name)).size === 3
   && [...entries.map(([name]) => name)].sort().join(",") === expectedFields.join(",")
+
+export function reviewedRequestProjectionOutcome({ method, contentType, contentEncoding, contentLength, body, fieldName, text }) {
+  const accepts = length => matchesReviewedGreenhouseSubmitRequest({ method, contentType, contentEncoding, contentLength: length, body }, { fieldName, text })
+  return accepts(contentLength) ? "accepted" : accepts(undefined) ? "length_mismatch" : "rejected"
+}
 
 async function selectedFileEvidence(page, expected) {
   const locator = page.locator('input[name="resume"][type="file"]')
@@ -36,6 +42,21 @@ function exactForm(form, expectedCoverLetter, expectedFirstName) {
   return { entries, file, filePresent, fieldsValid: uniqueExpectedFields(entries) && letters.length === 1
     && letters[0] === expectedCoverLetter && firstNames.length === 1 && firstNames[0] === expectedFirstName
     && typeof firstNames[0] === "string" && Boolean(firstNames[0]) }
+}
+
+export async function parseReviewedMultipartReceiverAttachment({ body, contentType, expectedCoverLetter, maxBodyBytes }) {
+  if (!Buffer.isBuffer(body) || !body.length || body.length > maxBodyBytes || typeof contentType !== "string") return null
+  try {
+    if (!matchesReviewedGreenhouseSubmitRequest({ method: "POST", contentType, contentLength: String(body.length), body },
+      { fieldName: "cover_letter", text: expectedCoverLetter })) return null
+    const form = await new Response(body, { headers: { "content-type": contentType } }).formData()
+    const names = form.getAll("first_name")
+    if (names.length !== 1 || typeof names[0] !== "string" || !names[0]) return null
+    const parsed = exactForm(form, expectedCoverLetter, names[0]), file = parsed.file
+    if (!parsed.fieldsValid || !parsed.filePresent || file.type !== "application/pdf" || !file.size || file.size > maxBodyBytes) return null
+    const bytes = Buffer.from(await file.arrayBuffer())
+    return bytes.subarray(0, 5).toString("ascii") === "%PDF-" ? { name: file.name, bytes } : null
+  } catch { return null }
 }
 
 function rebuildMultipart(entries, approvedAttachment, fileName) {
