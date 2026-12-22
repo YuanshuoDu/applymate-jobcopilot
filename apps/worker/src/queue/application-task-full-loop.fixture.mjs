@@ -396,7 +396,16 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
   subagents?.on("error", error => say(`SUBAGENT_WORKER_ERROR ${error.message}`))
   subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
   if (!turns || !subagents) throw new Error("canonical_turn_or_subagent_consumer_missing")
-  const startApplyWorker = () => { void applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")) }
+  let applyWorkerStarting = false
+  const startApplyWorker = () => {
+    if (applyWorker.isRunning() || applyWorkerStarting) return
+    applyWorkerStarting = true
+    void applyWorker.waitUntilReady().then(() => {
+      if (applyWorker.isRunning()) return
+      void applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED"))
+      say("APPLY_WORKER_AVAILABLE")
+    }).catch(() => say("APPLY_WORKER_READY_FAILED"))
+  }
   if (!multipartGate && !reviewedPreIntent && !reviewedSettled) startApplyWorker()
   say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")

@@ -70,7 +70,7 @@ export function createReviewedSubmitReceiver(certificates, report) {
     if (!outgoing.destroyed) outgoing.writeHead(403, { connection: "close" }).end()
   }
   const receive = async (incoming, outgoing) => {
-    reviewedReceiverRequestCount += 1
+    reviewedReceiverRequestCount += 1; report("REVIEWED_MULTIPART_RECEIVER_PHASE seen")
     if (!armed || spent || incoming.method !== "POST" || incoming.url !== REVIEWED_MULTIPART_PATH) return deny(incoming, outgoing, "route")
     const entries = []
     for (let i = 0; i < incoming.rawHeaders.length; i += 2) {
@@ -93,7 +93,7 @@ export function createReviewedSubmitReceiver(certificates, report) {
   }
   return {
     server: createServer(certificates, (incoming, outgoing) => {
-      void receive(incoming, outgoing).catch(() => outgoing.destroy())
+      void receive(incoming, outgoing).catch(() => { report("REVIEWED_MULTIPART_RECEIVER_PHASE error"); outgoing.destroy() })
     }),
     arm() {
       if (armed || spent) return false
@@ -164,7 +164,7 @@ async function captureMultipart(request, page, approvedAttachment, fileName, exp
   } catch { diagnostic.captureThrew = true; return { status: "attachment_unavailable", diagnostic } }
 }
 
-function startProtectedPost(socketPath, ca, capture, attemptToken, signal) {
+function startProtectedPost(socketPath, ca, capture, attemptToken, signal, report) {
   let resolveStarted, resolveResponse
   const started = new Promise(resolve => { resolveStarted = resolve })
   const response = new Promise(resolve => { resolveResponse = resolve })
@@ -180,11 +180,12 @@ function startProtectedPost(socketPath, ca, capture, attemptToken, signal) {
     resolveResponse(incoming)
   })
   request.once("socket", socket => {
-    if (socket.authorized) { authorized = true; acknowledge() }
-    else socket.once("secureConnect", () => { authorized = socket.authorized === true; acknowledge() })
+    report("REVIEWED_MULTIPART_RELEASE_PHASE socket_assigned")
+    if (socket.authorized) { authorized = true; report("REVIEWED_MULTIPART_RELEASE_PHASE tls_authorized"); acknowledge() }
+    else socket.once("secureConnect", () => { authorized = socket.authorized === true; report("REVIEWED_MULTIPART_RELEASE_PHASE " + (authorized ? "tls_authorized" : "tls_denied")); acknowledge() })
   })
-  request.once("finish", () => { flushed = true; acknowledge() })
-  request.once("error", () => { resolveStarted("uncertain"); resolveResponse(null) })
+  request.once("finish", () => { flushed = true; report("REVIEWED_MULTIPART_RELEASE_PHASE body_flushed"); acknowledge() })
+  request.once("error", () => { report("REVIEWED_MULTIPART_RELEASE_PHASE request_error"); resolveStarted("uncertain"); resolveResponse(null) })
   request.once("close", () => { resolveStarted("uncertain"); resolveResponse(null) })
   request.end(capture.body)
   return { started, response, abort: () => request.destroy() }
@@ -218,11 +219,13 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
         const notStarted = () => { report("REVIEWED_MULTIPART_RELEASE_OUTCOME not_started"); return { status: "not_started", attemptToken } }
         if (used || signal.aborted) return notStarted()
         used = true
+        report("REVIEWED_MULTIPART_RELEASE_PHASE entered")
         page.off("request", inspect)
         if (!observed || observed.request !== request) return notStarted()
         const capture = await observed.proof
         if (capture.status !== "bound" || signal.aborted) return notStarted()
-        flight = { ...startProtectedPost(socketPath, ca, capture, attemptToken, signal), capture }
+        flight = { ...startProtectedPost(socketPath, ca, capture, attemptToken, signal, report), capture }
+        report("REVIEWED_MULTIPART_RELEASE_PHASE request_created")
         const status = await flight.started
         started = status === "started"
         report("REVIEWED_MULTIPART_RELEASE_OUTCOME " + status)

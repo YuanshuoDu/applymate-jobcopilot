@@ -3057,8 +3057,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       submitWorkerCommands.write(`arm-reviewed-multipart-runtime-observation ${observationScope}\narm-reviewed-settled-multipart ${observationScope}\n`)
       await waitLine(submitWorker, "REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED")
       expect(submitWorker.lines.includes("REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")).toBe(true)
-      await turns.pause()
+      submitWorkerCommands.write("start-reviewed-multipart-apply\n")
+      await waitLine(submitWorker, "APPLY_WORKER_AVAILABLE")
       turnQueuePaused = true
+      await turns.pause()
       expect(await turns.isPaused()).toBe(true)
       const approvalResponse = await approve()
       expect(approvalResponse.status).toBe(200)
@@ -3070,7 +3072,6 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
 
       receiverCommands.write("arm-reviewed-multipart-receiver\n")
       await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
-      submitWorkerCommands.write("start-reviewed-multipart-apply\n")
 
       const capture = await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
       if (capture !== "REVIEWED_MULTIPART_CAPTURE bound") {
@@ -3086,9 +3087,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const releasePrefix = "REVIEWED_MULTIPART_RELEASE_OUTCOME "
         const releases = submitWorker.lines.filter(line => line.startsWith(releasePrefix)).map(line => line.slice(releasePrefix.length))
           .filter(outcome => ["started", "uncertain", "not_started"].includes(outcome))
+        const releasePhasePrefix = "REVIEWED_MULTIPART_RELEASE_PHASE "
+        const releasePhases = submitWorker.lines.filter(line => line.startsWith(releasePhasePrefix)).map(line => line.slice(releasePhasePrefix.length))
+          .filter(phase => ["entered", "request_created", "socket_assigned", "tls_authorized", "tls_denied", "body_flushed", "request_error"].includes(phase))
+        const receiverPhasePrefix = "REVIEWED_MULTIPART_RECEIVER_PHASE "
+        const receiverPhases = receiver.lines.filter(line => line.startsWith(receiverPhasePrefix)).map(line => line.slice(receiverPhasePrefix.length))
+          .filter(phase => ["seen", "error"].includes(phase))
         const captureProjection = multipartCaptureDiagnosticProjection(submitWorker.lines)
         throw new Error(`Reviewed multipart receiver did not accept: ${categories.at(-1) ?? "no_receiver_outcome"}; `
-          + `release=${releases.at(-1) ?? "unobserved"}; capture=${JSON.stringify(captureProjection)}`)
+          + `release=${releases.at(-1) ?? "unobserved"}; releasePhases=${JSON.stringify(releasePhases)}; `
+          + `receiverPhases=${JSON.stringify(receiverPhases)}; capture=${JSON.stringify(captureProjection)}`)
       }
       await Promise.all([waitLine(submitWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
       expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 1, reviewedReceiverAcceptedCount: 1, reviewedReceiverReceiptCount: 0 })
