@@ -66,9 +66,9 @@ async function optionalEffect(client: QueryClient, run: () => Promise<boolean>):
 }
 
 async function consentLock(client: QueryClient, owner: TurnExecutionOwnerFence): Promise<boolean> {
-  const lock = await client.query("SELECT pg_advisory_xact_lock(hashtextextended('applymate:agent-task-history-memory:' || $1::text, 0))",
+  const lock = await client.query<Row>("SELECT pg_try_advisory_xact_lock(hashtextextended('applymate:agent-task-history-memory:' || $1::text, 0)) AS acquired",
     [owner.userId])
-  return lock.command === "SELECT" && lock.rowCount === 1 && lock.rows.length === 1
+  return lock.command === "SELECT" && lock.rowCount === 1 && lock.rows.length === 1 && lock.rows[0]?.acquired === true
 }
 
 async function currentObjectiveConsent(client: QueryClient, owner: TurnExecutionOwnerFence): Promise<number | undefined> {
