@@ -47,7 +47,8 @@ vi.mock("@/lib/api-helpers", () => ({
 vi.mock("@/lib/hooks", () => ({ useApi: (url: string, options?: ReadOptions) => {
   supervisorApi.calls.push(url)
   supervisorApi.options.set(url, options)
-  return supervisorApi.responses.get(url) ?? { data: null, loading: false, error: null, refetch: () => undefined }
+  return supervisorApi.responses.get(url) ?? { data: null, loading: options?.enabled === false,
+    error: options?.enabled === false ? 'disabled query error' : null, refetch: () => undefined }
 } }))
 vi.mock("next-auth/react", () => ({ useSession: () => ({ data: null, status: "unauthenticated" }) }))
 
@@ -671,6 +672,31 @@ describe('AgentSupervisorPanel selected evidence', () => {
     expect(supervisorApi.calls).toContain(batchUrl)
   })
 
+  it('keeps the active batch TaskGraph read enabled for its exact projected Turn', () => {
+    const turnId = 'turn-batch-current'
+    const graph = item({ id: 'graph-batch-current', taskId: 'root-batch-current', turnId, type: 'task_graph', revision: 3,
+      content: { schemaVersion: 'agent-harness.v2.task-graph', nodes: [{ key: 'scout', templateId: 'scout',
+        goal: 'Find selected jobs', successCriteria: ['Verify job evidence'], dependsOn: [], depth: 1, taskId: 'scout-batch-current' }] } })
+    const timeline = { ...pendingApprovalTimeline(), items: [graph] }
+    const turnsUrl = '/api/agent/sessions/session-1/turns?limit=100'
+    const projection = { activeTurnId: turnId, activeTurn: { id: turnId, sessionId: 'session-1', status: 'in_progress', revision: 3,
+      selectedJobBatchPreparation: true } }
+    const graphUrl = buildTaskGraphTaskLookupUrl('session-1', [graph], turnId)!
+    supervisorApi.responses.set(turnsUrl, { data: { turns: [], projection }, loading: false, error: null, refetch: vi.fn() })
+    supervisorApi.responses.set(graphUrl, { data: { tasks: [], planLedger: { identity: {
+      sessionId: 'session-1', graphItemId: graph.id, turnId, rootTaskId: graph.taskId, revision: graph.revision,
+    } } }, loading: false, error: null, refetch: vi.fn() })
+    const batchUrl = `/api/agent/sessions/session-1/selected-job-batches/${turnId}`
+    supervisorApi.responses.set(batchUrl, { data: { sessionId: 'session-1', turnId,
+      source: { sessionId: 'session-1', sourceTurnId: 'source-turn', rootTaskId: 'source-root', graphItemId: 'source-graph', graphRevision: 2 },
+      graph: null, status: 'pending', jobs: [] }, loading: false, error: null, refetch: vi.fn() })
+
+    renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={timeline} />)
+
+    expect(supervisorApi.calls.filter(url => url === graphUrl)).toHaveLength(2)
+    expect(supervisorApi.calls).toContain(batchUrl)
+  })
+
   it('connects the current verified shortlist to the selected-job batch command capability', () => {
     const graph = item({ id: 'graph-current', taskId: 'root-current', turnId: 'turn-current', type: 'task_graph', revision: 4,
       content: { schemaVersion: 'agent-harness.v2.task-graph', nodes: [{ key: 'scout', templateId: 'scout', goal: 'Find roles',
@@ -812,6 +838,8 @@ describe('AgentSupervisorPanel selected evidence', () => {
     expect(supervisorApi.calls).toContain(url)
     expect(supervisorApi.calls.filter(call => call === url)).toHaveLength(1)
     expect(supervisorApi.calls).not.toContain(oldUrl)
+    expect(html).not.toContain(t('agent.loadingTasks'))
+    expect(html).not.toContain(t('agent.supervisorUnavailable'))
     expect(html).toContain('data-agent-task-graph-revision="6"')
     expect(html).toContain('Find the newly confirmed Dublin jobs')
     expect(html).toContain('Verify only the new Dublin Scout roles')

@@ -107,7 +107,8 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
     && currentPlan?.lookup?.identity.sessionId === sessionId && currentPlan.lookup.identity.turnId === currentPlan.turnId
     && (selectedPreparationTurnId === currentPlan.turnId || currentBatchTurnId === currentPlan.turnId) ? currentPlan.turnId : null
   const graphTasksUrl = selectedJobGraphTurnId ? currentPlan?.lookup?.url ?? null : null
-  const graphTasksQuery = useApi<TasksResponse>(graphTasksUrl ?? '', { enabled: Boolean(graphTasksUrl), cache: false, latestOnly: true })
+  const graphTasksEnabled = Boolean(graphTasksUrl)
+  const graphTasksQuery = useApi<TasksResponse>(graphTasksUrl ?? '', { enabled: graphTasksEnabled, cache: false, latestOnly: true })
   const { data: graphTasksData, refetch: refetchGraphTasks } = graphTasksQuery
   const graphTasks = selectedJobGraphTurnId && currentPlan?.lookup && planLedgerMatchesIdentity(graphTasksData?.planLedger, currentPlan.lookup.identity)
     ? graphTasksData?.tasks ?? [] : []
@@ -119,8 +120,8 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
     onSelectNode: selectionControls.onSelect, onReturnToCurrent: selectionControls.onReturnToCurrent })
   const nodes = waitNavigation.nodes
   const selection = waitNavigation.selection
-  const loading = Boolean(timeline.restoring || turnsQuery.loading || tasksQuery.loading || graphTasksQuery.loading)
-  const error = timeline.error ?? turnsQuery.error ?? tasksQuery.error ?? graphTasksQuery.error
+  const loading = Boolean(timeline.restoring || turnsQuery.loading || tasksQuery.loading || graphTasksEnabled && graphTasksQuery.loading)
+  const error = timeline.error ?? turnsQuery.error ?? tasksQuery.error ?? (graphTasksEnabled ? graphTasksQuery.error : null)
 
   useEffect(() => {
     if (previousLifecycleKey.current === null) {
