@@ -1,15 +1,24 @@
 import type pg from "pg"
+import type { RootTaskHistoryChronologyLock } from "./context/root-task-history-chronology-witness.js"
+import type { TurnExecutionOwnerFence } from "./execution-owner.js"
+import type { SteeringReconciliationScope } from "./subagents/steering-reconciliation-contract.js"
+import type { ApprovedFillResumeTerminalStepDescriptor } from "./turns/approved-fill-resume-terminal-step.js"
 
 const terminalAdmissionBrand: unique symbol = Symbol("SessionTerminalAdmission")
 type TerminalAdmissionInput = Readonly<{ sessionId: string; userId: string; turnId: string; rootTaskId: string }>
-type TerminalAdmissionEvidence = TerminalAdmissionInput & Readonly<{ client: Pick<pg.PoolClient, "query">; kind: "work" | "derived_fill" }>
+type TerminalAdmissionLease = Pick<TurnExecutionOwnerFence, "ownerId" | "leaseVersion">
+type TerminalSteeringLease = Pick<SteeringReconciliationScope, "turnLeaseOwner" | "turnLeaseVersion" | "parentLeaseOwner" | "parentAttemptCount">
+type TerminalAdmissionScope = TerminalAdmissionInput & (Partial<TerminalAdmissionLease> | TerminalSteeringLease)
+type TerminalAdmissionAuthority = Readonly<{ kind: "work" | "derived_fill" }>
+  | (TerminalAdmissionLease & Readonly<{ kind: "approved_fill"; xid8: string }>)
+type TerminalAdmissionEvidence = TerminalAdmissionInput & TerminalAdmissionAuthority & Readonly<{ client: Pick<pg.PoolClient, "query"> }>
 const terminalAdmissions = new WeakMap<object, TerminalAdmissionEvidence>()
 const terminalAdmissionsByClient = new WeakMap<object, Set<object>>()
 export type SessionTerminalAdmission = Readonly<{ [terminalAdmissionBrand]: true }>
 
-function terminalAdmission(client: Pick<pg.PoolClient, "query">, input: TerminalAdmissionInput, kind: TerminalAdmissionEvidence["kind"]): SessionTerminalAdmission {
+function terminalAdmission(client: Pick<pg.PoolClient, "query">, input: TerminalAdmissionInput, authority: TerminalAdmissionAuthority): SessionTerminalAdmission {
   const receipt = Object.freeze({ [terminalAdmissionBrand]: true as const })
-  terminalAdmissions.set(receipt, { ...input, client, kind })
+  terminalAdmissions.set(receipt, { ...input, ...authority, client })
   const receipts = terminalAdmissionsByClient.get(client) ?? new Set<object>()
   receipts.add(receipt)
   terminalAdmissionsByClient.set(client, receipts)
@@ -21,12 +30,23 @@ export function revokeSessionTerminalAdmissionsForClient(client: Pick<pg.PoolCli
   terminalAdmissionsByClient.delete(client)
 }
 
-export function sessionTerminalAdmissionKindFor(
-  admission: SessionTerminalAdmission, client: Pick<pg.PoolClient, "query">, scope: TerminalAdmissionInput,
-): "work" | "derived_fill" {
-  const evidence = terminalAdmissions.get(admission as object)
+export async function sessionTerminalAdmissionKindFor(
+  admission: SessionTerminalAdmission, client: Pick<pg.PoolClient, "query">, scope: TerminalAdmissionScope,
+): Promise<TerminalAdmissionEvidence["kind"]> {
+  const evidence = terminalAdmissions.get(admission)
   if (!evidence || evidence.client !== client || evidence.sessionId !== scope.sessionId || evidence.userId !== scope.userId
     || evidence.turnId !== scope.turnId || evidence.rootTaskId !== scope.rootTaskId) throw new Error("session_terminal_admission_mismatch")
+  if (evidence.kind === "approved_fill") {
+    const sameLease = "turnLeaseOwner" in scope
+      ? scope.turnLeaseOwner === evidence.ownerId && scope.parentLeaseOwner === evidence.ownerId
+        && scope.turnLeaseVersion === evidence.leaseVersion && scope.parentAttemptCount === 1
+      : scope.ownerId === evidence.ownerId && scope.leaseVersion === evidence.leaseVersion
+    if (!sameLease) throw new Error("session_terminal_admission_mismatch")
+    const current = await client.query<{ xid8: string | null; userId: string | null }>(
+      `SELECT pg_current_xact_id_if_assigned()::text AS "xid8", current_setting('app.user_id', true) AS "userId"`)
+    if (current.rows.length !== 1 || current.rows[0]?.xid8 !== evidence.xid8 || current.rows[0]?.userId !== evidence.userId
+      || terminalAdmissions.get(admission) !== evidence) throw new Error("session_terminal_admission_mismatch")
+  }
   return evidence.kind
 }
 
@@ -83,7 +103,7 @@ export async function assertSessionTerminalAdmission(
 ): Promise<SessionTerminalAdmission> {
   try {
     await assertSessionWorkAdmission(client, input)
-    return terminalAdmission(client, input, "work")
+    return terminalAdmission(client, input, { kind: "work" })
   } catch (error: unknown) {
     if (!isSessionPauseRequestedError(error)) throw error
   }
@@ -103,5 +123,66 @@ export async function assertSessionTerminalAdmission(
     [input.sessionId, input.userId, input.turnId, input.rootTaskId],
   )
   if (wait.rows.length !== 1) throw new SessionPauseRequestedError()
-  return terminalAdmission(client, input, "derived_fill")
+  return terminalAdmission(client, input, { kind: "derived_fill" })
+}
+
+const APPROVED_FILL_CLOCK = `WITH wall_clock AS MATERIALIZED (SELECT clock_timestamp() AS "at")`
+const IDLE_APPROVED_FILL_ROOT = `session."id"=$1 AND session."userId"=$2 AND turn."id"=$3 AND root."id"=$4
+  AND turn."sessionId"=session."id" AND turn."userId"=session."userId" AND turn."rootTaskId"=root."id"
+  AND root."sessionId"=session."id" AND root."turnId"=turn."id" AND root."rootTaskId"=root."id"
+  AND session."status" IN ('running','waiting_for_user') AND ${NO_UNRESOLVED_SESSION_PAUSE}
+  AND turn."source"='user' AND (turn."executionMode"='canonical_task_graph' OR turn."executionMode" IS NULL)
+  AND turn."status"='in_progress' AND turn."leaseOwnerId"=$5 AND turn."leaseVersion"=$6 AND turn."leaseExpiresAt" > wall_clock."at"
+  AND root."role"='orchestrator' AND root."taskType"='root' AND root."depth"=0 AND root."parentTaskId" IS NULL AND root."attemptCount"=1
+  AND root."interruptRequestedAt" IS NULL AND root."completedAt" IS NULL AND root."closedAt" IS NULL
+  AND root."nextAttemptAt" IS NULL AND root."failureReason" IS NULL
+  AND ((root."status" IN ('waiting','waiting_for_user') AND root."leaseOwner" IS NULL AND root."leaseExpiresAt" IS NULL)
+    OR (root."status"='running' AND root."leaseOwner" IS NOT NULL AND root."leaseExpiresAt" <= wall_clock."at"))
+  AND current_setting('app.user_id', true)=$2 AND pg_current_xact_id()::text=$7
+  AND NOT EXISTS (SELECT 1 FROM "agent_events" AS stopped WHERE stopped."sessionId"=$1 AND stopped."turnId"=$3 AND stopped."type"='turn.interrupted')
+  AND NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey"=$8)`
+
+/** Rebind only the existing Root under the canonical terminal transaction's source, history and owner locks. */
+export async function rebindApprovedFillRootForTerminalAdmission(
+  client: pg.PoolClient,
+  owner: TurnExecutionOwnerFence,
+  descriptor: ApprovedFillResumeTerminalStepDescriptor,
+  chronologyLock: RootTaskHistoryChronologyLock,
+): Promise<SessionTerminalAdmission> {
+  const { approvedFillResumeTerminalStepData } = await import("./turns/approved-fill-resume-terminal-step.js")
+  const state = approvedFillResumeTerminalStepData(descriptor)
+  const proof = state?.proof
+  if (!state || !proof || owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || state.rootTaskId !== owner.rootTaskId
+    || proof.userId !== owner.userId || proof.sessionId !== owner.sessionId || proof.turnId !== owner.turnId
+    || proof.turnOwnerId !== owner.ownerId || proof.turnLeaseVersion !== owner.leaseVersion
+    || chronologyLock?.userId !== owner.userId) throw new SessionPauseRequestedError()
+
+  const coordinates = [owner.sessionId, owner.userId, owner.turnId, owner.rootTaskId, owner.ownerId, owner.leaseVersion,
+    chronologyLock.xid8, `agent-task-graph-stop:${owner.sessionId}:${owner.turnId}`]
+  const eligible = await client.query<{ id: string; checkedAt: Date; status: string; leaseOwner: string | null; leaseExpiresAt: Date | null }>(
+    `${APPROVED_FILL_CLOCK}
+      SELECT root."id", wall_clock."at" AS "checkedAt", root."status", root."leaseOwner", root."leaseExpiresAt"
+      FROM wall_clock, "agent_sessions" AS session, "agent_turns" AS turn, "sub_agent_tasks" AS root
+      WHERE ${IDLE_APPROVED_FILL_ROOT} LIMIT 2`, coordinates)
+  const row = eligible.rows[0]
+  if (eligible.rows.length !== 1 || row?.id !== owner.rootTaskId || !(row.checkedAt instanceof Date) || !Number.isFinite(row.checkedAt.getTime())) {
+    throw new SessionPauseRequestedError()
+  }
+  const { readCanonicalApprovedApplicationSubmitResumeProof, sameCanonicalApprovedApplicationSubmitResumeProof } = await import("./canonical-approved-application-submit-resume-proof.js")
+  const current = await readCanonicalApprovedApplicationSubmitResumeProof(client, { lease: state.lease, rootTaskId: owner.rootTaskId, now: row.checkedAt })
+  if (!current || !sameCanonicalApprovedApplicationSubmitResumeProof(proof, current)) throw new SessionPauseRequestedError()
+
+  const rebound = await client.query<{ id: string; leaseOwner: string; attemptCount: number }>(`${APPROVED_FILL_CLOCK}
+    UPDATE "sub_agent_tasks" AS root
+    SET "status"='running', "leaseOwner"=turn."leaseOwnerId", "leaseExpiresAt"=turn."leaseExpiresAt", "updatedAt"=wall_clock."at"
+    FROM wall_clock, "agent_sessions" AS session, "agent_turns" AS turn
+    WHERE ${IDLE_APPROVED_FILL_ROOT}
+      AND root."status"=$9 AND root."leaseOwner" IS NOT DISTINCT FROM $10 AND root."leaseExpiresAt" IS NOT DISTINCT FROM $11
+      AND turn."revision"=$12
+    RETURNING root."id", root."leaseOwner", root."attemptCount"`,
+  [...coordinates, row.status, row.leaseOwner, row.leaseExpiresAt, current.turnRevision])
+  const root = rebound.rows[0]
+  if (rebound.rowCount !== 1 || rebound.rows.length !== 1 || root?.id !== owner.rootTaskId
+    || root.leaseOwner !== owner.ownerId || root.attemptCount !== 1) throw new SessionPauseRequestedError()
+  return terminalAdmission(client, owner, { kind: "approved_fill", xid8: chronologyLock.xid8, ownerId: owner.ownerId, leaseVersion: owner.leaseVersion })
 }

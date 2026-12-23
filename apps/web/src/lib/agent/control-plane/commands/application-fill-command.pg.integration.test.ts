@@ -8,7 +8,6 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 
 import { formAnswerKeyForSelector } from "../../../../../../worker/src/form-answer-key.js"
 import type { SubagentLease } from "../../../../../../worker/src/runtime/subagents/types.js"
-import { insertApplyResultWithClient, persistLegacyApplicationTaskOutcome } from "../../../../../../worker/src/db/legacy-application-task-outcome.js"
 import { AgentCommandService } from "./agent-command-service"
 import { startApplicationFillForReview } from "./application-fill-command"
 
@@ -67,6 +66,16 @@ type ApplicationTaskCompletionModule = {
 type ApplicationFillExecutorModule = {
   executeApplicationFillForReview(input: { pool: WorkerTaskPool; lease: SubagentLease }): Promise<{ status: string; failureReason?: string }>
 }
+type LegacyApplicationTaskOutcomeModule = {
+  insertApplyResultWithClient(client: WorkerPgClient, result: {
+    userId: string; jobId: string; status: "failed"; error: string; durationMs: number
+  }): Promise<number>
+  persistLegacyApplicationTaskOutcome<T>(
+    client: WorkerPgClient,
+    scope: { applicationTaskId: string; userId: string; jobId: string },
+    write: (client: WorkerPgClient) => Promise<T>,
+  ): Promise<{ status: "persisted"; value: T } | { status: "taskgraph_bound" | "task_inactive" | "missing" }>
+}
 const workerRequire = createRequire(new URL("../../../../../../worker/package.json", import.meta.url))
 const WorkerPool = (workerRequire("pg") as { Pool: new (options: { connectionString: string; max: number }) => WorkerPgPool }).Pool
 function workerModulePath(sourcePath: string): string {
@@ -77,6 +86,7 @@ async function loadWorkerModule<T>(sourcePath: string): Promise<T> {
 }
 let applicationTaskCompletion: ApplicationTaskCompletionModule | undefined
 let applicationFillExecutor: ApplicationFillExecutorModule | undefined
+let legacyApplicationTaskOutcome: LegacyApplicationTaskOutcomeModule | undefined
 function loadedWorkerModule<T>(value: T | undefined, name: string): T {
   if (!value) throw new Error(`worker_test_module_not_loaded:${name}`)
   return value
@@ -96,6 +106,8 @@ function persistApplicationFillWait(...args: Parameters<ApplicationTaskCompletio
 function executeApplicationFillForReview(...args: Parameters<ApplicationFillExecutorModule["executeApplicationFillForReview"]>) {
   return loadedWorkerModule(applicationFillExecutor, "application_fill_executor").executeApplicationFillForReview(...args)
 }
+const persistLegacyApplicationTaskOutcome: LegacyApplicationTaskOutcomeModule["persistLegacyApplicationTaskOutcome"] = (client, scope, write) =>
+  loadedWorkerModule(legacyApplicationTaskOutcome, "legacy_application_task_outcome").persistLegacyApplicationTaskOutcome(client, scope, write)
 let admin: PrismaClient | undefined
 let prisma: PrismaClient | undefined
 let workerPool: WorkerPgPool | undefined
@@ -184,7 +196,8 @@ async function connectWorkerClient(): Promise<WorkerPgClient> {
   }
 }
 
-async function writeLegacyRaceOutcome(client: Parameters<typeof persistLegacyApplicationTaskOutcome>[0], value: FillScenario): Promise<void> {
+async function writeLegacyRaceOutcome(client: WorkerPgClient, value: FillScenario): Promise<void> {
+  const { insertApplyResultWithClient } = loadedWorkerModule(legacyApplicationTaskOutcome, "legacy_application_task_outcome")
   await insertApplyResultWithClient(client, {
     userId: value.userId, jobId: value.jobId, status: "failed", error: "legacy worker outcome", durationMs: 9,
   })
@@ -217,12 +230,15 @@ async function startLeasedFill(
 
 describe("application fill Worker test runtime bridge", () => {
   it("loads the real completion and fill functions without adding Worker types to Web", async () => {
-    const [completion, executor] = await Promise.all([
+    const [completion, executor, legacyOutcome] = await Promise.all([
       loadWorkerModule<ApplicationTaskCompletionModule>("db/application-task-completion.ts"),
       loadWorkerModule<ApplicationFillExecutorModule>("runtime/subagents/application-fill-for-review.ts"),
+      loadWorkerModule<LegacyApplicationTaskOutcomeModule>("db/legacy-application-task-outcome.ts"),
     ])
     expect(typeof completion.completeApplicationFillForReview).toBe("function")
     expect(typeof executor.executeApplicationFillForReview).toBe("function")
+    expect(typeof legacyOutcome.insertApplyResultWithClient).toBe("function")
+    expect(typeof legacyOutcome.persistLegacyApplicationTaskOutcome).toBe("function")
   })
 })
 
@@ -242,9 +258,10 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
     workerSchemaPool = {
       connect: connectWorkerClient,
     }
-    ;[applicationTaskCompletion, applicationFillExecutor] = await Promise.all([
+    ;[applicationTaskCompletion, applicationFillExecutor, legacyApplicationTaskOutcome] = await Promise.all([
       loadWorkerModule<ApplicationTaskCompletionModule>("db/application-task-completion.ts"),
       loadWorkerModule<ApplicationFillExecutorModule>("runtime/subagents/application-fill-for-review.ts"),
+      loadWorkerModule<LegacyApplicationTaskOutcomeModule>("db/legacy-application-task-outcome.ts"),
     ])
     for (const statement of fixture.split(";").map((part) => part.trim()).filter(Boolean)) {
       await prisma.$executeRawUnsafe(statement)
@@ -300,7 +317,7 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
     try {
       await boundClient.query("BEGIN")
       await boundClient.query("SELECT set_config($1, $2, true)", ["app.user_id", taskgraphFirst.userId])
-      const result = await persistLegacyApplicationTaskOutcome(boundClient as unknown as Parameters<typeof persistLegacyApplicationTaskOutcome>[0], {
+      const result = await persistLegacyApplicationTaskOutcome(boundClient, {
         applicationTaskId: taskgraphFirst.taskId, userId: taskgraphFirst.userId, jobId: taskgraphFirst.jobId,
       }, (client) => writeLegacyRaceOutcome(client, taskgraphFirst))
       await boundClient.query("COMMIT")
@@ -337,7 +354,7 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
       const workerPid = Number((await worker.query("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
       if (!Number.isSafeInteger(workerPid) || workerPid <= 0) throw new Error("Legacy outcome writer PID is unavailable")
       const outcome = (async () => {
-        const result = await persistLegacyApplicationTaskOutcome(worker as unknown as Parameters<typeof persistLegacyApplicationTaskOutcome>[0], {
+        const result = await persistLegacyApplicationTaskOutcome(worker, {
           applicationTaskId: workerFirst.taskId, userId: workerFirst.userId, jobId: workerFirst.jobId,
         }, async (client) => {
           writerLocked()
@@ -420,7 +437,7 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
     try {
       await staleWorker.query("BEGIN")
       await staleWorker.query("SELECT set_config($1, $2, true)", ["app.user_id", cancelledFirst.userId])
-      const outcome = await persistLegacyApplicationTaskOutcome(staleWorker as unknown as Parameters<typeof persistLegacyApplicationTaskOutcome>[0], {
+      const outcome = await persistLegacyApplicationTaskOutcome(staleWorker, {
         applicationTaskId: cancelledFirst.taskId, userId: cancelledFirst.userId, jobId: cancelledFirst.jobId,
       }, (client) => writeLegacyRaceOutcome(client, cancelledFirst))
       await staleWorker.query("COMMIT")
@@ -458,7 +475,7 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
       await worker.query("BEGIN")
       await worker.query("SELECT set_config($1, $2, true)", ["app.user_id", outcomeFirst.userId])
       const outcome = (async () => {
-        const result = await persistLegacyApplicationTaskOutcome(worker as unknown as Parameters<typeof persistLegacyApplicationTaskOutcome>[0], {
+        const result = await persistLegacyApplicationTaskOutcome(worker, {
           applicationTaskId: outcomeFirst.taskId, userId: outcomeFirst.userId, jobId: outcomeFirst.jobId,
         }, async (client) => {
           writerLocked()

@@ -1,6 +1,7 @@
 import type pg from "pg"
 import { validate, type TurnSource } from "@jobcopilot/agent-protocol"
 import { TextPartSchema } from "@jobcopilot/agent-protocol/input"
+import { prepareApprovedApplicationFillTerminal } from "./canonical-approved-application-submit-resume.js"
 import type { CanonicalTurnState } from "./canonical-turn-state.js"
 import type { CanonicalTurnSetupResult, prepareCanonicalTurnSetup } from "./canonical-turn-runtime-turn-setup.js"
 import { createCanonicalTurnContextBuilder } from "./canonical-turn-context-builder.js"
@@ -10,6 +11,7 @@ import {
   parseReviewedApplicationReviewIntent, reviewedApplicationApprovalId, type ReviewedApplicationReviewIntent,
 } from "./reviewed-application-review-issuance.js"
 import { createPgDurableWaitPort } from "./subagents/durable-wait-store.js"
+import { getApprovedFillTerminalClaim } from "./turns/approved-fill-terminal-claim.js"
 import type { TurnLease } from "./turns/lease.js"
 import type { TurnExecutionResult } from "./turns/turn-queue.js"
 import { toRepositoryJson, type TurnEngineResult } from "./turns/turn-engine-types.js"
@@ -64,8 +66,20 @@ export async function loadReviewedApplicationReviewState(input: {
 export async function prepareCanonicalTurnWithReview(
   input: SetupInput, defaultStateLoader: StateLoader, prepareSetup: typeof prepareCanonicalTurnSetup,
 ): Promise<CanonicalTurnSetupResult & { stateWaitControlReader: ReturnType<typeof createPgDurableWaitPort> }> {
-  const loadState = input.options.stateLoader ?? defaultStateLoader
   const stateWaitControlReader = createPgDurableWaitPort(input.pool)
+  const approvedClaim = getApprovedFillTerminalClaim(input.lease)
+  if (approvedClaim) {
+    input.signal.throwIfAborted()
+    // The completed approval and Fill proof is re-read by the writer; loading state here is read-only.
+    const state = await defaultStateLoader(input.pool, input.lease, input.now(), {
+      consumeWaitOutcomes: false, durableWaitControlReader: stateWaitControlReader,
+    })
+    const terminal = await prepareApprovedApplicationFillTerminal({ pool: input.pool, lease: input.lease, proof: approvedClaim,
+      state, rootTasks: input.rootTasks, signal: input.signal, now: input.now })
+    const { status } = await terminal.commit()
+    return { earlyResult: { status }, stateWaitControlReader }
+  }
+  const loadState = input.options.stateLoader ?? defaultStateLoader
   const state = await loadState(input.pool, input.lease, input.now(), {
     consumeWaitOutcomes: input.consumeWaitOutcomes, durableWaitControlReader: stateWaitControlReader,
   })

@@ -1,4 +1,5 @@
 import { createServer as createHttpsServer } from "node:https"
+import { closeFullLoopFixtureWorker } from "./application-task-full-loop.pre-intent-shutdown.fixture.mjs"
 import { createServer as createHttpServer, request as createHttpRequest } from "node:http"
 import { connect as connectTcp } from "node:net"
 import { createHash } from "node:crypto"
@@ -274,7 +275,7 @@ async function runUnroutedReviewedPostProbe() {
   say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
 }
 
-async function startWorker({ reviewedSubmit = false } = {}) {
+async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
@@ -299,6 +300,9 @@ async function startWorker({ reviewedSubmit = false } = {}) {
     import("../runtime/subagents/pg-task-graph-command-port.ts"), import("../runtime/subagents/task-graph-templates.ts"),
     import("./apply-queue.ts"), import("./application-submit-outbox.ts"), import("../cloak/pool.js"), import("../redis.ts"), import("./reviewed-fill-handoff-outbox.ts"),
   ])
+  if (reviewedPreIntent && !await queue.applyQueue.isPaused()) throw new Error("reviewed_pre_intent_queue_not_paused")
+  const approvedFillTerminalAdmission = reviewedPreIntent
+    ? (await import("../runtime/turns/turn-queue-admission.ts")).protectedApprovedFillTerminalAdmission : undefined
   const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: true,
     coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
   const taskGraphCommandPort = flags.taskGraphPlanningEnabled
@@ -342,6 +346,7 @@ async function startWorker({ reviewedSubmit = false } = {}) {
         const subagents = bootstrapOptions.subagents
         return {
           ...bootstrapOptions,
+          ...(approvedFillTerminalAdmission ? { approvedFillTerminalAdmission } : {}),
           // Source admission and dependency resume both pass through the real Turn dispatch scan.
           turnRecoveryIntervalMs: 250,
           ...(subagents ? { subagents: { ...subagents, intervalMs: 250 } } : {}),
@@ -379,21 +384,26 @@ async function startWorker({ reviewedSubmit = false } = {}) {
   subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
   if (!turns || !subagents) throw new Error("canonical_turn_or_subagent_consumer_missing")
   const startApplyWorker = () => { void applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")) }
-  if (!multipartGate) startApplyWorker()
+  if (!multipartGate && !reviewedPreIntent) startApplyWorker()
   say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")
   process.stdin.setEncoding("utf8")
   let buffer = ""
   // The approval wakeup consumer belongs to the reviewed witness window.
   let reviewedWakeups, closedReviewedWakeups
-  await new Promise(resolve => process.stdin.on("data", chunk => {
+  const quiescenceRequested = await new Promise(resolve => process.stdin.on("data", function onWorkerCommand(chunk) {
     buffer += chunk
     const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
     const commands = lines.map(line => line.trim())
+    if (reviewedPreIntent && commands.includes("quiesce-reviewed-pre-intent")) {
+      process.stdin.off("data", onWorkerCommand)
+      resolve(true)
+      return
+    }
     armMultipartRuntimeObservation(commands, observer.observation, say)
     if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
-    if (commands.includes("shutdown")) { multipartGate?.release(); process.stdin.pause(); resolve(); return }
+    if (commands.includes("shutdown")) { multipartGate?.release(); process.stdin.pause(); resolve(false); return }
     armMultipartFinalGate(commands, multipartGate)
     if (multipartGate?.holding && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()
     if (!reviewedWakeups && commands.includes("start-reviewed-wakeups")) {
@@ -410,22 +420,17 @@ async function startWorker({ reviewedSubmit = false } = {}) {
       })
     }
   }))
-  if (closedReviewedWakeups) await closedReviewedWakeups
-  else await (await reviewedWakeups)?.close()
-  await publisher.close()
-  await bootstrap?.close()
-  await applyWorker.close()
-  await queue.applyQueue.close()
-  await closeAllSlots()
-  const { getPool } = await import("../db/apply-results.ts")
-  await getPool().end()
-  await pool.end()
-  await redis.closeSharedRedisConnections()
+  await closeFullLoopFixtureWorker({
+    quiescenceRequested, reviewedWakeups, closedReviewedWakeups, publisher, bootstrap,
+    applyWorker, applyQueue: queue.applyQueue, closeAllSlots, pool, redis,
+    loadApplyResultsPool: async () => (await import("../db/apply-results.ts")).getPool(),
+  })
 }
 
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
 else if (mode === "reviewed-submit-worker") await startWorker({ reviewedSubmit: true })
+else if (mode === "reviewed-pre-intent-worker") await startWorker({ reviewedPreIntent: true })
 else if (mode === "reviewed-browser-probe") {
   try { await runUnroutedReviewedPostProbe() }
   catch { process.stderr.write("REVIEWED_BROWSER_CONTAINMENT_PROBE_FAILED\n"); process.exitCode = 1 }

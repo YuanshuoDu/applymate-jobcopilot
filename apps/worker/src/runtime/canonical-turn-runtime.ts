@@ -49,6 +49,7 @@ import { createCanonicalTurnScheduledPipeline } from "./canonical-turn-scheduled
 import { prepareCanonicalTurnSetup, record, taskGraphDenialCheckpointReader, turnStoreForInteractiveDiscovery } from "./canonical-turn-runtime-turn-setup.js"
 import { createCanonicalSelectedJobBatchRuntime, prepareCanonicalSelectedJobBatchRuntime, scopeSelectedJobBatchRootState } from "./canonical-selected-job-batch-runtime.js"
 import { prepareCanonicalTurnWithReview } from "./canonical-reviewed-application-review-dispatch.js"
+import { getApprovedFillTerminalClaim } from "./turns/approved-fill-terminal-claim.js"
 import { createCanonicalObjectiveTailorRuntime } from "./objective-tailor-runtime.js"
 import type { TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
 import type { TurnQuestionStore } from "./turns/turn-question-contract.js"
@@ -112,9 +113,8 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
   let closed = false
   const execute: TurnExecutor = async ({ lease, signal }): Promise<TurnExecutionResult> => {
     if (closed) throw new Error("canonical_runtime_closed")
-    const terminal = await reconcileTerminal?.({ lease, now: now() })
-    // A woke Turn may carry a prior waiting result until ensure() rebinds it; only durable terminal results short-circuit.
-    if (terminal && !isResumableRootResult(terminal.result)) {
+    const terminal = getApprovedFillTerminalClaim(lease) ? undefined : await reconcileTerminal?.({ lease, now: now() })
+    if (terminal && !isResumableRootResult(terminal.result)) { // A woke Turn's prior waiting result is not terminal; only a durable terminal result short-circuits.
       await finishCanonicalTurnProjections(executionProjection, sessionProjection, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId },
         { status: terminal.result.status, errorCode: terminal.result.summary })
       return terminal.result
