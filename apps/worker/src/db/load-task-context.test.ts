@@ -1,6 +1,16 @@
-import { describe, it, expect } from "vitest";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 import { loadTaskContext } from "./load-task-context.js";
 import type { Pool, QueryResult } from "pg";
+import { callLlm, loadWorkerAiConfig } from "@jobcopilot/shared";
+import { generateResumePdf } from "./resume-pdf.js";
+import { tailorResumeKeywords } from "./tailor-resume.js";
+
+vi.mock("@jobcopilot/shared", async original => ({
+  ...await original<typeof import("@jobcopilot/shared")>(),
+  callLlm: vi.fn(),
+  loadWorkerAiConfig: vi.fn(),
+}));
+vi.mock("./resume-pdf.js", () => ({ generateResumePdf: vi.fn() }));
 
 function mockPool(userRow: Record<string, unknown> | null, jobRow: Record<string, unknown> | null): Pool {
   return {
@@ -18,6 +28,10 @@ function mockPool(userRow: Record<string, unknown> | null, jobRow: Record<string
 }
 
 describe("loadTaskContext", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(generateResumePdf).mockResolvedValue("/tmp/bound-resume.pdf");
+  });
   it("happy path: returns correct persona (base + learned merged)", async () => {
     const pool = mockPool(
       {
@@ -103,5 +117,97 @@ describe("loadTaskContext", () => {
     // Empty key/value should NOT appear
     expect(ctx.persona[""]).toBeUndefined();
     expect(ctx.persona.emptyVal).toBeUndefined();
+  });
+
+  it("preserves the default resume and saved letter for ordinary contexts", async () => {
+    const defaultResume = { name: "Ordinary candidate", skills: ["TypeScript"] };
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes('"User"')) return { rows: [{ accountStatus: "active", email: "ordinary@example.invalid" }] };
+      if (sql.includes('"Job"')) return { rows: [{ coverLetter: "Existing ordinary letter", keywords: "SQL" }] };
+      if (sql.includes('"Resume"')) return { rows: [{ content: defaultResume }] };
+      return { rows: [{ confirmedAnswers: { notice: "Two weeks" } }] };
+    });
+    const pool = { query } as unknown as Pool;
+    const context = await loadTaskContext(pool, "ordinary-user", "ordinary-job", "https://example.invalid", "ordinary-task");
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('"isDefault" = true'), ["ordinary-user"]);
+    expect(generateResumePdf).toHaveBeenCalledWith("ordinary-user", tailorResumeKeywords(defaultResume, "SQL"));
+    expect(context).toMatchObject({ coverLetterText: "Existing ordinary letter", confirmedAnswers: { notice: "Two weeks" } });
+  });
+});
+
+const reviewed = { userId: "owner", sessionId: "session", jobId: "job", fillTurnId: "fill", applicationTaskId: "task",
+  approvalId: "approval", constraintHash: "a".repeat(64) };
+const resumeContent = { name: "Bound reviewed candidate", skills: ["TypeScript"] };
+const reviewedRow = {
+  name: "Candidate", email: "candidate@example.invalid", accountStatus: "active",
+  personaFields: [{ key: "coverLetter", value: "Legacy learned wording" }, { key: "notice", value: "Two weeks" }],
+  role: "Engineer", company: "Synthetic company", keywords: "SQL," + "x".repeat(8_000),
+  url: "https://example.invalid/current", resumeContent,
+  confirmedAnswers: { eligibility: "Confirmed", "": "ignored", blank: " ", invented: true },
+};
+
+function reviewedPool(rows: readonly Record<string, unknown>[]) {
+  const query = vi.fn(async (sql: string, values?: unknown[]) => {
+    if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [] };
+    if (sql.includes('FROM "application_tasks" app') &&
+      JSON.stringify(values) === JSON.stringify(["task", "owner", "job", "session", "fill"])) return { rows };
+    return { rows: [] };
+  });
+  const release = vi.fn();
+  const pool = { query: vi.fn(), connect: vi.fn(async () => ({ query, release })) };
+  return { pool, query, release, client: pool as unknown as Pool };
+}
+
+describe("reviewed submit task context", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(generateResumePdf).mockResolvedValue("/tmp/bound-resume.pdf");
+  });
+
+  it("reads only the exact owned bound resume and confirmed answers before deterministic PDF generation", async () => {
+    const db = reviewedPool([reviewedRow]);
+    const context = await loadTaskContext(db.client, "owner", "job", "https://example.invalid/stale", "task", reviewed);
+    expect(db.query).toHaveBeenCalledWith("SELECT set_config($1, $2, true)", ["app.user_id", "owner"]);
+    const materialQuery = db.query.mock.calls.find(([sql]) => sql.includes('FROM "application_tasks" app'));
+    expect(materialQuery?.[0]).toContain('resume.id = app."resumeId" AND resume."userId" = app."userId"');
+    expect(materialQuery?.[0]).toContain('job.id = app."jobId" AND job."userId" = app."userId"');
+    expect(materialQuery?.[0]).toContain('app."sessionId" = $4');
+    expect(materialQuery?.[0]).toContain('app."fillTurnId" = $5 AND app."fillTurnSessionId" = $4 AND app."fillTurnUserId" = $2');
+    expect(materialQuery?.[0]).not.toMatch(/coverLetter|isDefault|UPDATE/i);
+    expect(materialQuery?.[1]).toEqual(["task", "owner", "job", "session", "fill"]);
+    const keywords = reviewedRow.keywords.slice(0, 8_000);
+    expect(generateResumePdf).toHaveBeenCalledExactlyOnceWith("owner", tailorResumeKeywords(resumeContent, keywords));
+    expect(context).toMatchObject({ applyUrl: reviewedRow.url, jobKeywords: keywords, coverLetterText: null,
+      resumeTempPath: "/tmp/bound-resume.pdf", confirmedAnswers: { eligibility: "Confirmed" } });
+    expect(context.persona).toEqual({ fullName: "Candidate", email: "candidate@example.invalid", phone: "", location: "", linkedinUrl: "", notice: "Two weeks" });
+    expect(db.release).toHaveBeenCalledOnce();
+    expect(db.pool.query).not.toHaveBeenCalled();
+    expect(loadWorkerAiConfig).not.toHaveBeenCalled();
+    expect(callLlm).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["missing bound row", []],
+    ["ambiguous binding", [reviewedRow, reviewedRow]],
+    ["unavailable Resume", [{ ...reviewedRow, resumeContent: null }]],
+    ["invalid Resume", [{ ...reviewedRow, resumeContent: [] }]],
+    ["missing canonical destination", [{ ...reviewedRow, url: null }]],
+    ["suspended account", [{ ...reviewedRow, accountStatus: "suspended" }]],
+  ] as const)("fails closed for %s without default resume or legacy generation", async (_label, rows) => {
+    const db = reviewedPool(rows);
+    await expect(loadTaskContext(db.client, "owner", "job", "https://example.invalid/stale", "task", reviewed))
+      .rejects.toThrow("Reviewed application context is unavailable");
+    expect(db.pool.query).not.toHaveBeenCalled();
+    expect(generateResumePdf).not.toHaveBeenCalled();
+    expect(loadWorkerAiConfig).not.toHaveBeenCalled();
+    expect(callLlm).not.toHaveBeenCalled();
+  });
+
+  it.each(["userId", "jobId", "applicationTaskId"] as const)("rejects an inconsistent internal %s before reading", async field => {
+    const db = reviewedPool([reviewedRow]);
+    await expect(loadTaskContext(db.client, "owner", "job", "", "task", { ...reviewed, [field]: "other" }))
+      .rejects.toThrow("scope changed");
+    expect(db.pool.connect).not.toHaveBeenCalled();
+    expect(db.pool.query).not.toHaveBeenCalled();
   });
 });

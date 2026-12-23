@@ -1,18 +1,23 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import type { PrismaClient } from "@prisma/client"
+import { buildReviewedFillHandoffOutboxData, REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA } from "@jobcopilot/shared"
 
-const executionMocks = vi.hoisted(() => ({ interruptActiveTurn: vi.fn() }))
+const executionMocks = vi.hoisted(() => ({ interruptActiveTurn: vi.fn(), dispatchReviewedFillHandoff: vi.fn() }))
 vi.mock("./execution-cancellation", () => ({ interruptActiveTurn: executionMocks.interruptActiveTurn }))
+vi.mock("../../approval/reviewed-fill-admission", () => ({ dispatchReviewedFillHandoff: executionMocks.dispatchReviewedFillHandoff }))
 
-import { startApplicationFillForReview } from "./application-fill-command"
+import { startApplicationFillForReview, startReviewedApplicationFillForReview } from "./application-fill-command"
 import { ROOT_OUTPUT_TOKEN_BUDGET_ENV } from "../root-output-token-budget"
+import { REVIEWED_MATERIAL_SOURCE_BINDING_SCHEMA, REVIEWED_MATERIAL_SOURCE_BOUND } from "../../approval/reviewed-fill-source-binding"
+import type { dispatchReviewedFillHandoff } from "../../approval/reviewed-fill-admission"
+import type { ReviewedFillDelivery } from "../../approval/reviewed-fill-handoff-receiver"
 
 afterEach(() => vi.unstubAllEnvs())
 
 type Row = Record<string, unknown>
 type Task = { id: string; userId: string; sessionId: string; jobId: string; resumeId: string | null; coverLetterId: string | null; status: string; checkpoint: string | null; fillTurnId: string | null; fillTurnSessionId: string | null; fillTurnUserId: string | null; confirmedAnswers?: unknown }
 type ResumeSeed = { waitEvents?: Row[]; answerEvents?: Row[]; fillers?: Row[]; rootLeaseOwnerId?: string | null; rootLeaseExpiresAt?: Date | null; sessionStatus?: string; turnStatus?: string; turnSessionId?: string; turnUserId?: string; activeTurn?: boolean }
-type MaterialSeed = { jobOwned?: boolean; resumeAssociated?: boolean; coverLetterAssociated?: boolean }
+type MaterialSeed = { jobOwned?: boolean; resumeAssociated?: boolean; coverLetterAssociated?: boolean; reservations?: Row[] }
 
 function harness(seed: Partial<Task> = {}, failOutbox = false, resume?: ResumeSeed, materialSeed: MaterialSeed = {}) {
   let task: Task = { id: "application_1", userId: "user_1", sessionId: "session_1", jobId: "job_1", resumeId: "resume_1", coverLetterId: null, status: "waiting_for_user", checkpoint: "materials_ready", fillTurnId: null, fillTurnSessionId: null, fillTurnUserId: null, confirmedAnswers: null, ...seed }
@@ -30,9 +35,11 @@ function harness(seed: Partial<Task> = {}, failOutbox = false, resume?: ResumeSe
   let queue = Promise.resolve()
   const tx = {
     $queryRaw: vi.fn(async (query: unknown) => {
-      const sql = ((query as { strings?: readonly string[] }).strings ?? []).join(" ")
+      const sql = (Array.isArray(query) ? query : ((query as { strings?: readonly string[] }).strings ?? [])).join(" ")
+      if (sql.includes("pg_current_xact_id")) return [{ transaction_id: "77" }]
       if (sql.includes('FROM "agent_sessions"')) return [{ id: "session_1" }]
       if (sql.includes('FROM "agent_turns"')) return turns.filter(turn => turn.id === "turn_previous" && turn.sessionId === "session_1" && turn.userId === "user_1").map(turn => ({ id: turn.id, status: turn.status, leaseOwnerId: turn.leaseOwnerId, leaseExpiresAt: turn.leaseExpiresAt }))
+      if (sql.includes('JOIN "application_task_events" AS event')) return materialSeed.reservations ?? []
       if (sql.includes('FROM "application_tasks" AS app')) {
         if (task.resumeId === null || materialSeed.jobOwned === false || materialSeed.resumeAssociated === false) return []
         return [{ jobId: task.jobId, resumeId: task.resumeId, coverLetterId: task.coverLetterId }]
@@ -46,6 +53,16 @@ function harness(seed: Partial<Task> = {}, failOutbox = false, resume?: ResumeSe
       if (sql.includes('FROM "sub_agent_tasks"')) return fillers.map(filler => ({ role: "application_filler", taskType: "application_fill_for_review", ...filler }))
       if (sql.includes('UPDATE "agent_sessions"')) return [{ eventSequence: ++eventSequence }]
       return []
+    }),
+    $executeRaw: vi.fn(async (query: { sql: string; values: string[] }) => {
+      const [marker, id, sessionId, userId, clientMessageId] = query.values
+      if (!query.sql.includes('"executionMode" = \'canonical_task_graph\'')) return 0
+      const turn = turns.find(row => row.id === id && row.sessionId === sessionId && row.userId === userId && row.status === "queued" && row.source === "user")
+      const input = turn?.input as Row | undefined
+      if (!turn || !input || input.clientMessageId !== clientMessageId || "reviewedApplicationMaterialSource" in input) return 0
+      turn.input = { ...input, reviewedApplicationMaterialSource: JSON.parse(marker) }
+      turn.executionMode = "canonical_task_graph"
+      return 1
     }),
     agentInput: {
       findFirst: vi.fn(async (args: unknown) => {
@@ -110,6 +127,29 @@ function harness(seed: Partial<Task> = {}, failOutbox = false, resume?: ResumeSe
 
 const command = (clientMessageId: string, retry = false, resumeAfterUserInput = false) => ({ sessionId: "session_1", userId: "user_1", applicationTaskId: "application_1", clientMessageId, ...(retry ? { retry: true } : {}), ...(resumeAfterUserInput ? { resumeAfterUserInput: true } : {}) })
 
+const identity = { applicationTaskId: "application_1", userId: "user_1", sessionId: "session_1" }
+const approvalId = "reviewed-application-review:turn_review", jobId = "job_1", reviewTurnId = "turn_review", sourceTurnId = "turn_source"
+const acceptedSource = { schemaVersion: REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, sourceTurnId }
+const reservation = { taskId: identity.applicationTaskId, actor: "user", type: REVIEWED_MATERIAL_SOURCE_BOUND,
+  body: "Reviewed material source bound.", approvalId, jobId, reviewTurnId,
+  data: { schemaVersion: REVIEWED_MATERIAL_SOURCE_BINDING_SCHEMA, ...identity, approvalId, jobId, reviewTurnId, sourceTurnId } }
+const delivery: ReviewedFillDelivery = { row: { id: "outbox_review", ...buildReviewedFillHandoffOutboxData({
+  ...identity, approvalId, predecessorTurnId: reviewTurnId,
+})! }, published: false }
+
+function reviewedCommand(harnessResult: ReturnType<typeof harness>, expiresAt = new Date("2099-12-01T10:00:00.000Z")) {
+  executionMocks.dispatchReviewedFillHandoff.mockImplementation(async (
+    db: PrismaClient, handoff: ReviewedFillDelivery, create: Parameters<typeof dispatchReviewedFillHandoff>[2],
+  ) => {
+    await db.$transaction(tx => create(tx, {
+      identity: { userId: identity.userId, sessionId: identity.sessionId, source: "user", clientMessageId: handoff.row.idempotencyKey },
+      task: { ...harnessResult.state.task }, sourceTurnId, expiresAt,
+    }))
+    return "queued"
+  })
+  return startReviewedApplicationFillForReview(harnessResult.db, delivery)
+}
+
 function readyToResume() {
   const waitAt = new Date("2026-10-15T10:00:00.000Z")
   return {
@@ -118,6 +158,45 @@ function readyToResume() {
     fillers: [{ id: "subagent_fill_1", status: "waiting_for_user", leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null }],
   }
 }
+
+describe("startReviewedApplicationFillForReview", () => {
+  it("commits the canonical marker, original command, exact task pointer and dispatch together", async () => {
+    const fake = harness({}, false, undefined, { reservations: [reservation] })
+    await expect(reviewedCommand(fake)).resolves.toBe("queued")
+    const turnId = fake.state.task.fillTurnId
+    expect(turnId).toBeTruthy()
+    expect(fake.state.turns).toEqual([expect.objectContaining({ id: turnId, executionMode: "canonical_task_graph",
+      input: expect.objectContaining({ clientMessageId: delivery.row.idempotencyKey, reviewedApplicationMaterialSource: acceptedSource }),
+    })])
+    expect(fake.state.inputs).toEqual([expect.objectContaining({ userId: identity.userId, sessionId: identity.sessionId,
+      targetTurnId: turnId, clientMessageId: delivery.row.idempotencyKey, delivery: "follow_up" })])
+    expect(fake.state.task).toMatchObject({ fillTurnId: turnId, fillTurnSessionId: identity.sessionId, fillTurnUserId: identity.userId })
+    expect(fake.state.outbox.filter(entry => entry.topic === "agent.turn.dispatch")).toEqual([
+      expect.objectContaining({ payload: expect.objectContaining({ turnId, sessionId: identity.sessionId }) }),
+    ])
+    const duplicate = await startApplicationFillForReview(fake.db, command("ordinary_click_after_launch"))
+    expect(duplicate).toMatchObject({ disposition: "duplicate", turnId })
+    expect(fake.state.turns).toHaveLength(1)
+  })
+
+  it("rolls back the queued Turn and dispatch if the reviewed marker cannot be bound", async () => {
+    const fake = harness()
+    fake.tx.$executeRaw.mockResolvedValueOnce(0)
+    await expect(reviewedCommand(fake)).rejects.toMatchObject({ code: "retry_target_invalid" })
+    expect(fake.state.turns).toEqual([])
+    expect(fake.state.inputs).toEqual([])
+    expect(fake.state.outbox).toEqual([])
+    expect(fake.state.task).toMatchObject({ fillTurnId: null, checkpoint: "materials_ready" })
+  })
+
+  it("creates no work if the receipt crossed its expiry during admission", async () => {
+    const fake = harness()
+    await expect(reviewedCommand(fake, new Date(0))).rejects.toMatchObject({ code: "retry_target_invalid" })
+    expect(fake.state.outbox).toEqual([])
+    expect(fake.state.turns).toEqual([])
+    expect(fake.state.task.fillTurnId).toBeNull()
+  })
+})
 
 describe("startApplicationFillForReview", () => {
   it("atomically binds one canonical Turn, accepted input, task claim, and dispatch outbox", async () => {
@@ -130,11 +209,33 @@ describe("startApplicationFillForReview", () => {
       id: result.turnId, budgetSnapshot: { limits: { maxOutputTokens: 32 } },
     })])
     expect(fake.state.inputs).toHaveLength(1)
+    expect(fake.state.turns[0]?.input).not.toHaveProperty("reviewedApplicationMaterialSource")
     expect(fake.state.events.map(event => event.type)).toEqual(["turn.started", "input.accepted"])
     expect(fake.state.outbox.filter(entry => entry.topic === "agent.turn.dispatch")).toHaveLength(1)
     const preflightIndex = fake.tx.$queryRaw.mock.calls.findIndex(([query]) => ((query as { strings?: readonly string[] }).strings ?? []).join(" ").includes('FROM "application_tasks" AS app'))
     expect(preflightIndex).toBeGreaterThanOrEqual(0)
     expect(fake.tx.agentTurn.create.mock.invocationCallOrder[0]).toBeGreaterThan(fake.tx.$queryRaw.mock.invocationCallOrder[preflightIndex] ?? Number.POSITIVE_INFINITY)
+  })
+
+  it("rejects an ordinary start while the exact accepted reviewed source waits for its publisher", async () => {
+    const fake = harness({}, false, undefined, { reservations: [reservation] })
+    await expect(startApplicationFillForReview(fake.db, command("ordinary_fill_start")))
+      .rejects.toMatchObject({ code: "retry_target_invalid", status: 409 })
+    expect(fake.state.task).toMatchObject({ status: "waiting_for_user", checkpoint: "materials_ready", fillTurnId: null })
+    expect(fake.state.turns).toEqual([])
+    expect(fake.state.inputs).toEqual([])
+    expect(fake.state.outbox).toEqual([])
+    const queryIndex = fake.tx.$queryRaw.mock.calls.findIndex(([sql]) => Array.isArray(sql) && sql.join(" ").includes("pg_advisory_xact_lock"))
+    const sessionIndex = fake.tx.$queryRaw.mock.calls.findIndex(([sql]) => (sql as { sql?: string }).sql?.includes('FROM "agent_sessions"'))
+    expect(queryIndex).toBeGreaterThanOrEqual(0)
+    expect(sessionIndex).toBeGreaterThan(queryIndex)
+  })
+
+  it("rejects the reserved handoff key at the ordinary entry point", async () => {
+    const fake = harness()
+    await expect(startApplicationFillForReview(fake.db, command(delivery.row.idempotencyKey)))
+      .rejects.toMatchObject({ code: "invalid_command" })
+    expect(fake.db.$transaction).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -195,6 +296,34 @@ describe("startApplicationFillForReview", () => {
     expect(result.turnId).not.toBe("turn_previous")
     expect(fake.state.task).toMatchObject({ fillTurnId: result.turnId, status: "filling", checkpoint: "taskgraph_fill_queued" })
     expect(fake.state.turns).toHaveLength(2)
+  })
+
+  it.each(["retry", "resume"] as const)("keeps the exact source marker and canonical mode on reviewed %s", async action => {
+    const resume = action === "resume"
+    const fake = harness({ status: resume ? "waiting_for_user" : "failed", checkpoint: resume ? "form_answer_required" : "fill_prestart_failed",
+      fillTurnId: "turn_previous", fillTurnSessionId: "session_1", fillTurnUserId: "user_1", confirmedAnswers: { location: "Dublin" } }, false,
+    resume ? readyToResume() : { turnStatus: "failed", fillers: [{ id: "filler_1", status: "failed", leaseOwner: null, leaseExpiresAt: null }] },
+    { reservations: [reservation] })
+    Object.assign(fake.state.turns[0], { source: "user", executionMode: "canonical_task_graph", input: { reviewedApplicationMaterialSource: acceptedSource } })
+    const result = await startApplicationFillForReview(fake.db, command(`fill_${action}`, !resume, resume))
+    expect(result.disposition).toBe("started")
+    expect(fake.state.task.fillTurnId).toBe(result.turnId)
+    expect(fake.state.turns.find(turn => turn.id === result.turnId)).toMatchObject({
+      executionMode: "canonical_task_graph", input: { reviewedApplicationMaterialSource: acceptedSource },
+    })
+  })
+
+  it.each([undefined, null, { ...acceptedSource, sourceTurnId: "unaccepted_source" }])("fails closed when the predecessor marker is missing, malformed or changed", async marker => {
+    const fake = harness({ status: "failed", checkpoint: "fill_prestart_failed", fillTurnId: "turn_previous",
+      fillTurnSessionId: "session_1", fillTurnUserId: "user_1" }, false,
+    { turnStatus: "failed", fillers: [{ id: "filler_1", status: "failed", leaseOwner: null, leaseExpiresAt: null }] },
+    { reservations: [reservation] })
+    Object.assign(fake.state.turns[0], { source: "user", executionMode: "canonical_task_graph",
+      input: marker === undefined ? {} : { reviewedApplicationMaterialSource: marker } })
+    await expect(startApplicationFillForReview(fake.db, command("fill_retry", true))).rejects.toMatchObject({ code: "retry_target_invalid" })
+    expect(fake.state.task.fillTurnId).toBe("turn_previous")
+    expect(fake.state.turns).toHaveLength(1)
+    expect(fake.state.outbox).toEqual([])
   })
 
   it.each([undefined, "999", "invalid"])("preserves the entire fill retry budget with current setting %s", async setting => {

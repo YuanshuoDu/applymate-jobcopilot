@@ -26,8 +26,9 @@ export interface SubmissionApprovalStore {
   inspectSubmissionInTransaction(client: PoolClient, id: string, expected: ApplicationSubmitIdentity, now?: Date): Promise<AgentApproval | null>
   consumeSubmissionInTransaction(client: PoolClient, id: string, expected: ApplicationSubmitIdentity, now?: Date): Promise<AgentApproval | null>
 }
+type ReviewedReservationOptions = Readonly<{ reviewedSubmissionReady: true }>
 export interface SubmissionAttemptStore {
-  reserveAndConsume(identity: ApplicationSubmitIdentity, authorize: SubmissionClaimAuthorizer): Promise<SubmissionClaim>
+  reserveAndConsume(identity: ApplicationSubmitIdentity, authorize: SubmissionClaimAuthorizer, reviewed?: ReviewedReservationOptions): Promise<SubmissionClaim>
   isCurrent(identity: ApplicationSubmitIdentity): Promise<boolean>
   markSubmitted(identity: ApplicationSubmitIdentity, responseRef: string): Promise<SubmissionAttemptWrite>
   markFailed(identity: ApplicationSubmitIdentity, errorCode: string): Promise<SubmissionAttemptWrite>
@@ -37,10 +38,11 @@ export type ApplicationSubmitProvider = (input: {
   readonly target: ApplicationTarget; readonly artifact: ArtifactToolRecord; readonly context: ToolExecutionContext
   readonly beforeSubmit: (intent?: SubmissionRequestIntent) => Promise<boolean>
 }) => Promise<ApplicationSubmitProviderResult>
+type ApplicationSubmitReviewedProvider = (input: Parameters<ApplicationSubmitProvider>[0] & { readonly reviewedCoverLetter: string }) => Promise<ApplicationSubmitProviderResult>
 export type ApplicationSubmitToolDependencies = {
   readonly identity: ApplicationSubmitIdentity; readonly targets: { findTarget(userId: string, applicationTargetId: string): Promise<ApplicationTarget | null> }
   readonly attempts: SubmissionAttemptStore; readonly approvals: SubmissionApprovalStore; readonly artifacts: ArtifactToolStore
-  readonly submit: ApplicationSubmitProvider; readonly now?: () => Date
+  readonly submit: ApplicationSubmitProvider; readonly submitReviewed?: ApplicationSubmitReviewedProvider; readonly now?: () => Date
 }
 function failed(errorCode: string): ApplicationSubmitOutput { return { status: "failed", confirmationId: null, postSubmitUrl: null, errorCode, output: null } }
 function fromAttempt(attempt: SubmissionAttempt): ApplicationSubmitOutput {
@@ -110,7 +112,9 @@ export function createApplicationSubmitTool(deps: ApplicationSubmitToolDependenc
             : await deps.approvals.inspectSubmissionInTransaction(client, identity.approvalId, identity, now)
           return approval ? { kind: "authorized", artifactHash: approval.scope.resourceHash } : { kind: "fenced" }
         }
-        const claim = await deps.attempts.reserveAndConsume(identity, authorize)
+        const claim = deps.submitReviewed
+          ? await deps.attempts.reserveAndConsume(identity, authorize, { reviewedSubmissionReady: true })
+          : await deps.attempts.reserveAndConsume(identity, authorize)
         if (claim.kind === "fenced") return failed("submission_attempt_fenced")
         if (claim.kind === "replay") return matchesAttempt(claim.attempt, value, identity) ? fromAttempt(claim.attempt) : failed("idempotency_conflict")
         reserved = true
@@ -125,7 +129,19 @@ export function createApplicationSubmitTool(deps: ApplicationSubmitToolDependenc
           await deps.attempts.markFailed(identity, "submission_guard_denied")
           return failed("submission_guard_denied")
         }
-        const result = await deps.submit({ target, artifact, context, beforeSubmit })
+        let result: ApplicationSubmitProviderResult
+        if (Object.hasOwn(claim, "reviewedCoverLetter")) {
+          const reviewedCoverLetter = claim.reviewedCoverLetter
+          if (typeof reviewedCoverLetter !== "string" || !reviewedCoverLetter.trim()) {
+            await deps.attempts.markFailed(identity, "reviewed_submission_invalid")
+            return failed("reviewed_submission_invalid")
+          }
+          if (!deps.submitReviewed) {
+            await deps.attempts.markFailed(identity, "reviewed_submission_adapter_unavailable")
+            return failed("reviewed_submission_adapter_unavailable")
+          }
+          result = await deps.submitReviewed({ target, artifact, context, beforeSubmit, reviewedCoverLetter })
+        } else result = await deps.submit({ target, artifact, context, beforeSubmit })
         if (!result.confirmationId.trim()) {
           await deps.attempts.markFailed(identity, "provider_invalid_response")
           return failed("provider_invalid_response")
@@ -143,12 +159,12 @@ export function createApplicationSubmitTool(deps: ApplicationSubmitToolDependenc
   }
 }
 
-export function createPgApplicationSubmitTool(options: { pool: Pool; submit: ApplicationSubmitProvider; identity: ApplicationSubmitIdentity }): RuntimeToolDefinition {
+export function createPgApplicationSubmitTool(options: { pool: Pool; submit: ApplicationSubmitProvider; submitReviewed?: ApplicationSubmitReviewedProvider; identity: ApplicationSubmitIdentity }): RuntimeToolDefinition {
   const repository = createApplicationSubmitRepository(options.pool)
   const approvalStore = createPgApprovalStore(options.pool, { userId: options.identity.userId })
   const approvals: SubmissionApprovalStore = {
     inspectSubmissionInTransaction: (client, id, expected, now) => approvalStore.inspectSubmissionInTransaction(client, id, expected, now),
     consumeSubmissionInTransaction: (client, id, expected, now) => approvalStore.consumeSubmissionInTransaction(client, id, expected, now),
   }
-  return createApplicationSubmitTool({ identity: options.identity, targets: repository, attempts: repository, approvals, artifacts: new PgArtifactToolStore(options.pool), submit: options.submit })
+  return createApplicationSubmitTool({ identity: options.identity, targets: repository, attempts: repository, approvals, artifacts: new PgArtifactToolStore(options.pool), submit: options.submit, submitReviewed: options.submitReviewed })
 }

@@ -26,7 +26,11 @@ class Attempts implements SubmissionAttemptStore {
   readonly rows = new Map<string, SubmissionAttempt>()
   superseded = false
   audit: string[] = []
-  async reserveAndConsume(attemptIdentity: ApplicationSubmitIdentity, authorize: (client: PoolClient, mode: "new" | "replay") => Promise<{ kind: "authorized"; artifactHash: string } | { kind: "fenced" }>) {
+  reviewedOptions: Array<{ readonly reviewedSubmissionReady: true } | undefined> = []
+  reviewedCoverLetterForClaim: string | null = null
+  forceReviewedClaim = false
+  async reserveAndConsume(attemptIdentity: ApplicationSubmitIdentity, authorize: (client: PoolClient, mode: "new" | "replay") => Promise<{ kind: "authorized"; artifactHash: string } | { kind: "fenced" }>, reviewed?: { readonly reviewedSubmissionReady: true }) {
+    this.reviewedOptions.push(reviewed)
     if (this.superseded) { this.audit.push("claim"); return { kind: "fenced" as const } }
     const existing = this.rows.get(attemptIdentity.approvalId)
     const authorization = await authorize({} as PoolClient, existing ? "replay" : "new")
@@ -35,7 +39,9 @@ class Attempts implements SubmissionAttemptStore {
     const now = new Date()
     const attempt: SubmissionAttempt = { id: "attempt-a", userId: attemptIdentity.userId, jobId: attemptIdentity.jobId, receiptId: attemptIdentity.approvalId, constraintHash: attemptIdentity.constraintHash, artifactHash: authorization.artifactHash, state: "reserved", responseRef: null, errorCode: null, createdAt: now, updatedAt: now }
     this.rows.set(attemptIdentity.approvalId, attempt)
-    return { kind: "reserved" as const, attempt, artifactHash: authorization.artifactHash }
+    const reviewedCoverLetter = reviewed?.reviewedSubmissionReady ? this.reviewedCoverLetterForClaim : null
+    return { kind: "reserved" as const, attempt, artifactHash: authorization.artifactHash,
+      ...(reviewedCoverLetter !== null || this.forceReviewedClaim ? { reviewedCoverLetter: reviewedCoverLetter ?? "private reviewed cover letter" } : {}) }
   }
   async isCurrent() { if (this.superseded) this.audit.push("pre_submit"); return !this.superseded }
   async markSubmitted(_identity: ApplicationSubmitIdentity, responseRef: string) {
@@ -57,7 +63,7 @@ function context(overrides: Record<string, unknown> = {}) {
   return { scope: { userId }, sessionId: identity.sessionId, turnId: identity.fillTurnId, stepId: "application.submit", taskId: identity.applicationTaskId, signal: new AbortController().signal, capabilities: ["submission"], reportProgress: vi.fn(), ...overrides }
 }
 function input(overrides: Record<string, unknown> = {}) { return { applicationTargetId: jobId, receiptId: identity.approvalId, constraintHash, ...overrides } }
-function harness(options: { resourceHash?: string; approvalError?: string; target?: ApplicationTarget | null } = {}) {
+function harness(options: { resourceHash?: string; approvalError?: string; target?: ApplicationTarget | null; reviewedAdapter?: boolean } = {}) {
   const artifacts = new InMemoryArtifactToolStore()
   const base = artifacts.registerBase({ id: "artifact-a", type: "resume", jobId, userId, content: "verified resume" })
   const attempts = new Attempts()
@@ -72,10 +78,12 @@ function harness(options: { resourceHash?: string; approvalError?: string; targe
     }),
   }
   const submit = vi.fn(async (_input: { beforeSubmit: (intent?: SubmissionRequestIntent) => Promise<boolean> }) => ({ confirmationId: "confirmation-1", postSubmitUrl: "https://jobs.example/confirmation" }))
+  const submitReviewed = vi.fn(async (_input: { reviewedCoverLetter: string; beforeSubmit: (intent?: SubmissionRequestIntent) => Promise<boolean> }) => ({ confirmationId: "reviewed-confirmation-1", postSubmitUrl: "https://jobs.example/confirmation" }))
   const tool = createApplicationSubmitTool({
     identity, targets: { findTarget: vi.fn(async () => options.target === undefined ? target() : options.target) }, attempts, approvals, artifacts, submit,
+    ...(options.reviewedAdapter ? { submitReviewed } : {}),
   })
-  return { tool, attempts, approvals, artifacts, submit, base }
+  return { tool, attempts, approvals, artifacts, submit, submitReviewed, base }
 }
 
 describe("application.submit typed tool", () => {
@@ -86,7 +94,64 @@ describe("application.submit typed tool", () => {
     expect(tested.attempts.rows.get(identity.approvalId)).toMatchObject({
       state: "submitted", responseRef: "confirmation-1", artifactHash: tested.base.hash.slice("sha256:".length),
     })
+    expect(tested.attempts.reviewedOptions).toEqual([undefined])
     expect(tested.submit).toHaveBeenCalledOnce()
+  })
+
+  it("routes a reserved reviewed cover letter only to the reviewed provider", async () => {
+    const tested = harness({ reviewedAdapter: true })
+    const privateText = "Private reviewed cover letter"
+    const intent: SubmissionRequestIntent = { url: "https://jobs.example/api/applications", method: "POST" }
+    tested.attempts.reviewedCoverLetterForClaim = privateText
+    tested.submitReviewed.mockImplementation(async ({ beforeSubmit }) => {
+      await expect(beforeSubmit(intent)).resolves.toBe(true)
+      return { confirmationId: "reviewed-confirmation-1", postSubmitUrl: "https://jobs.example/confirmation" }
+    })
+    const result = await tested.tool.execute(context(), input())
+    expect(result).toMatchObject({ status: "submitted", confirmationId: "reviewed-confirmation-1" })
+    expect(tested.attempts.reviewedOptions).toEqual([{ reviewedSubmissionReady: true }])
+    expect(tested.submitReviewed).toHaveBeenCalledOnce()
+    expect(tested.submitReviewed.mock.calls[0]?.[0]).toMatchObject({ reviewedCoverLetter: privateText })
+    expect(tested.submit).not.toHaveBeenCalled()
+    expect(JSON.stringify(result)).not.toContain(privateText)
+  })
+
+  it("does not fall back to the legacy provider when a reviewed claim lacks its adapter", async () => {
+    const tested = harness()
+    tested.attempts.forceReviewedClaim = true
+    const result = await tested.tool.execute(context(), input())
+    expect(result).toMatchObject({ status: "failed", errorCode: "reviewed_submission_adapter_unavailable", output: null })
+    expect(tested.attempts.reviewedOptions).toEqual([undefined])
+    expect(tested.submitReviewed).not.toHaveBeenCalled()
+    expect(tested.submit).not.toHaveBeenCalled()
+    expect(JSON.stringify(result)).not.toContain("private reviewed cover letter")
+    expect(tested.attempts.rows.get(identity.approvalId)).toMatchObject({ state: "failed", errorCode: "reviewed_submission_adapter_unavailable" })
+  })
+
+  it("keeps ordinary reservations on the legacy provider when a reviewed adapter is installed", async () => {
+    const tested = harness({ reviewedAdapter: true })
+    await expect(tested.tool.execute(context(), input())).resolves.toMatchObject({ status: "submitted", confirmationId: "confirmation-1" })
+    expect(tested.attempts.reviewedOptions).toEqual([{ reviewedSubmissionReady: true }])
+    expect(tested.submit).toHaveBeenCalledOnce()
+    expect(tested.submitReviewed).not.toHaveBeenCalled()
+  })
+
+  it("does not call either provider for a rejected reviewed proof", async () => {
+    const tested = harness({ approvalError: "approval_scope_mismatch", reviewedAdapter: true })
+    await expect(tested.tool.execute(context(), input())).resolves.toMatchObject({ status: "failed", errorCode: "approval_scope_mismatch" })
+    expect(tested.submitReviewed).not.toHaveBeenCalled()
+    expect(tested.submit).not.toHaveBeenCalled()
+    expect(tested.attempts.rows.size).toBe(0)
+  })
+
+  it("does not send reviewed material to either provider on a replay", async () => {
+    const tested = harness({ reviewedAdapter: true })
+    tested.attempts.reviewedCoverLetterForClaim = "Private reviewed cover letter"
+    await tested.tool.execute(context(), input())
+    await expect(tested.tool.execute(context(), input())).resolves.toMatchObject({ status: "replayed" })
+    expect(tested.submitReviewed).toHaveBeenCalledOnce()
+    expect(tested.submit).not.toHaveBeenCalled()
+    expect(tested.attempts.reviewedOptions).toEqual([{ reviewedSubmissionReady: true }, { reviewedSubmissionReady: true }])
   })
 
   it("preserves the exact request intent through the provider's final submission guard", async () => {

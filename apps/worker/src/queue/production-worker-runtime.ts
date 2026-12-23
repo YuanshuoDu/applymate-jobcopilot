@@ -4,6 +4,8 @@ import type { CanonicalTurnRuntimeOptions } from "../runtime/canonical-turn-runt
 import type { ProductionAgentFlags } from "../runtime/production-agent-flags.js"
 import type { RootTaskHistoryEligibleOwnerBuildDispatcherOptions } from "./root-task-history-eligible-owner-build-dispatcher.js"
 import type { ProductionChildRuntimeOptions } from "../runtime/subagents/production-child-runtime.js"
+import { createPostBootstrapStartupFence } from "./post-bootstrap-startup.js"
+import { startReviewedFillHandoffOutboxPublisher } from "./reviewed-fill-handoff-outbox.js"
 import type { SubagentExecutor } from "./subagent-queue.js"
 import type {
   ProductionAgentRuntimeStartupOptions,
@@ -28,6 +30,7 @@ export type ProductionWorkerRuntimeDependencies = {
   readonly startProductionAgentRuntime: (
     options: ProductionAgentRuntimeStartupOptions,
   ) => Promise<ProductionWorkerBootstrap>
+  readonly startReviewedFillHandoffOutboxPublisher?: typeof startReviewedFillHandoffOutboxPublisher
 }
 
 export type ProductionWorkerRuntimeInput = {
@@ -87,33 +90,51 @@ export async function startProductionWorkerRuntime(
   const waitResolver = productionFlags.consumeWaitOutcomes ? {} : undefined
   let childExecutor: SubagentExecutor | undefined
 
-  return dependencies.startProductionAgentRuntime({
-    pool,
-    createRuntime: async () => {
-      const runtime = await dependencies.createCanonicalTurnRuntime(pool, {
-        workerId: input.workerId,
-        authorizeUsage: dependencies.createWorkerUsageAuthorizer(),
-        productionFlags,
-        executionProjection: dependencies.createCanonicalExecutionProjection(pool),
-        sessionProjection: dependencies.createCanonicalSessionProjection(pool),
-        ...(nativeExplicitHistoryBuild ? {
-          privateTerminalHistoryMaintenance: "certified-explicit",
-          privateObjectiveHistoryBuildIntent: "explicit-v3",
-        } : {}),
-      })
-      childExecutor = dependencies.createOptionalProductionChildExecutor({
-        enabled: productionFlags.childExecutionEnabled,
-        pool,
-        subagentManager: () => runtime.manager,
-      })
-      return runtime
-    },
-    bootstrapOptions: () => ({
-      ...(childExecutor ? { subagents: { execute: childExecutor } } : {}),
-      ...(waitResolver ? { waitResolver } : {}),
-      ...(ownerBuild.bootstrapOption !== undefined ? { rootTaskHistoryOwnerBuild: ownerBuild.bootstrapOption } : {}),
-    }),
-    onBootstrapReady: input.onBootstrapReady,
-    startAgentRunWorker: input.startAgentRunWorker,
-  })
+  const startPublisher = dependencies.startReviewedFillHandoffOutboxPublisher ?? startReviewedFillHandoffOutboxPublisher
+  let started: ProductionWorkerBootstrap | undefined
+  let managed: ProductionWorkerBootstrap | undefined
+  const attachPublisher = (bootstrap: ProductionWorkerBootstrap): ProductionWorkerBootstrap => {
+    if (managed) return managed
+    const publisher = startPublisher(pool)
+    const close = createPostBootstrapStartupFence(() => [() => publisher.close(), () => bootstrap.close()])
+    managed = { ...bootstrap, close: close.close }
+    input.onBootstrapReady?.(managed)
+    return managed
+  }
+
+  try {
+    started = await dependencies.startProductionAgentRuntime({
+      pool,
+      createRuntime: async () => {
+        const runtime = await dependencies.createCanonicalTurnRuntime(pool, {
+          workerId: input.workerId,
+          authorizeUsage: dependencies.createWorkerUsageAuthorizer(),
+          productionFlags,
+          executionProjection: dependencies.createCanonicalExecutionProjection(pool),
+          sessionProjection: dependencies.createCanonicalSessionProjection(pool),
+          ...(nativeExplicitHistoryBuild ? {
+            privateTerminalHistoryMaintenance: "certified-explicit",
+            privateObjectiveHistoryBuildIntent: "explicit-v3",
+          } : {}),
+        })
+        childExecutor = dependencies.createOptionalProductionChildExecutor({
+          enabled: productionFlags.childExecutionEnabled,
+          pool,
+          subagentManager: () => runtime.manager,
+        })
+        return runtime
+      },
+      bootstrapOptions: () => ({
+        ...(childExecutor ? { subagents: { execute: childExecutor } } : {}),
+        ...(waitResolver ? { waitResolver } : {}),
+        ...(ownerBuild.bootstrapOption !== undefined ? { rootTaskHistoryOwnerBuild: ownerBuild.bootstrapOption } : {}),
+      }),
+      onBootstrapReady: ready => { attachPublisher(ready) },
+      startAgentRunWorker: input.startAgentRunWorker,
+    })
+    return managed ?? attachPublisher(started)
+  } catch (error: unknown) {
+    await (managed ?? started)?.close().catch(() => undefined)
+    throw error
+  }
 }

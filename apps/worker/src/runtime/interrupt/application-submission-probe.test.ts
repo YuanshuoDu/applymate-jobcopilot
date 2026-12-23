@@ -9,6 +9,7 @@ vi.mock("../../queue/application-submit-fence.js", () => ({
 }));
 
 import { acquireApplicationSubmissionStartFence, isApplicationSubmissionStopped, startApplicationSubmissionStopProbe } from "./application-submission-probe.js";
+import * as reviewedFence from "../../db/reviewed-application-submit-request-fence.js";
 import type { ApplicationSubmitIdentity } from "../../queue/application-submit-fence.js";
 
 const scope = {
@@ -17,14 +18,17 @@ const scope = {
   workerTaskId: "worker_1", executionId: "execution_1",
 };
 
-function fakePool(turnStatus = "in_progress", interrupted = false, markerRowCount = 1, markerCommitFails = false) {
+function fakePool(turnStatus = "in_progress", interrupted = false, markerRowCount = 1, markerCommitFails = false, boundaryCommitFails = false) {
   const clients: Array<{ role: "marker" | "boundary"; query: ReturnType<typeof vi.fn>; release: ReturnType<typeof vi.fn> }> = [];
   const connect = vi.fn(async () => {
     const role: "marker" | "boundary" = clients.length % 2 === 0 ? "marker" : "boundary";
     const query = vi.fn(async (sql: string) => {
       if (sql === "COMMIT" && role === "marker" && markerCommitFails) throw new Error("connection lost during marker commit");
+      if (sql === "COMMIT" && role === "boundary" && boundaryCommitFails) throw new Error("connection lost during boundary commit");
       if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [], rowCount: 1 };
       if (sql.includes("UPDATE application_tasks")) return { rows: markerRowCount === 1 ? [{ id: "task_1" }] : [], rowCount: markerRowCount };
+      if (sql.startsWith('SELECT "input" FROM "agent_turns"')) return { rows: [{ input: {} }], rowCount: 1 };
+      if (sql.includes('FROM "application_task_events"') || sql.includes('FROM "agent_artifact"')) return { rows: [], rowCount: 0 };
       if (sql.includes('FROM "agent_sessions"')) return { rows: [{ status: "running" }], rowCount: 1 };
       if (sql.includes('FROM "agent_turns"')) return { rows: [{ status: turnStatus }], rowCount: 1 };
       if (sql.includes('FROM "agent_events"')) return { rows: [{ stopped: interrupted }], rowCount: 1 };
@@ -50,7 +54,10 @@ beforeEach(() => {
   ) => ({ kind: "current", value: await work() }));
   appendFencedSubmitAudit.mockClear();
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
 
 describe("application submission Stop probe", () => {
   it("commits the marker under the exact fence, then holds a fresh fence through the request boundary", async () => {
@@ -64,18 +71,26 @@ describe("application submission Stop probe", () => {
     expect(marker?.query.mock.calls.map(([sql]) => sql)).toEqual([
       "BEGIN",
       "SELECT set_config($1, $2, true)",
+      expect.stringContaining('SELECT "input" FROM "agent_turns"'),
       expect.stringContaining('FROM "agent_sessions"'),
-      expect.stringContaining('FROM "agent_turns"'),
+      expect.stringContaining('SELECT "status" FROM "agent_turns"'),
       expect.stringContaining("turn.interrupted"),
+      expect.stringContaining('SELECT "input" FROM "agent_turns"'),
+      expect.stringContaining("reviewed_application_fill_browser_started"),
+      expect.stringContaining('FROM "agent_artifact"'),
       expect.stringContaining("submission_request_started"),
       "COMMIT",
     ]);
     expect(boundary?.query.mock.calls.map(([sql]) => sql)).toEqual([
       "BEGIN",
       "SELECT set_config($1, $2, true)",
+      expect.stringContaining('SELECT "input" FROM "agent_turns"'),
       expect.stringContaining('FROM "agent_sessions"'),
-      expect.stringContaining('FROM "agent_turns"'),
+      expect.stringContaining('SELECT "status" FROM "agent_turns"'),
       expect.stringContaining("turn.interrupted"),
+      expect.stringContaining('SELECT "input" FROM "agent_turns"'),
+      expect.stringContaining("reviewed_application_fill_browser_started"),
+      expect.stringContaining('FROM "agent_artifact"'),
     ]);
     expect(marker?.release).toHaveBeenCalledOnce();
     expect(boundary?.release).not.toHaveBeenCalled();
@@ -216,5 +231,114 @@ describe("application submission Stop probe", () => {
 
     expect(controller.signal.aborted).toBe(false);
     expect(closePage).not.toHaveBeenCalled();
+  });
+});
+
+describe("reviewed submission request boundary", () => {
+  const proof: reviewedFence.SubmissionRequestProof = {
+    kind: "reviewed", sourceTurnId: "source_1", reservationId: "attempt_1",
+    artifactHash: "a".repeat(64), consumedAt: "2000-01-01T00:02:00.000Z",
+  };
+  const current = { kind: "current", proof } as const;
+
+  it("writes no marker before the first reviewed proof passes", async () => {
+    const { pool, clients, connect } = fakePool();
+    vi.spyOn(reviewedFence, "inspectApplicationSubmitRequestFence").mockResolvedValueOnce({ kind: "inactive" });
+
+    await expect(acquireApplicationSubmissionStartFence(pool, scope)).resolves.toMatchObject({ state: "inactive" });
+
+    expect(connect).toHaveBeenCalledOnce();
+    expect(clients[0]?.query).not.toHaveBeenCalledWith(expect.stringContaining("UPDATE application_tasks"), expect.anything());
+    expect(clients[0]?.query).toHaveBeenLastCalledWith("ROLLBACK");
+    expect(clients[0]?.release).toHaveBeenCalledOnce();
+  });
+
+  it("commits the first marker before verifying the same proof on the boundary connection", async () => {
+    const { pool, clients } = fakePool();
+    const inspect = vi.spyOn(reviewedFence, "inspectApplicationSubmitRequestFence")
+      .mockResolvedValueOnce(current)
+      .mockImplementationOnce(async (_pool, client, identity, phase) => {
+        expect(client).toBe(clients[1]);
+        expect(identity).toBe(scope);
+        expect(phase).toEqual({ kind: "boundary", marker: proof });
+        expect(clients[0]?.query).toHaveBeenLastCalledWith("COMMIT");
+        expect(clients[0]?.release).toHaveBeenCalledOnce();
+        return current;
+      });
+
+    const fence = await acquireApplicationSubmissionStartFence(pool, scope);
+    try {
+      expect(fence.state).toBe("ready");
+      expect(inspect).toHaveBeenNthCalledWith(1, pool, clients[0], scope, { kind: "marker" });
+      expect(clients[1]?.release).not.toHaveBeenCalled();
+    } finally { await fence.release(true); }
+    expect(clients[1]?.query).toHaveBeenLastCalledWith("COMMIT");
+    expect(clients[1]?.release).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["changed proof", "inactive", "uncertain"],
+    ["unavailable proof", "throw", "uncertain"],
+    ["explicit Stop", "stopped", "stopped"],
+    ["unproven reviewed Stop after marker", "reviewed_stop_unproven", "uncertain"],
+  ] as const)("closes the boundary after marker commit on %s", async (_label, result, state) => {
+    const { pool, clients, connect } = fakePool();
+    vi.spyOn(reviewedFence, "inspectApplicationSubmitRequestFence")
+      .mockResolvedValueOnce(current)
+      .mockImplementationOnce(async () => {
+        if (result === "throw") throw new Error("proof store unavailable");
+        return { kind: result };
+      });
+
+    const fence = await acquireApplicationSubmissionStartFence(pool, scope);
+    expect(fence.state).toBe(state);
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(clients[0]?.query).toHaveBeenLastCalledWith("COMMIT");
+    expect(clients[1]?.query).toHaveBeenLastCalledWith("ROLLBACK");
+    expect(clients[0]?.release).toHaveBeenCalledOnce();
+    expect(clients[1]?.release).toHaveBeenCalledOnce();
+    await fence.release(false);
+    expect(clients[1]?.release).toHaveBeenCalledOnce();
+  });
+
+  it("commits the exact no-grant stop terminalization and never returns a route grant", async () => {
+    const { pool, clients } = fakePool();
+    const exactProof = { kind: "reviewed", sourceTurnId: "source_1", reservationId: "attempt_1",
+      artifactHash: "a".repeat(64), consumedAt: "2000-01-01T00:02:00.000Z" } as const;
+    vi.spyOn(reviewedFence, "inspectApplicationSubmitRequestFence")
+      .mockResolvedValueOnce({ kind: "current", proof: exactProof })
+      .mockResolvedValueOnce({ kind: "stopped_before_release" });
+
+    await expect(acquireApplicationSubmissionStartFence(pool, scope)).resolves.toMatchObject({ state: "stopped" });
+    expect(clients[0]?.query).toHaveBeenLastCalledWith("COMMIT");
+    expect(clients[1]?.query).toHaveBeenLastCalledWith("COMMIT");
+    expect(clients[1]?.query).not.toHaveBeenCalledWith("ROLLBACK");
+    expect(clients[1]?.release).toHaveBeenCalledOnce();
+  });
+
+  it("returns uncertain when the no-grant boundary commit cannot be confirmed", async () => {
+    const { pool, clients } = fakePool("in_progress", false, 1, false, true);
+    const exactProof = { kind: "reviewed", sourceTurnId: "source_1", reservationId: "attempt_1",
+      artifactHash: "a".repeat(64), consumedAt: "2000-01-01T00:02:00.000Z" } as const;
+    vi.spyOn(reviewedFence, "inspectApplicationSubmitRequestFence")
+      .mockResolvedValueOnce({ kind: "current", proof: exactProof })
+      .mockResolvedValueOnce({ kind: "stopped_before_release" });
+
+    await expect(acquireApplicationSubmissionStartFence(pool, scope)).resolves.toMatchObject({ state: "uncertain" });
+    expect(clients[1]?.query).toHaveBeenCalledWith("COMMIT");
+    expect(clients[1]?.query).toHaveBeenCalledWith("ROLLBACK");
+    expect(clients[1]?.release).toHaveBeenCalledOnce();
+  });
+
+  it("treats a failed second checkout as uncertain for a committed reviewed marker", async () => {
+    const { clients, connect } = fakePool();
+    const checkout = vi.fn().mockImplementationOnce(connect).mockRejectedValueOnce(new Error("boundary unavailable"));
+    const pool = { connect: checkout } as unknown as Pool;
+    vi.spyOn(reviewedFence, "inspectApplicationSubmitRequestFence").mockResolvedValueOnce(current);
+
+    await expect(acquireApplicationSubmissionStartFence(pool, scope)).resolves.toMatchObject({ state: "uncertain" });
+    expect(checkout).toHaveBeenCalledTimes(2);
+    expect(clients[0]?.query).toHaveBeenLastCalledWith("COMMIT");
+    expect(clients[0]?.release).toHaveBeenCalledOnce();
   });
 });

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { AgentWaitError } from "@/lib/agent/broker/errors"
+import { GET, POST } from "./route"
 import { ApprovalStoreError } from "@/lib/agent/approval/types"
 
 const mocks = vi.hoisted(() => ({
@@ -41,7 +42,6 @@ describe("approval decision command API", () => {
   })
 
   it("reissues a scoped nonce without exposing it in the transcript", async () => {
-    const { GET } = await import("./route")
     const response = await GET(request({}) as never, context)
 
     expect(response.status).toBe(200)
@@ -60,9 +60,16 @@ describe("approval decision command API", () => {
     await expect(response.json()).resolves.toMatchObject({ error: { code: "approval_no_longer_pending" } })
   }, 15_000)
 
+  it("prevents caching a nonce refresh error response", async () => {
+    mocks.reissueApprovalNonce.mockRejectedValueOnce(new Error("unavailable"))
+    const response = await GET(request({}) as never, context)
+
+    expect(response.status).toBe(409)
+    expect(response.headers.get("Cache-Control")).toBe("no-store")
+  })
+
   it("accepts a typed decision with the authenticated owner and expected revision", async () => {
     mocks.approvalFindFirst.mockResolvedValue({ type: "review_application" })
-    const { POST } = await import("./route")
     const response = await POST(request({ clientMessageId: "decision_1", expectedTurnId: "turn_1", expectedRevision: 5, decision: "approved" }) as never, context)
 
     expect(response.status).toBe(202)
@@ -90,8 +97,25 @@ describe("approval decision command API", () => {
     expect(mocks.decideApproval).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ waitId: "approval_1", decision: "approved" }), { rejectSubmitApproval: true })
   })
 
+  it("passes a bounded receipt nonce to the canonical broker decision", async () => {
+    const receiptNonce = "a".repeat(64)
+    const response = await POST(request({ clientMessageId: "decision_receipt", expectedTurnId: "turn_1", expectedRevision: 5, decision: "approved", receiptNonce }) as never, context)
+
+    expect(response.status).toBe(202)
+    expect(mocks.decideApproval).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      sessionId: "session_1", userId: "user_1", waitId: "approval_1", receiptNonce,
+    }), { rejectSubmitApproval: true })
+  })
+
+  it("rejects empty or oversized receipt nonces before the broker", async () => {
+    for (const receiptNonce of ["", "a".repeat(129), ` ${"a".repeat(64)} `]) {
+      const response = await POST(request({ clientMessageId: "invalid_receipt", expectedTurnId: "turn_1", expectedRevision: 5, decision: "approved", receiptNonce }) as never, context)
+      expect(response.status).toBe(422)
+    }
+    expect(mocks.decideApproval).not.toHaveBeenCalled()
+  })
+
   it("rejects client-supplied ownership or payload fields before the broker", async () => {
-    const { POST } = await import("./route")
     const response = await POST(request({ clientMessageId: "unsafe", expectedTurnId: "turn_1", expectedRevision: 5, decision: "approved", userId: "other", payload: { submit: true } }) as never, context)
 
     expect(response.status).toBe(422)
@@ -100,7 +124,6 @@ describe("approval decision command API", () => {
 
   it("maps broker scope and revision conflicts", async () => {
     mocks.decideApproval.mockRejectedValueOnce(new AgentWaitError("wait_revision_mismatch", "stale", 409, { expected: 5, actual: 6 }))
-    const { POST } = await import("./route")
     const response = await POST(request({ clientMessageId: "stale", expectedTurnId: "turn_1", expectedRevision: 5, decision: "rejected" }) as never, context)
 
     expect(response.status).toBe(409)

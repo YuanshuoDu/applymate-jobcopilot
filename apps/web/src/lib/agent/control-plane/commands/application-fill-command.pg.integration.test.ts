@@ -6,9 +6,7 @@ import { fileURLToPath } from "node:url"
 import { PrismaClient } from "@prisma/client"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 
-import { acknowledgeApplicationFillCancellation, completeApplicationFillForReview, failApplicationFillBeforeBrowser, persistApplicationFillWait } from "../../../../../../worker/src/db/application-task-completion.js"
 import { formAnswerKeyForSelector } from "../../../../../../worker/src/form-answer-key.js"
-import { executeApplicationFillForReview } from "../../../../../../worker/src/runtime/subagents/application-fill-for-review.js"
 import type { SubagentLease } from "../../../../../../worker/src/runtime/subagents/types.js"
 import { insertApplyResultWithClient, persistLegacyApplicationTaskOutcome } from "../../../../../../worker/src/db/legacy-application-task-outcome.js"
 import { AgentCommandService } from "./agent-command-service"
@@ -16,7 +14,7 @@ import { startApplicationFillForReview } from "./application-fill-command"
 
 const browserContextSpy = vi.hoisted(() => vi.fn())
 vi.mock("../../../../../../worker/src/cloak/pool.js", async (importOriginal) => {
-  const original = await importOriginal<typeof import("../../../../../../worker/src/cloak/pool.js")>()
+  const original = await importOriginal<Record<string, unknown>>()
   return { ...original, withCloakContext: browserContextSpy }
 })
 
@@ -55,12 +53,53 @@ const ids = { user: `fill-user-${randomUUID()}`, session: `fill-session-${random
 const fixture = readFileSync(fileURLToPath(new URL("./application-fill-command.pg.fixture.sql", import.meta.url)), "utf8")
 type WorkerPgClient = { query(sql: string, values?: unknown[]): Promise<{ rows: Array<Record<string, unknown>>; rowCount: number | null }>; release(error?: Error | boolean): void }
 type WorkerPgPool = { connect(): Promise<WorkerPgClient>; end(): Promise<void> }
+type WorkerTaskPool = Pick<WorkerPgPool, "connect">
+type FillCompletion = { status: "completed" | "waiting" | "stale" | "conflict" | "failed" | "cancelled" }
+type WorkerFormReviewNeeds = { missing?: Array<{ key: string | null; label: string }>; sensitive?: Array<{ key: string | null; label: string }> }
+type ApplicationTaskCompletionModule = {
+  acknowledgeApplicationFillCancellation(pool: WorkerTaskPool, input: { lease: SubagentLease }): Promise<FillCompletion>
+  completeApplicationFillForReview(pool: WorkerTaskPool, input: { lease: SubagentLease }): Promise<FillCompletion>
+  failApplicationFillBeforeBrowser(pool: WorkerTaskPool, input: { lease: SubagentLease }): Promise<FillCompletion>
+  persistApplicationFillWait(pool: WorkerTaskPool, input: {
+    lease: SubagentLease; checkpoint: "fill_outcome_uncertain" | "form_answer_required"; detail: string; needs?: WorkerFormReviewNeeds
+  }): Promise<FillCompletion>
+}
+type ApplicationFillExecutorModule = {
+  executeApplicationFillForReview(input: { pool: WorkerTaskPool; lease: SubagentLease }): Promise<{ status: string; failureReason?: string }>
+}
 const workerRequire = createRequire(new URL("../../../../../../worker/package.json", import.meta.url))
 const WorkerPool = (workerRequire("pg") as { Pool: new (options: { connectionString: string; max: number }) => WorkerPgPool }).Pool
+function workerModulePath(sourcePath: string): string {
+  return fileURLToPath(new URL(`../../../../../../worker/src/${sourcePath}`, import.meta.url))
+}
+async function loadWorkerModule<T>(sourcePath: string): Promise<T> {
+  return vi.importActual<T>(workerModulePath(sourcePath))
+}
+let applicationTaskCompletion: ApplicationTaskCompletionModule | undefined
+let applicationFillExecutor: ApplicationFillExecutorModule | undefined
+function loadedWorkerModule<T>(value: T | undefined, name: string): T {
+  if (!value) throw new Error(`worker_test_module_not_loaded:${name}`)
+  return value
+}
+function acknowledgeApplicationFillCancellation(...args: Parameters<ApplicationTaskCompletionModule["acknowledgeApplicationFillCancellation"]>) {
+  return loadedWorkerModule(applicationTaskCompletion, "application_task_completion").acknowledgeApplicationFillCancellation(...args)
+}
+function completeApplicationFillForReview(...args: Parameters<ApplicationTaskCompletionModule["completeApplicationFillForReview"]>) {
+  return loadedWorkerModule(applicationTaskCompletion, "application_task_completion").completeApplicationFillForReview(...args)
+}
+function failApplicationFillBeforeBrowser(...args: Parameters<ApplicationTaskCompletionModule["failApplicationFillBeforeBrowser"]>) {
+  return loadedWorkerModule(applicationTaskCompletion, "application_task_completion").failApplicationFillBeforeBrowser(...args)
+}
+function persistApplicationFillWait(...args: Parameters<ApplicationTaskCompletionModule["persistApplicationFillWait"]>) {
+  return loadedWorkerModule(applicationTaskCompletion, "application_task_completion").persistApplicationFillWait(...args)
+}
+function executeApplicationFillForReview(...args: Parameters<ApplicationFillExecutorModule["executeApplicationFillForReview"]>) {
+  return loadedWorkerModule(applicationFillExecutor, "application_fill_executor").executeApplicationFillForReview(...args)
+}
 let admin: PrismaClient | undefined
 let prisma: PrismaClient | undefined
 let workerPool: WorkerPgPool | undefined
-let workerSchemaPool: Parameters<typeof completeApplicationFillForReview>[0] | undefined
+let workerSchemaPool: WorkerTaskPool | undefined
 let schemaCreated = false
 
 async function waitForSignal(signal: Promise<void>, label: string): Promise<void> {
@@ -176,6 +215,17 @@ async function startLeasedFill(
   }
 }
 
+describe("application fill Worker test runtime bridge", () => {
+  it("loads the real completion and fill functions without adding Worker types to Web", async () => {
+    const [completion, executor] = await Promise.all([
+      loadWorkerModule<ApplicationTaskCompletionModule>("db/application-task-completion.ts"),
+      loadWorkerModule<ApplicationFillExecutorModule>("runtime/subagents/application-fill-for-review.ts"),
+    ])
+    expect(typeof completion.completeApplicationFillForReview).toBe("function")
+    expect(typeof executor.executeApplicationFillForReview).toBe("function")
+  })
+})
+
 describePg("application fill command PostgreSQL binding and idempotency", () => {
   beforeAll(async () => {
     admin = new PrismaClient({ datasources: { db: { url: databaseUrl! } } })
@@ -191,7 +241,11 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
     workerPool = new WorkerPool({ connectionString: workerUrl.toString(), max: 4 })
     workerSchemaPool = {
       connect: connectWorkerClient,
-    } as unknown as Parameters<typeof completeApplicationFillForReview>[0]
+    }
+    ;[applicationTaskCompletion, applicationFillExecutor] = await Promise.all([
+      loadWorkerModule<ApplicationTaskCompletionModule>("db/application-task-completion.ts"),
+      loadWorkerModule<ApplicationFillExecutorModule>("runtime/subagents/application-fill-for-review.ts"),
+    ])
     for (const statement of fixture.split(";").map((part) => part.trim()).filter(Boolean)) {
       await prisma.$executeRawUnsafe(statement)
     }
@@ -280,6 +334,8 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
       const observer = observerClient
       await worker.query("BEGIN")
       await worker.query("SELECT set_config($1, $2, true)", ["app.user_id", workerFirst.userId])
+      const workerPid = Number((await worker.query("SELECT pg_backend_pid() AS pid")).rows[0]?.pid)
+      if (!Number.isSafeInteger(workerPid) || workerPid <= 0) throw new Error("Legacy outcome writer PID is unavailable")
       const outcome = (async () => {
         const result = await persistLegacyApplicationTaskOutcome(worker as unknown as Parameters<typeof persistLegacyApplicationTaskOutcome>[0], {
           applicationTaskId: workerFirst.taskId, userId: workerFirst.userId, jobId: workerFirst.jobId,
@@ -304,9 +360,9 @@ describePg("application fill command PostgreSQL binding and idempotency", () => 
       bindingAttemptPromise = bindingAttempt
       let blocked = false
       for (let attempt = 0; attempt < 200; attempt++) {
-        const state = await observer.query(`SELECT pid FROM pg_stat_activity
-          WHERE wait_event_type = 'Lock' AND query ILIKE '%agent_sessions%' AND query ILIKE '%FOR UPDATE%'
-            AND application_name = $1`, [applicationName])
+        const state = await observer.query(`SELECT waiting.pid FROM pg_stat_activity AS waiting
+          WHERE waiting.wait_event_type = 'Lock' AND waiting.query ILIKE '%pg_advisory_xact_lock%'
+            AND waiting.application_name = $1 AND $2 = ANY(pg_blocking_pids(waiting.pid))`, [applicationName, workerPid])
         if (state.rows.length > 0) {
           blocked = true
           break

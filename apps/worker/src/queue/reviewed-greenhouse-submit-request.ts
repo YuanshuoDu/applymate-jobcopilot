@@ -1,0 +1,121 @@
+import { URLSearchParams } from "node:url";
+
+// Keep the verified letter and applicant attachment limits used by the source reader and resume intake.
+const MAX_REVIEWED_TEXT_LENGTH = 20_000;
+const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+// Includes percent-encoding expansion for the letter and room for fields and MIME framing.
+const MAX_FORM_BYTES = 256 * 1024;
+const MAX_CONTENT_TYPE_LENGTH = 256;
+const URL_ENCODED = /^application\/x-www-form-urlencoded(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?$/i;
+const URL_ENCODED_PAIR = /^[a-z0-9*_.%+-]+=[a-z0-9*_.%+-]*$/i;
+const MULTIPART_BOUNDARY = /^multipart\/form-data[ \t]*;[ \t]*boundary[ \t]*=[ \t]*(?:"([a-z0-9'()+_,./:=? -]{1,70})"|([a-z0-9'+_.-]{1,70}))$/i;
+const DISPOSITION = /^content-disposition:[ \t]*form-data;[ \t]*name="([^"\\\u0000-\u001f\u007f]+)"(?:;[ \t]*filename="([^"\\\u0000-\u001f\u007f]*)")?$/i;
+const FILE_CONTENT_TYPE = /^content-type:[ \t]*[a-z0-9!#$%&'*+.^_`|~-]+\/[a-z0-9!#$%&'*+.^_`|~-]+$/i;
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const crlf = Buffer.from("\r\n");
+const headerEnd = Buffer.from("\r\n\r\n");
+const finalMarker = Buffer.from("--");
+
+type PausedRequest = Readonly<{
+  method: string;
+  contentType: string | null | undefined;
+  contentEncoding?: string | null;
+  contentLength?: string | null;
+  body: Uint8Array | null | undefined;
+}>;
+type ApprovedField = Readonly<{ fieldName: string; text: string }>;
+
+/** Checks the captured bytes before forwarding a native form. The body and proof stay in the caller's memory. */
+export function matchesReviewedGreenhouseSubmitRequest(request: PausedRequest, approved: ApprovedField): boolean {
+  const { method, contentType, contentEncoding, contentLength, body } = request;
+  if (method !== "POST" || !(body instanceof Uint8Array) || !body.byteLength || body.byteLength > MAX_FORM_BYTES + MAX_ATTACHMENT_BYTES ||
+    typeof contentType !== "string" || contentType.length > MAX_CONTENT_TYPE_LENGTH || /[^\t\x20-\x7e]/.test(contentType) ||
+    (contentEncoding != null && (typeof contentEncoding !== "string" || !/^[ \t]{0,8}identity[ \t]{0,8}$/i.test(contentEncoding))) ||
+    (contentLength != null && (typeof contentLength !== "string" || contentLength.length > 23 ||
+      contentLength.replace(/^[ \t]+|[ \t]+$/g, "") !== String(body.byteLength))) ||
+    !validName(approved.fieldName) || typeof approved.text !== "string" ||
+    approved.text.length > MAX_REVIEWED_TEXT_LENGTH || !approved.text.trim()) return false;
+
+  const type = contentType.trim();
+  try {
+    if (URL_ENCODED.test(type)) return matchesUrlEncoded(body, approved);
+    const boundary = MULTIPART_BOUNDARY.exec(type);
+    const delimiter = boundary?.[1] ?? boundary?.[2];
+    if (!delimiter || delimiter.endsWith(" ")) return false;
+    return matchesMultipart(Buffer.from(body.buffer, body.byteOffset, body.byteLength), delimiter, approved);
+  } catch {
+    return false;
+  }
+}
+
+function matchesUrlEncoded(body: Uint8Array, approved: ApprovedField): boolean {
+  if (body.byteLength > MAX_FORM_BYTES) return false;
+  const encoded = utf8.decode(body);
+  if (encoded.split("&").some(pair => !URL_ENCODED_PAIR.test(pair))) return false;
+  // URLSearchParams replaces invalid escapes and invalid UTF-8. Require strict decoding first.
+  decodeURIComponent(encoded);
+  const fields = new URLSearchParams(encoded);
+  for (const [name, value] of fields) if (!validName(name) || !validCharsetField(name, value)) return false;
+  const values = fields.getAll(approved.fieldName);
+  return values.length === 1 && matchesText(values[0], approved.text);
+}
+
+function matchesMultipart(body: Buffer, boundary: string, approved: ApprovedField): boolean {
+  const start = Buffer.from("--" + boundary);
+  const delimiter = Buffer.from("\r\n--" + boundary);
+  if (!at(body, start, 0)) return false;
+  let cursor = start.length;
+  let attachmentBytes = 0;
+  let found = false;
+  // Native HTML emits a quoted disposition, CRLF framing and no transfer encoding or epilogue.
+  while (at(body, crlf, cursor)) {
+    const headersStart = cursor + crlf.length;
+    const headersEnd = body.indexOf(headerEnd, headersStart);
+    if (headersEnd === -1 || headersEnd - headersStart > MAX_FORM_BYTES) return false;
+    const headers = utf8.decode(body.subarray(headersStart, headersEnd)).split("\r\n");
+    const disposition = DISPOSITION.exec(headers[0]);
+    if (!disposition || /%(?:0a|0d|22)/i.test(disposition[1])) return false;
+    const [, name, filename] = disposition;
+    const isFile = filename !== undefined;
+    if (headers.length !== 1 && !(isFile && headers.length === 2 && FILE_CONTENT_TYPE.test(headers[1]))) return false;
+
+    const valueStart = headersEnd + headerEnd.length;
+    const valueEnd = body.indexOf(delimiter, valueStart);
+    if (valueEnd === -1) return false;
+    const size = valueEnd - valueStart;
+    if (isFile) {
+      attachmentBytes += size;
+      if (name === approved.fieldName || name === "_charset_" || attachmentBytes > MAX_ATTACHMENT_BYTES) return false;
+    } else {
+      if (size > MAX_FORM_BYTES) return false;
+      const value = utf8.decode(body.subarray(valueStart, valueEnd));
+      if (!validCharsetField(name, value)) return false;
+      if (name === approved.fieldName) {
+        if (found || !matchesText(value, approved.text)) return false;
+        found = true;
+      }
+    }
+    cursor = valueEnd + delimiter.length;
+    if (cursor - attachmentBytes > MAX_FORM_BYTES) return false;
+  }
+  if (!found || !at(body, finalMarker, cursor) || body.byteLength - attachmentBytes > MAX_FORM_BYTES) return false;
+  const end = cursor + finalMarker.length;
+  return end === body.length || (end + crlf.length === body.length && at(body, crlf, end));
+}
+
+function validName(name: string): boolean {
+  return typeof name === "string" && name.length > 0 && name.length <= MAX_FORM_BYTES && !/[\u0000-\u001f\u007f]/.test(name);
+}
+
+function validCharsetField(name: string, value: string): boolean {
+  return name !== "_charset_" || value.toLowerCase() === "utf-8";
+}
+
+function matchesText(actual: string, approved: string): boolean {
+  // HTML serializes textarea line endings as CRLF.
+  return actual === approved || actual === approved.replace(/\r\n?|\n/g, "\r\n");
+}
+
+function at(body: Buffer, expected: Buffer, offset: number): boolean {
+  return body.subarray(offset, offset + expected.length).equals(expected);
+}

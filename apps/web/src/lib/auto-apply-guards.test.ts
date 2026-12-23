@@ -67,6 +67,13 @@ describe("auto-apply guards", () => {
     await expect(assertUnattendedApplyEnabled("user_1")).rejects.toThrow(message);
   });
 
+  it("preserves a temporary entitlement lookup failure for a durable handoff", async () => {
+    const failure = new Error("lookup failed");
+    mocks.isFeatureAllowed.mockRejectedValueOnce(failure).mockResolvedValueOnce(false);
+    await expect(assertUnattendedApplyEnabled("user_1", { preserveUnexpectedErrors: true })).rejects.toBe(failure);
+    await expect(assertUnattendedApplyEnabled("user_1", { preserveUnexpectedErrors: true })).rejects.toBeInstanceOf(AutoApplyError);
+  });
+
   it("accepts a trimmed, direct HTTPS ATS destination", () => {
     expect(validateAutoApplyUrl("  https://jobs.lever.co/acme/123  ")).toBe("https://jobs.lever.co/acme/123");
   });

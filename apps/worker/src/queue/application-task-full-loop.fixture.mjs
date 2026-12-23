@@ -1,14 +1,19 @@
 import { createServer as createHttpsServer } from "node:https"
-import { createServer as createHttpServer } from "node:http"
+import { createServer as createHttpServer, request as createHttpRequest } from "node:http"
 import { connect as connectTcp } from "node:net"
-import { readFile } from "node:fs/promises"
-import { unlink } from "node:fs/promises"
-import { Pool } from "pg"
-import { HOST, fixtureModel, required, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
+import { createHash } from "node:crypto"
+import { chmod, readFile, unlink } from "node:fs/promises"
+import { HOST, REVIEWED_COVER_LETTER, REVIEWED_FILL_BRIDGE_PATH, REVIEWED_SOURCE_GOAL,
+  fixtureModel, required, reviewedChildModel, reviewedMultipartFinalGate, reviewedPlanModel, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
 import { applicationFillStageTrace, traceApplicationFillExecutor } from "./application-task-full-loop.trace-support.mjs"
+import { createReviewedFixtureQueueWorker, createReviewedSubmitReceiver, provisionReviewedSubmitTransport,
+  REVIEWED_MULTIPART_PATH, REVIEWED_MULTIPART_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
 
 const [, , mode] = process.argv
 const SOCKET = process.env.APPLICATION_TASK_FULL_LOOP_SOCKET_PATH
+const REVIEWED_FORM_PATH = "/example-reviewed/jobs/1"
+const REVIEWED_CONTAINMENT_PATH = "/__reviewed-submit-containment"
+const REVIEWED_BROWSER_DENIAL = "reviewed-browser-write-denied"
 const stageObserver = process.env.APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST === "true" ? applicationFillStageTrace() : undefined
 const tls = async () => {
   const cert = await readFile(required("AGENT_TEST_TLS_CERT_PATH"))
@@ -25,8 +30,15 @@ function listen(server, ...args) {
 }
 async function startSite() {
   if (!SOCKET) throw new Error("APPLICATION_TASK_FULL_LOOP_SOCKET_PATH_required")
+  const reviewedBridgeSocket = required("APPLICATION_TASK_FULL_LOOP_REVIEWED_FILL_SOCKET_PATH")
+  const reviewedReceiverSocket = `${SOCKET}.rs`
+  if (reviewedReceiverSocket === reviewedBridgeSocket) throw new Error("reviewed_submit_socket_conflict")
+  const reviewedHash = createHash("sha256").update(REVIEWED_COVER_LETTER).digest("hex")
   await unlink(SOCKET).catch(() => undefined)
+  let reviewedBrowserWritesSealed = false
+  let deniedBrowserWriteCount = 0
   let submitCount = 0
+  let reviewedGetCount = 0, reviewedMaterialExactCount = 0, reviewedSubmitCount = 0
   const requests = []
   const browserTrace = []
   const browserProgress = []
@@ -34,8 +46,26 @@ async function startSite() {
   const held = new Set()
   const siteSockets = new Set()
   const proxySockets = new Set()
-  const site = createHttpsServer(await tls(), (request, response) => {
+  const certificates = await tls()
+  const site = createHttpsServer(certificates, (request, response) => {
     const requestUrl = new URL(request.url ?? "/", "https://boards.greenhouse.io")
+    const trace = request.method === "POST" && requestUrl.pathname === "/__trace"
+    if (reviewedBrowserWritesSealed && request.method !== "GET" && request.method !== "HEAD" && !trace) {
+      deniedBrowserWriteCount += 1
+      request.resume()
+      response.writeHead(403, { "x-applymate-fixture-result": REVIEWED_BROWSER_DENIAL }).end()
+      return
+    }
+    if (reviewedBrowserWritesSealed && request.method === "GET" && request.url === REVIEWED_CONTAINMENT_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store",
+        "content-security-policy": "default-src 'none'; form-action 'self'" })
+      response.end(`<!doctype html><title>Fixture POST containment</title>
+        <form method="post" action="${REVIEWED_FORM_PATH}" enctype="application/x-www-form-urlencoded">
+          <input type="hidden" name="probe" value="synthetic">
+          <button type="submit">Send containment probe</button>
+        </form>`)
+      return
+    }
     requests.push(`${request.method ?? "GET"} ${requestUrl.pathname}`)
     if (requests.length > 20) requests.shift()
     if (request.method === "POST" && requestUrl.pathname === "/__trace") {
@@ -50,6 +80,9 @@ async function startSite() {
         if (event === "dom_ready") {
           browserTrace.push("dom_ready")
           if (Number.isFinite(elapsedMs) && elapsedMs >= 0) browserProgress.push({ event, elapsedMs })
+        } else if (event === "input" && field === "cover_letter" && trace.valueHash === reviewedHash) {
+          reviewedMaterialExactCount += 1
+          browserTrace.push("input:cover_letter")
         } else if (event === "input" && ["first_name", "work_authorization"].includes(field)) {
           browserTrace.push(`input:${field}`)
           if (Number.isFinite(elapsedMs) && elapsedMs >= 0 && Number.isSafeInteger(length) && length >= 0) {
@@ -60,6 +93,32 @@ async function startSite() {
       if (browserTrace.length > 20) browserTrace.shift()
       if (browserProgress.length > 40) browserProgress.shift()
       response.writeHead(204).end()
+      return
+    }
+    const multipart = reviewedBrowserWritesSealed && requestUrl.pathname === REVIEWED_MULTIPART_PATH
+    if (request.method === "GET" && (requestUrl.pathname === REVIEWED_FORM_PATH || multipart)) {
+      reviewedGetCount += 1
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+      const action = multipart ? REVIEWED_MULTIPART_PATH : REVIEWED_FORM_PATH
+      response.end(`<!doctype html><title>Fixture Application</title><form method="post" action="${action}"${multipart ? ' enctype="multipart/form-data"' : ""}>
+        ${multipart ? '<label for="resume">Resume</label><input id="resume" name="resume" type="file" required>' : ""}
+        <label for="first_name">First name</label><input id="first_name" name="first_name" required>
+        <label for="cover_letter">Cover letter</label><textarea id="cover_letter" name="cover_letter" required></textarea>
+        <button id="submit-app" type="submit">Submit application</button></form>
+        <script>
+          document.getElementById('cover_letter').addEventListener('input', async event => {
+            const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(event.target.value));
+            const valueHash = [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, '0')).join('');
+            const trace = new URLSearchParams({ event: 'input', field: 'cover_letter', valueHash });
+            fetch('/__trace?' + trace, { method: 'POST', keepalive: true }).catch(() => {});
+          });
+        </script>`)
+      return
+    }
+    if (request.method === "POST" && requestUrl.pathname === REVIEWED_FORM_PATH) {
+      reviewedSubmitCount += 1
+      request.resume()
+      response.writeHead(409).end()
       return
     }
     if (request.method === "GET" && request.url === "/example/jobs/1") {
@@ -91,12 +150,35 @@ async function startSite() {
     }
     response.writeHead(404).end("fixture route not found")
   })
-  site.on("connection", socket => {
+  // CONNECT only reaches the browser front door. The private receiver is closed to submissions by default.
+  const reviewedReceiver = createReviewedSubmitReceiver(certificates, say)
+  for (const server of [site, reviewedReceiver.server]) server.on("connection", socket => {
     siteSockets.add(socket)
     socket.once("close", () => siteSockets.delete(socket))
   })
   await listen(site, SOCKET)
+  await listen(reviewedReceiver.server, reviewedReceiverSocket)
+  await chmod(reviewedReceiverSocket, 0o600)
   const proxy = createHttpServer((request, response) => {
+    if (request.method === "POST" && request.url === REVIEWED_FILL_BRIDGE_PATH) {
+      const forwarded = createHttpRequest({
+        socketPath: reviewedBridgeSocket, path: "/api/internal/agent-runtime/reviewed-fill", method: "POST",
+        headers: {
+          ...(typeof request.headers["content-type"] === "string" ? { "content-type": request.headers["content-type"] } : {}),
+          ...(typeof request.headers["x-agent-worker-secret"] === "string" ? { "x-agent-worker-secret": request.headers["x-agent-worker-secret"] } : {}),
+        },
+      }, routed => {
+        response.writeHead(routed.statusCode ?? 502, { "content-type": routed.headers["content-type"] ?? "application/json" })
+        routed.on("aborted", () => response.destroy())
+        routed.on("error", () => response.destroy())
+        routed.pipe(response)
+      })
+      forwarded.on("error", () => response.destroy())
+      request.on("aborted", () => forwarded.destroy())
+      response.on("close", () => forwarded.destroy())
+      request.pipe(forwarded)
+      return
+    }
     blocked.push(safeBlockedTarget(request.url))
     response.writeHead(405).end("CONNECT required")
   })
@@ -133,7 +215,17 @@ async function startSite() {
     const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
     for (const line of lines.map(value => value.trim())) {
-      if (line === "stats") say(`FIXTURE_STATE ${JSON.stringify({ submitCount, blocked, requests, browserTrace, browserProgress })}`)
+      if (line === "seal-reviewed-browser-writes") {
+        reviewedBrowserWritesSealed = true
+        say("REVIEWED_BROWSER_WRITES_SEALED")
+      }
+      if (line === "arm-reviewed-multipart-receiver" && reviewedBrowserWritesSealed && reviewedReceiver.arm()) {
+        say("REVIEWED_MULTIPART_RECEIVER_ARMED")
+      }
+      if (line === "release-reviewed-multipart-receipt" && reviewedReceiver.deliverReceipt()) say("REVIEWED_MULTIPART_RECEIPT_RELEASED")
+      if (line === "stats") say(`FIXTURE_STATE ${JSON.stringify({ submitCount, reviewedGetCount, reviewedMaterialExactCount,
+        reviewedSubmitCount, reviewedBrowserWritesSealed, deniedBrowserWriteCount, ...reviewedReceiver.stats(),
+        blocked, requests, browserTrace, browserProgress })}`)
       if (line === "shutdown") {
         process.stdin.pause()
         for (const response of held) response.destroy()
@@ -142,7 +234,10 @@ async function startSite() {
         void Promise.all([
           new Promise(resolve => proxy.close(() => resolve())),
           new Promise(resolve => site.close(() => resolve())),
-        ]).then(() => unlink(SOCKET)).catch(error => {
+          new Promise(resolve => reviewedReceiver.server.close(() => resolve())),
+        ]).then(() => Promise.all([SOCKET, reviewedReceiverSocket].map(path => unlink(path).catch(error => {
+          if (error?.code !== "ENOENT") throw error
+        })))).catch(error => {
           process.stderr.write(`FIXTURE_SHUTDOWN_FAILED ${error instanceof Error ? error.message : String(error)}\n`)
         })
       }
@@ -150,7 +245,36 @@ async function startSite() {
   })
 }
 
-async function startWorker() {
+async function runUnroutedReviewedPostProbe() {
+  const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
+  if (!userId.startsWith("full-loop-user-") || process.platform !== "linux" || process.env.CI !== "true"
+    || process.env.APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED !== "true"
+    || process.env.CLOAK_PROXY_URL !== "http://127.0.0.1:9443"
+    || process.env.CLOAKBROWSER_AUTO_UPDATE !== "false") throw new Error("reviewed_browser_containment_guard_failed")
+  const { withCloakContext, closeAllSlots } = await import("../cloak/pool.js")
+  try {
+    // This fresh browser process has no application runner or request interception.
+    await withCloakContext(`${userId}-containment`, async page => {
+      const origin = "https://boards.greenhouse.io"
+      const document = await page.goto(`${origin}${REVIEWED_CONTAINMENT_PATH}`, { waitUntil: "domcontentloaded", timeout: 30_000 })
+      if (document?.status() !== 200 || document.url() !== `${origin}${REVIEWED_CONTAINMENT_PATH}`) {
+        throw new Error("reviewed_browser_containment_page_unavailable")
+      }
+      const [denial] = await Promise.all([
+        page.waitForResponse(response => response.url() === `${origin}${REVIEWED_FORM_PATH}`
+          && response.request().method() === "POST" && response.request().isNavigationRequest(), { timeout: 10_000 }),
+        page.getByRole("button", { name: "Send containment probe", exact: true }).click({ timeout: 10_000 }),
+      ])
+      if (denial.status() !== 403 || denial.request().redirectedFrom() !== null
+        || await denial.headerValue("x-applymate-fixture-result") !== REVIEWED_BROWSER_DENIAL) {
+        throw new Error("reviewed_browser_containment_denial_unavailable")
+      }
+    })
+  } finally { await closeAllSlots() }
+  say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
+}
+
+async function startWorker({ reviewedSubmit = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
@@ -161,15 +285,19 @@ async function startWorker() {
     || process.env.AGENT_TURN_REDIS_TEST_DISPOSABLE !== "true"
     || process.env.APPLICATION_TASK_FULL_LOOP_EGRESS_ISOLATED !== "true"
     || process.env.CLOAK_PROXY_URL !== "http://127.0.0.1:9443") throw new Error("application_task_full_loop_service_guard_failed")
+  const { Pool } = await import("pg")
   const pool = new Pool({ connectionString: databaseUrl, max: 8 })
   const noOpProjection = { start: async () => undefined, finish: async () => undefined }
-  const [{ createCanonicalTurnRuntime }, { createOptionalProductionChildExecutor }, { startProductionAgentRuntime },
+  const [{ createCanonicalTurnRuntime }, { loadCanonicalTurnState }, { loadApplicationFillPreparation },
+    { createMultipartRuntimeObserver, armMultipartRuntimeObservation, armMultipartFinalGate }, { createOptionalProductionChildExecutor }, { startProductionAgentRuntime },
     { startProductionWorkerRuntime }, { resolveProductionAgentFlags }, taskGraphCommandPortModule,
-    taskGraphTemplatesModule, queue, outbox, { withCloakContext, closeAllSlots }, redis] = await Promise.all([
-    import("../runtime/canonical-turn-runtime.ts"), import("../runtime/subagents/production-child-runtime.ts"),
+    taskGraphTemplatesModule, queue, outbox, { withCloakContext, closeAllSlots }, redis, reviewedOutbox] = await Promise.all([
+    import("../runtime/canonical-turn-runtime.ts"), import("../runtime/canonical-turn-state.ts"),
+    import("../runtime/application-fill-preparation.ts"), import("./application-task-full-loop.multipart-runtime-observation.fixture.mjs"),
+    import("../runtime/subagents/production-child-runtime.ts"),
     import("./production-bootstrap.ts"), import("./production-worker-runtime.ts"), import("../runtime/production-agent-flags.ts"),
     import("../runtime/subagents/pg-task-graph-command-port.ts"), import("../runtime/subagents/task-graph-templates.ts"),
-    import("./apply-queue.ts"), import("./application-submit-outbox.ts"), import("../cloak/pool.js"), import("../redis.ts"),
+    import("./apply-queue.ts"), import("./application-submit-outbox.ts"), import("../cloak/pool.js"), import("../redis.ts"), import("./reviewed-fill-handoff-outbox.ts"),
   ])
   const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: true,
     coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
@@ -182,6 +310,9 @@ async function startWorker() {
     settleUnknown: async () => undefined,
   })
   let bootstrap
+  const multipartGate = reviewedSubmit ? reviewedMultipartFinalGate(userId, say) : undefined,
+    observer = createMultipartRuntimeObserver(reviewedSubmit, userId, say, createCanonicalTurnRuntime,
+      loadCanonicalTurnState, loadApplicationFillPreparation)
   await withCloakContext(userId, async page => {
     const response = await page.goto("https://boards.greenhouse.io/example/jobs/1")
     if (response?.status() !== 200) throw new Error("application_task_full_loop_browser_warmup_http_status_unexpected")
@@ -190,14 +321,18 @@ async function startWorker() {
   await startProductionWorkerRuntime({ pool, workerId: `application-full-loop-${process.pid}`, productionFlags: flags,
     onBootstrapReady: value => { bootstrap = value }, startAgentRunWorker() {} }, {
     createOptionalProductionChildExecutor: options => traceApplicationFillExecutor(options.enabled
-      ? createOptionalProductionChildExecutor({ ...options, authorizeUsage, ...(stageObserver ? { applicationFillStageObserver: stageObserver } : {}) }) : undefined),
-    createCanonicalTurnRuntime: (runtimePool, productionOptions) => createCanonicalTurnRuntime(runtimePool, {
+      ? createOptionalProductionChildExecutor({ ...options, authorizeUsage, modelRuntimeFactory: ({ task }) => reviewedChildModel(task, pool, userId),
+        ...(stageObserver ? { applicationFillStageObserver: stageObserver } : {}) }) : undefined),
+    createCanonicalTurnRuntime: (runtimePool, productionOptions) => observer.factory(runtimePool, {
       ...productionOptions, ...taskGraphTemplatesModule.taskGraphRuntimeOptions(taskGraphCommandPort),
-      modelRuntimeFactory: () => fixtureModel(), authorizeUsage,
+      modelRuntimeFactory: ({ state }) => state.goal === REVIEWED_SOURCE_GOAL ? reviewedPlanModel() : fixtureModel({ beforeFinalResponse: multipartGate?.beforeFinalResponse }), authorizeUsage,
     }),
     createWorkerUsageAuthorizer: () => authorizeUsage,
     createCanonicalExecutionProjection: () => noOpProjection,
     createCanonicalSessionProjection: () => noOpProjection,
+    startReviewedFillHandoffOutboxPublisher: publisherPool => reviewedOutbox.startReviewedFillHandoffOutboxPublisher(publisherPool, {
+      endpointUrl: `http://127.0.0.1:9443${REVIEWED_FILL_BRIDGE_PATH}`, secret: required("AGENT_WORKER_SECRET"), pollMs: 250,
+    }),
     startProductionAgentRuntime: options => startProductionAgentRuntime({
       ...options,
       bootstrapOptions: runtime => {
@@ -207,15 +342,29 @@ async function startWorker() {
         const subagents = bootstrapOptions.subagents
         return {
           ...bootstrapOptions,
+          // Source admission and dependency resume both pass through the real Turn dispatch scan.
+          turnRecoveryIntervalMs: 250,
           ...(subagents ? { subagents: { ...subagents, intervalMs: 250 } } : {}),
         }
       },
     }),
   })
   const publisher = outbox.startApplicationSubmitOutboxPublisher(pool, queue.applyQueue, { pollMs: 250 })
-  queue.applyWorker.on("active", job => say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`))
-  queue.applyWorker.on("stalled", (jobId, previousState) => say(`APPLY_JOB_STALLED ${jobId} previousState=${previousState}`))
-  queue.applyWorker.on("failed", (job, error) => say(`APPLY_JOB_FAILED ${job?.id ?? "unknown"} ${error.message}`))
+  let applyWorker = queue.applyWorker
+  if (multipartGate) {
+    const [ca, { getPersonaValue }] = await Promise.all([
+      readFile(required("AGENT_TEST_TLS_CA_PATH")), import("../flows/helpers.js"),
+    ])
+    const socketPath = required("APPLICATION_TASK_FULL_LOOP_SOCKET_PATH") + ".rs"
+    applyWorker = await createReviewedFixtureQueueWorker(queue, (scope, task) =>
+      multipartGate.holding && multipartGate.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId) && task.applyUrl === REVIEWED_MULTIPART_URL
+        ? provisionReviewedSubmitTransport({ socketPath, ca, resumePath: task.resumeTempPath,
+          expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say }) : undefined,
+    )
+  }
+  applyWorker.on("active", job => say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`))
+  applyWorker.on("stalled", (jobId, previousState) => say(`APPLY_JOB_STALLED ${jobId} previousState=${previousState}`))
+  applyWorker.on("failed", (job, error) => say(`APPLY_JOB_FAILED ${job?.id ?? "unknown"} ${error.message}`))
   const turns = bootstrap?.turns.worker
   turns?.on("active", job => say(`TURN_JOB_ACTIVE ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"}`))
   turns?.on("completed", (job, result) => say(`TURN_JOB_COMPLETED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} status=${result?.status ?? "unknown"}`))
@@ -229,19 +378,43 @@ async function startWorker() {
   subagents?.on("error", error => say(`SUBAGENT_WORKER_ERROR ${error.message}`))
   subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
   if (!turns || !subagents) throw new Error("canonical_turn_or_subagent_consumer_missing")
-  void queue.applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")); say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
+  const startApplyWorker = () => { void applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")) }
+  if (!multipartGate) startApplyWorker()
+  say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")
   process.stdin.setEncoding("utf8")
   let buffer = ""
+  // The approval wakeup consumer belongs to the reviewed witness window.
+  let reviewedWakeups, closedReviewedWakeups
   await new Promise(resolve => process.stdin.on("data", chunk => {
     buffer += chunk
     const lines = buffer.split("\n")
     buffer = lines.pop() ?? ""
-    if (lines.some(line => line.trim() === "shutdown")) { process.stdin.pause(); resolve() }
+    const commands = lines.map(line => line.trim())
+    armMultipartRuntimeObservation(commands, observer.observation, say)
+    if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
+    if (commands.includes("shutdown")) { multipartGate?.release(); process.stdin.pause(); resolve(); return }
+    armMultipartFinalGate(commands, multipartGate)
+    if (multipartGate?.holding && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()
+    if (!reviewedWakeups && commands.includes("start-reviewed-wakeups")) {
+      reviewedWakeups = import("../runtime/wakeup/consumer.ts").then(({ startAgentWakeupConsumer }) => {
+        const consumer = startAgentWakeupConsumer(pool)
+        say("REVIEWED_WAKEUP_CONSUMER_READY")
+        return consumer
+      }).catch(() => { say("REVIEWED_WAKEUP_CONSUMER_START_FAILED") })
+    }
+    if (reviewedWakeups && !closedReviewedWakeups && commands.includes("stop-reviewed-wakeups")) {
+      closedReviewedWakeups = reviewedWakeups.then(async consumer => {
+        await consumer?.close()
+        say("REVIEWED_WAKEUP_CONSUMER_CLOSED")
+      })
+    }
   }))
+  if (closedReviewedWakeups) await closedReviewedWakeups
+  else await (await reviewedWakeups)?.close()
   await publisher.close()
   await bootstrap?.close()
-  await queue.applyWorker.close()
+  await applyWorker.close()
   await queue.applyQueue.close()
   await closeAllSlots()
   const { getPool } = await import("../db/apply-results.ts")
@@ -252,4 +425,8 @@ async function startWorker() {
 
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
-else throw new Error("fixture_mode_must_be_site_or_worker")
+else if (mode === "reviewed-submit-worker") await startWorker({ reviewedSubmit: true })
+else if (mode === "reviewed-browser-probe") {
+  try { await runUnroutedReviewedPostProbe() }
+  catch { process.stderr.write("REVIEWED_BROWSER_CONTAINMENT_PROBE_FAILED\n"); process.exitCode = 1 }
+} else throw new Error("fixture_mode_invalid")

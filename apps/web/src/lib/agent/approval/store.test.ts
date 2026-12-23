@@ -750,6 +750,11 @@ describe("Web approval receipt store", () => {
     const result = await reissueApprovalNonce(db, { approvalId: row.id, sessionId: row.sessionId, userId: row.userId })
 
     expect(result).toMatchObject({ approvalId: row.id, receiptNonce: expect.any(String), scopeHash: expect.not.stringMatching(row.scopeHash!) })
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(2)
+    expect(tx.$queryRaw.mock.calls[0]?.[0]?.strings?.join(" ")).toContain('FROM "agent_sessions"')
+    expect(tx.$queryRaw.mock.calls[0]?.[0]?.strings?.join(" ")).toContain("FOR UPDATE")
+    expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(tx.agentApproval.findFirst.mock.invocationCallOrder[0]!)
+    expect(tx.agentApproval.findFirst.mock.invocationCallOrder[0]).toBeLessThan(tx.agentApproval.updateMany.mock.invocationCallOrder[0]!)
     expect(tx.agentApproval.updateMany).toHaveBeenCalledWith({
       where: expect.objectContaining({ id: row.id, status: "pending", scopeHash: row.scopeHash, nonceHash: row.nonceHash }),
       data: { scopeHash: result.scopeHash, nonceHash: expect.any(String) },
@@ -759,6 +764,16 @@ describe("Web approval receipt store", () => {
       data: { content: { approvalId: row.id, scopeHash: result.scopeHash } },
     })
     expect(tx.agentEvent.create).toHaveBeenCalledWith({ data: expect.objectContaining({ type: "approval.receipt_rotated" }) })
+  })
+
+  it("does not inspect or rotate an approval without the exact owned Session lock", async () => {
+    const row = { ...(await approvalRow()), status: "pending" }
+    const { db, tx } = mockDb(row, { sessionPresent: false })
+
+    await expect(reissueApprovalNonce(db, { approvalId: row.id, sessionId: row.sessionId, userId: row.userId }))
+      .rejects.toMatchObject({ code: "approval_not_found" })
+    expect(tx.agentApproval.findFirst).not.toHaveBeenCalled()
+    expect(tx.agentApproval.updateMany).not.toHaveBeenCalled()
   })
 
   it("serializes Gate receipt issuance and Stop in both Session-lock orders", async () => {

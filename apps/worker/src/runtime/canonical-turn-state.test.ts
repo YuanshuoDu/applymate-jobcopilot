@@ -30,7 +30,7 @@ import { assertCompletionAllowed, checkTaskGraphTerminalVerification } from "./t
 import type { TurnEngineStep } from "./turns/turn-engine-types.js"
 import { prepareTurnExecutionModelRequest } from "./turns/turn-execution-model-step.js"
 import { READ_TASK_GRAPH_DENIAL_CHECKPOINT, TASK_GRAPH_DENIAL_CHECKPOINT, type TurnEngineCompletionGate } from "./turns/turn-execution-types.js"
-import { AGENT_STREAM_SCHEMA_VERSION, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT } from "@jobcopilot/agent-protocol"
+import { AGENT_STREAM_SCHEMA_VERSION, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, REVIEWED_APPLICATION_REVIEW_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT } from "@jobcopilot/agent-protocol"
 import * as agendaProof from "./turns/turn-committed-agenda-resume.js"
 import * as retiredAgenda from "./turns/turn-retired-agenda-resume.js"
 
@@ -99,7 +99,7 @@ function agendaEvent(sequence = "20", patch: Record<string, unknown> = {}, fence
   return { id: `agenda-${sequence}`, type: COGNITIVE_AGENDA_EVENT_TYPE, actor: "system", userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: null, sequence, payload: { ...value, ...patch } }
 }
 
-function pool(rows: { turn?: Record<string, unknown>; steps?: Record<string, unknown>[]; items?: Record<string, unknown>[]; questionItems?: Record<string, unknown>[]; inputs?: Record<string, unknown>[]; events?: Record<string, unknown>[]; questionEvents?: Record<string, unknown>[]; planningEvents?: Record<string, unknown>[]; snapshots?: Record<string, unknown>[]; nativeRoots?: Record<string, unknown>[]; historyTurns?: Record<string, unknown>[]; nativeControls?: Record<string, unknown>[]; steerGuard?: unknown; priorTurns?: Record<string, unknown>[]; priorQuestions?: Record<string, unknown>[]; priorCalls?: Record<string, unknown>[]; priorSteps?: Record<string, unknown>[]; priorQuestionEvents?: Record<string, unknown>[]; proofHint?: boolean; commitTag?: string; commitError?: boolean }) {
+function pool(rows: { turn?: Record<string, unknown>; steps?: Record<string, unknown>[]; items?: Record<string, unknown>[]; questionItems?: Record<string, unknown>[]; inputs?: Record<string, unknown>[]; events?: Record<string, unknown>[]; questionEvents?: Record<string, unknown>[]; planningEvents?: Record<string, unknown>[]; snapshots?: Record<string, unknown>[]; nativeRoots?: Record<string, unknown>[]; historyTurns?: Record<string, unknown>[]; nativeControls?: Record<string, unknown>[]; steerGuard?: unknown; reviewedApproval?: Record<string, unknown>; priorTurns?: Record<string, unknown>[]; priorQuestions?: Record<string, unknown>[]; priorCalls?: Record<string, unknown>[]; priorSteps?: Record<string, unknown>[]; priorQuestionEvents?: Record<string, unknown>[]; proofHint?: boolean; commitTag?: string; commitError?: boolean }) {
   const client = { query: vi.fn(async (sql: string, values?: readonly unknown[]) => {
     if (sql === "COMMIT") { if (rows.commitError) throw new Error("commit_ack_lost"); return { rows: [], rowCount: 0, command: rows.commitTag ?? "COMMIT" } }
     if (sql.includes('SELECT "id" FROM "agent_events"') && sql.includes("agenda_superseded_by_steer")) {
@@ -175,6 +175,19 @@ function pool(rows: { turn?: Record<string, unknown>; steps?: Record<string, unk
         }).slice(0, 1)
       return { rows: selected, rowCount: selected.length }
     }
+    if (sql.includes('FROM "agent_inputs" AS accepted')) {
+      const [turnId, sessionId, userId, clientMessageId, content, stepId, approvalId, jobId] = values ?? []
+      const approval = rows.reviewedApproval
+      const priorDecision = approval?.id === approvalId && approval?.userId === userId && approval?.sessionId === sessionId
+        && approval?.turnId === turnId && approval?.jobId === jobId && approval?.type === "review_application"
+        && (approval?.status === "approved" || approval?.status === "rejected") && approval?.consumedAt === null
+      const accepted = (rows.inputs ?? []).filter(input => input.targetTurnId === turnId && input.sessionId === sessionId
+        && input.userId === userId && input.clientMessageId === clientMessageId && JSON.stringify(input.content) === content
+        && input.delivery === "follow_up" && input.cancelledAt === null
+        && (((input.status === "accepted" || input.status === "queued") && input.consumedByStepId === null && input.consumedAt === null)
+          || (priorDecision && input.status === "consumed" && input.consumedByStepId === stepId && input.consumedAt != null)))
+      return { rows: accepted.map(({ id }) => ({ id })), rowCount: accepted.length }
+    }
     if (sql.includes('FROM "agent_inputs"')) {
       if (sql.includes('AS "historyRole"')) {
         const history = (rows.inputs ?? []).filter(input => {
@@ -192,6 +205,85 @@ function pool(rows: { turn?: Record<string, unknown>; steps?: Record<string, unk
   return { connect: vi.fn(async () => client), client } as unknown as Pick<import("pg").Pool, "connect"> & { client: typeof client }
 }
 
+describe("loadCanonicalTurnState reviewed application request", () => {
+  const intent = { ...REVIEWED_APPLICATION_REVIEW_INTENT, sourceTurnId: "source-turn", jobId: "review-job" }
+  const input = {
+    goal: "Review the selected materials", clientMessageId: "review-command", intent,
+    content: [{ type: "text", text: "Review these materials" }],
+  }
+  const turn = { source: "user", executionMode: "canonical_task_graph", input, rootTaskId: "root-1",
+    modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }
+  const accepted = { id: "review-input", targetTurnId: lease.turnId, sessionId: lease.sessionId, userId: lease.userId,
+    clientMessageId: input.clientMessageId, content: input.content, delivery: "follow_up", status: "accepted",
+    consumedByStepId: null, consumedAt: null, cancelledAt: null }
+  const now = lease.leaseStartedAt
+
+  it("restores the closed typed review and the exact still-accepted command under the existing lease lock", async () => {
+    const db = pool({ turn, inputs: [
+      { ...accepted, id: "another-command", clientMessageId: "wrong-command" },
+      accepted,
+    ] })
+    const state = await loadCanonicalTurnState(db, lease, now, { consumeWaitOutcomes: true })
+    expect(state).toMatchObject({
+      scope: { userId: lease.userId }, source: "user", executionMode: "canonical_task_graph", intent,
+      rootTaskId: "root-1", rootInputId: accepted.id, snapshot: { toolObservations: [] },
+    })
+    expect(db.connect).toHaveBeenCalledOnce()
+    const reads = db.client.query.mock.calls
+    const turnLock = reads.findIndex(([sql]) => sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE"))
+    const inputRead = reads.findIndex(([sql]) => sql.includes('FROM "agent_inputs" AS accepted'))
+    expect(turnLock).toBeGreaterThan(0)
+    expect(inputRead).toBeGreaterThan(turnLock)
+    expect(reads[inputRead]?.[0]).toContain('accepted."content"=$5::jsonb')
+    expect(reads[inputRead]?.[1]).toEqual([lease.turnId, lease.sessionId, lease.userId, input.clientMessageId, JSON.stringify(input.content),
+      "reviewed-application-review:terminal:turn-1", "reviewed-application-review:turn-1", intent.jobId])
+    expect(reads.some(([sql]) => sql.includes('SELECT "id", "taskId", "ordinal"') || sql.includes('FROM "agent_items"'))).toBe(false)
+    expect(reads.at(-1)?.[0]).toBe("COMMIT")
+  })
+
+  it.each([
+    { targetTurnId: "other-turn" }, { sessionId: "other-session" }, { userId: "other-owner" }, { clientMessageId: "other-command" },
+    { content: [{ type: "text", text: "Different command" }] }, { delivery: "steer" }, { cancelledAt: now },
+    { status: "cancelled" }, { consumedByStepId: "prior-step", consumedAt: now },
+  ])("has no admission for wrong or no longer accepted input", async row => {
+    const db = pool({ turn, inputs: [{ ...accepted, ...row }] })
+    await expect(loadCanonicalTurnState(db, lease, now)).resolves.not.toHaveProperty("rootInputId")
+  })
+
+  it("allows only the stable terminal checkpoint to resume an already claimed command with its decided receipt", async () => {
+    const consumed = { ...accepted, status: "consumed", consumedByStepId: "reviewed-application-review:terminal:turn-1", consumedAt: now }
+    const reviewedApproval = { id: "reviewed-application-review:turn-1", userId: lease.userId, sessionId: lease.sessionId,
+      turnId: lease.turnId, jobId: intent.jobId, type: "review_application", status: "approved", consumedAt: null }
+    await expect(loadCanonicalTurnState(pool({ turn, inputs: [consumed], reviewedApproval }), lease, now))
+      .resolves.toMatchObject({ rootInputId: accepted.id })
+    for (const [savedInput, receipt] of [
+      [consumed, undefined], [consumed, { ...reviewedApproval, jobId: "other-job" }],
+      [{ ...consumed, consumedByStepId: "another-step" }, reviewedApproval],
+    ] as const) {
+      await expect(loadCanonicalTurnState(pool({ turn, inputs: [savedInput], reviewedApproval: receipt }), lease, now))
+        .resolves.not.toHaveProperty("rootInputId")
+    }
+  })
+
+  it.each([
+    { ...turn, executionMode: null },
+    { ...turn, source: "automation" },
+    { ...turn, input: { ...input, selectedJobPreparation: { jobId: "review-job" } } },
+  ])("recognizes the review intent without reading admission for a wrong mode or competing selector", async variant => {
+    const db = pool({ turn: variant, inputs: [accepted] })
+    await expect(loadCanonicalTurnState(db, lease, now)).resolves.not.toHaveProperty("rootInputId")
+    expect(db.client.query.mock.calls.some(([sql]) => sql.includes('FROM "agent_inputs" AS accepted'))).toBe(false)
+  })
+
+  it.each([
+    { ...input, intent: { ...intent, clientControlled: true } },
+    { ...input, input: { goal: "Different workflow", intent: SELECTED_JOB_BATCH_PREPARATION_INTENT } },
+  ])("rejects malformed or shadowed reviewed intent before loading generic state", async malformed => {
+    const db = pool({ turn: { ...turn, input: malformed }, inputs: [accepted] })
+    await expect(loadCanonicalTurnState(db, lease, now)).rejects.toThrow("turn_intent_invalid")
+    expect(db.client.query.mock.calls.some(([sql]) => sql.includes('SELECT "id", "taskId", "ordinal"'))).toBe(false)
+  })
+})
 function exhaustedRepairHistory() {
   const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
   const stepId = "step-exhausted-repair", callId = "plan-exhausted-repair", callItemId = "item-plan-call", resultItemId = "item-plan-result"
