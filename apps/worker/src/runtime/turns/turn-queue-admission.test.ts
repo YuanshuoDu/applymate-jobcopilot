@@ -3,11 +3,14 @@ import { claimCanonicalTurnQueueLease, protectedApprovedFillTerminalAdmission } 
 import { TurnLeaseError, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { turnJobId } from "./recovery-scanner-common.js"
 
-const { claimOrdinary, claimApproved } = vi.hoisted(() => ({ claimOrdinary: vi.fn(), claimApproved: vi.fn() }))
+const { claimOrdinary, claimApproved, hasCandidate } = vi.hoisted(() => ({
+  claimOrdinary: vi.fn(), claimApproved: vi.fn(), hasCandidate: vi.fn(),
+}))
 vi.mock("./lease.js", async importOriginal => ({
   ...await importOriginal<typeof import("./lease.js")>(), claimTurnLease: claimOrdinary,
 }))
-vi.mock("./approved-fill-terminal-claim.js", () => ({ claimApprovedFillTerminalLease: claimApproved, getApprovedFillTerminalClaim: vi.fn() }))
+vi.mock("./approved-fill-terminal-claim.js", () => ({ claimApprovedFillTerminalLease: claimApproved,
+  getApprovedFillTerminalClaim: vi.fn(), hasApprovedFillTerminalCandidateState: hasCandidate }))
 
 const payload: TurnJobPayload = { turnId: "canonical-fill/turn-1", sessionId: "session-1", ownerId: "worker-1" }
 const startedAt = new Date("2026-11-22T10:00:00Z")
@@ -23,6 +26,7 @@ const claim = (jobId = currentJobId) => claimCanonicalTurnQueueLease({ pool, pay
 beforeEach(() => {
   claimOrdinary.mockReset().mockRejectedValue(new TurnLeaseError("lease_not_available", "fixture lease unavailable"))
   claimApproved.mockReset().mockResolvedValue(null)
+  hasCandidate.mockReset().mockResolvedValue(false)
 })
 
 describe("canonical Turn queue admission", () => {
@@ -31,6 +35,7 @@ describe("canonical Turn queue admission", () => {
     await expect(claimCanonicalTurnQueueLease({ pool, payload, jobId: currentJobId, now: () => startedAt, leaseMs })).resolves.toBe(lease)
     expect(claimOrdinary).toHaveBeenCalledExactlyOnceWith(pool, payload, startedAt, leaseMs)
     expect(claimApproved).not.toHaveBeenCalled()
+    expect(hasCandidate).not.toHaveBeenCalled()
   })
 
   it.each([0, 17])("claims verified generation %i before ordinary admission can take ownership", async generation => {
@@ -58,15 +63,29 @@ describe("canonical Turn queue admission", () => {
     currentJobId.replace(/17$/, "9007199254740992"),
     `${currentJobId}\n`,
     "",
-  ])("rejects a foreign or noncanonical dispatch ID before checking any approval (%j)", async jobId => {
+  ])("skips full proof admission for a foreign or noncanonical dispatch ID (%j)", async jobId => {
     await expect(claim(jobId)).resolves.toBeNull()
     expect(claimApproved).not.toHaveBeenCalled()
+    expect(hasCandidate).toHaveBeenCalledExactlyOnceWith(pool, payload)
   })
 
-  it("requires a job ID for completion-only admission", async () => {
+  it("blocks ordinary admission when a protected Fill candidate lacks a dispatch generation", async () => {
+    hasCandidate.mockResolvedValueOnce(true)
+    claimOrdinary.mockResolvedValueOnce(lease)
     await expect(claimCanonicalTurnQueueLease({ pool, payload, jobId: undefined, now: () => startedAt, leaseMs,
       approvedFillTerminalAdmission: protectedApprovedFillTerminalAdmission })).resolves.toBeNull()
     expect(claimApproved).not.toHaveBeenCalled()
+    expect(hasCandidate).toHaveBeenCalledExactlyOnceWith(pool, payload)
+    expect(claimOrdinary).not.toHaveBeenCalled()
+  })
+
+  it("keeps ordinary admission when a missing generation has no protected Fill candidate", async () => {
+    claimOrdinary.mockResolvedValueOnce(lease)
+    await expect(claimCanonicalTurnQueueLease({ pool, payload, jobId: undefined, now: () => startedAt, leaseMs,
+      approvedFillTerminalAdmission: protectedApprovedFillTerminalAdmission })).resolves.toBe(lease)
+    expect(hasCandidate).toHaveBeenCalledExactlyOnceWith(pool, payload)
+    expect(claimApproved).not.toHaveBeenCalled()
+    expect(claimOrdinary).toHaveBeenCalledExactlyOnceWith(pool, payload, startedAt, leaseMs)
   })
 
   it("keeps exact jobs disabled without the process-local opt-in", async () => {
