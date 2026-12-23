@@ -14,6 +14,7 @@ const MAX_BODY_BYTES = 5 * 1024 * 1024 + 256 * 1024
 const MAX_RECEIPT_BYTES = 1024
 const MAX_ROUTE_PHASE_RECORDS = 64
 const APPLY_JOB_STATES = new Set(["active", "completed_before_fence", "failed_before_fence", "multiple_active", "unobserved"])
+const APPLY_JOB_MATCHES = new Set(["exact_worker_task", "same_scope_other_task_id", "no_matching_scope_event"])
 const NATIVE_HEADERS = new Set(["content-type", "content-length", "content-encoding"])
 const RECEIVER_HEADERS = new Set([...NATIVE_HEADERS, "host", ATTEMPT, "transfer-encoding"])
 
@@ -206,8 +207,16 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
         report("REVIEWED_MULTIPART_GATE_PHASE " + phase)
         if (phase === "fence_inactive" && typeof applyJobState === "function") {
           let state = "unobserved"
-          try { const observed = applyJobState?.(); if (APPLY_JOB_STATES.has(observed)) state = observed } catch { /* Diagnostic only. */ }
+          let match
+          try {
+            const observed = applyJobState?.()
+            if (observed && typeof observed === "object" && !Array.isArray(observed)) {
+              if (APPLY_JOB_STATES.has(observed.state)) state = observed.state
+              if (APPLY_JOB_MATCHES.has(observed.match)) match = observed.match
+            }
+          } catch { /* Diagnostic only. */ }
           report("REVIEWED_MULTIPART_APPLY_JOB_STATE " + state)
+          if (match) report("REVIEWED_MULTIPART_APPLY_JOB_MATCH " + match)
         }
       },
       async release(request, signal) {

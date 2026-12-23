@@ -389,13 +389,15 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     const expectedWorkerTaskId = "apply-submit-" + createHash("sha256")
       .update(JSON.stringify([identity.applicationTaskId, identity.fillTurnId, identity.approvalId])).digest("hex")
     const matches = [...reviewedApplyJobs.values()].filter(record => Object.keys(identity).every(key => record.identity[key] === identity[key]))
+    const match = matches.some(record => record.workerTaskId === expectedWorkerTaskId) ? "exact_worker_task"
+      : matches.length ? "same_scope_other_task_id" : "no_matching_scope_event"
     const active = matches.filter(record => record.activeCount > 0)
-    if (active.reduce((count, record) => count + record.activeCount, 0) > 1) return "multiple_active"
+    if (active.reduce((count, record) => count + record.activeCount, 0) > 1) return { state: "multiple_active", match }
     const expected = matches.find(record => record.workerTaskId === expectedWorkerTaskId)
-    if (expected?.activeCount === 1) return "active"
-    if (expected?.status === "failed") return "failed_before_fence"
-    if (expected?.status === "completed") return "completed_before_fence"
-    return "unobserved"
+    if (expected?.activeCount === 1) return { state: "active", match }
+    if (expected?.status === "failed") return { state: "failed_before_fence", match }
+    if (expected?.status === "completed") return { state: "completed_before_fence", match }
+    return { state: "unobserved", match }
   }
   if (multipartGate) {
     const [ca, { getPersonaValue }] = await Promise.all([
