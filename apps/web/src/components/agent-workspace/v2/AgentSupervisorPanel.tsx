@@ -102,10 +102,14 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
       activeTurnProjection: turnsData?.projection,
       acceptedPreparation: acceptedPreparation?.sessionId === sessionId ? acceptedPreparation : null })
   }, [acceptedPreparation, currentRootTarget.paused, currentRootTarget.planItems, sessionId, supervisorTurns, turnsData?.projection])
-  const graphTasksUrl = currentPlan?.lookup?.url ?? null
+  const currentBatchTurnId = resolveCurrentSelectedJobBatchTurn(turns, sessionId, turnsData?.projection).turnId
+  const selectedJobGraphTurnId = timeline.sessionId === sessionId && !timeline.restoring && !timeline.error
+    && currentPlan?.lookup?.identity.sessionId === sessionId && currentPlan.lookup.identity.turnId === currentPlan.turnId
+    && (selectedPreparationTurnId === currentPlan.turnId || currentBatchTurnId === currentPlan.turnId) ? currentPlan.turnId : null
+  const graphTasksUrl = selectedJobGraphTurnId ? currentPlan?.lookup?.url ?? null : null
   const graphTasksQuery = useApi<TasksResponse>(graphTasksUrl ?? '', { enabled: Boolean(graphTasksUrl), cache: false, latestOnly: true })
   const { data: graphTasksData, refetch: refetchGraphTasks } = graphTasksQuery
-  const graphTasks = currentPlan?.lookup && planLedgerMatchesIdentity(graphTasksData?.planLedger, currentPlan.lookup.identity)
+  const graphTasks = selectedJobGraphTurnId && currentPlan?.lookup && planLedgerMatchesIdentity(graphTasksData?.planLedger, currentPlan.lookup.identity)
     ? graphTasksData?.tasks ?? [] : []
   const restoredRootWaitSelection = canRestoreRootWait ? currentRootTarget.selection : null
   const waitNavigation = useAgentWaitTargetNavigation({ sessionId, lifecycleRevision: timeline.lifecycleRevision,
@@ -128,11 +132,11 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
     if (turnsData || tasksData || graphTasksData || rootBudgetWaitStatusData) {
       refetchTurns()
       refetchTasks()
-      refetchGraphTasks()
+      if (graphTasksUrl) refetchGraphTasks()
       refetchRootBudgetWaitStatus()
     }
   }, [lifecycleKey, sessionId, tasksData, turnsData, rootBudgetWaitStatusData,
-    graphTasksData, refetchGraphTasks, refetchRootBudgetWaitStatus, refetchTasks, refetchTurns])
+    graphTasksData, graphTasksUrl, refetchGraphTasks, refetchRootBudgetWaitStatus, refetchTasks, refetchTurns])
 
   const agendaTaskLabels = useMemo(() => new Map<string, CognitiveAgendaTaskLabel>(tasks.map(task => [task.id, {
     label: safeAgendaTaskLabel(task.role) || safeAgendaTaskLabel(task.taskType), root: !task.parentTaskId,
@@ -140,10 +144,10 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
   const refetchSupervisorRecords = useCallback(() => {
     refetchTurns()
     refetchTasks()
-    refetchGraphTasks()
+    if (graphTasksUrl) refetchGraphTasks()
     refetchRootBudgetWaitStatus()
     setGraphRefresh(value => value + 1)
-  }, [refetchGraphTasks, refetchRootBudgetWaitStatus, refetchTasks, refetchTurns])
+  }, [graphTasksUrl, refetchGraphTasks, refetchRootBudgetWaitStatus, refetchTasks, refetchTurns])
   const draft = useMemo(() => {
     const graph = currentPlan?.lookup?.identity ?? null
     return { graph, artifactRef: latestWriterArtifact(sessionId, graphTasks, graph) }
@@ -152,7 +156,7 @@ function SessionSupervisorPanel({ sessionId, timeline, controlStatus }: AgentSup
     sessionId, sourceTurnId: timeline.sessionId === sessionId && !timeline.restoring ? selectedPreparationTurnId : null,
     graph: draft.graph, graphTasks, turns, tasks, items: timeline.items,
     selectedNodeId: selection.manualSelectedId, selectedNode: selection.manualSelectedNode,
-    currentBatchTurnId: resolveCurrentSelectedJobBatchTurn(turns, sessionId, turnsData?.projection).turnId,
+    currentBatchTurnId,
   })
 
   const handlePreparationAccepted = useCallback((turnId: string, sequence: string) => {

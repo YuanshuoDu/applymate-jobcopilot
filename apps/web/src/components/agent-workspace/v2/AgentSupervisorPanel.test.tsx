@@ -810,6 +810,7 @@ describe('AgentSupervisorPanel selected evidence', () => {
 
     const html = renderToStaticMarkup(<AgentSupervisorPanel sessionId="session-1" timeline={{ ...pendingApprovalTimeline(), items }} />)
     expect(supervisorApi.calls).toContain(url)
+    expect(supervisorApi.calls.filter(call => call === url)).toHaveLength(1)
     expect(supervisorApi.calls).not.toContain(oldUrl)
     expect(html).toContain('data-agent-task-graph-revision="6"')
     expect(html).toContain('Find the newly confirmed Dublin jobs')
