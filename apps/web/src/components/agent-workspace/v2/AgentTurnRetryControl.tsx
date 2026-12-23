@@ -4,33 +4,49 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 
 import { useI18n } from '@/lib/i18n'
 
-import type { SupervisorTurnSummary } from './task-tree-projection'
+import { hasUnknownProviderResult, type SupervisorTurnSummary } from './task-tree-projection'
 
 const RETRYABLE_STATUSES = new Set(['failed', 'interrupted', 'cancelled'])
+// AppShell resolves the Settings destination on document navigation.
+const AI_MODELS_SETTINGS_HREF = '/?page=settings&tab=apiKeys'
+const MODEL_SETTINGS_RECOVERY_COPY = {
+  en: {
+    settings_changed: "The Agent’s model settings changed.",
+    settings_unconfirmed: "The Agent couldn’t confirm its model settings.",
+    settingsLink: 'Review Agent automation in AI Models',
+    retry: 'Start a new attempt',
+    previousWork: 'A new attempt may repeat earlier work.',
+    unknownResult: 'The model may have run, but its result and usage are unknown. Starting a new attempt may repeat earlier work.',
+  },
+  zh: {
+    settings_changed: 'Agent 的模型设置已更改。',
+    settings_unconfirmed: 'Agent 未能确认模型设置。',
+    settingsLink: '在 AI Models 中查看 Agent automation 设置',
+    retry: '开始新尝试',
+    previousWork: '新尝试可能重新执行此前的工作。',
+    unknownResult: '模型可能已经运行，但结果和用量未知。开始新尝试可能会重复此前的工作。',
+  },
+}
 
 export interface AgentTurnRetryControlProps {
   readonly sessionId: string
   readonly turn: SupervisorTurnSummary | null
   readonly onAccepted: () => void
 }
-
 export interface AgentTurnRetryRequest {
   readonly sessionId: string
   readonly turnId: string
   readonly expectedRevision: number
   readonly clientMessageId: string
 }
-
 export interface AgentTurnRetryResult {
   readonly inputId: string
   readonly turnId: string
   readonly disposition: 'started' | 'duplicate'
   readonly sequence: string
 }
-
 export type AgentTurnRetryConflictFeedback = 'target_changed' | 'active_conflict'
 export type AgentTurnRetryFeedback = 'accepted' | 'failed' | AgentTurnRetryConflictFeedback
-
 type AgentTurnRetryConflictCode = 'retry_target_changed' | 'retry_active_conflict'
 type AgentTurnRetryOutcome = { readonly kind: 'accepted' } | { readonly kind: 'rejected'; readonly error: unknown }
 
@@ -160,17 +176,27 @@ export function AgentTurnRetryControl({ sessionId, turn, onAccepted }: AgentTurn
   }, [onAccepted, pending, selectionKey, sessionId, turn])
 
   if (!isRetryableRootTurn(turn)) return null
+  const reason = turn?.status === 'failed' && turn.sessionId === sessionId ? turn.modelSettingsRecovery : undefined
+  const copy = MODEL_SETTINGS_RECOVERY_COPY[lang === 'zh' ? 'zh' : 'en']
+  const settingsHint = reason === 'settings_changed' || reason === 'settings_unconfirmed' ? copy[reason] : null
+  const retryLabel = settingsHint ? copy.retry : t('agent.retry')
+  const unknownResult = hasUnknownProviderResult(turn, sessionId)
 
   return (
-    <section aria-label={t('agent.retry')} data-agent-turn-retry="true" style={panelStyle}>
+    <section aria-label={retryLabel} data-agent-turn-retry="true" style={panelStyle}>
+      {unknownResult && <div style={hintStyle}>{copy.unknownResult}</div>}
+      {settingsHint && <div style={hintStyle}>
+        <div>{settingsHint} <a href={AI_MODELS_SETTINGS_HREF} className="underline">{copy.settingsLink}</a></div>
+        <div>{copy.previousWork}</div>
+      </div>}
       <button
         type="button"
         onClick={handleRetry}
         disabled={pending}
-        aria-label={t('agent.retry')}
+        aria-label={retryLabel}
         style={{ ...buttonStyle, opacity: pending ? 0.68 : 1 }}
       >
-        {pending ? t('agent.retrying') : t('agent.retry')}
+        {pending ? t('agent.retrying') : retryLabel}
       </button>
       {(feedback === 'target_changed' || feedback === 'active_conflict') && <p
         role="status" aria-live="polite" data-agent-turn-retry-status={feedback} style={hintStyle}

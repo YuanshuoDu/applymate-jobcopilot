@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto"
 import type pg from "pg"
+import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
 import { hasSelectedJobPreparation, rootTaskHistoryObjectiveDigest, rootTaskHistoryOrigin } from "./root-task-history-fence.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
-export const OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION = 2
+export { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION }
 const TERMINAL_TYPES = ["turn.completed", "turn.failed", "turn.interrupted"] as const
 
 export type RootObjectiveHistoryIdentity = Readonly<{
@@ -108,7 +109,7 @@ async function updateObjective(
   const expectedWhere = expected ? `AND turn."input" IS NOT DISTINCT FROM $5::jsonb
       AND turn."source" IS NOT DISTINCT FROM $6::text AND root."goal" IS NOT DISTINCT FROM $7::text
       AND root."successCriteria" IS NOT DISTINCT FROM $8::jsonb` : ""
-  const found = await client.query<Row>(`SELECT turn."input", turn."source", root."goal", root."successCriteria"
+  const found = await client.query<Row>(`SELECT turn."input", turn."source", root."goal", root."successCriteria", turn."executionMode"
     FROM "agent_turns" AS turn
     JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
       AND root."turnId" = turn."id" AND root."rootTaskId" = root."id"
@@ -123,7 +124,7 @@ async function updateObjective(
   const row = found.rows[0]!
   const selectedJobScoped = hasSelectedJobPreparation(row.input)
   const objectiveDigest = selectedJobScoped ? null : rootTaskHistoryObjectiveDigest(row.input, row) ?? null
-  const canonicalOrigin = selectedJobScoped ? undefined : rootTaskHistoryOrigin(row.source, row.input)
+  const canonicalOrigin = selectedJobScoped ? undefined : rootTaskHistoryOrigin(row.source, row.input, row.executionMode)
   const canonicalOriginDigest = objectiveDigest && canonicalOrigin
     ? createHash("sha256").update(JSON.stringify({ objectiveDigest, canonicalOrigin })).digest("hex")
     : null

@@ -10,41 +10,30 @@ import { buildChildResumeReplayReceipts, type ChildResumeReplayReceiptSet } from
 import { redactJobReadOutput } from "../tools/job-read-output-redaction.js"
 import { prepareScoutResultsOutput } from "../tools/scout-results-output-redaction.js"
 import { isSubagentTaskId } from "../tools/redaction.js"
+import { redactDurableWaitOutput } from "../tools/durable-wait-output-redaction.js"
+import { stripSponsorshipWaitObservations } from "./sponsorship-durable-wait.js"
 import { parseDurableDiscoveryReference } from "./child-durable-discovery.js"
 import { projectChildDiscoveryHistory, verifiedChildDiscoveryReadPositions } from "./child-discovery-history.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
-
 type Row = Record<string, unknown>
-const MAX_TOOL_OUTPUT_BYTES = 6 * 1024
-const MAX_TOOL_INPUT_BYTES = 1024
-const MAX_RESTORED_OBSERVATIONS = 256
-const MAX_RESTORED_OBSERVATION_BYTES = 256 * 1024
+const MAX_TOOL_OUTPUT_BYTES = 6 * 1024, MAX_TOOL_INPUT_BYTES = 1024
+const MAX_RESTORED_OBSERVATIONS = 256, MAX_RESTORED_OBSERVATION_BYTES = 256 * 1024
 const TERMINAL_WAIT_TASK_STATUSES = new Set(["completed", "failed", "interrupted", "cancelled", "closed", "passed", "skipped"])
 const VALID_WAIT_TASK_STATUSES = new Set(["queued", "running", "retrying", "waiting", "waiting_for_user", ...TERMINAL_WAIT_TASK_STATUSES])
-
-export type DurableWaitResume = Readonly<{
-  waitId: string; stepId: string; attempt: number; ordinal: number; toolCallId: string; sourceItemId: string; input: unknown; output: unknown; continuationStepId?: string; continuationOrdinal?: number
-}>
-export type ChildResumeObservationSet = Readonly<{
-  observations: readonly ContextSeedBlock[]; childToolReplayReceipts: readonly ChildToolReplayReceipt[]; childWaitReplayReceipts: readonly ChildWaitReplayReceipt[]
-}>
-
+export type DurableWaitResume = Readonly<{ waitId: string; stepId: string; attempt: number; ordinal: number;
+  toolCallId: string; sourceItemId: string; input: unknown; output: unknown; continuationStepId?: string; continuationOrdinal?: number }>
+export type ChildResumeObservationSet = Readonly<{ observations: readonly ContextSeedBlock[];
+  childToolReplayReceipts: readonly ChildToolReplayReceipt[]; childWaitReplayReceipts: readonly ChildWaitReplayReceipt[] }>
 function text(row: Row, key: string): string { const value = row[key]; if (typeof value !== "string" || value.trim().length === 0) throw new Error(`child_resume_invalid_${key}`); return value }
 export function integer(row: Row, key: string, minimum = 0): number { const value = typeof row[key] === "number" ? row[key] : Number(row[key]); if (!Number.isSafeInteger(value) || value < minimum) throw new Error(`child_resume_invalid_${key}`); return value }
 function object(value: unknown): Record<string, unknown> | null { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null }
-function waitTask(value: Row | null): value is Row & { readonly taskId: string } {
-  return !!value && typeof value.taskId === "string"
-}
-function canonicalToolCallId(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0 && value.length <= 256
-}
+function waitTask(value: Row | null): value is Row & { readonly taskId: string } { return !!value && typeof value.taskId === "string" }
+function canonicalToolCallId(value: unknown): value is string { return typeof value === "string" && value.trim().length > 0 && value.length <= 256 }
 function exactKeys(value: Row, keys: readonly string[]): boolean {
   const actual = Object.keys(value).sort()
   return actual.length === keys.length && actual.every((key, index) => key === [...keys].sort()[index])
 }
-function sensitiveKey(key: string): boolean {
-  return /api.?key|secret|password|(?:access|refresh).?token|authorization/i.test(key)
-}
+function sensitiveKey(key: string): boolean { return /api.?key|secret|password|(?:access|refresh).?token|authorization/i.test(key) }
 function safeJson(value: unknown, path = new Set<object>(), depth = 0): RepositoryJsonValue {
   if (value === null) return null
   if (typeof value === "string") return redactSensitiveText(value)
@@ -82,13 +71,22 @@ function boundedNormalizedJson(normalized: RepositoryJsonValue, maxBytes: number
   }
   return { truncated: true, byteLength: marker.byteLength, preview: "" }
 }
-function boundedJson(value: unknown, maxBytes: number): RepositoryJsonValue { return boundedNormalizedJson(safeJson(value), maxBytes) }
 function boundedDiscoveryJson(value: unknown, maxBytes: number): RepositoryJsonValue {
   const reference = parseDurableDiscoveryReference(value)
   const normalized = reference
     ? { $ref: reference.ref, sizeBytes: reference.byteCount, sha256: reference.sha256 }
     : redactJobReadOutput("jobs.discover", value)
   return boundedNormalizedJson(normalized, maxBytes)
+}
+function verifiedDiscoveryReadInput(input: unknown, output: unknown): RepositoryJsonValue | undefined {
+  const request = object(input)
+  if (!request) return undefined
+  const reference = Object.getOwnPropertyDescriptor(request, "referenceId"), cursor = Object.getOwnPropertyDescriptor(request, "cursor")
+  const referenceId: unknown = reference?.value, offset: unknown = cursor?.value
+  if (!reference?.enumerable || typeof referenceId !== "string" || referenceId !== object(output)?.ref
+    || Reflect.ownKeys(request).length !== (cursor ? 2 : 1)) return undefined
+  if (!cursor) return { referenceId }
+  return cursor.enumerable && typeof offset === "string" && /^(0|[1-9]\d*)$/.test(offset) ? { referenceId, cursor: offset } : undefined
 }
 type RestoredScoutDelegate = Readonly<{ taskId: string; status: "queued" | "duplicate" }>
 export function buildChildResumeObservations(rows: readonly Row[], lease: SubagentLease, currentAttemptOrdinal?: number, durableWaits: readonly DurableWaitResume[] = []): ChildResumeObservationSet {
@@ -100,21 +98,23 @@ export function projectChildResumeObservations(replay: ChildResumeReplayReceiptS
   const verifiedScoutResults = new Set(replay.childToolReplayReceipts.filter(receipt =>
     receipt.toolName === "scout.results" && receipt.result.status === "completed" && receipt.result.errorCode === null).map(receipt => receipt.resultItem.id))
   const verifiedReads = verifiedChildDiscoveryReadPositions(replay.pairs)
+  const ordinaryScout = !!lease && ordinaryScoutHistory(lease)
   const restored = replay.pairs.map((item, index) => {
     const delegate = item.toolName === "scout.delegate" && item.status === "completed" ? delegateResults?.get(item.resultItemId) : undefined
     if (delegate && (!isSubagentTaskId(delegate.taskId) || delegate.status !== "queued" && delegate.status !== "duplicate")) throw new Error("child_resume_delegate_receipt_unavailable")
+    const verifiedRead = item.toolName === "tool_results.read" && verifiedReads.has(index)
+    const readInput = ordinaryScout && verifiedRead ? verifiedDiscoveryReadInput(item.input, item.output) : undefined
     return { id: "child-resume:" + item.resultItemId, content: { toolCallId: item.toolCallId, toolName: item.toolName,
-      input: boundedJson(item.input, MAX_TOOL_INPUT_BYTES), status: item.status,
+      input: boundedNormalizedJson(readInput ?? safeJson(item.input), MAX_TOOL_INPUT_BYTES), status: item.status,
       output: delegate ? boundedNormalizedJson({ taskId: delegate.taskId, status: delegate.status }, MAX_TOOL_OUTPUT_BYTES)
         : item.toolName === "scout.results" && item.status === "completed" && verifiedScoutResults.has(item.resultItemId)
           ? boundedNormalizedJson(prepareScoutResultsOutput(item.output) ?? safeJson(item.output), MAX_TOOL_OUTPUT_BYTES)
           : item.toolName === "jobs.discover" ? boundedDiscoveryJson(item.output, MAX_TOOL_OUTPUT_BYTES)
-            : item.toolName === "tool_results.read" && verifiedReads.has(index) ? boundedNormalizedJson(item.output as RepositoryJsonValue, MAX_TOOL_OUTPUT_BYTES) : boundedJson(item.output, MAX_TOOL_OUTPUT_BYTES),
+            : boundedNormalizedJson(verifiedRead ? item.output as RepositoryJsonValue : safeJson(item.output), MAX_TOOL_OUTPUT_BYTES),
       errorCode: item.status === "completed" ? null : "tool_execution_failed" } }
   })
-  if (Buffer.byteLength(JSON.stringify(restored), "utf8") > MAX_RESTORED_OBSERVATION_BYTES
-    && (!lease || !ordinaryScoutHistory(lease)
-      || Buffer.byteLength(JSON.stringify(projectChildDiscoveryHistory(restored)), "utf8") > MAX_RESTORED_OBSERVATION_BYTES)) {
+  if (Buffer.byteLength(JSON.stringify(restored), "utf8") > MAX_RESTORED_OBSERVATION_BYTES && (!ordinaryScout
+    || Buffer.byteLength(JSON.stringify(projectChildDiscoveryHistory(restored)), "utf8") > MAX_RESTORED_OBSERVATION_BYTES)) {
     throw new Error("child_resume_observation_limit")
   }
   return { observations: restored, childToolReplayReceipts: replay.childToolReplayReceipts, childWaitReplayReceipts: replay.childWaitReplayReceipts }
@@ -175,6 +175,11 @@ export function mergeDurableWaitObservation(observations: readonly ContextSeedBl
   if (!markCanonicalSubagentWaitTargetIds({ targetTaskIds: inputIds }, alignedInput, inputIds)
     || !markCanonicalSubagentWaitTargetIds({ targetTaskIds: rawOutputIds }, alignedOutput, rawOutputIds)) throw new Error("child_resume_invalid_wait_result")
   markCanonicalSubagentWaitId(output, wait.waitId) // exact validated ID; noncanonical legacy IDs remain redacted
+  const safeOutput: DurableSubagentWaitResult = { waitId: String(output.waitId), status: output.status === "ready" ? "ready" : "timed_out", taskIds: rawOutputIds,
+    deadlineAt: String(output.deadlineAt), matchedTaskIds: rawMatchedIds, tasks: rawOutputIds.map(taskId => { const task = taskById.get(taskId)!; return {
+      taskId, status: String(task.status), role: String(task.role), result: task.result, failureReason: typeof task.failureReason === "string" ? task.failureReason : null } }) }
+  markCanonicalSubagentWaitId(safeOutput, safeOutput.waitId)
+  markCanonicalSubagentWaitTargetIds({ targetTaskIds: safeOutput.taskIds }, safeOutput, safeOutput.taskIds)
   const sourceObservationId = `child-resume:${wait.sourceItemId}`
   const sourceMatches = observations.filter(item => item.id === sourceObservationId)
   const matching = observations.filter(item => object(item.content)?.toolCallId === wait.toolCallId)
@@ -188,10 +193,21 @@ export function mergeDurableWaitObservation(observations: readonly ContextSeedBl
     id: sourceObservationId,
     content: { toolCallId: wait.toolCallId, toolName: "wait_subagents",
       input: safeSubagentWaitJson(wait.input, MAX_TOOL_INPUT_BYTES) as RepositoryJsonValue, status: "completed",
-      output: safeSubagentWaitJson(wait.output, MAX_TOOL_OUTPUT_BYTES) as RepositoryJsonValue, errorCode: null },
+      output: safePersistedWaitOutput(safeOutput) as RepositoryJsonValue, errorCode: null },
   }
   return [...observations.filter(observation => observation.id !== sourceObservationId
     && object(observation.content)?.toolCallId !== wait.toolCallId), item]
+}
+function safePersistedWaitOutput(output: DurableSubagentWaitResult): unknown {
+  if (!output.tasks.some(task => { const result = object(task.result); return !!result && Object.hasOwn(result, "sponsorshipObservations") })) return safeSubagentWaitJson(output, MAX_TOOL_OUTPUT_BYTES)
+  try {
+    const safe = redactDurableWaitOutput(output, "wait_subagents", "task")
+    if (Buffer.byteLength(JSON.stringify(safe), "utf8") <= MAX_TOOL_OUTPUT_BYTES) return safe
+  } catch { /* bad or oversized optional status falls back to the compatible wait projection */ }
+  const stripped = { ...output, tasks: output.tasks.map(task => ({ ...task, result: stripSponsorshipWaitObservations(task.result) })) }
+  markCanonicalSubagentWaitId(stripped, stripped.waitId)
+  markCanonicalSubagentWaitTargetIds({ targetTaskIds: stripped.taskIds }, stripped, stripped.taskIds)
+  return safeSubagentWaitJson(stripped, MAX_TOOL_OUTPUT_BYTES)
 }
 function inputIdsOf(value: unknown): string[] {
   const input = object(value)
@@ -204,25 +220,20 @@ function inputIdsOf(value: unknown): string[] {
     || Number(input.timeoutMs) < 1 || Number(input.timeoutMs) > 30_000) throw new Error("child_resume_invalid_wait_input")
   return input.taskIds as string[]
 }
-export function sameIds(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && new Set(left).size === left.length && new Set(right).size === right.length && left.every(id => right.includes(id))
-}
+export function sameIds(left: readonly string[], right: readonly string[]): boolean { return left.length === right.length && new Set(left).size === left.length && new Set(right).size === right.length && left.every(id => right.includes(id)) }
 function strictIds(value: unknown): string[] | undefined {
   const parsed = typeof value === "string" ? (() => { try { return JSON.parse(value) as unknown } catch { return null } })() : value
   if (!Array.isArray(parsed)) return undefined
-  const ids: string[] = []
-  for (const id of parsed) {
-    if (typeof id !== "string" || !id.trim() || id !== id.trim() || id.length > 256) return undefined
-    ids.push(id)
-  }
-  return new Set(ids).size === ids.length ? ids : undefined
+  const ids = parsed.filter((id: unknown): id is string => typeof id === "string" && !!id.trim() && id === id.trim() && id.length <= 256)
+  return ids.length === parsed.length && new Set(ids).size === ids.length ? ids : undefined
 }
-export function resolveDurableWaitOutcome(wait: Row, ids: readonly string[], currentMatched: readonly string[], now: Date): DurableSubagentWaitResult {
+export function resolveDurableWaitOutcome(wait: Row, ids: readonly string[], currentMatched: readonly string[], now: Date,
+  eligibleSponsorshipTaskIds: readonly string[] = []): DurableSubagentWaitResult {
   const stored = waitObject(waitObject(wait.result).outcome)
   const rowMatched = strictIds(wait.matchedTaskIds), storedMatched = strictIds(stored.matchedTaskIds)
   const storedIds = strictIds(stored.taskIds)
   const deadline = dateValue(wait.deadlineAt, "deadlineAt")
-  const outcome = waitResult(wait)
+  const outcome = waitResult(wait, eligibleSponsorshipTaskIds)
   const modeIsValid = wait.mode === "any" || wait.mode === "all"
   const matchedIsValid = !!rowMatched && !!storedMatched && sameIds(rowMatched, storedMatched)
     && rowMatched.every(id => ids.includes(id) && currentMatched.includes(id))

@@ -9,6 +9,7 @@ import {
   parsePlanLedgerWithRepairTargets,
   projectRepairAttentionSummaries,
   redactTaskGraphTimelineContent,
+  WORKBENCH_TASK_GRAPH_READ_OPTIONS,
 } from './task-graph-repair-display'
 
 const sessionId = 'session-1'
@@ -44,7 +45,19 @@ function graph(repairOf?: unknown) {
   }
 }
 
-function ledger(rawGraph: unknown = graph()) {
+function v2LocationRepairGraph(repairLocations = ['cork', 'dublin'], repairRoot = rootTaskId) {
+  const versions = { schemaVersion: 'agent-harness.v2.task-graph-verification.v2', role: 'scout' }
+  const checkLocation = (locations: string[]) => ({ id: 'candidate-location', check: { kind: 'candidate_location_in', locations } })
+  const value = graph()
+  const target = { ...value.nodes[0]!, templateId: 'scout', verification: {
+    ...versions, criteria: [{ id: 'candidate-count', check: { kind: 'candidate_count_gte', minimum: 1 } }, checkLocation(['cork', 'dublin'])],
+  } }
+  const repair = { ...value.nodes[1]!, templateId: 'scout', verification: { ...versions, criteria: [checkLocation(repairLocations)] },
+    repairOf: { graphRootTaskId: repairRoot, nodeKey: target.key, taskId: target.taskId, criterionIds: ['candidate-location'] } }
+  return { ...value, nodes: [target, repair] }
+}
+
+function ledger(rawGraph: unknown = graph(), workbench?: typeof WORKBENCH_TASK_GRAPH_READ_OPTIONS) {
   const value = projectPlanLedger({
     sessionId, revision: 3, rootTaskId, graph: rawGraph,
     tasks: [
@@ -52,7 +65,7 @@ function ledger(rawGraph: unknown = graph()) {
       { id: 'target-task', sessionId, status: 'failed', role: 'analyst', goal: 'Find target roles', result: null },
       { id: 'repair-task', sessionId, status: 'queued', role: 'analyst', goal: 'Repair the finding count', result: null },
     ],
-  })
+  }, workbench)
   if (!value) throw new Error('fixture PlanLedger did not parse')
   return value
 }
@@ -71,6 +84,22 @@ describe('TaskGraph repair display projection', () => {
     expect(decorated.nodes[0]).not.toHaveProperty('repairTargetGoal')
     expect(parsePlanLedgerWithRepairTargets(decorated)).toEqual(decorated)
     expect(JSON.stringify(decorated)).not.toMatch(/repairOf|criterionIds|finding-count/)
+  })
+
+  it('projects only exact v2 location repair positions under the Workbench opt-in', () => {
+    const value = v2LocationRepairGraph()
+    const base = ledger(value, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
+    expect(decoratePlanLedgerRepairTargets(base, value, rootTaskId)).toBe(base)
+    const display = decoratePlanLedgerRepairTargets(base, value, rootTaskId, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
+    expect(display.nodes[1]).toMatchObject({ repairTargetNodeIndex: 0, repairTargetCheckIndexes: [1] })
+    expect(parsePlanLedgerWithRepairTargets(display)).toEqual(display)
+    expect(JSON.stringify(display)).not.toMatch(/candidate-location|dublin|locations|criterionIds/)
+
+    const wrongCheck = v2LocationRepairGraph(['dublin'])
+    const changed = decoratePlanLedgerRepairTargets(base, wrongCheck, rootTaskId, WORKBENCH_TASK_GRAPH_READ_OPTIONS)
+    expect(changed.nodes[1]).not.toHaveProperty('repairTargetCheckIndexes')
+    const foreign = v2LocationRepairGraph(['cork', 'dublin'], 'foreign-root')
+    expect(decoratePlanLedgerRepairTargets(base, foreign, rootTaskId, WORKBENCH_TASK_GRAPH_READ_OPTIONS)).toBe(base)
   })
 
   it('keeps legacy target text but suppresses check causality for a forward repair relation', () => {
@@ -263,6 +292,31 @@ describe('TaskGraph repair display projection', () => {
       ],
     })
     expect(JSON.stringify(result)).not.toMatch(/verification|repairOf|repairReceipt|finding-count/)
+  })
+
+  it('projects only a bounded hint for a valid marked wave snapshot', () => {
+    const scout = { key: 'scout', taskId: 'scout-task', templateId: 'scout', goal: 'Private source goal', successCriteria: ['Private criterion'],
+      dependsOn: [], depth: 1, verification: { schemaVersion: 'agent-harness.v2.task-graph-verification.v1', role: 'scout',
+        criteria: [{ id: 'candidate-count', check: { kind: 'candidate_count_gte', minimum: 1 } }] }, verificationDisposition: 'typed' }
+    const analyst = { key: 'analyst', taskId: 'analyst-task', templateId: 'analyst', goal: 'Private analysis goal', successCriteria: ['Private criterion'],
+      dependsOn: ['scout'], depth: 2, verification: { schemaVersion: 'agent-harness.v2.task-graph-verification.v1', role: 'analyst',
+        criteria: [{ id: 'finding-count', check: { kind: 'finding_count_gte', minimum: 1 } }] }, verificationDisposition: 'typed' }
+    const writer = { key: 'writer', taskId: 'writer-task', templateId: 'cover_letter_writer', goal: 'Private draft goal', successCriteria: ['Private criterion'],
+      dependsOn: ['analyst'], depth: 3, verificationDisposition: 'specialized' }
+    const reviewer = { key: 'reviewer', taskId: 'reviewer-task', templateId: 'cover_letter_reviewer', goal: 'Private review goal', successCriteria: ['Private criterion'],
+      dependsOn: ['writer'], depth: 4, verificationDisposition: 'specialized' }
+    const marked = { schemaVersion: 'agent-harness.v2.task-graph', nodes: [scout, analyst, writer, reviewer], objectiveTailor: {
+      schemaVersion: 'agent-harness.v2.objective-tailor-graph.v1', sourceNodeCount: 2, slots: [
+        { slotId: 'tailor-1', sourceAnalystNodeKey: 'analyst', writerNodeKey: 'writer', reviewerNodeKey: 'reviewer' },
+      ],
+    } }
+    const redact = vi.fn((value: unknown) => value)
+    const projected = redactTaskGraphTimelineContent('task_graph', marked, redact)
+    expect(projected).toEqual({ objectiveTailorProgressHint: {
+      schemaVersion: 'agent-harness.v2.objective-tailor-progress-hint.v1', sourceNodeCount: 2, slotCount: 1,
+    } })
+    expect(redact).not.toHaveBeenCalled()
+    expect(JSON.stringify(projected)).not.toMatch(/Private|taskId|graphItemId|sourceAnalystNodeKey|writer-task/)
   })
 
   it('returns null for malformed task graphs and delegates other item types unchanged', () => {

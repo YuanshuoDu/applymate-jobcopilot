@@ -131,7 +131,7 @@ function validateCandidate(row: RootTaskHistorySourceRow, input: RootTaskHistory
     ? !scheduledTurn || !scheduledCriteria || !sameScheduledAutomationCriteria(scheduledCriteria, fence.scheduledAutomationCriteria)
     : scheduledTurn) return undefined
   const expectedOrigin = footprint ? fence.searchFootprintOrigin : fence.currentOrigin
-  const sourceOrigin = footprint ? rootTaskHistoryFootprintOrigin(row.turnSource, row.input) : rootTaskHistoryOrigin(row.turnSource, row.input)
+  const sourceOrigin = footprint ? rootTaskHistoryFootprintOrigin(row.turnSource, row.input) : rootTaskHistoryOrigin(row.turnSource, row.input, row.turnExecutionMode)
   if (crossSession && (row.sourceSessionUserId !== input.lease.userId || ["aborted", "archived"].includes(String(row.sourceSessionStatus))
     || sourceOrigin !== expectedOrigin || footprint && !expectedOrigin)) return undefined
   const start = validStart(row, turnId, rootTaskId)
@@ -148,7 +148,7 @@ function validateCandidate(row: RootTaskHistorySourceRow, input: RootTaskHistory
       || !text(terminalWitnessEventId) || Number(row.terminalWitnessCount) !== 1))
     || rootTaskHistoryObjectiveDigest(row.input, { goal: row.goal, successCriteria: row.successCriteria }) !== fence.objectiveDigest) return undefined
   if (indexed) {
-    const keys = rootTaskHistoryIndexKeys(row.turnSource, row.input, { goal: row.goal, successCriteria: row.successCriteria }, crossSession)
+    const keys = rootTaskHistoryIndexKeys(row.turnSource, row.input, { goal: row.goal, successCriteria: row.successCriteria }, crossSession, row.turnExecutionMode)
     if (!keys || row.turnObjectiveDigest !== keys.objectiveDigest
       || keys.objectiveDigest !== fence.objectiveHistoryIndexObjectiveDigest
       || row.turnObjectiveIndexSemanticsVersion !== OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION

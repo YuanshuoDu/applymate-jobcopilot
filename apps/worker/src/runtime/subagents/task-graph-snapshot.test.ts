@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest"
 import { createHash } from "node:crypto"
+import { readFileSync } from "node:fs"
 
-import { TASK_GRAPH_LIMITS, type TaskGraphState, type TaskGraphVerificationDisposition } from "../planning/task-graph.js"
+import { appendTaskGraphProposal, createInitialTaskGraphState, TASK_GRAPH_LIMITS, type TaskGraphState, type TaskGraphVerificationDisposition } from "../planning/task-graph.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2 } from "../planning/task-graph-verification.js"
+import { OBJECTIVE_TAILOR_GRAPH_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
 import { canonicalTaskGraphJson, parseTaskGraphEvent, parseTaskGraphSnapshot, taskGraphLifecycleKey, taskGraphSnapshot,
   taskGraphState, taskGraphWaitLifecycleKey, TASK_GRAPH_SNAPSHOT_VERSION } from "./task-graph-snapshot.js"
+import { resolveRootPlanCriteria, resolveRootPlanCriteriaReadback } from "./root-plan-criteria.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 
 const queuedEvent = {
@@ -76,6 +79,57 @@ describe("taskGraphWaitLifecycleKey", () => {
   })
 })
 
+describe("Worker pinned Workbench snapshot fixture", () => {
+  it("reconstructs the frozen location-replanned bytes and enforces the owned Root goal pin", () => {
+    const frozenBytes = readFileSync(new URL("./fixtures/workbench-root-plan-v2.json", import.meta.url), "utf8")
+    const frozen = parseTaskGraphSnapshot(frozenBytes)
+    const rootGoal = "Review verified candidates"
+    const privateAdditionalCriterion = "Private Root criterion"
+    const options = { registeredTemplateIds: new Set(["scout", "analyst"]),
+      maxNodes: TASK_GRAPH_LIMITS.maxNodes, maxDepth: TASK_GRAPH_LIMITS.maxDepth }
+    const v1Scout = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
+      criteria: [{ id: "candidate-count", check: { kind: "candidate_count_gte", minimum: 1 } }] } as const
+    const v1Analyst = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst",
+      criteria: [{ id: "finding-present", check: { kind: "finding_count_gte", minimum: 1 } }] } as const
+    const v2Scout = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2, role: "scout",
+      criteria: [{ id: "candidate-location", check: { kind: "candidate_location_in", locations: ["cork", "dublin"] } }] } as const
+    const v2Analyst = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2, role: "analyst",
+      criteria: [{ id: "finding-present", check: { kind: "finding_count_gte", minimum: 1 } }] } as const
+
+    const initial = appendTaskGraphProposal(createInitialTaskGraphState(), { expectedRevision: 0, nodes: [
+      { key: "scout", templateId: "scout", goal: "Find candidates", successCriteria: ["Return source evidence"], dependsOn: [], verification: v1Scout },
+      { key: "analyst", templateId: "analyst", goal: "Analyze candidates", successCriteria: ["Return one finding"], dependsOn: ["scout"], verification: v1Analyst },
+    ] }, options)
+    expect(initial.ok).toBe(true)
+    if (!initial.ok) throw new Error("worker_initial_plan_rejected")
+
+    const replanned = appendTaskGraphProposal(initial.state, { expectedRevision: initial.state.revision, nodes: [
+      { key: "confirmed-scout", templateId: "scout", goal: "Find candidates", successCriteria: ["Return source evidence"], dependsOn: [], verification: v2Scout },
+      { key: "confirmed-analyst", templateId: "analyst", goal: "Analyze candidates", successCriteria: ["Return one finding"], dependsOn: ["confirmed-scout"], verification: v2Analyst },
+    ] }, options)
+    expect(replanned.ok).toBe(true)
+    if (!replanned.ok) throw new Error("worker_location_replan_rejected")
+
+    const pinned = resolveRootPlanCriteria(rootGoal, [], [privateAdditionalCriterion])
+    expect(pinned).toEqual({ status: "persist", criteria: [rootGoal, privateAdditionalCriterion] })
+    if (pinned.status !== "persist") throw new Error("worker_root_pin_rejected")
+    const taskIds = new Map([
+      ["scout", "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeec"],
+      ["analyst", "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeed"],
+      ["confirmed-scout", "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeea"],
+      ["confirmed-analyst", "subagent-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeeb"],
+    ])
+    const rebuilt = taskGraphSnapshot({ ...replanned.state, rootSuccessCriteria: pinned.criteria }, taskIds)
+    expect(rebuilt.nodes.map(node => node.key)).toEqual(["scout", "analyst", "confirmed-scout", "confirmed-analyst"])
+    expect(canonicalTaskGraphJson(rebuilt)).toBe(canonicalTaskGraphJson(frozen))
+    expect(resolveRootPlanCriteriaReadback(rootGoal, [], rebuilt.rootSuccessCriteria)).toEqual({
+      valid: true, criteria: [rootGoal, privateAdditionalCriterion],
+    })
+    expect(resolveRootPlanCriteriaReadback(rootGoal, [], ["Different Root goal", privateAdditionalCriterion]))
+      .toEqual({ valid: false })
+  })
+})
+
 function snapshotWithLists(successCriteria: unknown, dependsOn: unknown) {
   return {
     schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION,
@@ -138,6 +192,36 @@ const registeredScoutEnvelope = {
   expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" },
   allowedActions: ["jobs.search"],
 } as const
+
+function objectiveTailorFixture() {
+  const scouts = Array.from({ length: 3 }, (_, index) => ({ ...storedNode(`source-scout-${index + 1}`),
+    verification: scoutVerification, verificationDisposition: "typed" as const }))
+  const analysts = Array.from({ length: 4 }, (_, index) => ({ ...storedNode(`source-analyst-${index + 1}`, scouts.map(node => node.key)),
+    templateId: "analyst", depth: 2, verification: analystVerification, verificationDisposition: "typed" as const }))
+  const slots = Array.from({ length: 8 }, (_, index) => {
+    const slotId = `tailor-${index + 1}`
+    const sourceAnalystNodeKey = `source-analyst-${index % analysts.length + 1}`
+    const writerNodeKey = `${slotId}-writer`, reviewerNodeKey = `${slotId}-reviewer`
+    const correction = index < 2 ? { writerNodeKey: `${slotId}-correction-writer`, reviewerNodeKey: `${slotId}-correction-reviewer` } : undefined
+    return { slotId, sourceAnalystNodeKey, writerNodeKey, reviewerNodeKey, ...(correction ? { correction } : {}) }
+  })
+  const tailoringNodes = slots.flatMap(slot => {
+    const writer = { ...storedNode(slot.writerNodeKey, [slot.sourceAnalystNodeKey]), templateId: "cover_letter_writer",
+      depth: 3, verificationDisposition: "specialized" }
+    const reviewer = { ...storedNode(slot.reviewerNodeKey, [slot.writerNodeKey]), templateId: "cover_letter_reviewer",
+      depth: 4, verificationDisposition: "specialized" }
+    if (!slot.correction) return [writer, reviewer]
+    const correctionWriter = { ...storedNode(slot.correction.writerNodeKey, [slot.reviewerNodeKey]), templateId: "cover_letter_writer",
+      depth: 5, verificationDisposition: "specialized" }
+    const correctionReviewer = { ...storedNode(slot.correction.reviewerNodeKey, [slot.correction.writerNodeKey]), templateId: "cover_letter_reviewer",
+      depth: 6, verificationDisposition: "specialized" }
+    return [writer, reviewer, correctionWriter, correctionReviewer]
+  })
+  return {
+    nodes: [...scouts, ...analysts, ...tailoringNodes],
+    marker: { schemaVersion: OBJECTIVE_TAILOR_GRAPH_SCHEMA_VERSION, sourceNodeCount: scouts.length + analysts.length, slots },
+  }
+}
 
 function boundedEightNodeSnapshot(useUnicode: boolean) {
   const keys = Array.from({ length: 8 }, (_, index) => `${"k".repeat(127)}${index}`)
@@ -268,6 +352,37 @@ describe("parseTaskGraphSnapshot", () => {
     expect(() => parseTaskGraphSnapshot(snapshotWithNodes([...nodes, storedNode("scheduled-overflow")]))).toThrow("task_graph_snapshot_invalid")
     expect(() => parseTaskGraphSnapshot(snapshotWithNodes(Array.from({ length: TASK_GRAPH_LIMITS.maxNodes + 1 }, (_, index) => storedNode(`generic-${index}`)))))
       .toThrow("task_graph_snapshot_capacity_invalid")
+  })
+
+  it("round-trips only the closed Objective Tailor graph above ordinary capacity", () => {
+    const fixture = objectiveTailorFixture()
+    const input = { ...snapshotWithNodes(fixture.nodes), rootSuccessCriteria: ["Eight independent job slots"], objectiveTailor: fixture.marker }
+    const parsed = parseTaskGraphSnapshot(input)
+    expect(parsed.nodes).toHaveLength(27)
+    expect(parsed.objectiveTailor).toEqual(fixture.marker)
+    expect(parseTaskGraphSnapshot(canonicalTaskGraphJson(parsed))).toEqual(parsed)
+
+    const statuses = new Map(parsed.nodes.map(node => [node.taskId, { status: "queued" as const, failureReason: null }]))
+    const taskIds = new Map(parsed.nodes.map(node => [node.key, node.taskId]))
+    const restored = taskGraphState(parsed, 1, statuses, [])
+    expect(taskGraphSnapshot(restored, taskIds)).toEqual(parsed)
+    expect(restored.objectiveTailor).toEqual(parsed.objectiveTailor)
+    const malformedState = Object.assign({}, restored, { objectiveTailor: undefined }) as typeof restored
+    expect(() => taskGraphSnapshot(malformedState, taskIds)).toThrow("task_graph_snapshot_objective_tailor_invalid")
+
+    expect(() => parseTaskGraphSnapshot(snapshotWithNodes(fixture.nodes))).toThrow("task_graph_snapshot_invalid")
+    const incompatibleNodes = fixture.nodes.map((node, index) => index === 7
+      ? { ...node, dependsOn: ["source-analyst-2"] }
+      : node)
+    expect(() => parseTaskGraphSnapshot({ ...snapshotWithNodes(incompatibleNodes), objectiveTailor: fixture.marker }))
+      .toThrow("task_graph_snapshot_objective_tailor_invalid")
+    expect(() => parseTaskGraphSnapshot({ ...snapshotWithNodes([storedNode("small")]), objectiveTailor: null }))
+      .toThrow("task_graph_snapshot_objective_tailor_invalid")
+    let markerReads = 0
+    const accessorMarker = snapshotWithNodes([storedNode("accessor")]) as Record<string, unknown>
+    Object.defineProperty(accessorMarker, "objectiveTailor", { enumerable: true, get: () => { markerReads++; return null } })
+    expect(() => parseTaskGraphSnapshot(accessorMarker)).toThrow("task_graph_snapshot_invalid")
+    expect(markerReads).toBe(0)
   })
 
   it("preserves typed packageRefs only on specialized scheduled Execute nodes", () => {

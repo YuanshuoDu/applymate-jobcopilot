@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import type pg from "pg"
 import { evaluateTaskGraphVerification, taskGraphVerificationDependencyNodeKeys, type TaskGraphVerificationEvidenceProjection } from "../planning/task-graph-verification.js"
-import { validateTaskGraphVerificationDependencySelectors } from "../planning/task-graph-verification-cross-node.js"
+import { validateTaskGraphVerificationDependencySelectors, type TaskGraphVerificationCandidateProjectionV2 } from "../planning/task-graph-verification-cross-node.js"
 import { canonicalTaskGraphJson, parseTaskGraphSnapshot, type StoredTaskGraphNode, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import type { GraphIdentityScope } from "./task-graph-pg-state.js"
 import { verifyCompletedTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
@@ -16,14 +16,18 @@ export type TaskGraphCompletedDependencyProof = Readonly<{
   projections: ReadonlyMap<string, TaskGraphVerificationEvidenceProjection>
   bindings: readonly TaskGraphVerificationDependencyBinding[]
   jobDescriptionWitnesses: ReadonlyMap<string, TaskGraphJobDescriptionWitnesses>
+  scoutLocationCandidatesByNodeKey?: ReadonlyMap<string, readonly TaskGraphVerificationCandidateProjectionV2[]>
 }>
 
-/** Rebuild full current Scout evidence and its binding from one owner-scoped graph snapshot. */
+/** Rebuild full current Scout evidence. A location view also requires the exact expected Scout binding. */
 export async function verifyCompletedScoutDependencies(
   client: Queryable, scope: GraphIdentityScope, currentSnapshot: TaskGraphSnapshot, analyst: StoredTaskGraphNode,
+  options?: Readonly<{ expectedLocationBinding: TaskGraphVerificationDependencyBinding }>,
 ): Promise<TaskGraphCompletedDependencyProof | null> {
   const contract = analyst.verification
   const keys = contract ? taskGraphVerificationDependencyNodeKeys(contract) : []
+  const expectedLocationBinding = options?.expectedLocationBinding
+  if (expectedLocationBinding && !keys.includes(expectedLocationBinding.nodeKey)) return null
   if (!keys.length) return { projections: new Map(), bindings: [], jobDescriptionWitnesses: new Map() }
   let snapshot: TaskGraphSnapshot
   try { snapshot = parseTaskGraphSnapshot(currentSnapshot) } catch { return null }
@@ -31,6 +35,8 @@ export async function verifyCompletedScoutDependencies(
     || !validateTaskGraphVerificationDependencySelectors(snapshot.nodes)) return null
   const projections = new Map<string, TaskGraphVerificationEvidenceProjection>(), bindings: TaskGraphVerificationDependencyBinding[] = []
   const jobDescriptionWitnesses = new Map<string, TaskGraphJobDescriptionWitnesses>()
+  const scoutLocationCandidatesByNodeKey = expectedLocationBinding
+    ? new Map<string, readonly TaskGraphVerificationCandidateProjectionV2[]>() : undefined
   for (const key of keys) {
     const source = snapshot.nodes.find(node => node.key === key)
     if (!source || !analyst.dependsOn.includes(key) || source.templateId !== "scout" || source.verificationDisposition !== "typed"
@@ -53,21 +59,35 @@ export async function verifyCompletedScoutDependencies(
     const criterionIds = source.verification.criteria.map(criterion => criterion.id)
     const stored = parseStoredTaskGraphVerificationReport(envelope.taskGraphVerificationReport, criterionIds, [])
     if (!stored || stored.status !== "passed" || !stored.resultDigest || !stored.evidenceDigest) return null
+    const locationBinding = expectedLocationBinding?.nodeKey === key ? expectedLocationBinding : undefined
     const verified = await verifyCompletedTaskGraphNodeEvidence(client, {
       scope: { ...scope, taskId: source.taskId, attemptCount: Number(task.attemptCount) },
       snapshot, node: source, structuredResult: envelope.structuredResult,
+      ...(locationBinding ? { includeScoutLocationCandidates: true as const } : {}),
     })
     if (!verified.verified || verified.report.status !== "passed" || !verified.projection || verified.projection.role !== "scout"
       || canonicalTaskGraphJson(verified.report) !== canonicalTaskGraphJson({
         verifierVersion: stored.verifierVersion, status: stored.status, reasonCode: stored.reasonCode, criteria: stored.criteria,
         evidenceDigest: stored.evidenceDigest, resultDigest: stored.resultDigest,
       })) return null
+    const binding = { nodeKey: key, taskId: source.taskId, attemptCount: Number(task.attemptCount),
+      nodeDigest: digest(source), resultDigest: verified.report.resultDigest!, evidenceDigest: verified.report.evidenceDigest!, reportDigest: digest(verified.report) }
+    if (locationBinding) {
+      const candidates = verified.scoutLocationCandidates, originalCandidates = verified.projection.candidates
+      if (!candidates || canonicalTaskGraphJson(locationBinding) !== canonicalTaskGraphJson(binding)
+        || candidates.length !== originalCandidates.length) return null
+      const sameCandidates = originalCandidates.every(({ jobId, evidenceIds }, index) => {
+        const candidate = candidates[index]
+        return candidate?.jobId === jobId && canonicalTaskGraphJson(candidate.evidenceIds) === canonicalTaskGraphJson(evidenceIds)
+      })
+      if (!sameCandidates) return null
+      scoutLocationCandidatesByNodeKey?.set(key, candidates)
+    }
     projections.set(key, verified.projection)
     if (verified.jobDescriptionWitnesses) jobDescriptionWitnesses.set(key, verified.jobDescriptionWitnesses)
-    bindings.push({ nodeKey: key, taskId: source.taskId, attemptCount: Number(task.attemptCount),
-      nodeDigest: digest(source), resultDigest: verified.report.resultDigest!, evidenceDigest: verified.report.evidenceDigest!, reportDigest: digest(verified.report) })
+    bindings.push(binding)
   }
-  return { projections, bindings, jobDescriptionWitnesses }
+  return { projections, bindings, jobDescriptionWitnesses, ...(scoutLocationCandidatesByNodeKey ? { scoutLocationCandidatesByNodeKey } : {}) }
 }
 
 export async function verifyRepairedTaskGraphFindings(

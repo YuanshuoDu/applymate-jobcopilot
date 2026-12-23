@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useSession } from 'next-auth/react'
 import { getCachedApiResponse, setCachedApiResponse } from './api-cache'
 
@@ -9,14 +9,16 @@ import { getCachedApiResponse, setCachedApiResponse } from './api-cache'
 /**
  * SWR-style GET hook. Cached data is displayed immediately after tab navigation
  * while a fresh request runs in the background; explicit refetches still show
- * the existing loading state.
+ * the existing loading state. latestOnly lets a caller discard superseded reads.
  */
-export function useApi<T>(url: string, options: { cache?: boolean; enabled?: boolean; timeoutMs?: number } = {}) {
+export function useApi<T>(url: string, options: { cache?: boolean; enabled?: boolean; timeoutMs?: number; latestOnly?: boolean } = {}) {
   const { data: session, status } = useSession()
   const userId = status === 'authenticated' ? session.user?.id ?? null : null
   const cacheEnabled = options.cache !== false
   const enabled = options.enabled !== false
   const timeoutMs = options.timeoutMs ?? 30_000
+  const latestOnly = options.latestOnly === true
+  const requestVersion = useRef(0)
   const initial = enabled && cacheEnabled ? getCachedApiResponse<T>(url, userId) : null
   const [data,    setData   ] = useState<T | null>(() => initial)
   const [loading, setLoading] = useState(() => initial === null)
@@ -28,6 +30,8 @@ export function useApi<T>(url: string, options: { cache?: boolean; enabled?: boo
       setError(null)
       return
     }
+    const version = latestOnly ? ++requestVersion.current : 0
+    const isCurrent = () => !latestOnly || requestVersion.current === version
     if (showLoading) setLoading(true)
     setError(null)
     let timedOut = false
@@ -49,6 +53,7 @@ export function useApi<T>(url: string, options: { cache?: boolean; enabled?: boo
     try {
       const res  = await fetch(url, { signal: requestSignal, cache: cacheEnabled ? 'default' : 'no-store' })
       const json = await res.json().catch(() => ({}))
+      if (!isCurrent()) return
       // Cleanup can abort after fetch resolves, while the body is still decoding.
       // Do not publish either a late payload or the JSON fallback from that request.
       if (requestSignal?.aborted) throw new DOMException('Aborted', 'AbortError')
@@ -57,7 +62,7 @@ export function useApi<T>(url: string, options: { cache?: boolean; enabled?: boo
       if (cacheEnabled) setCachedApiResponse(url, nextData, userId)
       setData(nextData)
     } catch (e) {
-      if (signal?.aborted) return
+      if (!isCurrent() || signal?.aborted) return
       if (timedOut) {
         setError(`Request timed out after ${Math.ceil(timeoutMs / 1000)} seconds. Try refreshing.`)
         return
@@ -70,9 +75,9 @@ export function useApi<T>(url: string, options: { cache?: boolean; enabled?: boo
     } finally {
       if (timeoutId) clearTimeout(timeoutId)
       if (signal && abortRequest) signal.removeEventListener('abort', abortRequest)
-      if (!signal?.aborted) setLoading(false)
+      if (isCurrent() && !signal?.aborted) setLoading(false)
     }
-  }, [url, userId, cacheEnabled, enabled, timeoutMs])
+  }, [url, userId, cacheEnabled, enabled, timeoutMs, latestOnly])
 
   const refetch = useCallback(() => load(true), [load])
 
@@ -91,8 +96,11 @@ export function useApi<T>(url: string, options: { cache?: boolean; enabled?: boo
     setData(cached)
     setLoading(cached === null)
     void load(cached === null, controller.signal)
-    return () => controller.abort()
-  }, [load, url, userId, cacheEnabled, enabled])
+    return () => {
+      if (latestOnly) requestVersion.current += 1
+      controller.abort()
+    }
+  }, [load, url, userId, cacheEnabled, enabled, latestOnly])
 
   return { data, loading, error, refetch }
 }

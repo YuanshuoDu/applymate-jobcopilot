@@ -1,12 +1,13 @@
 import type pg from "pg"
 import type { TenantScope } from "@jobcopilot/agent-protocol"
+import { confirmAnalystCoverage, recordConfirmedAnalystCoverage, type AnalystCoverageCandidate } from "./task-graph-analyst-coverage-context.js"
 import { persistObservedSteeringMarker, type SteeringMarkerWrite } from "./steering-marker-store.js"
 import { readRootInputContext, type RootInputContextRow } from "./root-input-context-reader.js"
 import type { ClaimInputsRequest, ClaimedInputs, StepCheckpoint, StoredAgentInput, TurnExecutionFence } from "./input-claim-types.js"
 import { createStoredAgentInputMapper, loadUnresolvedSteeringContext, type HydrationScope } from "./steering-reconciliation-context.js"
 export type { ClaimInputsRequest, ClaimedInputs, StepCheckpoint, StoredAgentInput, TurnExecutionFence } from "./input-claim-types.js"
 export interface InputClaimTransaction {
-  getCheckpoint(input: { sessionId: string; turnId: string; stepId: string; lease?: TurnExecutionFence }): Promise<StepCheckpoint>; claimInputs(input: ClaimInputsRequest & { readonly rootInputId?: string }): Promise<ClaimedInputs>
+  getCheckpoint(input: { sessionId: string; turnId: string; stepId: string; lease?: TurnExecutionFence }): Promise<StepCheckpoint>; claimInputs(input: ClaimInputsRequest & { readonly rootInputId?: string }, coverage?: AnalystCoverageCandidate): Promise<ClaimedInputs>
   loadActiveSteeringInputs?(input: { sessionId: string; turnId: string; inputIds: readonly string[]; lease?: TurnExecutionFence }): Promise<readonly StoredAgentInput[]>; persistCheckpoint(input: { sessionId: string; turnId: string; stepId: string; checkpoint: StepCheckpoint; lease?: TurnExecutionFence }): Promise<void>
   loadUnresolvedSteeringInputs?(input: HydrationScope & { lease?: TurnExecutionFence }): Promise<readonly StoredAgentInput[]>
   loadRootInputContext?(input: { sessionId: string; turnId: string; inputId: string; lease?: TurnExecutionFence }): Promise<StoredAgentInput | null>
@@ -89,8 +90,16 @@ function createTransaction(client: QueryClient, scope: TenantScope): InputClaimT
       if (!result.rows[0]) throw new InputClaimStoreError("checkpoint_conflict", `Step ${input.stepId} is not owned by the Turn`)
       return checkpoint(result.rows[0])
     },
-    async claimInputs(input) {
+    async claimInputs(input, coverage) {
       await assertInputClaimOwnerFence(client, scope, input, input.lease)
+      // Reconfirm before any AgentInput row lock, in the existing Session -> Turn transaction.
+      const graphScope = coverage?.binding.scope
+      const groups = coverage && graphScope?.sessionId === input.sessionId && graphScope.turnId === input.turnId
+        && coverage.observed.stepId === input.stepId ? await confirmAnalystCoverage(client, scope.userId, coverage) : undefined
+      const finish = (claimed: ClaimedInputs): ClaimedInputs => {
+        if (coverage && groups) recordConfirmedAnalystCoverage(claimed, coverage, groups)
+        return claimed
+      }
       const existing = await client.query<InputRow>(inputSql(), [input.sessionId, input.turnId, scope.userId, input.stepId, [...input.checkpoint.consumedInputIds]])
       const existingInputs = sortInputs(existing.rows.map(mapInput))
       if (existingInputs.some((item) => item.userId !== scope.userId || item.sessionId !== input.sessionId || item.targetTurnId !== input.turnId)) {
@@ -103,7 +112,7 @@ function createTransaction(client: QueryClient, scope: TenantScope): InputClaimT
       if (mode !== "new") {
         const durableFollowUps = await client.query<InputRow>(followUpSql(false), [input.sessionId, input.turnId, scope.userId, input.rootInputId ?? null])
         const byId = new Map([...existingInputs, ...durableFollowUps.rows.map(mapInput)].map(item => [item.id, item]))
-        return { inputs: sortInputs([...byId.values()]), newlyClaimedInputIds: [] }
+        return finish({ inputs: sortInputs([...byId.values()]), newlyClaimedInputIds: [] })
       }
       const claimed = await client.query<InputRow>(
         `WITH candidates AS (
@@ -131,10 +140,10 @@ function createTransaction(client: QueryClient, scope: TenantScope): InputClaimT
       if (durableFollowUps.some((item) => item.status !== "consumed" || !item.consumedByStepId || !item.consumedAt)) throw new InputClaimStoreError("checkpoint_conflict", "Follow-up was not durably claimed")
       const byId = new Map([...existingInputs, ...durableFollowUps].map((item) => [item.id, item]))
       for (const item of newlyClaimed) byId.set(item.id, item)
-      return {
+      return finish({
         inputs: sortInputs([...byId.values()]),
         newlyClaimedInputIds: newlyClaimed.map((item) => item.id),
-      }
+      })
     },
     async loadActiveSteeringInputs(input) {
       await assertInputClaimOwnerFence(client, scope, input, input.lease)

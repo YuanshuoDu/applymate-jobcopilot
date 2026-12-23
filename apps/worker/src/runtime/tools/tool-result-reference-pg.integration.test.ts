@@ -5,7 +5,8 @@ import { canonicalJson } from "@jobcopilot/shared"
 
 import type { TurnLease } from "../turns/lease.js"
 import type { SubagentLease } from "../subagents/types.js"
-import type { ExecutionOwnerFence } from "../execution-owner.js"
+import type { ExecutionOwner, ExecutionOwnerFence } from "../execution-owner.js"
+import { resolveProductionAgentFlags } from "../production-agent-flags.js"
 import { PolicyEngine } from "../policy/engine.js"
 import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
 import { verifyScheduledPrepareToolResultReference } from "../subagents/scheduled-prepare-tool-result-verification.js"
@@ -21,7 +22,7 @@ import { executeToolWithItems, TurnExecutionEventWriter, type PersistedToolExecu
 import { createPgTurnEngineStore } from "../turns/turn-engine-store.js"
 import type { TurnEngineStore } from "../turns/turn-engine-types.js"
 import type { TurnExecutionOptions, TurnExecutionStore } from "../turns/turn-execution-types.js"
-import { jobSourceMaterialDigest, SCOUT_JOB_SOURCE_PROOF_SCHEMA } from "./job-source-proof.js"
+import { analystJobSourceMaterialDigest, ANALYST_JOB_SOURCE_PROOF_SCHEMA, jobSourceMaterialDigest, SCOUT_JOB_SOURCE_PROOF_SCHEMA } from "./job-source-proof.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const RUNTIME_ROLE = "agent_runtime_p1_test"
@@ -166,6 +167,52 @@ async function seedScheduledPrepareTask(pool: PgPool, value: ScheduledPrepareFix
     VALUES ($1, $2, $3, $4, 1, $5, 'streaming', 0, '[]'::jsonb, '{}'::jsonb)`, [value.stepId, value.root.sessionId, value.root.turnId, value.taskId, value.attemptCount])
 }
 
+type AnalystProofFixture = Readonly<{
+  readonly root: OwnerFixture
+  readonly taskId: string
+  readonly attemptCount: 1
+  readonly stepIds: readonly [string, string]
+  readonly persistedLeaseExpiresAt: Date
+  readonly owner: { readonly kind: "task"; readonly lease: SubagentLease }
+  readonly identity: ExecutionOwnerFence
+}>
+
+function analystProofFixture(root: OwnerFixture): AnalystProofFixture {
+  const taskId = `p1-analyst-${randomUUID()}`, attemptCount = 1 as const
+  const ownerId = root.owner.lease.ownerId
+  const leaseExpiresAt = new Date(Date.now() + 10 * 60_000), persistedLeaseExpiresAt = new Date(Date.now() + 20 * 60_000)
+  const lease: SubagentLease = {
+    id: taskId, userId: root.userId, sessionId: root.sessionId, turnId: root.turnId, rootTaskId: root.rootTaskId,
+    parentTaskId: root.rootTaskId, path: `/root/${taskId}`, depth: 1, role: "analyst", taskType: "job_analysis",
+    status: "running", goal: "Analyze one owned Objective job", constraints: [], successCriteria: [], allowedActions: ["jobs.get"],
+    context: {}, expectedOutputSchema: { schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst" }, result: null, failureReason: null,
+    attemptCount, maxAttempts: 3, leaseOwner: ownerId, leaseExpiresAt, interruptRequestedAt: null,
+    budgetSnapshot: {}, toolPolicySnapshot: {}, ownerId, signal: new AbortController().signal,
+  }
+  return { root, taskId, attemptCount, persistedLeaseExpiresAt,
+    stepIds: [`p1-analyst-step-valid-${randomUUID()}`, `p1-analyst-step-profile-drift-${randomUUID()}`],
+    owner: { kind: "task", lease },
+    identity: { kind: "task", userId: root.userId, sessionId: root.sessionId, turnId: root.turnId, taskId,
+      rootTaskId: root.rootTaskId, ownerId, attemptCount, leaseExpiresAt } }
+}
+
+async function seedAnalystProofTask(pool: PgPool, value: AnalystProofFixture): Promise<void> {
+  const lease = value.owner.lease
+  const profile = { objectiveTailorProfile: "agent-harness.v2.objective-tailor-execution-budget.v1", limits: { maxSteps: 96, maxOutputTokens: 128 } }
+  await pool.query(`UPDATE "agent_turns" SET "status" = 'waiting_for_dependency', "executionMode" = 'canonical_task_graph',
+    "budgetSnapshot" = $2::jsonb, "input" = $3::jsonb WHERE "id" = $1`, [value.root.turnId, JSON.stringify(profile),
+    JSON.stringify({ goal: "Find matching jobs", intent: { kind: "objective_task_graph_execution", version: 1 } })])
+  await pool.query(`UPDATE "sub_agent_tasks" SET "status" = 'waiting' WHERE "id" = $1`, [value.root.rootTaskId])
+  await pool.query(`INSERT INTO "sub_agent_tasks"
+    ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "goal",
+     "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "modelProfileSnapshot", "toolPolicySnapshot",
+     "budgetSnapshot", "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "updatedAt")
+    VALUES ($1, $2, $3, $4, $4, $5, 1, 'analyst', 'job_analysis', 'running', 'Analyze one owned Objective job',
+      '[]'::jsonb, '[]'::jsonb, '["jobs.get"]'::jsonb, '{}'::jsonb, $6::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+      $7, 3, $8, $9, CURRENT_TIMESTAMP)`, [value.taskId, value.root.sessionId, value.root.turnId, value.root.rootTaskId,
+    lease.path, JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst" }), value.attemptCount, lease.ownerId, value.persistedLeaseExpiresAt])
+}
+
 async function seedScheduledPrepareToolCall(pool: PgPool, value: ScheduledPrepareFixture, toolCallId: string): Promise<void> {
   await pool.query(`INSERT INTO "agent_items" ("id", "sessionId", "turnId", "stepId", "taskId", "type", "status", "content", "updatedAt")
     VALUES ($1, $2, $3, $4, $5, 'tool_call', 'completed', $6::jsonb, CURRENT_TIMESTAMP)`, [
@@ -304,12 +351,12 @@ function executionStore(store: TurnEngineStore, beforeProof?: (input: Parameters
   }
 }
 
-function sourceProofRouter(pool: Pick<PgPool, "connect">, scout: ScoutProofFixture): ToolRouter {
+function sourceProofRouter(pool: Pick<PgPool, "connect">, source: { readonly root: OwnerFixture; readonly taskId: string; readonly owner: ExecutionOwner }): ToolRouter {
   const sink = new InMemoryToolLifecycleSink()
   const resolveOwner = (context: { sessionId: string; turnId: string; stepId: string; taskId?: string; rootTaskId?: string }) => {
-    if (context.sessionId !== scout.root.sessionId || context.turnId !== scout.root.turnId
-      || context.taskId !== scout.taskId || context.rootTaskId !== scout.root.rootTaskId) throw new Error("fixture_owner_mismatch")
-    return scout.owner
+    if (context.sessionId !== source.root.sessionId || context.turnId !== source.root.turnId
+      || context.taskId !== source.taskId || context.rootTaskId !== source.root.rootTaskId) throw new Error("fixture_owner_mismatch")
+    return source.owner
   }
   const registry = new ToolRegistry(createReadOnlyTools(sourceProofReadSource(pool)))
   const lifecycle = new ToolLifecycle({
@@ -368,13 +415,46 @@ async function runScoutJobGet(input: {
   return { result, receipt, store }
 }
 
+async function runAnalystJobGet(input: {
+  readonly runtimePool: Pick<PgPool, "connect">
+  readonly analyst: AnalystProofFixture
+  readonly stepId: string
+  readonly ordinal: number
+  readonly callId: string
+  readonly jobId: string
+  readonly beforeProof?: (input: Parameters<TurnExecutionStore["updateItem"]>[0]) => Promise<void>
+}): Promise<{ result: Awaited<ReturnType<typeof executeToolWithItems>>; receipt: PersistedToolExecutionReceipt | undefined }> {
+  const store = createPgTurnEngineStore(input.runtimePool)
+  const now = () => new Date()
+  const step = await store.startStep({ owner: input.analyst.identity, stepId: input.stepId, ordinal: input.ordinal,
+    attempt: input.analyst.attemptCount, inputThroughSequence: 0n, consumedInputIds: [], modelProfileSnapshot: {}, now: now() })
+  const router = sourceProofRouter(input.runtimePool, input.analyst)
+  const options = {
+    identity: input.analyst.identity, scope: { userId: input.analyst.root.userId },
+    goal: "Analyze an owned Objective source listing",
+    snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
+    contextBuilder: { build: async () => { throw new Error("fixture_model_context_unused") } },
+    store: executionStore(store, input.beforeProof),
+    model: { id: "unused-analyst-source-proof-fixture-model", profile: {} as never, async *stream() { throw new Error("fixture_model_unused") } },
+    tools: [], executeTool: createToolRouterExecutor(router), actorRole: "subagent", capabilities: ["read"], now,
+    idFactory: (prefix: string) => prefix,
+  } satisfies TurnExecutionOptions
+  const writer = new TurnExecutionEventWriter(options)
+  let receipt: PersistedToolExecutionReceipt | undefined
+  const result = await executeToolWithItems(options, writer, step, { id: input.callId, name: "jobs.get", arguments: { jobId: input.jobId } }, now,
+    undefined, value => { receipt = value })
+  return { result, receipt }
+}
+
 describeWithPostgres("PostgreSQL private tool-result persistence (P1 slice)", () => {
   const ownerA = fixture("owner-a")
   const ownerB = fixture("owner-b")
   const ownerC = fixture("prepare-restart")
   const ownerProof = fixture("source-proof")
+  const ownerAnalyst = fixture("objective-analyst-source-proof")
   const scheduledPrepare = scheduledPrepareFixture(ownerC)
   const scoutProof = scoutProofFixture(ownerProof)
+  const analystProof = analystProofFixture(ownerAnalyst)
   let adminPool: PgPool | undefined
   let writerPool: PgPool | undefined
   let readerPool: PgPool | undefined
@@ -405,7 +485,9 @@ describeWithPostgres("PostgreSQL private tool-result persistence (P1 slice)", ()
     await seedOwner(adminPool, ownerA)
     await seedOwner(adminPool, ownerB)
     await seedOwner(adminPool, ownerProof)
+    await seedOwner(adminPool, ownerAnalyst)
     await seedScoutProofTask(adminPool, scoutProof)
+    await seedAnalystProofTask(adminPool, analystProof)
 
     writerPool = new PgPool({ connectionString: databaseUrl!, max: 1 })
     writer = createToolResultReferenceRepository(runtimePool(writerPool, writerBackendPids))
@@ -417,7 +499,7 @@ describeWithPostgres("PostgreSQL private tool-result persistence (P1 slice)", ()
     await writerPool?.end()
     await readerPool?.end()
     if (adminPool) {
-      await adminPool.query(`DELETE FROM "User" WHERE "id" = ANY($1::text[])`, [[ownerA.userId, ownerB.userId, ownerC.userId, ownerProof.userId]])
+      await adminPool.query(`DELETE FROM "User" WHERE "id" = ANY($1::text[])`, [[ownerA.userId, ownerB.userId, ownerC.userId, ownerProof.userId, ownerAnalyst.userId]])
       await adminPool.end()
     }
   })
@@ -661,6 +743,76 @@ describeWithPostgres("PostgreSQL private tool-result persistence (P1 slice)", ()
       expect(staleProof.rows).toEqual([])
       expect(proofBackendPids.length).toBeGreaterThan(0)
     } finally { await proofPool.end() }
+  }, 30_000)
+
+  const wavesFlagAvailable = Object.prototype.hasOwnProperty.call(resolveProductionAgentFlags({
+    ENABLE_AGENT_TASK_GRAPH_PLANNING: "1", ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1",
+    ENABLE_AGENT_OBJECTIVE_TAILOR_WAVES: "1",
+  }), "objectiveTailorWavesEnabled")
+
+  it.skipIf(!wavesFlagAvailable)("persists exact Objective Analyst raw material only while the server waves profile remains current", async () => {
+    const featureKeys = ["ENABLE_AGENT_TASK_GRAPH_PLANNING", "ENABLE_AGENT_CHILD_EXECUTION", "ENABLE_AGENT_WAIT_RESOLVER",
+      "ENABLE_AGENT_OBJECTIVE_TAILOR_WAVES"] as const
+    const previous = featureKeys.map(key => process.env[key])
+    featureKeys.forEach(key => { process.env[key] = "1" })
+    const proofPool = new PgPool({ connectionString: databaseUrl!, max: 2 })
+    const proofRuntimePool = runtimePool(proofPool, [])
+    const makeJobId = () => `c${randomUUID().replaceAll("-", "").slice(0, 24)}`
+    const validJobId = makeJobId(), driftJobId = makeJobId()
+    const validDescription = "Synthetic Objective listing with private raw contact valid@example.invalid."
+    const driftDescription = "Synthetic Objective listing whose profile changes before commit."
+    try {
+      await seedSyntheticJob(adminPool!, ownerAnalyst.userId, validJobId, validDescription)
+      await seedSyntheticJob(adminPool!, ownerAnalyst.userId, driftJobId, driftDescription)
+      const callId = `analyst-source-${randomUUID()}`
+      const run = await runAnalystJobGet({ runtimePool: proofRuntimePool, analyst: analystProof,
+        stepId: analystProof.stepIds[0], ordinal: 0, callId, jobId: validJobId })
+      expect(run.result.status).toBe("completed")
+      expect(run.receipt).toBeDefined()
+      const receipt = run.receipt!
+      expect(receipt.result.output).toMatchObject({ job: { id: validJobId } })
+      const digest = analystJobSourceMaterialDigest({ id: validJobId, company: "Synthetic Test Employer", role: "Software Engineer",
+        location: "Dublin", status: "saved", score: 87, url: "https://example.invalid/jobs/1455",
+        description: validDescription, salary: "€70k-€90k", source: "greenhouse", keywords: "TypeScript, PostgreSQL" })
+      expect(digest).toMatch(/^[a-f0-9]{64}$/)
+      const proof = await adminPool!.query<{ userId: string; sessionId: string; turnId: string; rootTaskId: string;
+        taskId: string; attemptCount: number; stepId: string; toolCallId: string; resultItemId: string; resultItemRevision: number;
+        jobId: string; proofSchemaVersion: string; materialDigest: string }>(`SELECT "userId", "sessionId", "turnId", "rootTaskId", "taskId",
+          "attemptCount", "stepId", "toolCallId", "resultItemId", "resultItemRevision", "jobId", "proofSchemaVersion", "materialDigest"
+        FROM "agent_tool_source_proofs" WHERE "resultItemId" = $1`, [receipt.resultItem.id])
+      expect(proof.rows).toEqual([{ userId: ownerAnalyst.userId, sessionId: ownerAnalyst.sessionId, turnId: ownerAnalyst.turnId,
+        rootTaskId: ownerAnalyst.rootTaskId, taskId: analystProof.taskId, attemptCount: analystProof.attemptCount,
+        stepId: analystProof.stepIds[0], toolCallId: callId, resultItemId: receipt.resultItem.id,
+        resultItemRevision: receipt.resultItem.revision, jobId: validJobId, proofSchemaVersion: ANALYST_JOB_SOURCE_PROOF_SCHEMA,
+        materialDigest: digest }])
+      expect(JSON.stringify(proof.rows[0])).not.toContain(validDescription)
+
+      const staleCallId = `analyst-profile-drift-${randomUUID()}`
+      const staleResultId = `task:${analystProof.taskId}:item:tool-result:${staleCallId}`
+      let changedProfile = false
+      const changeObjectiveProfile = async (input: Parameters<TurnExecutionStore["updateItem"]>[0]) => {
+        if (changedProfile || input.itemId !== staleResultId || input.jobSourceProof?.jobId !== driftJobId) return
+        const changed = await adminPool!.query(`UPDATE "agent_turns" SET "budgetSnapshot" = $2::jsonb WHERE "id" = $1`,
+          [ownerAnalyst.turnId, JSON.stringify({ objectiveTailorProfile: "agent-harness.v2.objective-tailor-execution-budget.v1", limits: { maxSteps: 95 } })])
+        expect(changed.rowCount).toBe(1)
+        changedProfile = true
+      }
+      await expect(runAnalystJobGet({ runtimePool: proofRuntimePool, analyst: analystProof,
+        stepId: analystProof.stepIds[1], ordinal: 1, callId: staleCallId, jobId: driftJobId,
+        beforeProof: changeObjectiveProfile })).rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+      expect(changedProfile).toBe(true)
+      const staleItem = await adminPool!.query<{ status: string; revision: number }>(`SELECT "status", "revision" FROM "agent_items" WHERE "id" = $1`, [staleResultId])
+      expect(staleItem.rows).toEqual([{ status: "started", revision: 0 }])
+      const staleProof = await adminPool!.query(`SELECT "id" FROM "agent_tool_source_proofs" WHERE "resultItemId" = $1`, [staleResultId])
+      expect(staleProof.rows).toEqual([])
+    } finally {
+      featureKeys.forEach((key, index) => {
+        const value = previous[index]
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      })
+      await proofPool.end()
+    }
   }, 30_000)
 
   it("persists a large Prepare receipt across a Worker restart with the exact attempt and tool-call binding", async () => {

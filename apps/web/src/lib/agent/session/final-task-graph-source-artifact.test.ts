@@ -63,6 +63,24 @@ describe('final TaskGraph source artifact evidence', () => {
     expect(verifiedFinalTaskGraphSourceArtifactRef(resolved!, [versionRow(resolved!)], { userId: 'user_1', sessionId })).toEqual(artifactRef)
   })
 
+  it('resolves an immutable v4 Writer source in the fallback parser alongside a v2 Scout', () => {
+    const base = graph()
+    const scout = { key: 'scout', templateId: 'scout', goal: 'Find roles', successCriteria: ['Collect evidence'], dependsOn: [],
+      depth: 1, taskId: 'child_scout', verificationDisposition: 'typed', verification: {
+        schemaVersion: 'agent-harness.v2.task-graph-verification.v2', role: 'scout',
+        criteria: [{ id: 'candidate-location', check: { kind: 'candidate_location_in', locations: ['dublin'] } }],
+      } }
+    const graphWithLocation = { ...base, content: { ...base.content, nodes: [scout, ...base.content.nodes] } }
+    const selected = source('writer', 1)
+    const input = { source: selected, sourceKey: selected.sourceKey, graphRevision, graph: graphWithLocation, sessionId, turnId, rootTaskId,
+      taskRows: [{ ...taskScope(rootTaskId), parentTaskId: null }, writerTask(), reviewerTask()] }
+    const resolved = finalTaskGraphSourceArtifactCandidate(input)
+    expect(resolved).toMatchObject({ artifactRef, jobId, artifactTaskId: 'writer_1' })
+    expect(verifiedFinalTaskGraphSourceArtifactRef(resolved!, [versionRow(resolved!)], { userId: 'user_1', sessionId })).toEqual(artifactRef)
+    expect(finalTaskGraphSourceArtifactCandidate({ ...input,
+      source: { ...selected, artifactVersionProof: proof(canonicalTaskGraphSourceKey(finalItemId, graphRevision, 0)) } })).toBeNull()
+  })
+
   it('binds a Reviewer version through exactly one same-job Writer dependency', () => {
     const resolved = candidate('reviewer')
     expect(resolved).toMatchObject({ artifactRef, jobId, artifactTaskId: 'writer_1' })
