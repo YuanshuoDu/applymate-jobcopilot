@@ -368,6 +368,35 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
   })
   const publisher = outbox.startApplicationSubmitOutboxPublisher(pool, queue.applyQueue, { pollMs: 250 })
   let applyWorker = queue.applyWorker
+  const reviewedApplyJobs = new Map()
+  const readReviewedApplyJobIdentity = job => {
+    const data = job?.data
+    if (typeof job?.id !== "string" || !data || data.operation !== "submit") return null
+    const identity = { userId: data.userId, sessionId: data.sessionId, fillTurnId: data.fillTurnId,
+      applicationTaskId: data.applicationTaskId, jobId: data.jobId, approvalId: data.receiptId, constraintHash: data.constraintHash }
+    return Object.values(identity).every(value => typeof value === "string" && value.length > 0)
+      ? { identity, workerTaskId: job.id } : null
+  }
+  const recordReviewedApplyJob = (job, status) => {
+    const observed = readReviewedApplyJobIdentity(job)
+    if (!observed) return
+    if (!reviewedApplyJobs.has(job.id) && reviewedApplyJobs.size >= 16) reviewedApplyJobs.delete(reviewedApplyJobs.keys().next().value)
+    const previous = reviewedApplyJobs.get(job.id), activeCount = status === "active"
+      ? (previous?.activeCount ?? 0) + 1 : Math.max(0, previous?.activeCount ?? 1) - 1
+    reviewedApplyJobs.set(job.id, { ...observed, status: activeCount ? "active" : status, activeCount })
+  }
+  const reviewedApplyJobState = identity => {
+    const expectedWorkerTaskId = "apply-submit-" + createHash("sha256")
+      .update(JSON.stringify([identity.applicationTaskId, identity.fillTurnId, identity.approvalId])).digest("hex")
+    const matches = [...reviewedApplyJobs.values()].filter(record => Object.keys(identity).every(key => record.identity[key] === identity[key]))
+    const active = matches.filter(record => record.activeCount > 0)
+    if (active.reduce((count, record) => count + record.activeCount, 0) > 1) return "multiple_active"
+    const expected = matches.find(record => record.workerTaskId === expectedWorkerTaskId)
+    if (expected?.activeCount === 1) return "active"
+    if (expected?.status === "failed") return "failed_before_fence"
+    if (expected?.status === "completed") return "completed_before_fence"
+    return "unobserved"
+  }
   if (multipartGate) {
     const [ca, { getPersonaValue }] = await Promise.all([
       readFile(required("AGENT_TEST_TLS_CA_PATH")), import("../flows/helpers.js"),
@@ -377,12 +406,20 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
       ((multipartGate.holding && multipartGate.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId))
         || settledMultipart?.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId)) && task.applyUrl === REVIEWED_MULTIPART_URL
         ? provisionReviewedSubmitTransport({ socketPath, ca, resumePath: task.resumeTempPath,
-          expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say }) : undefined,
+          expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say,
+          ...(reviewedSettled ? { applyJobState: () => reviewedApplyJobState(scope) } : {}) }) : undefined,
     )
   }
-  applyWorker.on("active", job => say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`))
+  applyWorker.on("active", job => {
+    recordReviewedApplyJob(job, "active")
+    say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`)
+  })
+  applyWorker.on("completed", job => recordReviewedApplyJob(job, "completed"))
   applyWorker.on("stalled", (jobId, previousState) => say(`APPLY_JOB_STALLED ${jobId} previousState=${previousState}`))
-  applyWorker.on("failed", (job, error) => say(`APPLY_JOB_FAILED ${job?.id ?? "unknown"} ${error.message}`))
+  applyWorker.on("failed", (job, error) => {
+    recordReviewedApplyJob(job, "failed")
+    say(`APPLY_JOB_FAILED ${job?.id ?? "unknown"} ${error.message}`)
+  })
   const turns = bootstrap?.turns.worker
   turns?.on("active", job => say(`TURN_JOB_ACTIVE ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"}`))
   turns?.on("completed", (job, result) => say(`TURN_JOB_COMPLETED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} status=${result?.status ?? "unknown"}`))

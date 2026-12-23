@@ -13,6 +13,7 @@ const ATTEMPT = "x-applymate-fixture-attempt"
 const MAX_BODY_BYTES = 5 * 1024 * 1024 + 256 * 1024
 const MAX_RECEIPT_BYTES = 1024
 const MAX_ROUTE_PHASE_RECORDS = 64
+const APPLY_JOB_STATES = new Set(["active", "completed_before_fence", "failed_before_fence", "multiple_active", "unobserved"])
 const NATIVE_HEADERS = new Set(["content-type", "content-length", "content-encoding"])
 const RECEIVER_HEADERS = new Set([...NATIVE_HEADERS, "host", ATTEMPT, "transfer-encoding"])
 
@@ -174,7 +175,7 @@ function startProtectedPost(socketPath, ca, capture, attemptToken, signal, repor
   return { started, response, abort: () => request.destroy() }
 }
 
-export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, expectedFirstName, report }) {
+export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, expectedFirstName, report, applyJobState }) {
   return async (page, intent, attemptToken) => {
     if (intent.method !== "POST" || intent.url !== REVIEWED_MULTIPART_URL || page.url() !== REVIEWED_MULTIPART_URL
       || !exactToken(attemptToken) || !resumePath || !expectedFirstName) return null
@@ -203,6 +204,11 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
         if (!isReviewedSubmissionRoutePhase(phase) || routePhaseRecordCount >= MAX_ROUTE_PHASE_RECORDS) return
         routePhaseRecordCount += 1
         report("REVIEWED_MULTIPART_GATE_PHASE " + phase)
+        if (phase === "fence_inactive" && typeof applyJobState === "function") {
+          let state = "unobserved"
+          try { const observed = applyJobState?.(); if (APPLY_JOB_STATES.has(observed)) state = observed } catch { /* Diagnostic only. */ }
+          report("REVIEWED_MULTIPART_APPLY_JOB_STATE " + state)
+        }
       },
       async release(request, signal) {
         const notStarted = () => { report("REVIEWED_MULTIPART_RELEASE_OUTCOME not_started"); return { status: "not_started", attemptToken } }

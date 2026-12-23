@@ -1362,6 +1362,8 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
 
 const MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX = "REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC "
 const MULTIPART_ROUTE_GATE_PHASE_PREFIX = "REVIEWED_MULTIPART_GATE_PHASE "
+const MULTIPART_APPLY_JOB_STATE_PREFIX = "REVIEWED_MULTIPART_APPLY_JOB_STATE "
+const MULTIPART_APPLY_JOB_STATES = ["active", "completed_before_fence", "failed_before_fence", "multiple_active", "unobserved"] as const
 const MULTIPART_ROUTE_GATE_PHASES = ["candidate_request", "foreign_page", "foreign_frame", "already_started", "unmatched_request",
   "armed_intent_mismatch", "duplicate_candidate", "candidate_selected", "verification_accepted", "verification_rejected",
   "interrupted_before_fence", "fence_requested", "fence_uncertain", "fence_stopped", "fence_inactive", "fence_ready",
@@ -1404,6 +1406,16 @@ function multipartRouteGatePhaseProjection(lines: readonly string[] | undefined)
   const seen = new Set(phases)
   return { state: "observed" as const, candidateCount: boundedCount(phases.filter(phase => phase === "candidate_request").length),
     phases: MULTIPART_ROUTE_GATE_PHASES.filter(phase => seen.has(phase)) }
+}
+
+function multipartApplyJobStateProjection(lines: readonly string[] | undefined) {
+  const records = (lines ?? []).filter(line => line.startsWith(MULTIPART_APPLY_JOB_STATE_PREFIX))
+  if (!records.length) return { state: "unobserved" as const }
+  if (records.length > 1) return { state: "ambiguous" as const }
+  const value = records[0]!.slice(MULTIPART_APPLY_JOB_STATE_PREFIX.length)
+  return MULTIPART_APPLY_JOB_STATES.includes(value as typeof MULTIPART_APPLY_JOB_STATES[number])
+    ? { state: "observed" as const, applyJobState: value as typeof MULTIPART_APPLY_JOB_STATES[number] }
+    : { state: "invalid" as const }
 }
 
 function watchMultipartFenceSnapshot(
@@ -1578,6 +1590,17 @@ describe("multipart route gate phase projection", () => {
     expect(multipartRouteGatePhaseProjection([`${MULTIPART_ROUTE_GATE_PHASE_PREFIX}private_input`])).toEqual({ state: "invalid" })
     expect(multipartRouteGatePhaseProjection(Array.from({ length: 65 }, () => `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_inactive`)))
       .toEqual({ state: "invalid" })
+  })
+})
+
+describe("multipart Apply job state projection", () => {
+  it("keeps one fixed synthetic-job state and rejects missing, duplicate, or arbitrary output", () => {
+    const line = `${MULTIPART_APPLY_JOB_STATE_PREFIX}failed_before_fence`
+    expect(multipartApplyJobStateProjection([line])).toEqual({ state: "observed", applyJobState: "failed_before_fence" })
+    expect(multipartApplyJobStateProjection([])).toEqual({ state: "unobserved" })
+    expect(multipartApplyJobStateProjection([line, line])).toEqual({ state: "ambiguous" })
+    expect(multipartApplyJobStateProjection([`${MULTIPART_APPLY_JOB_STATE_PREFIX}active private`])).toEqual({ state: "invalid" })
+    expect(multipartApplyJobStateProjection(["unrelated child output"])).toEqual({ state: "unobserved" })
   })
 })
 
@@ -3281,10 +3304,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const fenceSnapshot = routeGateProjection.state === "observed" && routeGateProjection.phases.includes("fence_inactive")
           ? await fenceSnapshotObserver?.result ?? { state: "unavailable" as const }
           : { state: "not_applicable" as const }
+        const applyJobState = routeGateProjection.state === "observed" && routeGateProjection.phases.includes("fence_inactive")
+          ? multipartApplyJobStateProjection(submitWorker.lines)
+          : { state: "not_applicable" as const }
         throw new Error(`Reviewed multipart receiver did not accept: ${categories.at(-1) ?? "no_receiver_outcome"}; `
           + `release=${releases.at(-1) ?? "unobserved"}; releasePhases=${JSON.stringify(releasePhases)}; `
           + `receiverPhases=${JSON.stringify(receiverPhases)}; capture=${JSON.stringify(captureProjection)}; `
-          + `routeGate=${JSON.stringify(routeGateProjection)}; fenceSnapshot=${JSON.stringify(fenceSnapshot)}`)
+          + `routeGate=${JSON.stringify(routeGateProjection)}; applyJob=${JSON.stringify(applyJobState)}; `
+          + `fenceSnapshot=${JSON.stringify(fenceSnapshot)}`)
       }
       const routeGateProjection = multipartRouteGatePhaseProjection(submitWorker.lines)
       expect(routeGateProjection.state).toBe("observed")
