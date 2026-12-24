@@ -1364,6 +1364,10 @@ const MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX = "REVIEWED_MULTIPART_CAPTURE_DIAGNOST
 const MULTIPART_ROUTE_GATE_PHASE_PREFIX = "REVIEWED_MULTIPART_GATE_PHASE "
 const MULTIPART_APPLY_JOB_STATE_PREFIX = "REVIEWED_MULTIPART_APPLY_JOB_STATE "
 const MULTIPART_APPLY_JOB_MATCH_PREFIX = "REVIEWED_MULTIPART_APPLY_JOB_MATCH "
+const MULTIPART_ATTEMPT_FAILURE_PREFIX = "REVIEWED_MULTIPART_ATTEMPT_FAILURE_COMMITTED "
+const MULTIPART_ATTEMPT_FAILURE_CODES = ["browser_412", "browser_manual", "browser_failed", "stale_artifact",
+  "submission_guard_denied", "reviewed_submission_invalid", "reviewed_submission_adapter_unavailable", "provider_invalid_response", "other"] as const
+const MULTIPART_ATTEMPT_FAILURE_OUTCOMES = ["row_updated", "no_row_updated", "multiple_rows_updated", "row_count_unavailable"] as const
 const MULTIPART_ATTEMPT_TIMELINE_LIMIT = 12
 const MULTIPART_ATTEMPT_TIMELINE_MAX_POLLS = 24
 const MULTIPART_ATTEMPT_TIMELINE_MAX_READS = 30
@@ -1435,6 +1439,21 @@ function multipartApplyJobMatchProjection(lines: readonly string[] | undefined) 
   return MULTIPART_APPLY_JOB_MATCHES.includes(value as typeof MULTIPART_APPLY_JOB_MATCHES[number])
     ? { state: "observed" as const, applyJobMatch: value as typeof MULTIPART_APPLY_JOB_MATCHES[number] }
     : { state: "invalid" as const }
+}
+
+function multipartAttemptFailureWritesProjection(lines: readonly string[] | undefined) {
+  const records = (lines ?? []).filter(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_PREFIX))
+  if (!records.length) return { state: "unobserved" as const }
+  if (records.length > 8) return { state: "invalid" as const }
+  const writes: Array<{ code: typeof MULTIPART_ATTEMPT_FAILURE_CODES[number]; outcome: typeof MULTIPART_ATTEMPT_FAILURE_OUTCOMES[number] }> = []
+  for (const line of records) {
+    const match = /^(browser_412|browser_manual|browser_failed|stale_artifact|submission_guard_denied|reviewed_submission_invalid|reviewed_submission_adapter_unavailable|provider_invalid_response|other) (row_updated|no_row_updated|multiple_rows_updated|row_count_unavailable)$/.exec(
+      line.slice(MULTIPART_ATTEMPT_FAILURE_PREFIX.length))
+    if (!match) return { state: "invalid" as const }
+    writes.push({ code: match[1] as typeof MULTIPART_ATTEMPT_FAILURE_CODES[number],
+      outcome: match[2] as typeof MULTIPART_ATTEMPT_FAILURE_OUTCOMES[number] })
+  }
+  return { state: "observed" as const, writes }
 }
 
 type MultipartAttemptTimelineSample = Readonly<{
@@ -1753,6 +1772,23 @@ describe("multipart Apply job state projection", () => {
     expect(multipartApplyJobMatchProjection([])).toEqual({ state: "unobserved" })
     expect(multipartApplyJobMatchProjection([`${MULTIPART_APPLY_JOB_MATCH_PREFIX}exact_worker_task private`]))
       .toEqual({ state: "invalid" })
+  })
+})
+
+describe("multipart committed failure-write projection", () => {
+  it("distinguishes an actual row transition from a committed zero-row update", () => {
+    expect(multipartAttemptFailureWritesProjection([
+      `${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_manual row_updated`,
+      `${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_failed no_row_updated`,
+    ])).toEqual({ state: "observed", writes: [
+      { code: "browser_manual", outcome: "row_updated" },
+      { code: "browser_failed", outcome: "no_row_updated" },
+    ] })
+    expect(multipartAttemptFailureWritesProjection([])).toEqual({ state: "unobserved" })
+    expect(multipartAttemptFailureWritesProjection([`${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_manual private`]))
+      .toEqual({ state: "invalid" })
+    expect(multipartAttemptFailureWritesProjection(Array.from({ length: 9 }, () =>
+      `${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_manual row_updated`))).toEqual({ state: "invalid" })
   })
 })
 
@@ -3505,17 +3541,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           ? multipartApplyJobMatchProjection(submitWorker.lines)
           : { state: "not_applicable" as const }
         const attemptTimeline = await attemptTimelineObserver?.stop() ?? { state: "unavailable" as const }
-        const failureWritePrefix = "REVIEWED_MULTIPART_ATTEMPT_FAILURE_COMMITTED "
-        const failureWriteCodes = submitWorker.lines.filter(line => line.startsWith(failureWritePrefix))
-          .map(line => line.slice(failureWritePrefix.length))
-          .filter(code => code === "other" || SAFE_SUBMISSION_ATTEMPT_ERROR_CODE_SET.has(code))
-          .slice(-8)
+        const failureWrites = multipartAttemptFailureWritesProjection(submitWorker.lines)
         throw new Error(`Reviewed multipart receiver did not accept: ${categories.at(-1) ?? "no_receiver_outcome"}; `
           + `release=${releases.at(-1) ?? "unobserved"}; releasePhases=${JSON.stringify(releasePhases)}; `
           + `receiverPhases=${JSON.stringify(receiverPhases)}; capture=${JSON.stringify(captureProjection)}; `
           + `routeGate=${JSON.stringify(routeGateProjection)}; applyJob=${JSON.stringify(applyJobState)}; applyJobMatch=${JSON.stringify(applyJobMatch)}; `
           + `fenceSnapshot=${JSON.stringify(fenceSnapshot)}; attemptTimeline=${JSON.stringify(attemptTimeline)}; `
-          + `attemptFailureWrites=${JSON.stringify(failureWriteCodes)}`)
+          + `attemptFailureWrites=${JSON.stringify(failureWrites)}`)
       }
       const routeGateProjection = multipartRouteGatePhaseProjection(submitWorker.lines)
       expect(routeGateProjection.state).toBe("observed")

@@ -27,34 +27,40 @@ function observeSettledSubmitFailureWrites(pool, report, readScope) {
   const wrapClient = client => {
     if (!client || typeof client !== "object" || typeof client.query !== "function" || wrappedClients.has(client)) return client
     wrappedClients.add(client)
-    const pendingFailureCodes = []
+    const pendingFailureWrites = []
     const originalQuery = client.query.bind(client)
     client.query = function (...args) {
       const statement = args[0], values = args[1]
       const scope = readScope()
       const matchesScope = scope && Array.isArray(values) && values[1] === scope.userId && values[2] === scope.jobId
         && values[3] === scope.approvalId && values[4] === scope.constraintHash
-      if (matchesScope && pendingFailureCodes.length < 8 && typeof statement === "string"
-        && statement.includes('UPDATE "submission_attempt" SET "state" = \'failed\'')) {
-        const code = Array.isArray(values) && typeof values[0] === "string" && SUBMISSION_FAILURE_CODES.has(values[0]) ? values[0] : "other"
-        pendingFailureCodes.push(code)
-      }
+      const failureCode = matchesScope && pendingFailureWrites.length < 8 && typeof statement === "string"
+        && statement.includes('UPDATE "submission_attempt" SET "state" = \'failed\'')
+        ? Array.isArray(values) && typeof values[0] === "string" && SUBMISSION_FAILURE_CODES.has(values[0]) ? values[0] : "other"
+        : null
       const commit = typeof statement === "string" && /^\s*COMMIT\s*;?\s*$/i.test(statement)
       const rollback = typeof statement === "string" && /^\s*ROLLBACK\s*;?\s*$/i.test(statement)
       const result = originalQuery(...args)
+      if (failureCode) return Promise.resolve(result).then(value => {
+        const rowCount = value && typeof value === "object" && Number.isSafeInteger(value.rowCount) ? value.rowCount : null
+        pendingFailureWrites.push({ code: failureCode, rowCount })
+        return value
+      })
       if (!commit && !rollback) return result
       return Promise.resolve(result).then(value => {
         if (commit && writeCount < 8) {
-          for (const code of pendingFailureCodes) {
+          for (const write of pendingFailureWrites) {
             if (writeCount >= 8) break
             writeCount += 1
-            report("REVIEWED_MULTIPART_ATTEMPT_FAILURE_COMMITTED " + code)
+            const outcome = write.rowCount === 1 ? "row_updated" : write.rowCount === 0 ? "no_row_updated"
+              : Number.isSafeInteger(write.rowCount) ? "multiple_rows_updated" : "row_count_unavailable"
+            report("REVIEWED_MULTIPART_ATTEMPT_FAILURE_COMMITTED " + write.code + " " + outcome)
           }
         }
-        pendingFailureCodes.length = 0
+        pendingFailureWrites.length = 0
         return value
       }, error => {
-        pendingFailureCodes.length = 0
+        pendingFailureWrites.length = 0
         throw error
       })
     }
