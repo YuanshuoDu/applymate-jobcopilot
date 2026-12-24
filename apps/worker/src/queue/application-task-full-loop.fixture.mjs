@@ -53,7 +53,7 @@ function observeSettledSubmitFailureWrites(pool, report, readScope) {
             if (writeCount >= 8) break
             writeCount += 1
             const outcome = write.rowCount === 1 ? "row_updated" : write.rowCount === 0 ? "no_row_updated"
-              : Number.isSafeInteger(write.rowCount) ? "multiple_rows_updated" : "row_count_unavailable"
+              : Number.isSafeInteger(write.rowCount) && write.rowCount > 1 ? "multiple_rows_updated" : "row_count_unavailable"
             report("REVIEWED_MULTIPART_ATTEMPT_FAILURE_COMMITTED " + write.code + " " + outcome)
           }
         }

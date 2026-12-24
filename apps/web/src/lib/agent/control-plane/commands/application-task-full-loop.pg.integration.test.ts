@@ -1780,9 +1780,13 @@ describe("multipart committed failure-write projection", () => {
     expect(multipartAttemptFailureWritesProjection([
       `${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_manual row_updated`,
       `${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_failed no_row_updated`,
+      `${MULTIPART_ATTEMPT_FAILURE_PREFIX}other multiple_rows_updated`,
+      `${MULTIPART_ATTEMPT_FAILURE_PREFIX}provider_invalid_response row_count_unavailable`,
     ])).toEqual({ state: "observed", writes: [
       { code: "browser_manual", outcome: "row_updated" },
       { code: "browser_failed", outcome: "no_row_updated" },
+      { code: "other", outcome: "multiple_rows_updated" },
+      { code: "provider_invalid_response", outcome: "row_count_unavailable" },
     ] })
     expect(multipartAttemptFailureWritesProjection([])).toEqual({ state: "unobserved" })
     expect(multipartAttemptFailureWritesProjection([`${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_manual private`]))
