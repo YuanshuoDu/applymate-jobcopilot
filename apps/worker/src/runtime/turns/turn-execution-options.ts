@@ -43,6 +43,8 @@ export type PrepareFinalDependencyWait = (input: PrepareFinalDependencyWaitInput
   | Promise<null | Readonly<{ taskIds: readonly string[] }>>
 
 export type TurnExecutionOptions = {
+  /** Server-derived persistence requirement, not an execution authorization. */
+  readonly ordinaryObjectiveContextBinding?: true
   /** Private recovery marker for a Root batch rejected before any tool dispatch. */
   readonly dependencyWaitBatchRejected?: true
   readonly identity: TurnExecutionIdentity
@@ -62,6 +64,8 @@ export type TurnExecutionOptions = {
   readonly actorRole?: PolicyRole
   readonly capabilities?: readonly string[]
   readonly validateToolArguments?: (toolName: string, input: unknown) => boolean | string
+  /** Exact server-selected version for each fresh model call; legacy callers default to v1. */
+  readonly toolVersionForCall?: (toolName: string) => string | undefined
   readonly signal?: AbortSignal
   readonly maxSteps?: number
   readonly now?: () => Date

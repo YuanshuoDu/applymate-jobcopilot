@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type pg from "pg"
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 
+import { ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE } from "../context/root-task-history-chronology-witness.js"
+
 import { commitTurnTerminal, type TurnEngineTerminalGuard } from "./turn-engine-terminal-commit.js"
 import { createCanonicalTurnTerminalGuard } from "../canonical-turn-native-verification-runtime.js"
 import { prepareApprovedApplicationFillTerminal } from "../canonical-approved-application-submit-resume.js"
@@ -21,9 +23,29 @@ import { formatTaskGraphFinalSummary } from "../subagents/task-graph-final-summa
 import { taskGraphItemId, taskGraphState, TASK_GRAPH_SNAPSHOT_VERSION, type TaskGraphSnapshot } from "../subagents/task-graph-snapshot.js"
 import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
 
+const { buildObjectiveShortlistMock } = vi.hoisted(() => ({ buildObjectiveShortlistMock: vi.fn() }))
+vi.mock("../subagents/objective-verified-shortlist-proof.js", () => ({ buildCompletedObjectiveShortlist: buildObjectiveShortlistMock }))
 const { terminalSteeringReadMock } = vi.hoisted(() => ({ terminalSteeringReadMock: vi.fn() }))
 const { updateRootObjectiveHistoryProjectionMock } = vi.hoisted(() => ({ updateRootObjectiveHistoryProjectionMock: vi.fn(async () => true) }))
 const { readApprovedClaim, readApprovedProof } = vi.hoisted(() => ({ readApprovedClaim: vi.fn(), readApprovedProof: vi.fn() }))
+const { eligibleCandidateWriteMock } = vi.hoisted(() => ({ eligibleCandidateWriteMock: vi.fn() }))
+const { terminalMaintenancePrepareMock, terminalMaintenanceRunMock } = vi.hoisted(() => ({
+  terminalMaintenancePrepareMock: vi.fn(), terminalMaintenanceRunMock: vi.fn(),
+}))
+const { terminalHistoryPrepareCallMock, terminalBuildRefreshPrepareMock, terminalBuildRefreshStageMock } = vi.hoisted(() => ({
+  terminalHistoryPrepareCallMock: vi.fn(), terminalBuildRefreshPrepareMock: vi.fn(), terminalBuildRefreshStageMock: vi.fn(),
+}))
+vi.mock("./turn-engine-terminal-history.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("./turn-engine-terminal-history.js")>()
+  return { ...actual, prepareSuccessfulRootTerminalMaintenance: (...args: Parameters<typeof actual.prepareSuccessfulRootTerminalMaintenance>) => {
+    terminalHistoryPrepareCallMock(...args)
+    return actual.prepareSuccessfulRootTerminalMaintenance(...args)
+  } }
+})
+vi.mock("./explicit-objective-terminal-build-refresh.js", () => ({
+  prepareExplicitObjectiveTerminalBuildRefresh: (...args: unknown[]) => terminalBuildRefreshPrepareMock(...args),
+  stageExplicitObjectiveTerminalBuildRefresh: (...args: unknown[]) => terminalBuildRefreshStageMock(...args),
+}))
 vi.mock("../subagents/steering-reconciliation-read.js", async importOriginal => ({
   ...await importOriginal<typeof import("../subagents/steering-reconciliation-read.js")>(),
   readSteeringReconciliationStateForTerminal: (...args: unknown[]) => terminalSteeringReadMock(...args),
@@ -36,8 +58,21 @@ vi.mock("../canonical-approved-application-submit-resume-proof.js", async import
   ...await importOriginal<typeof import("../canonical-approved-application-submit-resume-proof.js")>(),
   readCanonicalApprovedApplicationSubmitResumeProof: readApprovedProof,
 }))
+vi.mock("../context/root-task-history-eligible-window-insert.js", () => ({
+  insertRootTaskHistoryEligibleCandidate: (...args: unknown[]) => eligibleCandidateWriteMock(...args),
+}))
+vi.mock("../context/root-task-history-eligible-terminal-maintenance.js", () => ({
+  prepareRootTaskHistoryEligibleTerminalMaintenance: (...args: unknown[]) => terminalMaintenancePrepareMock(...args),
+}))
 beforeEach(() => {
+  terminalHistoryPrepareCallMock.mockReset()
+  terminalBuildRefreshPrepareMock.mockReset().mockResolvedValue({})
+  terminalBuildRefreshStageMock.mockReset().mockResolvedValue(true)
   updateRootObjectiveHistoryProjectionMock.mockReset().mockResolvedValue(true)
+  eligibleCandidateWriteMock.mockReset().mockResolvedValue({ status: "inserted" })
+  terminalMaintenanceRunMock.mockReset().mockResolvedValue({ status: "invalidated", reason: "source_incompatible", generation: "2" })
+  terminalMaintenancePrepareMock.mockReset().mockResolvedValue({ status: "prepared", maintain: () => terminalMaintenanceRunMock() })
+  buildObjectiveShortlistMock.mockReset().mockResolvedValue(null)
   terminalSteeringReadMock.mockReset().mockResolvedValue({ unresolvedInputs: [] })
   readApprovedClaim.mockReset()
   readApprovedProof.mockReset()
@@ -63,11 +98,19 @@ const idleRoot = { status: "waiting_for_user", leaseOwner: null, leaseExpiresAt:
 const expiredRoot = { status: "running", leaseOwner: "old-owner", leaseExpiresAt: oldRootExpiry }
 const isRebind = ({ sql }: Call) => sql.includes('UPDATE "sub_agent_tasks"') && sql.includes('"leaseOwner"=turn."leaseOwnerId"')
 const isWrite = ({ sql }: Call) => /(?:^|\n)\s*(INSERT INTO|UPDATE) "/.test(sql)
+const locatorOptIn = { persistTerminalLocator: true } as const
+const dualWriteOptIn = { persistTerminalLocator: true, persistEligibleCandidate: true } as const
+const terminalMaintenanceOptIn = { persistTerminalLocator: true, maintainEligibleDirectory: true } as const
+const explicitBuildOptIn = { ...terminalMaintenanceOptIn, maintainExplicitObjectiveDirectory: true, refreshExplicitObjectiveBuild: true } as const
+const terminalGraphId = taskGraphItemId(owner.rootTaskId)
+const terminalXid8 = "9007199254740993"
+const touchesTerminalLocator = ({ sql }: Call) => /SELECT graph\."id"|terminalWitnessXid8/.test(sql)
 
 function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, options: {
   pause?: boolean; planningRoot?: boolean; rootInterrupted?: boolean; leaseActive?: boolean; sessionStatus?: string; applicationTaskRows?: number; applicationFillerRows?: number; source?: string; executionMode?: string | null
   approvedFill?: { root?: { status: string; leaseOwner: string | null; leaseExpiresAt: Date | null }; missingRoot?: boolean
     linkedRootId?: string | null; stop?: boolean; lateBlock?: "pause" | "stop" | "lease expiry" | "root tuple"; failTurnWrite?: boolean }
+  linkedGraph?: boolean; locatorColumns?: boolean; failLocatorWrite?: boolean
 } = {}) {
   const calls: Call[] = []
   const events = new Map<string, Row>()
@@ -85,7 +128,8 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
   let turn: Row = { id: owner.turnId, status: "in_progress", finalResponse: null, source: options.source ?? "user", executionMode: options.executionMode ?? null,
     rootTaskId: options.approvedFill?.linkedRootId === undefined ? owner.rootTaskId : options.approvedFill.linkedRootId,
     revision: 7, leaseExpiresAt: storedTurnExpiry,
-    ...(currentTurnInput === undefined ? {} : { input: currentTurnInput }) }
+    ...(currentTurnInput === undefined ? {} : { input: currentTurnInput }),
+    ...(options.locatorColumns ? { terminalEventId: null, terminalWitnessEventId: null, terminalWitnessXid8: null } : {}) }
   let root: Row = { id: owner.taskId, ...(options.approvedFill ? options.approvedFill.root ?? idleRoot
     : { status: "running", leaseOwner: owner.ownerId, leaseExpiresAt: owner.leaseExpiresAt }),
     attemptCount: 1, result: null, interruptRequestedAt: options.rootInterrupted ? now : null,
@@ -131,12 +175,23 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
         return { rows: [{ id: root.id, leaseOwner: root.leaseOwner, attemptCount: root.attemptCount }], rowCount: 1 }
       }
       if (options.approvedFill && sql.includes("current_setting")) return { rows: [{ xid8: "100", userId: owner.userId }], rowCount: 1 }
-      if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: "100" }], rowCount: 1 }
+      if (sql.includes("pg_current_xact_id")) return { rows: [{ xid8: options.approvedFill ? "100" : terminalXid8 }], rowCount: 1 }
       if (options.approvedFill && sql.startsWith('SELECT turn."input"')) {
         const exactScope = values?.[0] === owner.turnId && values[1] === owner.sessionId && values[2] === owner.userId
           && values[3] === turn.rootTaskId && values[4] === owner.ownerId && values[5] === owner.leaseVersion
         const allowed = options.sessionStatus === "waiting_for_user" && sql.includes(`session."status" IN ('running','waiting_for_user')`)
         const rows = exactScope && allowed && turn.status === "in_progress" ? [{ input: turn.input ?? {} }] : []
+        return { rows, rowCount: rows.length }
+      }
+      if (sql.startsWith('SELECT graph."id"') || sql.startsWith('SELECT turn."terminalEventId"')) {
+        const readingLocator = sql.startsWith('SELECT turn."terminalEventId"')
+        if (readingLocator && !options.locatorColumns) throw new Error("Unmigrated fixture reached the locator columns")
+        const [turnId, sessionId, userId, rootTaskId, status, graphId] = values ?? []
+        const linked = options.linkedGraph && turnId === owner.turnId && sessionId === owner.sessionId
+          && userId === owner.userId && rootTaskId === owner.rootTaskId && graphId === terminalGraphId
+          && status === turn.status && status === root.status
+        const { terminalEventId, terminalWitnessEventId, terminalWitnessXid8 } = turn
+        const rows = linked ? [readingLocator ? { terminalEventId, terminalWitnessEventId, terminalWitnessXid8 } : { id: graphId }] : []
         return { rows, rowCount: rows.length }
       }
       if (sql.includes('SELECT "eventSequence" FROM "agent_sessions"')) return { rows: [{ eventSequence: sequence }], rowCount: 1 }
@@ -303,6 +358,13 @@ function makePool(pending: readonly Row[] = [], currentTurnInput?: unknown, opti
       }
       if (sql.includes('UPDATE "sub_agent_tasks"')) {
         root = { ...root, status: "completed", result: JSON.parse(String(values?.[0])), leaseOwner: null, leaseExpiresAt: null }
+        return { rows: [], rowCount: 1 }
+      }
+      if (sql.startsWith('UPDATE "agent_turns" SET "terminalEventId"')) {
+        if (!options.locatorColumns) throw new Error("Unmigrated fixture reached the locator columns")
+        if (options.failLocatorWrite) return { rows: [], rowCount: 0 }
+        const [, , , , , terminalEventId, terminalWitnessEventId, terminalWitnessXid8] = values ?? []
+        turn = { ...turn, terminalEventId, terminalWitnessEventId, terminalWitnessXid8 }
         return { rows: [], rowCount: 1 }
       }
       if (sql.includes('UPDATE "agent_turns"')) {
@@ -600,11 +662,83 @@ describe("completion-only approved Fill transaction", () => {
 })
 
 describe("atomic Turn terminal commit", () => {
-  it("projects the persisted Root-owned completion receipt and accepts the same event on replay", async () => {
-    const fake = makePool()
+  it("appends the private Objective receipt after the terminal chain and emits it once across replay", async () => {
+    const fake = makePool([], { intent: { kind: "objective_task_graph_execution", version: 1 } }, { executionMode: "canonical_task_graph" })
+    const terminalId = "turn:" + owner.turnId + ":event:turn-completed"
+    const privateId = "turn:" + owner.turnId + ":event:objective-verified-shortlist"
+    buildObjectiveShortlistMock.mockImplementationOnce(async client => {
+      expect(client).toBe(fake.client)
+      expect(fake.state.root.status).toBe("completed")
+      expect(fake.calls.some(call => call.sql.includes('FROM "agent_steps" AS step'))).toBe(true)
+      return { authority: { source: { graphItemId: taskGraphItemId(owner.taskId) } }, proof: "fixture" }
+    })
+    const guard = vi.fn(async () => ({ ok: true as const }))
+    const first = await commitTurnTerminal(fake.pool, input, guard)
+    const replay = await commitTurnTerminal(fake.pool, input, guard)
+    expect(replay).toEqual(first)
+    expect(first.events.map(event => event.type)).toEqual(["item.started", "item.completed", "turn.completed"])
+    expect(fake.events.get(privateId)).toMatchObject({ type: "agent.plan.objective_verified_shortlist", causationId: terminalId, itemId: input.finalItemId })
+    expect(fake.outboxes.get("agent-event:" + privateId)).toBeDefined()
+    expect(buildObjectiveShortlistMock).toHaveBeenCalledOnce()
+  })
+
+  it("rolls back terminal completion when the private Objective proof cannot be read", async () => {
+    const fake = makePool([], { intent: { kind: "objective_task_graph_execution", version: 1 } }, { executionMode: "canonical_task_graph" })
+    const failure = new Error("fixture proof query failure")
+    buildObjectiveShortlistMock.mockRejectedValueOnce(failure)
+    await expect(commitTurnTerminal(fake.pool, input, async () => ({ ok: true }))).rejects.toBe(failure)
+    expect(fake.calls.some(call => call.sql === "ROLLBACK")).toBe(true)
+    expect(fake.calls.some(call => call.sql === "COMMIT")).toBe(false)
+  })
+
+  it("commits the exact shortlist and v3 maintenance once in the same terminal transaction", async () => {
+    const fake = makePool([], { intent: { kind: "objective_task_graph_execution", version: 1 } },
+      { executionMode: "canonical_task_graph", linkedGraph: true, locatorColumns: true })
+    terminalMaintenanceRunMock.mockReset().mockResolvedValueOnce({ status: "maintained", projection: "exact" })
+      .mockResolvedValueOnce({ status: "invalidated", reason: "coverage_unavailable", generation: "12" })
+    buildObjectiveShortlistMock.mockImplementationOnce(async client => {
+      expect(client).toBe(fake.client)
+      expect(fake.state.root.status).toBe("completed")
+      expect(fake.state.turn.terminalWitnessXid8).toBe(terminalXid8)
+      expect([...fake.events.values()].some(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)).toBe(true)
+      return { authority: { source: { graphItemId: terminalGraphId } }, proof: "fixture" }
+    })
+    const guard = vi.fn(async () => ({ ok: true as const }))
+    const first = await commitTurnTerminal(fake.pool, input, guard, explicitBuildOptIn)
+    expect(await commitTurnTerminal(fake.pool, input, guard, explicitBuildOptIn)).toEqual(first)
+    const privateId = `turn:${owner.turnId}:event:objective-verified-shortlist`
+    expect(fake.events.get(privateId)).toMatchObject({ type: "agent.plan.objective_verified_shortlist",
+      causationId: `turn:${owner.turnId}:event:turn-completed`, itemId: input.finalItemId })
+    expect(fake.outboxes.get(`agent-event:${privateId}`)).toBeDefined()
+    expect(terminalMaintenanceRunMock).toHaveBeenCalledTimes(2)
+    expect(terminalBuildRefreshStageMock).toHaveBeenCalledOnce()
+    expect(buildObjectiveShortlistMock).toHaveBeenCalledOnce()
+    expect(terminalMaintenanceRunMock.mock.invocationCallOrder[1]!).toBeLessThan(terminalBuildRefreshStageMock.mock.invocationCallOrder[0]!)
+    expect(terminalBuildRefreshStageMock.mock.invocationCallOrder[0]!).toBeLessThan(buildObjectiveShortlistMock.mock.invocationCallOrder[0]!)
+    expect(fake.calls.filter(call => call.sql === "COMMIT")).toHaveLength(2)
+  })
+
+  it.each(["maintenance", "shortlist"] as const)("rolls back both terminal effects when %s fails", async failurePoint => {
+    const fake = makePool([], { intent: { kind: "objective_task_graph_execution", version: 1 } },
+      { executionMode: "canonical_task_graph", linkedGraph: true, locatorColumns: true })
+    const failure = new Error(`fixture ${failurePoint} failed`)
+    if (failurePoint === "maintenance") terminalMaintenanceRunMock.mockRejectedValueOnce(failure)
+    else buildObjectiveShortlistMock.mockRejectedValueOnce(failure)
+    await expect(commitTurnTerminal(fake.pool, input, async () => ({ ok: true }), explicitBuildOptIn)).rejects.toBe(failure)
+    expect(fake.calls.some(call => call.sql === "ROLLBACK")).toBe(true)
+    expect(fake.calls.some(call => call.sql === "COMMIT")).toBe(false)
+    if (failurePoint === "maintenance") expect(buildObjectiveShortlistMock).not.toHaveBeenCalled()
+    else expect(terminalBuildRefreshStageMock).toHaveBeenCalledOnce()
+  })
+
+  it("projects and verifies a completion receipt without locator columns on default write and opted-in replay", async () => {
+    const fake = makePool([], undefined, { linkedGraph: true })
     await commitTurnTerminal(fake.pool, input)
     const terminalId = [...fake.events.values()].find(event => event.type === "turn.completed")?.id
-    await commitTurnTerminal(fake.pool, input)
+    await commitTurnTerminal(fake.pool, input, undefined, dualWriteOptIn)
+    expect(fake.calls.some(touchesTerminalLocator)).toBe(false)
+    expect(eligibleCandidateWriteMock).not.toHaveBeenCalled()
+    expect(terminalMaintenancePrepareMock).not.toHaveBeenCalled()
 
     expect(terminalId).toBeDefined()
     expect(updateRootObjectiveHistoryProjectionMock).toHaveBeenNthCalledWith(1, fake.client, {
@@ -619,6 +753,171 @@ describe("atomic Turn terminal commit", () => {
     expect(receipt?.values?.slice(3, 6)).toEqual([input.stepId, input.finalItemId,
       `turn:${owner.turnId}:event:final-completed:${input.finalItemId}:1`])
     expect(fake.calls.filter(call => call.sql.includes('INSERT INTO "agent_events"'))).toHaveLength(4)
+  })
+
+  it("seals the new owned witness at full xid8 precision and keeps a matching replay read-only for the locator", async () => {
+    const fake = makePool([], undefined, { linkedGraph: true, locatorColumns: true })
+    const result = await commitTurnTerminal(fake.pool, input, undefined, locatorOptIn)
+    expect(result).toMatchObject({ status: "completed", finalItemId: input.finalItemId })
+    const [itemStarted, itemCompleted, terminal] = result.events
+    expect(itemStarted?.type).toBe("item.started")
+    expect(itemCompleted?.type).toBe("item.completed")
+    expect(terminal?.type).toBe("turn.completed")
+
+    const witness = [...fake.events.values()].find(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)
+    expect(witness?.payload).toMatchObject({ boundary: "root_terminal", boundaryEventId: terminal?.id, xid8: terminalXid8 })
+    expect(fake.state.turn).toMatchObject({
+      terminalEventId: terminal?.id, terminalWitnessEventId: witness?.id, terminalWitnessXid8: terminalXid8,
+    })
+    const graphIndex = fake.calls.findIndex(({ sql }) => sql.startsWith('SELECT graph."id"'))
+    const turnCAS = fake.client.query.mock.invocationCallOrder[fake.calls.findIndex(({ sql }) => sql.includes(`UPDATE "agent_turns" SET "status" = 'completed'`))]
+    expect(fake.calls[graphIndex]?.values).toEqual([owner.turnId, owner.sessionId, owner.userId, owner.rootTaskId, "completed", terminalGraphId])
+    const projection = updateRootObjectiveHistoryProjectionMock.mock.invocationCallOrder[0]!
+    expect(turnCAS).toBeLessThan(projection)
+    expect(projection).toBeLessThan(fake.client.query.mock.invocationCallOrder[graphIndex]!)
+    const witnessOutbox = fake.calls.findIndex(({ sql, values }) => sql.startsWith('SELECT "id","topic","aggregateId","idempotencyKey","payload" FROM "agent_outbox"')
+      && values?.[0] === `agent-event:${witness?.id}`)
+    expect(witnessOutbox).toBeGreaterThan(graphIndex)
+    const locatorWrite = fake.calls.findIndex(({ sql }) => sql.startsWith('UPDATE "agent_turns" SET "terminalEventId"'))
+    expect(locatorWrite).toBeGreaterThan(witnessOutbox)
+    expect(fake.calls[locatorWrite]?.values).toEqual([owner.turnId, owner.sessionId, owner.userId, owner.rootTaskId, "completed", terminal?.id, witness?.id, terminalXid8])
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+    expect(fake.pool.connect).toHaveBeenCalledTimes(1)
+
+    const replayStart = fake.calls.length
+    await expect(commitTurnTerminal(fake.pool, input, undefined, locatorOptIn)).resolves.toEqual(result)
+    const replay = fake.calls.slice(replayStart)
+    expect(replay.some(({ sql, values }) => sql.includes('FROM "agent_events"') && sql.includes("FOR SHARE") && values?.[1] === witness?.id)).toBe(true)
+    expect(replay.some(touchesTerminalLocator)).toBe(false)
+    expect(replay.some(({ sql }) => sql.startsWith('INSERT INTO "agent_events"'))).toBe(false)
+  })
+
+  it("prepares private maintenance before row locks and runs it after the witness and locator", async () => {
+    const fake = makePool([], undefined, { linkedGraph: true, locatorColumns: true })
+    await expect(commitTurnTerminal(fake.pool, input, undefined, terminalMaintenanceOptIn)).resolves.toMatchObject({ status: "completed" })
+
+    expect(terminalMaintenancePrepareMock).toHaveBeenCalledOnce()
+    const [client, capturedOwner, chronologyLock] = terminalMaintenancePrepareMock.mock.calls[0] as unknown[]
+    expect(client).toBe(fake.client)
+    expect(capturedOwner).toEqual({ userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId })
+    expect(chronologyLock).toMatchObject({ userId: owner.userId, xid8: terminalXid8 })
+    const sessionLock = fake.calls.findIndex(({ sql }) => sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE"))
+    expect(terminalMaintenancePrepareMock.mock.invocationCallOrder[0]).toBeLessThan(fake.client.query.mock.invocationCallOrder[sessionLock]!)
+
+    const witness = [...fake.events.values()].find(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)
+    expect(witness).toBeDefined()
+    const locatorWrite = fake.calls.findIndex(({ sql }) => sql.startsWith('UPDATE "agent_turns" SET "terminalEventId"'))
+    const witnessWrite = fake.calls.findIndex(({ sql, values }) => sql.startsWith('INSERT INTO "agent_events"') && values?.[0] === witness?.id)
+    expect(witnessWrite).toBeGreaterThan(-1)
+    expect(locatorWrite).toBeGreaterThan(witnessWrite)
+    expect(terminalMaintenanceRunMock).toHaveBeenCalledOnce()
+    expect(terminalMaintenanceRunMock.mock.invocationCallOrder[0]).toBeGreaterThan(fake.client.query.mock.invocationCallOrder[locatorWrite]!)
+    expect(eligibleCandidateWriteMock).not.toHaveBeenCalled()
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("enables the v3 build refresh only through the fresh successful terminal commit", async () => {
+    const fake = makePool([], undefined, { linkedGraph: true, locatorColumns: true })
+    terminalMaintenanceRunMock.mockReset().mockResolvedValueOnce({ status: "maintained", projection: "exact" })
+      .mockResolvedValueOnce({ status: "invalidated", reason: "coverage_unavailable", generation: "12" })
+    await expect(commitTurnTerminal(fake.pool, input, undefined, explicitBuildOptIn)).resolves.toMatchObject({ status: "completed" })
+    expect(terminalHistoryPrepareCallMock).toHaveBeenCalledOnce()
+    expect(terminalHistoryPrepareCallMock.mock.calls[0]?.[3]).toBe(explicitBuildOptIn)
+    expect(terminalHistoryPrepareCallMock.mock.calls[0]?.[4]).toBe(true)
+    expect(terminalBuildRefreshPrepareMock).toHaveBeenCalledOnce()
+    expect(terminalBuildRefreshPrepareMock.mock.calls[0]?.[0]).toBe(fake.client)
+    expect(terminalBuildRefreshStageMock).toHaveBeenCalledOnce()
+    expect(terminalBuildRefreshStageMock.mock.calls[0]?.[4]).toEqual({ status: "invalidated", reason: "coverage_unavailable", generation: "12" })
+    expect(terminalBuildRefreshStageMock.mock.invocationCallOrder[0]).toBeGreaterThan(terminalMaintenanceRunMock.mock.invocationCallOrder[1]!)
+  })
+
+  it("rolls back a fresh completion when the generation refresh intent cannot be confirmed", async () => {
+    const fake = makePool([], undefined, { linkedGraph: true, locatorColumns: true })
+    const failure = new Error("refresh intent readback failed")
+    terminalMaintenanceRunMock.mockReset().mockResolvedValueOnce({ status: "maintained", projection: "exact" })
+      .mockResolvedValueOnce({ status: "invalidated", reason: "coverage_unavailable", generation: "12" })
+    terminalBuildRefreshStageMock.mockRejectedValueOnce(failure)
+    await expect(commitTurnTerminal(fake.pool, input, undefined, explicitBuildOptIn)).rejects.toBe(failure)
+    expect(fake.calls.some(({ sql }) => sql === "ROLLBACK")).toBe(true)
+    expect(fake.calls.some(({ sql }) => sql === "COMMIT")).toBe(false)
+  })
+
+  it("maintains a new raw witness even when no linked graph locator was written", async () => {
+    const fake = makePool([], undefined, { locatorColumns: true })
+    await expect(commitTurnTerminal(fake.pool, input, undefined, terminalMaintenanceOptIn)).resolves.toMatchObject({ status: "completed" })
+    const witness = [...fake.events.values()].find(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)
+    expect(witness).toBeDefined()
+    expect(fake.calls.some(({ sql }) => sql.startsWith('UPDATE "agent_turns" SET "terminalEventId"'))).toBe(false)
+    expect(terminalMaintenanceRunMock).toHaveBeenCalledOnce()
+    const witnessWrite = fake.calls.findIndex(({ sql, values }) => sql.startsWith('INSERT INTO "agent_events"') && values?.[0] === witness?.id)
+    expect(terminalMaintenanceRunMock.mock.invocationCallOrder[0]).toBeGreaterThan(fake.client.query.mock.invocationCallOrder[witnessWrite]!)
+  })
+
+  it("does not maintain receipt replays and rolls back if first-commit maintenance fails", async () => {
+    const replayFake = makePool([], undefined, { linkedGraph: true, locatorColumns: true })
+    await commitTurnTerminal(replayFake.pool, input, undefined, terminalMaintenanceOptIn)
+    terminalMaintenanceRunMock.mockClear()
+    await commitTurnTerminal(replayFake.pool, input, undefined, terminalMaintenanceOptIn)
+    expect(terminalMaintenancePrepareMock).toHaveBeenCalledTimes(2)
+    expect(terminalMaintenanceRunMock).not.toHaveBeenCalled()
+    expect(replayFake.calls.slice(-1)[0]?.sql).toBe("COMMIT")
+
+    const failure = new Error("terminal maintenance failed")
+    terminalMaintenanceRunMock.mockRejectedValueOnce(failure)
+    const failed = makePool([], undefined, { linkedGraph: true, locatorColumns: true })
+    await expect(commitTurnTerminal(failed.pool, input, undefined, terminalMaintenanceOptIn)).rejects.toBe(failure)
+    expect(failed.calls.some(({ sql }) => sql === "ROLLBACK")).toBe(true)
+    expect(failed.calls.some(({ sql }) => sql === "COMMIT")).toBe(false)
+  })
+
+  it("commits successfully with its normal witness when an opted-in Root lacks a linked graph", async () => {
+    const fake = makePool()
+    await expect(commitTurnTerminal(fake.pool, input, undefined, locatorOptIn)).resolves.toMatchObject({ status: "completed" })
+    expect(fake.calls.filter(({ sql }) => sql.startsWith('SELECT graph."id"'))).toHaveLength(1)
+    expect(fake.calls.some(({ sql }) => sql.includes("terminalWitnessXid8"))).toBe(false)
+    expect([...fake.events.values()].find(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)?.payload)
+      .toMatchObject({ boundary: "root_terminal", xid8: terminalXid8 })
+    expect(fake.calls.at(-1)?.sql).toBe("COMMIT")
+  })
+
+  it("rolls back the surrounding successful terminal transaction on a locator write conflict", async () => {
+    const fake = makePool([], undefined, { linkedGraph: true, locatorColumns: true, failLocatorWrite: true })
+    await expect(commitTurnTerminal(fake.pool, input, undefined, locatorOptIn)).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(fake.calls.some(({ sql }) => sql.startsWith('UPDATE "agent_turns" SET "terminalEventId"'))).toBe(true)
+    expect(fake.calls.filter(({ sql }) => ["BEGIN", "COMMIT", "ROLLBACK"].includes(sql)).map(({ sql }) => sql)).toEqual(["BEGIN", "ROLLBACK"])
+    expect(fake.client.release).toHaveBeenCalledTimes(1)
+  })
+
+  it("rolls back terminal receipts and locator when the opted-in candidate is incompatible", async () => {
+    eligibleCandidateWriteMock.mockResolvedValueOnce({ status: "incompatible", reason: "locator_mismatch" })
+    const fake = makePool([], undefined, { linkedGraph: true, locatorColumns: true })
+    await expect(commitTurnTerminal(fake.pool, input, undefined, dualWriteOptIn))
+      .rejects.toMatchObject({ code: "persistence_conflict" })
+
+    const candidateOrder = eligibleCandidateWriteMock.mock.invocationCallOrder[0]!
+    const requiredBeforeCandidate = [
+      fake.calls.findIndex(({ sql }) => sql.includes('UPDATE "sub_agent_tasks" SET "status" = \'completed\'')),
+      fake.calls.findIndex(({ sql }) => sql.includes('UPDATE "agent_turns" SET "status" = \'completed\'')),
+      fake.calls.findIndex(({ sql }) => sql.includes("INSERT INTO \"agent_events\"")),
+      fake.calls.findIndex(({ sql }) => sql.startsWith('INSERT INTO "agent_outbox"')),
+      fake.calls.findIndex(({ sql }) => sql.startsWith('UPDATE "agent_turns" SET "terminalEventId"')),
+    ]
+    const witness = [...fake.events.values()].find(event => event.type === ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE)
+    const witnessOutboxCheck = fake.calls.findIndex(({ sql, values }) => sql.startsWith('SELECT "id","topic","aggregateId","idempotencyKey","payload" FROM "agent_outbox"')
+      && values?.[0] === `agent-event:${String(witness?.id)}`)
+    expect(requiredBeforeCandidate.every(index => index >= 0)).toBe(true)
+    expect(requiredBeforeCandidate.every(index => fake.client.query.mock.invocationCallOrder[index]! < candidateOrder)).toBe(true)
+    expect(witness).toMatchObject({ type: ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE })
+    expect(witnessOutboxCheck).toBeGreaterThan(-1)
+    expect(fake.client.query.mock.invocationCallOrder[witnessOutboxCheck]!).toBeLessThan(candidateOrder)
+    expect(eligibleCandidateWriteMock.mock.calls[0]?.[0]).toBe(fake.client)
+    expect(eligibleCandidateWriteMock.mock.calls[0]?.[1]).toEqual({
+      userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId,
+    })
+    expect(eligibleCandidateWriteMock.mock.calls[0]?.[2]).toMatchObject({ userId: owner.userId, xid8: terminalXid8 })
+    expect(fake.calls.filter(({ sql }) => ["BEGIN", "COMMIT", "ROLLBACK"].includes(sql)).map(({ sql }) => sql))
+      .toEqual(["BEGIN", "ROLLBACK"])
+    expect(fake.client.release).toHaveBeenCalledOnce()
   })
 
   it("rolls back Root and Turn completion when the terminal receipt cannot be projected", async () => {
@@ -1184,7 +1483,9 @@ describe("atomic Turn terminal commit", () => {
     await expect(commitTurnTerminal(otherSession.pool, input)).resolves.toMatchObject({ status: "completed", finalItemId: input.finalItemId })
 
     const wrongOwner = makePool()
-    await expect(commitTurnTerminal(wrongOwner.pool, { ...input, owner: { ...owner, userId: "user-other" } })).rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    await expect(commitTurnTerminal(wrongOwner.pool, { ...input, owner: { ...owner, userId: "user-other" } }, undefined, locatorOptIn))
+      .rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    expect(wrongOwner.calls.some(touchesTerminalLocator)).toBe(false)
     expect(wrongOwner.calls.some(({ sql }) => /INSERT INTO "agent_(items|events|outbox)"|UPDATE "(sub_agent_tasks|agent_turns)"/.test(sql))).toBe(false)
   })
 })

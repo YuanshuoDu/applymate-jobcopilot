@@ -1,7 +1,7 @@
 import { linkAbortSignals } from "../interrupt/bridge.js"
 import { RootAbortController } from "../interrupt/registry.js"
 import { isSessionPauseRequestedError } from "../session-gate.js"
-import { claimApprovedFillTerminalLease, getApprovedFillTerminalClaim } from "./approved-fill-terminal-claim.js"
+import { claimApprovedFillTerminalLease, getApprovedFillTerminalClaim, hasApprovedFillTerminalCandidateState } from "./approved-fill-terminal-claim.js"
 import { claimApprovedFillSettledTerminalLease, hasSettledApprovedFillCandidate, protectedApprovedFillSettledTerminalAdmission } from "./approved-fill-settled-terminal-claim.js"
 import { claimTurnLease, expireTurnLease, releaseTurnLease, TurnLeaseError, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { turnJobId } from "./recovery-scanner-common.js"
@@ -34,6 +34,8 @@ export async function claimCanonicalTurnQueueLease(input: Readonly<{
     if (generation !== undefined) {
       const lease = await claimApprovedFillTerminalLease({ pool, payload, now: now(), leaseMs, dispatchGeneration: generation })
       if (lease) return lease
+    } else if (await hasApprovedFillTerminalCandidateState(pool, payload)) {
+      return null
     }
   }
   if (input.approvedFillTerminalAdmission === protectedApprovedFillSettledTerminalAdmission) {

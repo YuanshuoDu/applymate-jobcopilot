@@ -9,7 +9,7 @@ import { protocolScope } from "../approval/types.js"
 import type { CanonicalApprovedApplicationSubmitResumeProof } from "../canonical-approved-application-submit-resume-proof.js"
 import { hashArtifactContent } from "../subagents/artifact-adapters.js"
 import { APPLICATION_FILLER_TEMPLATE_ID } from "../subagents/role-policy.js"
-import { claimApprovedFillTerminalLease, getApprovedFillTerminalClaim } from "./approved-fill-terminal-claim.js"
+import { claimApprovedFillTerminalLease, getApprovedFillTerminalClaim, hasApprovedFillTerminalCandidateState } from "./approved-fill-terminal-claim.js"
 import type { LeasePool, TurnJobPayload, TurnLease } from "./lease.js"
 
 const { readProof, loadGraph, readReviewedArtifact, settledClaim } = vi.hoisted(() => ({
@@ -52,6 +52,7 @@ const dispatch = { id: "turn-dispatch-1", topic: "agent.turn.dispatch", aggregat
 function fixture(options: {
   scopeDenied?: "owner" | "session" | "turn" | "root" | "dispatch"
   waitShapeRows?: readonly Row[]
+  fillStateRows?: readonly Row[]
   lockedSession?: Row
   request?: TurnJobPayload
   events?: readonly Row[]
@@ -73,6 +74,7 @@ function fixture(options: {
       rows: options.scopeDenied === "owner" ? [] : [{ userId: proof.userId, rootTaskId: proof.rootTaskId }],
     }
     if (sql.startsWith('SELECT 1 FROM "application_tasks" AS app')) return { rows: options.waitShapeRows ?? [{}] }
+    if (sql.startsWith('SELECT app."id" FROM "agent_turns" AS turn')) return { rows: options.fillStateRows ?? [] }
     if (sql.includes('SELECT "id", "userId", "status" FROM "agent_sessions"')) return {
       rows: options.scopeDenied === "session" ? [] : [options.lockedSession ?? {
         id: request.sessionId, userId: proof.userId, status: "waiting_for_user",
@@ -277,6 +279,25 @@ describe("approved Fill terminal claim", () => {
       workerTaskId: stored.workerTaskId, outboxId: stored.outboxId })
     expect(readReviewedArtifact).toHaveBeenCalledWith(test.client, expect.objectContaining({ sourceTurnId: "source-1", userId: proof.userId }))
     expect(test.query.mock.calls.at(-1)).toEqual(["COMMIT"])
+  })
+
+  it("recognizes an exact continuation state without claiming, locking, or checking completion proof", async () => {
+    const test = fixture({ fillStateRows: [{ id: proof.applicationTaskId }] })
+    await expect(hasApprovedFillTerminalCandidateState(test.input.pool, test.input.payload)).resolves.toBe(true)
+    const [sql, args] = test.query.mock.calls.find(([query]) => query.startsWith('SELECT app."id" FROM "agent_turns"'))!
+    expect(args).toEqual([payload.turnId, payload.sessionId, proof.userId])
+    expect(sql).toContain('app."fillTurnId"=turn."id"')
+    expect(sql).toContain('app."status"=\'waiting_for_authorization\' AND app."checkpoint"=\'form_filled\'')
+    expect(sql).toContain('app."status"=\'filling\' AND app."checkpoint"=\'submission_authorized\'')
+    expect(test.query.mock.calls.some(([sql]) => sql.includes("FOR UPDATE") || sql.startsWith('UPDATE "agent_turns"'))).toBe(false)
+    expect(test.query.mock.calls.at(-1)).toEqual(["COMMIT"])
+    expect(test.client.release).toHaveBeenCalledOnce()
+  })
+
+  it("does not classify a normal queued Fill as a terminal continuation candidate", async () => {
+    const test = fixture({ fillStateRows: [] })
+    await expect(hasApprovedFillTerminalCandidateState(test.input.pool, test.input.payload)).resolves.toBe(false)
+    expect(test.query.mock.calls.some(([sql]) => sql.startsWith('UPDATE "agent_turns"'))).toBe(false)
   })
 
   it.each([{ label: "missing", rows: [] }, { label: "ambiguous", rows: [{}, {}] }])(

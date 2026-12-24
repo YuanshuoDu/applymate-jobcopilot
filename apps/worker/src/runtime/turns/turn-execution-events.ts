@@ -1,8 +1,8 @@
 import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { randomUUID } from "node:crypto"
-
 import { signalWasInterrupted } from "../interrupt/registry.js"
 import type { FinalResponse } from "../finalizer.js"
+import { consumeTaskJobSourceProof } from "../tools/analyst-job-source-proof.js"
 import { toRepositoryJson, type JobSourceProofCompletion, type TurnEngineItemPhase, type TurnEngineItemStatus, type TurnEngineItemType } from "./turn-engine-types.js"
 import { executionId, executionKey, type ExecutionItemHandle, type TurnExecutionOptions } from "./turn-execution-types.js"
 import type { TurnEngineStep, TurnEngineToolCall, TurnEngineToolResult } from "./turn-engine-types.js"
@@ -11,31 +11,32 @@ import { STEERING_MARKER_EVENT_TYPE } from "../context/steering-marker.js"
 import { isSessionPauseRequestedError } from "../session-gate.js"
 import { projectWaitCallCompletionPayload } from "./turn-execution-wait-event-projection.js"
 import { DEPENDENCY_WAIT_BATCH_REJECTION_ITEM_KEY, DEPENDENCY_WAIT_BATCH_REJECTION_MARKER } from "./dependency-wait-batch-rejection.js"
-import { consumeScoutJobSourceProof } from "../tools/job-source-proof.js"
+import { createAgendaContextEventBinder } from "./turn-agenda-context-binding.js"
 
 type BatchAppendEntryBase = { correlationId: string; itemId: string | null; payload: unknown; key: string }
-export type BatchAppendEntry = (BatchAppendEntryBase & { type: typeof STEERING_MARKER_EVENT_TYPE; actor?: "system" })
-  | (BatchAppendEntryBase & { type: string; actor?: never })
-
+export type BatchAppendEntry = (BatchAppendEntryBase & { type: typeof STEERING_MARKER_EVENT_TYPE; actor?: "system" }) | (BatchAppendEntryBase & { type: string; actor?: never })
 export type PersistedToolExecutionReceipt = Readonly<{ toolCallId: string; toolName: string; input: RepositoryJsonValue
   callItem: Readonly<{ id: string; revision: number }>; resultItem: Readonly<{ id: string; revision: number }>
   result: Readonly<{ status: TurnEngineToolResult["status"]; output: RepositoryJsonValue; errorCode: string | null }> }>
-
 export class TurnExecutionEventWriter {
   private causationId: string | null = null
   private readonly key: string
+  private readonly contextBinder: ReturnType<typeof createAgendaContextEventBinder>
 
-  constructor(private readonly options: TurnExecutionOptions) { this.key = executionKey(options.identity) }
+  constructor(private readonly options: TurnExecutionOptions) { this.key = executionKey(options.identity); this.contextBinder = createAgendaContextEventBinder(options.identity) }
 
   seedCausationId(id: string): void { if (!id.trim()) throw new Error("event_causation_id_invalid"); this.causationId = id }
+  bindAgendaStepContext(context: Parameters<ReturnType<typeof createAgendaContextEventBinder>["bind"]>[0], enabled: boolean): void { this.contextBinder.bind(context, enabled) }
 
   async append(type: string, correlationId: string, itemId: string | null, payload: unknown, key: string): Promise<string> {
     const id = this.id(`event:${key}`)
     const causationId = this.causationId
     const mappedType = this.options.lifecycle?.mapEventType?.(type) ?? ownerEventType(this.options.identity.kind, type)
     const safePayload = type === "item.completed" ? projectWaitCallCompletionPayload(payload, itemId) : toRepositoryJson(payload)
-    const event = await this.options.store.appendEvent({ identity: this.options.identity, id, itemId, type: mappedType, correlationId, causationId,
-      idempotencyKey: `${this.key}:event:${key}`, payload: safePayload })
+    const input = { identity: this.options.identity, id, itemId, type: mappedType, correlationId, causationId,
+      idempotencyKey: `${this.key}:event:${key}`, payload: safePayload }
+    this.contextBinder.attach(input, mappedType)
+    const event = await this.options.store.appendEvent(input)
     this.causationId = event.id
     await this.notify({ id: event.id, type: mappedType, itemId, correlationId, causationId, payload: safePayload })
     return event.id
@@ -65,7 +66,6 @@ export class TurnExecutionEventWriter {
     }
     return ids
   }
-
   async startItem(input: { id: string; stepId: string | null; type: TurnEngineItemType; phase: TurnEngineItemPhase; content: unknown; now: Date }): Promise<ExecutionItemHandle> {
     const item = await this.options.store.createItem({ identity: this.options.identity, itemId: input.id, stepId: input.stepId, type: input.type, status: "started", phase: input.phase, content: toRepositoryJson(input.content), now: input.now })
     await this.append("item.started", input.stepId ?? this.options.identity.turnId, item.id, { itemId: item.id, type: input.type, phase: input.phase }, `item-started:${item.id}`)
@@ -115,12 +115,13 @@ export async function executeToolWithItems(
   onResultItemPersisted?: (receipt: PersistedToolExecutionReceipt) => void,
 ): Promise<TurnEngineToolResult> {
   const input = toRepositoryJson(call.arguments)
+  const toolVersion = options.toolVersionForCall?.(call.name) ?? "1"
   const rejectionMarker = options.dependencyWaitBatchRejected === true
     ? { [DEPENDENCY_WAIT_BATCH_REJECTION_ITEM_KEY]: DEPENDENCY_WAIT_BATCH_REJECTION_MARKER }
     : {}
   const callItem = await writer.startItem({
     id: itemId(options, `item:tool-call:${call.id}`), stepId: step.id, type: "tool_call", phase: null,
-    content: { toolCallId: call.id, toolName: call.name, toolVersion: "1", input, ...rejectionMarker }, now: now(),
+    content: { toolCallId: call.id, toolName: call.name, toolVersion, input, ...rejectionMarker }, now: now(),
   })
   onCallItemPersisted?.()
   const startKey = options.childWaitCallStartKey?.(step.id, call) ?? `tool-started:${call.id}`
@@ -130,7 +131,7 @@ export async function executeToolWithItems(
     if (!isSessionPauseRequestedError(error)) throw error
     const interruptedCall = { toolCallId: call.id, toolName: call.name, status: "interrupted", errorCode: "session_pause_requested" }
     const interruptedPrivateCall = options.dependencyWaitBatchRejected === true
-      ? { ...interruptedCall, toolVersion: "1", input, ...rejectionMarker }
+      ? { ...interruptedCall, toolVersion, input, ...rejectionMarker }
       : interruptedCall
     await writer.updateItem(callItem, "interrupted", interruptedPrivateCall, now(), "tool-start-denied", interruptedCall)
     throw error
@@ -143,18 +144,21 @@ export async function executeToolWithItems(
       scope: options.scope, sessionId: options.identity.sessionId, turnId: options.identity.turnId, stepId: step.id,
       taskId: options.identity.taskId, rootTaskId: options.identity.rootTaskId, actorRole: options.actorRole,
       signal: options.signal ?? new AbortController().signal, capabilities: options.capabilities,
-      call: { id: call.id, toolName: call.name, toolVersion: "1", input: call.arguments },
+      call: { id: call.id, toolName: call.name, toolVersion, input: call.arguments },
     })
   } catch (error: unknown) {
     if (signalWasInterrupted(options.signal ?? new AbortController().signal)) throw error
     if (isSessionPauseRequestedError(error)) {
       pauseError = error
-      result = { id: call.id, toolName: call.name, toolVersion: "1", status: "failed", errorCode: "session_pause_requested" }
-    } else result = { id: call.id, toolName: call.name, toolVersion: "1", status: "failed", errorCode: "tool_execution_failed" }
+      result = { id: call.id, toolName: call.name, toolVersion, status: "failed", errorCode: "session_pause_requested" }
+    } else result = { id: call.id, toolName: call.name, toolVersion, status: "failed", errorCode: "tool_execution_failed" }
+  }
+  if (toolVersion === "2" && (result.id !== call.id || result.toolName !== call.name || result.toolVersion !== toolVersion)) {
+    result = { id: call.id, toolName: call.name, toolVersion, status: "failed", errorCode: "tool_result_identity_mismatch" }
   }
   const sourceDraft = result.status === "completed" && result.errorCode === null && options.identity.kind === "task"
     && options.actorRole === "subagent" && !options.signal?.aborted && result.id === call.id && result.toolName === call.name && result.toolVersion === "1"
-    ? consumeScoutJobSourceProof(result.output, { id: call.id, toolName: call.name, toolVersion: "1", scope: options.scope,
+    ? consumeTaskJobSourceProof(result.output, { id: call.id, toolName: call.name, toolVersion: "1", scope: options.scope,
       sessionId: options.identity.sessionId, turnId: options.identity.turnId, stepId: step.id,
       taskId: options.identity.taskId, rootTaskId: options.identity.rootTaskId, actorRole: options.actorRole,
       ownerId: options.identity.ownerId, attemptCount: options.identity.attemptCount }) : null
@@ -243,7 +247,4 @@ export async function publishFinalResponse(
 
 function itemId(options: TurnExecutionOptions, prefix: string): string { const scoped = executionId(options.identity, prefix); return options.idFactory?.(scoped) ?? `${scoped}:${randomUUID()}` }
 
-function ownerEventType(kind: TurnExecutionOptions["identity"]["kind"], type: string): string {
-  if (kind === "turn" || !type.startsWith("turn.")) return type
-  return `task.${type.slice("turn.".length)}`
-}
+function ownerEventType(kind: TurnExecutionOptions["identity"]["kind"], type: string): string { if (kind === "turn" || !type.startsWith("turn.")) return type; return `task.${type.slice("turn.".length)}` }

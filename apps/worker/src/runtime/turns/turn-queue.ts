@@ -15,24 +15,20 @@ import {
   type TurnLease,
 } from "./lease.js"
 import { TurnHeartbeat } from "./heartbeat.js"
-import {
-  classifyTurnFailure,
-  recordTurnDlq,
-  TURN_MAX_ATTEMPTS,
-} from "./dlq.js"
+import { recordTurnDlq, TURN_MAX_ATTEMPTS } from "./dlq.js"
 import {
   persistTurnDispatch,
   turnJobId,
   type TurnDispatchQueue,
 } from "./recovery-scanner.js"
 import { linkAbortSignals } from "../interrupt/bridge.js"
-import { RootAbortController, signalWasInterrupted, type RootAbortControllerRegistry } from "../interrupt/registry.js"
-import { isSessionPauseRequestedError } from "../session-gate.js"
-import { releaseTurnLeaseForPause } from "./pause-lease-release.js"
+import { RootAbortController, type RootAbortControllerRegistry } from "../interrupt/registry.js"
 import { interruptPollInterval, safePersistedInterrupt, startInterruptProbe, TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
 import { attachTurnDispatchStateProbe } from "./recovery-scanner-common.js"
-import { assertCanonicalAutomationMode, releaseCommittedQuestionSteeringRefresh } from "./turn-queue-state-refresh.js"
+import { assertCanonicalAutomationMode } from "./turn-queue-state-refresh.js"
 import { claimCanonicalTurnQueueLease, markTurnDispatchClaimed, runClaimedApprovedFillTerminalQueueJob, type ApprovedFillTerminalAdmission } from "./turn-queue-admission.js"
+import type { TerminalLocatorOptIn } from "./turn-engine-terminal-history.js"
+import { executeAndSettleClaimedTurn } from "./turn-queue-terminal-settlement.js"
 
 export { TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
 export { markTurnDispatchClaimed } from "./turn-queue-admission.js"
@@ -86,6 +82,7 @@ export interface RunTurnJobOptions {
   isInterrupted?: (lease: TurnLease) => Promise<boolean>
   /** Bounded cross-process Stop probe interval; omitted means no probe. */
   interruptPollMs?: number
+  terminalLocatorOptions?: Extract<TerminalLocatorOptIn, { readonly maintainEligibleDirectory: true }> // Private capability returned only by the canonical runtime.
 }
 
 /** The BullMQ processor. Database ownership is established before execute(). */
@@ -130,59 +127,10 @@ export async function runTurnJob(
   const root = options.interrupts?.getOrCreate(target) ?? (options.isInterrupted ? new RootAbortController(target) : undefined)
   const linked = root ? linkAbortSignals([heartbeat.signal, root.signal]) : { signal: heartbeat.signal, dispose: () => undefined }
   const stopInterruptProbe = root ? startInterruptProbe(options, lease, root, pollIntervalMs) : () => undefined
-  active.add({
-    lease,
-    abort: async () => {
-      await heartbeat.abort("Turn interrupted by Worker shutdown")
-    },
-  })
+  active.add({ lease, abort: async () => { await heartbeat.abort("Turn interrupted by Worker shutdown") } })
   heartbeat.start()
-
   try {
-    const result = await Promise.race([
-      options.execute({ lease, signal: linked.signal }),
-      heartbeat.lost.then((error) => { throw error }),
-    ])
-    if (result.status === "waiting_for_dependency" && result.waitId && options.waitHandoff) {
-      await options.waitHandoff({ lease: heartbeat.currentLease, waitId: result.waitId, now: options.now?.() ?? new Date() })
-      return result
-    }
-    const released = await releaseTurnLease(options.pool, heartbeat.currentLease, result.status, options.now?.() ?? new Date())
-    if (!released && (root?.stopped || await safePersistedInterrupt(options.pool, heartbeat.currentLease, options.isInterrupted))) {
-      return { status: "interrupted", summary: "Turn stopped by a persisted interrupt" }
-    }
-    if (!released) throw new TurnLeaseError("lease_lost", "Turn lease was fenced before completion")
-    return result
-  } catch (error: unknown) {
-    if (isSessionPauseRequestedError(error)) {
-      await releaseTurnLeaseForPause(options.pool, heartbeat.currentLease, options.now?.() ?? new Date()).catch(() => undefined)
-      return { status: "requeued", reasonCode: "session_pause_requested" }
-    }
-    if (root?.stopped || signalWasInterrupted(linked.signal)) {
-      await releaseTurnLease(options.pool, heartbeat.currentLease, "interrupted", options.now?.() ?? new Date()).catch(() => undefined)
-      return { status: "interrupted", summary: "Turn stopped by a persisted interrupt" }
-    }
-    if (error instanceof TurnLeaseError && error.code === "lease_lost" && await safePersistedInterrupt(options.pool, heartbeat.currentLease, options.isInterrupted)) {
-      await releaseTurnLease(options.pool, heartbeat.currentLease, "interrupted", options.now?.() ?? new Date()).catch(() => undefined)
-      return { status: "interrupted", summary: "Turn stopped by a persisted interrupt" }
-    }
-    const refreshHandoff = await releaseCommittedQuestionSteeringRefresh(
-      error, options.pool, heartbeat.currentLease, options.now?.() ?? new Date())
-    if (refreshHandoff) return refreshHandoff
-    const decision = classifyTurnFailure(error, job.attemptsMade, TURN_MAX_ATTEMPTS)
-    if (decision.disposition === "skip") return { status: "skipped", reasonCode: decision.reasonCode }
-    if (decision.disposition === "retry") {
-      if (decision.reasonCode === "lease_lost") {
-        // Child leases recover independently during the Turn ownership handoff.
-        await expireTurnLease(options.pool, heartbeat.currentLease, options.now?.() ?? new Date()).catch(() => undefined)
-        return { status: "requeued", reasonCode: decision.reasonCode }
-      }
-      await releaseTurnLease(options.pool, heartbeat.currentLease, "queued", options.now?.() ?? new Date()).catch(() => undefined)
-      throw error
-    }
-    await recordTurnDlq(options.pool, payload, job.attemptsMade + 1, decision.reasonCode, error)
-    await releaseTurnLease(options.pool, heartbeat.currentLease, "failed", options.now?.() ?? new Date()).catch(() => undefined)
-    return { status: "dead_lettered", reasonCode: decision.reasonCode }
+    return await executeAndSettleClaimedTurn(options, job.attemptsMade, heartbeat, root, linked.signal)
   } finally {
     stopInterruptProbe()
     linked.dispose()
@@ -223,6 +171,7 @@ export function createTurnQueue(options: TurnQueueOptions): { queue: TurnQueueLi
       heartbeatMs: options.heartbeatMs,
       interruptPollMs: options.interruptPollMs,
       isInterrupted: options.isInterrupted ?? (lease => safePersistedInterrupt(options.pool, lease)),
+      terminalLocatorOptions: options.terminalLocatorOptions,
     }),
     // Queue-wide stalled recovery needs two passes; the Turn fallback targets about 60 seconds.
     { connection: redisConnection, concurrency: 1, skipVersionCheck: true, ...workerPollingOptions(process.env, 30_000) },

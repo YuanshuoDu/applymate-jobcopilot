@@ -22,6 +22,30 @@ export function getApprovedFillTerminalClaim(lease: TurnLease): ApprovedFillTerm
   return claims.get(lease) ?? getApprovedFillSettledTerminalClaim(lease)
 }
 
+/** Detects an exact Fill state that must not fall through to ordinary execution without a dispatch generation. */
+export async function hasApprovedFillTerminalCandidateState(pool: LeasePool, input: TurnJobPayload): Promise<boolean> {
+  const payload = parseTurnJobPayload(input)
+  if (!payload || !Object.values(payload).every(validId)) return false
+  return transaction(pool, null, async client => {
+    const owner = await client.query<Row>(`SELECT session."userId", turn."rootTaskId" FROM "agent_sessions" AS session
+      JOIN "agent_turns" AS turn ON turn."sessionId"=session."id" AND turn."userId"=session."userId"
+      WHERE session."id"=$1 AND turn."id"=$2 AND session."status" IN ('running','waiting_for_user')
+        AND turn."status"='queued' AND turn."source"='user' AND turn."rootTaskId" IS NOT NULL
+        AND (turn."executionMode"='canonical_task_graph' OR turn."executionMode" IS NULL) LIMIT 2`, [payload.sessionId, payload.turnId])
+    const { userId, rootTaskId } = owner.rows[0] ?? {}
+    if (owner.rows.length !== 1 || !validId(userId) || !validId(rootTaskId)) return false
+    await client.query("SELECT set_config($1, $2, true)", ["app.user_id", userId])
+    const candidate = await client.query<Row>(`SELECT app."id" FROM "agent_turns" AS turn
+      JOIN "application_tasks" AS app ON app."fillTurnId"=turn."id"
+      WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3
+        AND app."userId"=$3 AND app."sessionId"=$2 AND app."fillTurnUserId"=$3 AND app."fillTurnSessionId"=$2
+        AND ((app."status"='waiting_for_authorization' AND app."checkpoint"='form_filled')
+          OR (app."status"='filling' AND app."checkpoint"='submission_authorized')) LIMIT 2`,
+    [payload.turnId, payload.sessionId, userId])
+    return candidate.rows.length > 0
+  })
+}
+
 /** Claims a queued Fill in a running or derived waiting Session only after proving its approved wake. */
 export async function claimApprovedFillTerminalLease(input: Readonly<{
   pool: LeasePool; payload: TurnJobPayload; now: Date; leaseMs: number; dispatchGeneration?: number

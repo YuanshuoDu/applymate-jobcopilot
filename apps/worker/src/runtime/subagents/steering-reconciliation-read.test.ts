@@ -575,7 +575,7 @@ describe("durable steering reconciliation reader", () => {
     expect(f.query.mock.calls[0]?.[0]).toContain("pg_current_xact_id_if_assigned()")
     expect(f.query.mock.calls.some(([sql]) => sql.includes("session.pause_requested"))).toBe(false)
     const rootLock = f.query.mock.calls.find(([sql]) => sql.includes("FOR UPDATE OF task"))
-    expect(rootLock?.[1]).toEqual([scope.rootTaskId, scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, scope.turnLeaseOwner, 1])
+    expect(rootLock?.[1]).toEqual([scope.rootTaskId, scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, scope.turnLeaseOwner, 1, false])
     await expect(assertTerminalPlanningRootHasNoUnresolvedSteering(f.client, ["agent.plan"], f.readScope, f.admission))
       .rejects.toThrow("steering_reconciliation_pending")
     f.leases.parentLeaseValid = false
