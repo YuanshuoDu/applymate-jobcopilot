@@ -1365,6 +1365,7 @@ const MULTIPART_ROUTE_GATE_PHASE_PREFIX = "REVIEWED_MULTIPART_GATE_PHASE "
 const MULTIPART_APPLY_JOB_STATE_PREFIX = "REVIEWED_MULTIPART_APPLY_JOB_STATE "
 const MULTIPART_APPLY_JOB_MATCH_PREFIX = "REVIEWED_MULTIPART_APPLY_JOB_MATCH "
 const MULTIPART_ATTEMPT_FAILURE_PREFIX = "REVIEWED_MULTIPART_ATTEMPT_FAILURE_COMMITTED "
+const MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX = "REVIEWED_MULTIPART_ATTEMPT_FAILURE_STARTED "
 const MULTIPART_ATTEMPT_FAILURE_CODES = ["browser_412", "browser_manual", "browser_failed", "stale_artifact",
   "submission_guard_denied", "reviewed_submission_invalid", "reviewed_submission_adapter_unavailable", "provider_invalid_response", "other"] as const
 const MULTIPART_ATTEMPT_FAILURE_OUTCOMES = ["row_updated", "no_row_updated", "multiple_rows_updated", "row_count_unavailable"] as const
@@ -1457,6 +1458,17 @@ function multipartAttemptFailureWritesProjection(lines: readonly string[] | unde
       outcome: match[2] as typeof MULTIPART_ATTEMPT_FAILURE_OUTCOMES[number] })
   }
   return { state: "observed" as const, writes }
+}
+
+function multipartAttemptFailureOrderProjection(lines: readonly string[] | undefined) {
+  if (!lines) return { state: "unavailable" as const }
+  const starts = lines.filter(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX))
+  if (starts.length > 8 || starts.some(line => !MULTIPART_ATTEMPT_FAILURE_CODES.includes(
+    line.slice(MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX.length) as typeof MULTIPART_ATTEMPT_FAILURE_CODES[number]))) return { state: "invalid" as const }
+  const fenceIndex = lines.findIndex(line => line === MULTIPART_ROUTE_GATE_PHASE_PREFIX + "fence_inactive")
+  if (fenceIndex < 0) return { state: starts.length ? "fence_unobserved" as const : "unobserved" as const }
+  const firstStartIndex = lines.findIndex(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX))
+  return { state: "observed" as const, failureStartCount: boundedCount(starts.length), failureStartedBeforeFence: firstStartIndex >= 0 && firstStartIndex < fenceIndex }
 }
 
 type MultipartAttemptTimelineSample = Readonly<{
@@ -1798,6 +1810,23 @@ describe("multipart committed failure-write projection", () => {
       .toEqual({ state: "invalid" })
     expect(multipartAttemptFailureWritesProjection(Array.from({ length: 9 }, () =>
       `${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_manual row_updated`))).toEqual({ state: "invalid" })
+  })
+})
+
+describe("multipart failure-write ordering projection", () => {
+  it("keeps only bounded counts and order relative to the exact fence denial", () => {
+    const start = `${MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX}browser_manual`
+    const fence = `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_inactive`
+    expect(multipartAttemptFailureOrderProjection([start, fence])).toEqual({
+      state: "observed", failureStartCount: "one", failureStartedBeforeFence: true,
+    })
+    expect(multipartAttemptFailureOrderProjection([fence, start])).toEqual({
+      state: "observed", failureStartCount: "one", failureStartedBeforeFence: false,
+    })
+    expect(multipartAttemptFailureOrderProjection([start])).toEqual({ state: "fence_unobserved" })
+    expect(multipartAttemptFailureOrderProjection([])).toEqual({ state: "unobserved" })
+    expect(multipartAttemptFailureOrderProjection([`${MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX}private`])).toEqual({ state: "invalid" })
+    expect(multipartAttemptFailureOrderProjection(Array.from({ length: 9 }, () => start))).toEqual({ state: "invalid" })
   })
 })
 
@@ -3551,11 +3580,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           : { state: "not_applicable" as const }
         const attemptTimeline = await attemptTimelineObserver?.stop() ?? { state: "unavailable" as const }
         const failureWrites = multipartAttemptFailureWritesProjection(submitWorker.lines)
+        const failureOrder = multipartAttemptFailureOrderProjection(submitWorker.lines)
         throw new Error(`Reviewed multipart receiver did not accept: ${categories.at(-1) ?? "no_receiver_outcome"}; `
           + `release=${releases.at(-1) ?? "unobserved"}; releasePhases=${JSON.stringify(releasePhases)}; `
           + `receiverPhases=${JSON.stringify(receiverPhases)}; capture=${JSON.stringify(captureProjection)}; `
           + `routeGate=${JSON.stringify(routeGateProjection)}; applyJob=${JSON.stringify(applyJobState)}; applyJobMatch=${JSON.stringify(applyJobMatch)}; `
-          + `fenceSnapshot=${JSON.stringify(fenceSnapshot)}; attemptTimeline=${JSON.stringify(attemptTimeline)}; `
+          + `fenceSnapshot=${JSON.stringify(fenceSnapshot)}; attemptTimeline=${JSON.stringify(attemptTimeline)}; failureOrder=${JSON.stringify(failureOrder)}; `
           + `attemptFailureWrites=${JSON.stringify(failureWrites)}`)
       }
       const routeGateProjection = multipartRouteGatePhaseProjection(submitWorker.lines)

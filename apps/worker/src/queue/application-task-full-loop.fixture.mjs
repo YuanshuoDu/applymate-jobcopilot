@@ -21,7 +21,7 @@ const stageObserver = process.env.APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST
 const SUBMISSION_FAILURE_CODES = new Set(["browser_412", "browser_manual", "browser_failed", "stale_artifact",
   "submission_guard_denied", "reviewed_submission_invalid", "reviewed_submission_adapter_unavailable", "provider_invalid_response"])
 function observeSettledSubmitFailureWrites(pool, report, readScope) {
-  let writeCount = 0
+  let writeCount = 0, startedCount = 0
   const wrappedClients = new WeakSet()
   const originalConnect = pool.connect
   const wrapClient = client => {
@@ -40,6 +40,10 @@ function observeSettledSubmitFailureWrites(pool, report, readScope) {
         : null
       const commit = typeof statement === "string" && /^\s*COMMIT\s*;?\s*$/i.test(statement)
       const rollback = typeof statement === "string" && /^\s*ROLLBACK\s*;?\s*$/i.test(statement)
+      if (failureCode && startedCount < 8) {
+        startedCount += 1
+        try { report("REVIEWED_MULTIPART_ATTEMPT_FAILURE_STARTED " + failureCode) } catch { /* Diagnostic only. */ }
+      }
       const result = originalQuery(...args)
       if (failureCode) return Promise.resolve(result).then(value => {
         const rowCount = value && typeof value === "object" && Number.isSafeInteger(value.rowCount) ? value.rowCount : null
