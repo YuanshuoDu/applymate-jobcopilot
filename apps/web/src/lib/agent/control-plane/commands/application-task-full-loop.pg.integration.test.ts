@@ -3505,7 +3505,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           ? multipartApplyJobMatchProjection(submitWorker.lines)
           : { state: "not_applicable" as const }
         const attemptTimeline = await attemptTimelineObserver?.stop() ?? { state: "unavailable" as const }
-        const failureWritePrefix = "REVIEWED_MULTIPART_ATTEMPT_FAILURE_WRITE "
+        const failureWritePrefix = "REVIEWED_MULTIPART_ATTEMPT_FAILURE_COMMITTED "
         const failureWriteCodes = submitWorker.lines.filter(line => line.startsWith(failureWritePrefix))
           .map(line => line.slice(failureWritePrefix.length))
           .filter(code => code === "other" || SAFE_SUBMISSION_ATTEMPT_ERROR_CODE_SET.has(code))

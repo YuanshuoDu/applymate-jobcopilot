@@ -27,19 +27,36 @@ function observeSettledSubmitFailureWrites(pool, report, readScope) {
   const wrapClient = client => {
     if (!client || typeof client !== "object" || typeof client.query !== "function" || wrappedClients.has(client)) return client
     wrappedClients.add(client)
+    const pendingFailureCodes = []
     const originalQuery = client.query.bind(client)
     client.query = function (...args) {
       const statement = args[0], values = args[1]
       const scope = readScope()
       const matchesScope = scope && Array.isArray(values) && values[1] === scope.userId && values[2] === scope.jobId
         && values[3] === scope.approvalId && values[4] === scope.constraintHash
-      if (matchesScope && writeCount < 8 && typeof statement === "string"
+      if (matchesScope && pendingFailureCodes.length < 8 && typeof statement === "string"
         && statement.includes('UPDATE "submission_attempt" SET "state" = \'failed\'')) {
-        writeCount += 1
         const code = Array.isArray(values) && typeof values[0] === "string" && SUBMISSION_FAILURE_CODES.has(values[0]) ? values[0] : "other"
-        report("REVIEWED_MULTIPART_ATTEMPT_FAILURE_WRITE " + code)
+        pendingFailureCodes.push(code)
       }
-      return originalQuery(...args)
+      const commit = typeof statement === "string" && /^\s*COMMIT\s*;?\s*$/i.test(statement)
+      const rollback = typeof statement === "string" && /^\s*ROLLBACK\s*;?\s*$/i.test(statement)
+      const result = originalQuery(...args)
+      if (!commit && !rollback) return result
+      return Promise.resolve(result).then(value => {
+        if (commit && writeCount < 8) {
+          for (const code of pendingFailureCodes) {
+            if (writeCount >= 8) break
+            writeCount += 1
+            report("REVIEWED_MULTIPART_ATTEMPT_FAILURE_COMMITTED " + code)
+          }
+        }
+        pendingFailureCodes.length = 0
+        return value
+      }, error => {
+        pendingFailureCodes.length = 0
+        throw error
+      })
     }
     return client
   }
