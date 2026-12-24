@@ -26,8 +26,13 @@ const FENCE_ROUTE_PHASES = [
   "fence_boundary_marker_write_inactive",
 ] as const
 
-export const REVIEWED_SUBMISSION_ROUTE_PHASES = [...BASE_ROUTE_PHASES, ...FENCE_ROUTE_PHASES] as const
+export const REVIEWED_SUBMISSION_RUNNER_PHASES = [
+  "reviewed_runner_started", "reviewed_runner_returned_route_work_present", "reviewed_runner_returned_route_work_absent",
+  "reviewed_runner_threw_route_work_present", "reviewed_runner_threw_route_work_absent",
+] as const
+export const REVIEWED_SUBMISSION_ROUTE_PHASES = [...BASE_ROUTE_PHASES, ...FENCE_ROUTE_PHASES, ...REVIEWED_SUBMISSION_RUNNER_PHASES] as const
 export type ReviewedSubmissionRoutePhase = typeof BASE_ROUTE_PHASES[number] | typeof FENCE_ROUTE_PHASES[number]
+  | typeof REVIEWED_SUBMISSION_RUNNER_PHASES[number]
 export function reviewedSubmissionFenceRoutePhase(diagnostic: ReviewedSubmitFenceDiagnostic): ReviewedSubmissionRoutePhase {
   return ("fence_" + diagnostic.phase + "_" + diagnostic.denial) as ReviewedSubmissionRoutePhase
 }
@@ -49,6 +54,34 @@ export function reportReviewedSubmissionRoutePhase(
 ): void {
   if (!observer || !isReviewedSubmissionRoutePhase(phase)) return
   try { observer(phase) } catch { /* Diagnostics cannot change the route decision. */ }
+}
+
+export function isReviewedSubmissionRunnerPhase(value: unknown): value is typeof REVIEWED_SUBMISSION_RUNNER_PHASES[number] {
+  return typeof value === "string" && (REVIEWED_SUBMISSION_RUNNER_PHASES as readonly string[]).includes(value)
+}
+
+export async function observeReviewedSubmissionRunner<T>(
+  run: () => Promise<T>, hasRouteWork: () => boolean, observer?: ReviewedSubmissionRoutePhaseObserver,
+): Promise<T> {
+  reportReviewedSubmissionRoutePhase(observer, "reviewed_runner_started")
+  try {
+    const result = await run()
+    reportReviewedSubmissionRoutePhase(observer, runnerOutcomePhase("returned", readRouteWork(hasRouteWork)))
+    return result
+  } catch (error: unknown) {
+    reportReviewedSubmissionRoutePhase(observer, runnerOutcomePhase("threw", readRouteWork(hasRouteWork)))
+    throw error
+  }
+}
+
+function runnerOutcomePhase(outcome: "returned" | "threw", routeWorkPresent: boolean): ReviewedSubmissionRoutePhase {
+  if (outcome === "returned") return routeWorkPresent
+    ? "reviewed_runner_returned_route_work_present" : "reviewed_runner_returned_route_work_absent"
+  return routeWorkPresent ? "reviewed_runner_threw_route_work_present" : "reviewed_runner_threw_route_work_absent"
+}
+
+function readRouteWork(hasRouteWork: () => boolean): boolean {
+  try { return hasRouteWork() } catch { return false }
 }
 
 export function isReviewedSubmissionStartAck(value: unknown, attemptToken: string): value is ReviewedSubmissionStartAck {

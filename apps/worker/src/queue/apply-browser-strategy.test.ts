@@ -89,7 +89,8 @@ describe("private reviewed strategy admission", () => {
     const attempt = context("greenhouse");
     const ordinary = vi.fn();
     const reviewed = vi.fn().mockResolvedValue({ result: { status: "manual", durationMs: 1 }, receipt: { status: "received", attemptToken } });
-    const release = protectedRelease();
+    const observeRoutePhase = vi.fn();
+    const release = Object.assign(protectedRelease(), { observeRoutePhase });
     await runApplySubmitStrategy(attempt, page, ordinary, { attemptToken, run: reviewed, release });
     const provider = createTool.mock.calls[0]?.[0].submitReviewed;
     expect(provider).toBeTypeOf("function");
@@ -109,10 +110,32 @@ describe("private reviewed strategy admission", () => {
     attempt.state.submissionRequestStarted = true;
     acknowledge();
     await expect(result).resolves.toEqual({ confirmationId: "application:task" });
+    expect(observeRoutePhase.mock.calls).toEqual([
+      ["reviewed_runner_started"], ["reviewed_runner_returned_route_work_absent"],
+      ["reviewed_runner_started"], ["reviewed_runner_returned_route_work_present"],
+    ]);
     expect(reviewed).toHaveBeenCalledWith({
       reviewedCoverLetter: text, approvedApplyUrl: applyUrl, signal: request.context.signal, beforeSubmit: request.beforeSubmit,
     }, release);
     expect(ordinary).not.toHaveBeenCalled();
+  });
+
+  it("reports a thrown reviewed runner with pending route work without changing the provider error", async () => {
+    const attempt = context("greenhouse");
+    let finishRouteWork!: () => void;
+    attempt.state.submissionRouteState.work = new Promise<void>(resolve => { finishRouteWork = resolve; });
+    const observeRoutePhase = vi.fn();
+    const release = Object.assign(protectedRelease(), { observeRoutePhase });
+    const reviewed = vi.fn().mockRejectedValue(new Error("private runner error"));
+    await runApplySubmitStrategy(attempt, page, vi.fn(), { attemptToken, run: reviewed, release });
+    const provider = createTool.mock.calls[0]?.[0].submitReviewed;
+    const request = { reviewedCoverLetter: text, target: { applyUrl }, artifact: {},
+      context: { signal: attempt.state.stopController.signal }, beforeSubmit: vi.fn() } as never;
+    await expect(provider!(request)).rejects.toMatchObject({ code: "browser_manual" });
+    expect(observeRoutePhase.mock.calls).toEqual([
+      ["reviewed_runner_started"], ["reviewed_runner_threw_route_work_present"],
+    ]);
+    finishRouteWork();
   });
 
   it.each(["foreign token", "unavailable", "fence uncertain"] as const)("does not confirm reviewed submit for %s", async failure => {

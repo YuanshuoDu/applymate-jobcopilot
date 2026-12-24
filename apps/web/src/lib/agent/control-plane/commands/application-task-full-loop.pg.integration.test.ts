@@ -1387,6 +1387,10 @@ const MULTIPART_ROUTE_GATE_PHASES = ["candidate_request", "foreign_page", "forei
     "attempt_id_missing", "attempt_identity_mismatch", "attempt_constraint_mismatch", "attempt_state_not_reserved", "approval_invalid",
     "approval_window_invalid", "start_marker_mismatch", "material_invalid", "stopped", "stopped_unproven", "superseded",
     "marker_write_inactive"].map(denial => "fence_" + phase + "_" + denial))]
+const MULTIPART_RUNNER_PHASE_PREFIX = "REVIEWED_MULTIPART_RUNNER_PHASE "
+const MULTIPART_RUNNER_PHASES = ["reviewed_runner_started", "reviewed_runner_returned_route_work_present",
+  "reviewed_runner_returned_route_work_absent", "reviewed_runner_threw_route_work_present", "reviewed_runner_threw_route_work_absent"] as const
+const MULTIPART_RUNNER_OUTCOMES = MULTIPART_RUNNER_PHASES.slice(1)
 const MULTIPART_CAPTURE_STAGES = ["request_body", "request_headers", "multipart_form", "attachment_binding", "bound"]
 const MULTIPART_CAPTURE_FAILURE_STAGES = ["none", "original_form_parse", "form_inspection", "request_file_read", "browser_file_evidence",
   "multipart_rebuild", "final_form_parse", "final_form_inspection", "final_file_read", "outer_capture"]
@@ -1423,6 +1427,18 @@ function multipartRouteGatePhaseProjection(lines: readonly string[] | undefined)
   const seen = new Set(phases)
   return { state: "observed" as const, candidateCount: boundedCount(phases.filter(phase => phase === "candidate_request").length),
     phases: MULTIPART_ROUTE_GATE_PHASES.filter(phase => seen.has(phase)) }
+}
+
+function multipartReviewedRunnerProjection(lines: readonly string[] | undefined) {
+  const records = (lines ?? []).filter(line => line.startsWith(MULTIPART_RUNNER_PHASE_PREFIX))
+  if (records.length > 8) return { state: "invalid" as const }
+  const phases = records.map(record => record.slice(MULTIPART_RUNNER_PHASE_PREFIX.length))
+  if (phases.some(phase => !MULTIPART_RUNNER_PHASES.includes(phase as typeof MULTIPART_RUNNER_PHASES[number]))) return { state: "invalid" as const }
+  const outcomes = phases.filter(phase => phase !== "reviewed_runner_started")
+  if (outcomes.length > 1 || phases.filter(phase => phase === "reviewed_runner_started").length > 1) return { state: "invalid" as const }
+  return { state: records.length ? "observed" as const : "unobserved" as const,
+    outcome: outcomes[0] as typeof MULTIPART_RUNNER_OUTCOMES[number] | undefined ?? "unobserved" as const,
+    runnerStarted: phases.includes("reviewed_runner_started") }
 }
 
 function multipartApplyJobStateProjection(lines: readonly string[] | undefined) {
@@ -1467,7 +1483,8 @@ function multipartAttemptFailureOrderProjection(lines: readonly string[] | undef
     line.slice(MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX.length) as typeof MULTIPART_ATTEMPT_FAILURE_CODES[number]))) return { state: "invalid" as const }
   const commits = lines.filter(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_PREFIX))
   const committedProjection = multipartAttemptFailureWritesProjection(lines)
-  if (committedProjection.state === "invalid") return { state: "invalid" as const }
+  const runnerProjection = multipartReviewedRunnerProjection(lines)
+  if (committedProjection.state === "invalid" || runnerProjection.state === "invalid") return { state: "invalid" as const }
   const fenceRequestedIndex = lines.findIndex(line => line === MULTIPART_ROUTE_GATE_PHASE_PREFIX + "fence_requested")
   const markerDenialIndex = lines.findIndex(line => line === MULTIPART_ROUTE_GATE_PHASE_PREFIX + "fence_marker_attempt_state_not_reserved")
   const fenceInactiveIndex = lines.findIndex(line => line === MULTIPART_ROUTE_GATE_PHASE_PREFIX + "fence_inactive")
@@ -1476,9 +1493,14 @@ function multipartAttemptFailureOrderProjection(lines: readonly string[] | undef
   }
   const firstStartIndex = lines.findIndex(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX))
   const firstCommitIndex = lines.findIndex(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_PREFIX))
+  const runnerOutcomeIndex = lines.findIndex(line => line.startsWith(MULTIPART_RUNNER_PHASE_PREFIX)
+    && MULTIPART_RUNNER_OUTCOMES.includes(line.slice(MULTIPART_RUNNER_PHASE_PREFIX.length) as typeof MULTIPART_RUNNER_OUTCOMES[number]))
   return { state: "observed" as const, failureStartCount: boundedCount(starts.length), failureCommitCount: boundedCount(commits.length),
     committedRowUpdatedCount: committedProjection.state === "observed"
       ? boundedCount(committedProjection.writes.filter(write => write.outcome === "row_updated").length) : "unobserved" as const,
+    runnerOutcome: runnerProjection.state === "observed" ? runnerProjection.outcome : "unobserved" as const,
+    failureStartedBeforeRunnerOutcome: runnerOutcomeIndex >= 0 && firstStartIndex >= 0 && firstStartIndex < runnerOutcomeIndex,
+    failureCommittedBeforeRunnerOutcome: runnerOutcomeIndex >= 0 && firstCommitIndex >= 0 && firstCommitIndex < runnerOutcomeIndex,
     failureStartedBeforeFenceRequest: firstStartIndex >= 0 && firstStartIndex < fenceRequestedIndex,
     failureCommittedBeforeFenceRequest: firstCommitIndex >= 0 && firstCommitIndex < fenceRequestedIndex,
     failureStartedBeforeMarkerDenial: firstStartIndex >= 0 && firstStartIndex < markerDenialIndex,
@@ -1788,6 +1810,20 @@ describe("multipart route gate phase projection", () => {
   })
 })
 
+describe("multipart reviewed runner projection", () => {
+  it("keeps only the fixed runner outcome phases and route-work presence", () => {
+    expect(multipartReviewedRunnerProjection([
+      `${MULTIPART_RUNNER_PHASE_PREFIX}reviewed_runner_started`,
+      `${MULTIPART_RUNNER_PHASE_PREFIX}reviewed_runner_returned_route_work_present`,
+    ])).toEqual({ state: "observed", outcome: "reviewed_runner_returned_route_work_present", runnerStarted: true })
+    expect(multipartReviewedRunnerProjection([])).toEqual({ state: "unobserved", outcome: "unobserved", runnerStarted: false })
+    expect(multipartReviewedRunnerProjection([`${MULTIPART_RUNNER_PHASE_PREFIX}private_input`])).toEqual({ state: "invalid" })
+    expect(multipartReviewedRunnerProjection([
+      `${MULTIPART_RUNNER_PHASE_PREFIX}reviewed_runner_started`, `${MULTIPART_RUNNER_PHASE_PREFIX}reviewed_runner_started`,
+    ])).toEqual({ state: "invalid" })
+  })
+})
+
 describe("multipart Apply job state projection", () => {
   it("keeps one fixed synthetic-job state and rejects missing, duplicate, or arbitrary output", () => {
     const line = `${MULTIPART_APPLY_JOB_STATE_PREFIX}failed_before_fence`
@@ -1834,23 +1870,32 @@ describe("multipart failure-write ordering projection", () => {
   it("keeps only bounded write counts and order around the exact fence denial", () => {
     const start = `${MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX}browser_manual`
     const commit = `${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_manual row_updated`
+    const runnerStarted = `${MULTIPART_RUNNER_PHASE_PREFIX}reviewed_runner_started`
+    const runnerReturned = `${MULTIPART_RUNNER_PHASE_PREFIX}reviewed_runner_returned_route_work_absent`
+    const runnerThrew = `${MULTIPART_RUNNER_PHASE_PREFIX}reviewed_runner_threw_route_work_present`
     const requested = `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_requested`
     const denied = `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_marker_attempt_state_not_reserved`
     const inactive = `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_inactive`
-    expect(multipartAttemptFailureOrderProjection([start, commit, requested, denied, inactive])).toEqual({
+    expect(multipartAttemptFailureOrderProjection([runnerStarted, requested, start, commit, runnerReturned, denied, inactive])).toEqual({
       state: "observed", failureStartCount: "one", failureCommitCount: "one", committedRowUpdatedCount: "one",
-      failureStartedBeforeFenceRequest: true, failureCommittedBeforeFenceRequest: true,
+      runnerOutcome: "reviewed_runner_returned_route_work_absent", failureStartedBeforeRunnerOutcome: true,
+      failureCommittedBeforeRunnerOutcome: true,
+      failureStartedBeforeFenceRequest: false, failureCommittedBeforeFenceRequest: false,
       failureStartedBeforeMarkerDenial: true, failureCommittedBeforeMarkerDenial: true,
       failureStartedBeforeFenceInactive: true, failureCommittedBeforeFenceInactive: true,
     })
-    expect(multipartAttemptFailureOrderProjection([requested, start, denied, commit, inactive])).toEqual({
+    expect(multipartAttemptFailureOrderProjection([requested, runnerStarted, runnerReturned, start, denied, commit, inactive])).toEqual({
       state: "observed", failureStartCount: "one", failureCommitCount: "one", committedRowUpdatedCount: "one",
+      runnerOutcome: "reviewed_runner_returned_route_work_absent", failureStartedBeforeRunnerOutcome: false,
+      failureCommittedBeforeRunnerOutcome: false,
       failureStartedBeforeFenceRequest: false, failureCommittedBeforeFenceRequest: false,
       failureStartedBeforeMarkerDenial: true, failureCommittedBeforeMarkerDenial: false,
       failureStartedBeforeFenceInactive: true, failureCommittedBeforeFenceInactive: true,
     })
-    expect(multipartAttemptFailureOrderProjection([requested, denied, start, inactive, commit])).toEqual({
+    expect(multipartAttemptFailureOrderProjection([requested, denied, runnerStarted, start, inactive, runnerThrew, commit])).toEqual({
       state: "observed", failureStartCount: "one", failureCommitCount: "one", committedRowUpdatedCount: "one",
+      runnerOutcome: "reviewed_runner_threw_route_work_present", failureStartedBeforeRunnerOutcome: true,
+      failureCommittedBeforeRunnerOutcome: false,
       failureStartedBeforeFenceRequest: false, failureCommittedBeforeFenceRequest: false,
       failureStartedBeforeMarkerDenial: false, failureCommittedBeforeMarkerDenial: false,
       failureStartedBeforeFenceInactive: true, failureCommittedBeforeFenceInactive: false,

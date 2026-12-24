@@ -3,7 +3,7 @@ import { readFile, stat } from "node:fs/promises"
 import { createServer, request as httpsRequest } from "node:https"
 import { basename } from "node:path"
 import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-support.mjs"
-import { isReviewedSubmissionRoutePhase } from "./application-submission-route-protocol.js"
+import { isReviewedSubmissionRoutePhase, isReviewedSubmissionRunnerPhase } from "./application-submission-route-protocol.js"
 import { bindReviewedMultipartBody, parseReviewedMultipartReceiverAttachment, reviewedRequestProjectionOutcome } from "./application-task-full-loop.reviewed-multipart-body.mjs"
 const HOST = "boards.greenhouse.io"
 export const REVIEWED_MULTIPART_PATH = "/example-reviewed-native/jobs/1"
@@ -191,7 +191,7 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
       observeRoutePhase(phase) {
         if (!isReviewedSubmissionRoutePhase(phase) || routePhaseRecordCount >= MAX_ROUTE_PHASE_RECORDS) return
         routePhaseRecordCount += 1
-        report("REVIEWED_MULTIPART_GATE_PHASE " + phase)
+        report((isReviewedSubmissionRunnerPhase(phase) ? "REVIEWED_MULTIPART_RUNNER_PHASE " : "REVIEWED_MULTIPART_GATE_PHASE ") + phase)
         if (phase === "fence_inactive" && typeof applyJobState === "function") {
           let state = "unobserved"
           let match
