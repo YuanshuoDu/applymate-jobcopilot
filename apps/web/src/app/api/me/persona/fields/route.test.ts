@@ -71,9 +71,9 @@ describe('POST /api/me/persona/fields', () => {
     expect(response.headers.get('Cache-Control')).toBe('private, no-store')
   })
 
-  it('keeps discovery out of the generic Persona reader', async () => {
+  it.each(['discovery', 'objective_planning'])('keeps %s out of the generic Persona reader', async purpose => {
     const { GET } = await import('./route')
-    const response = await GET(new Request('http://localhost/api/me/persona/fields?use=discovery') as never)
+    const response = await GET(new Request(`http://localhost/api/me/persona/fields?use=${purpose}`) as never)
     expect(response.status).toBe(400)
     await expect(response.json()).resolves.toEqual({ error: 'use must be form_fill, tailor, or cover_letter' })
     expect(mocks.list).not.toHaveBeenCalled()

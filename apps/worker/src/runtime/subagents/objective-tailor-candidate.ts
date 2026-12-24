@@ -9,7 +9,7 @@ import { scheduledDraftJobMaterialDigest } from "./scheduled-draft-job-material.
 import type { JobRecord } from "../tools/read-tools.js"
 import { isCanonicalJobId } from "../tools/job-read-output-redaction.js"
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
-import { canonicalTaskGraphJson, parseTaskGraphSnapshot, taskGraphItemId } from "./task-graph-snapshot.js"
+import { canonicalTaskGraphJson, parseTaskGraphSnapshot, taskGraphItemId, type StoredTaskGraphNode, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import { resolveTaskGraphRepairDependencies } from "./task-graph-dependency-context.js"
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport } from "./task-graph-command-port.js"
 import { makeObjectiveTailorCandidateSelection, parseObjectiveTailorCandidateWitness,
@@ -146,20 +146,32 @@ async function readAnalystProofs(client: Queryable, scope: GraphIdentityScope, s
     && hasScheduledDraftMembershipRequirement(node.verification)
     && state.nodes.find(current => current.key === node.key)?.status === "completed")
   if (analysts.length > MAX_ANALYSTS) return undefined
-  let repairedTargets: Set<string> | undefined
-  if (snapshot.nodes.some(node => node.repairOf)) {
-    try { repairedTargets = new Set(resolveTaskGraphRepairDependencies(snapshot, loaded.tasks, scope.rootTaskId).satisfied) }
-    catch { return undefined }
-  }
+  const readProof = createObjectiveTailorAnalystProofReader(client, scope, snapshot, loaded.tasks)
+  if (!readProof) return undefined
   const proofs: ScheduledDraftAnalystProof[] = []
   for (const node of analysts) {
-    const task = loaded.tasks.get(node.taskId), proof = task?.status === "completed" && (node.repairOf
-      ? repairedTargets?.has(node.repairOf.nodeKey) ? await readRepairedAnalystProof(client, scope, snapshot, node, task) : undefined
-      : await readScheduledDraftAnalystProof(client, scope, snapshot, node))
+    const proof = await readProof(node)
     if (!proof || proof.result.findings.length > MAX_FINDINGS) return undefined
     proofs.push(proof)
   }
   return proofs
+}
+
+/** Revalidates exact Analyst evidence against the caller's owned source graph and completed task rows. */
+export function createObjectiveTailorAnalystProofReader(client: Queryable, scope: GraphIdentityScope,
+  snapshot: TaskGraphSnapshot, tasks: LoadedGraph["tasks"]): ((node: StoredTaskGraphNode) => Promise<ScheduledDraftAnalystProof | null>) | undefined {
+  let repairedTargets: Set<string> | undefined
+  if (snapshot.nodes.some(node => node.repairOf)) {
+    try { repairedTargets = new Set(resolveTaskGraphRepairDependencies(snapshot, tasks, scope.rootTaskId).satisfied) }
+    catch { return undefined }
+  }
+  return async node => {
+    const task = tasks.get(node.taskId)
+    if (task?.status !== "completed") return null
+    if (!node.repairOf) return readScheduledDraftAnalystProof(client, scope, snapshot, node)
+    if (!repairedTargets?.has(node.repairOf.nodeKey)) return null
+    return readRepairedAnalystProof(client, scope, snapshot, node, task)
+  }
 }
 async function reconcileCurrentFindings(client: Queryable, userId: string, proofs: readonly ScheduledDraftAnalystProof[], onlyJobId?: string): Promise<Map<string, CurrentFinding> | undefined> {
   const occurrences = collectFindings(proofs)
