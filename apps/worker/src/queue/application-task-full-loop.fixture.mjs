@@ -22,9 +22,11 @@ const SUBMISSION_FAILURE_CODES = new Set(["browser_412", "browser_manual", "brow
   "submission_guard_denied", "reviewed_submission_invalid", "reviewed_submission_adapter_unavailable", "provider_invalid_response"])
 function observeSettledSubmitFailureWrites(pool, report, isArmed) {
   let writeCount = 0
+  const wrappedClients = new WeakSet()
   const originalConnect = pool.connect
   const wrapClient = client => {
-    if (!client || typeof client.query !== "function") return client
+    if (!client || typeof client !== "object" || typeof client.query !== "function" || wrappedClients.has(client)) return client
+    wrappedClients.add(client)
     const originalQuery = client.query.bind(client)
     client.query = function (...args) {
       const statement = args[0], values = args[1]
