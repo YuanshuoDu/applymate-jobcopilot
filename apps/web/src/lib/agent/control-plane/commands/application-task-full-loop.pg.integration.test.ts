@@ -1465,10 +1465,27 @@ function multipartAttemptFailureOrderProjection(lines: readonly string[] | undef
   const starts = lines.filter(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX))
   if (starts.length > 8 || starts.some(line => !MULTIPART_ATTEMPT_FAILURE_CODES.includes(
     line.slice(MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX.length) as typeof MULTIPART_ATTEMPT_FAILURE_CODES[number]))) return { state: "invalid" as const }
-  const fenceIndex = lines.findIndex(line => line === MULTIPART_ROUTE_GATE_PHASE_PREFIX + "fence_inactive")
-  if (fenceIndex < 0) return { state: starts.length ? "fence_unobserved" as const : "unobserved" as const }
+  const commits = lines.filter(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_PREFIX))
+  const committedProjection = multipartAttemptFailureWritesProjection(lines)
+  if (committedProjection.state === "invalid") return { state: "invalid" as const }
+  const fenceRequestedIndex = lines.findIndex(line => line === MULTIPART_ROUTE_GATE_PHASE_PREFIX + "fence_requested")
+  const markerDenialIndex = lines.findIndex(line => line === MULTIPART_ROUTE_GATE_PHASE_PREFIX + "fence_marker_attempt_state_not_reserved")
+  const fenceInactiveIndex = lines.findIndex(line => line === MULTIPART_ROUTE_GATE_PHASE_PREFIX + "fence_inactive")
+  if (fenceRequestedIndex < 0 || markerDenialIndex < 0 || fenceInactiveIndex < 0) {
+    return { state: starts.length || commits.length ? "fence_unobserved" as const : "unobserved" as const }
+  }
   const firstStartIndex = lines.findIndex(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX))
-  return { state: "observed" as const, failureStartCount: boundedCount(starts.length), failureStartedBeforeFence: firstStartIndex >= 0 && firstStartIndex < fenceIndex }
+  const firstCommitIndex = lines.findIndex(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_PREFIX))
+  return { state: "observed" as const, failureStartCount: boundedCount(starts.length), failureCommitCount: boundedCount(commits.length),
+    committedRowUpdatedCount: committedProjection.state === "observed"
+      ? boundedCount(committedProjection.writes.filter(write => write.outcome === "row_updated").length) : "unobserved" as const,
+    failureStartedBeforeFenceRequest: firstStartIndex >= 0 && firstStartIndex < fenceRequestedIndex,
+    failureCommittedBeforeFenceRequest: firstCommitIndex >= 0 && firstCommitIndex < fenceRequestedIndex,
+    failureStartedBeforeMarkerDenial: firstStartIndex >= 0 && firstStartIndex < markerDenialIndex,
+    failureCommittedBeforeMarkerDenial: firstCommitIndex >= 0 && firstCommitIndex < markerDenialIndex,
+    failureStartedBeforeFenceInactive: firstStartIndex >= 0 && firstStartIndex < fenceInactiveIndex,
+    failureCommittedBeforeFenceInactive: firstCommitIndex >= 0 && firstCommitIndex < fenceInactiveIndex,
+  }
 }
 
 type MultipartAttemptTimelineSample = Readonly<{
@@ -1814,14 +1831,29 @@ describe("multipart committed failure-write projection", () => {
 })
 
 describe("multipart failure-write ordering projection", () => {
-  it("keeps only bounded counts and order relative to the exact fence denial", () => {
+  it("keeps only bounded write counts and order around the exact fence denial", () => {
     const start = `${MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX}browser_manual`
-    const fence = `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_inactive`
-    expect(multipartAttemptFailureOrderProjection([start, fence])).toEqual({
-      state: "observed", failureStartCount: "one", failureStartedBeforeFence: true,
+    const commit = `${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_manual row_updated`
+    const requested = `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_requested`
+    const denied = `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_marker_attempt_state_not_reserved`
+    const inactive = `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_inactive`
+    expect(multipartAttemptFailureOrderProjection([start, commit, requested, denied, inactive])).toEqual({
+      state: "observed", failureStartCount: "one", failureCommitCount: "one", committedRowUpdatedCount: "one",
+      failureStartedBeforeFenceRequest: true, failureCommittedBeforeFenceRequest: true,
+      failureStartedBeforeMarkerDenial: true, failureCommittedBeforeMarkerDenial: true,
+      failureStartedBeforeFenceInactive: true, failureCommittedBeforeFenceInactive: true,
     })
-    expect(multipartAttemptFailureOrderProjection([fence, start])).toEqual({
-      state: "observed", failureStartCount: "one", failureStartedBeforeFence: false,
+    expect(multipartAttemptFailureOrderProjection([requested, start, denied, commit, inactive])).toEqual({
+      state: "observed", failureStartCount: "one", failureCommitCount: "one", committedRowUpdatedCount: "one",
+      failureStartedBeforeFenceRequest: false, failureCommittedBeforeFenceRequest: false,
+      failureStartedBeforeMarkerDenial: true, failureCommittedBeforeMarkerDenial: false,
+      failureStartedBeforeFenceInactive: true, failureCommittedBeforeFenceInactive: true,
+    })
+    expect(multipartAttemptFailureOrderProjection([requested, denied, start, inactive, commit])).toEqual({
+      state: "observed", failureStartCount: "one", failureCommitCount: "one", committedRowUpdatedCount: "one",
+      failureStartedBeforeFenceRequest: false, failureCommittedBeforeFenceRequest: false,
+      failureStartedBeforeMarkerDenial: false, failureCommittedBeforeMarkerDenial: false,
+      failureStartedBeforeFenceInactive: true, failureCommittedBeforeFenceInactive: false,
     })
     expect(multipartAttemptFailureOrderProjection([start])).toEqual({ state: "fence_unobserved" })
     expect(multipartAttemptFailureOrderProjection([])).toEqual({ state: "unobserved" })
