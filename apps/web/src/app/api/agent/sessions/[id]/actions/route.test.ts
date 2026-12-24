@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   agentTurnUpdateMany: vi.fn(),
   transaction: vi.fn(),
   queryRaw: vi.fn(),
+  acquireSourceMaterialFence: vi.fn(),
   resolveLegacyApproval: vi.fn(),
   resolveWorkbenchApprovalAtRevision: vi.fn(),
   verifyWorkbenchSubmitReplay: vi.fn(),
@@ -69,6 +70,9 @@ vi.mock("@/lib/db", () => ({
     applicationTask: { findFirst: mocks.applicationTaskFindFirst, updateMany: mocks.applicationTaskUpdateMany },
     applicationTaskEvent: { create: mocks.applicationTaskEventCreate },
   },
+}))
+vi.mock("@/lib/agent/source-material-fence", () => ({
+  acquireSourceMaterialFence: mocks.acquireSourceMaterialFence,
 }))
 
 vi.mock("@/lib/model-router", () => ({ loadUserAiConfig: mocks.loadUserAiConfig }))
@@ -171,6 +175,7 @@ describe("agent session actions API", () => {
     mocks.agentTurnUpdateMany.mockReset()
     mocks.transaction.mockReset()
     mocks.queryRaw.mockReset()
+    mocks.acquireSourceMaterialFence.mockReset().mockResolvedValue(undefined)
     mocks.resolveLegacyApproval.mockReset()
     mocks.resolveWorkbenchApprovalAtRevision.mockReset()
     mocks.verifyWorkbenchSubmitReplay.mockReset().mockResolvedValue(false)
@@ -214,6 +219,8 @@ describe("agent session actions API", () => {
     mocks.transaction.mockImplementation(async (work: (tx: unknown) => Promise<unknown>) => work({
       $queryRaw: mocks.queryRaw,
       agentTurn: { findFirst: mocks.agentTurnFindFirst, updateMany: mocks.agentTurnUpdateMany },
+      resume: { findFirst: mocks.resumeFindFirst },
+      job: { findFirst: mocks.jobFindFirst, update: mocks.jobUpdate },
     }))
     mocks.sessionUpdate.mockResolvedValue({})
     mocks.approvalFindFirst.mockResolvedValue(approvalRecord())
@@ -994,7 +1001,7 @@ describe("agent session actions API", () => {
     expect(res.status).toBe(200)
     await expect(res.json()).resolves.toMatchObject({ event: { type: 'resume_finalized', title: 'Application pack ready' } })
     expect(mocks.enqueueApplyTask).not.toHaveBeenCalled()
-    expect(mocks.jobUpdate).toHaveBeenCalledWith({ where: { id: 'job_1' }, data: expect.objectContaining({
+    expect(mocks.jobUpdate).toHaveBeenCalledWith({ where: { id: 'job_1', userId: 'user_1' }, data: expect.objectContaining({
       finalResumeId: 'resume_tailored', status: 'saved', workflowState: 'ready_to_apply', analysisNote: expect.stringContaining('extension'),
     }) })
   })
