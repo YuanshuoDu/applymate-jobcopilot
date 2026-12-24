@@ -1367,6 +1367,7 @@ const MULTIPART_APPLY_JOB_MATCH_PREFIX = "REVIEWED_MULTIPART_APPLY_JOB_MATCH "
 const MULTIPART_ATTEMPT_TIMELINE_LIMIT = 12
 const MULTIPART_ATTEMPT_TIMELINE_MAX_POLLS = 24
 const MULTIPART_ATTEMPT_TIMELINE_MAX_READS = 30
+const MULTIPART_ATTEMPT_TIMELINE_READ_TIMEOUT_MS = 500
 const MULTIPART_ATTEMPT_TIMELINE_STAGES = ["before_apply", "apply_active", "candidate_request", "fence_requested", "fence_inactive", "capture_bound"] as const
 const MULTIPART_ATTEMPT_STATES = ["missing", "multiple", "reserved", "submitted", "failed", "other", "unavailable"] as const
 const MULTIPART_ATTEMPT_COUNT_CATEGORIES = ["unobserved", "none", "one", "multiple"] as const
@@ -1479,8 +1480,10 @@ function watchMultipartAttemptTimeline(child: Child, scope: {
       readCount += 1
       let sample: MultipartAttemptTimelineSample
       try {
-        const rows = await testDb.submissionAttempt.findMany({ where: { receiptId: scope.approvalId, userId: scope.userId, jobId: scope.jobId },
-          take: 2, select: { state: true, errorCode: true } })
+        const rows = await testDb.$transaction(tx => tx.submissionAttempt.findMany({
+          where: { receiptId: scope.approvalId, userId: scope.userId, jobId: scope.jobId },
+          take: 2, select: { state: true, errorCode: true },
+        }), { maxWait: MULTIPART_ATTEMPT_TIMELINE_READ_TIMEOUT_MS, timeout: MULTIPART_ATTEMPT_TIMELINE_READ_TIMEOUT_MS })
         const row = rows.length === 1 ? rows[0] : undefined
         const state = rows.length === 0 ? "missing" : rows.length > 1 ? "multiple"
           : typeof row?.state === "string" && MULTIPART_ATTEMPT_STATES.includes(row.state as MultipartAttemptTimelineSample["state"])
