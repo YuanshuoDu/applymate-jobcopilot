@@ -1364,6 +1364,12 @@ const MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX = "REVIEWED_MULTIPART_CAPTURE_DIAGNOST
 const MULTIPART_ROUTE_GATE_PHASE_PREFIX = "REVIEWED_MULTIPART_GATE_PHASE "
 const MULTIPART_APPLY_JOB_STATE_PREFIX = "REVIEWED_MULTIPART_APPLY_JOB_STATE "
 const MULTIPART_APPLY_JOB_MATCH_PREFIX = "REVIEWED_MULTIPART_APPLY_JOB_MATCH "
+const MULTIPART_ATTEMPT_TIMELINE_LIMIT = 12
+const MULTIPART_ATTEMPT_TIMELINE_MAX_POLLS = 24
+const MULTIPART_ATTEMPT_TIMELINE_MAX_READS = 30
+const MULTIPART_ATTEMPT_TIMELINE_STAGES = ["before_apply", "apply_active", "candidate_request", "fence_requested", "fence_inactive", "capture_bound"] as const
+const MULTIPART_ATTEMPT_STATES = ["missing", "multiple", "reserved", "submitted", "failed", "other", "unavailable"] as const
+const MULTIPART_ATTEMPT_COUNT_CATEGORIES = ["unobserved", "none", "one", "multiple"] as const
 const MULTIPART_APPLY_JOB_STATES = ["active", "completed_before_fence", "failed_before_fence", "multiple_active", "unobserved"] as const
 const MULTIPART_APPLY_JOB_MATCHES = ["exact_worker_task", "same_scope_other_task_id", "no_matching_scope_event"] as const
 const MULTIPART_ROUTE_GATE_PHASES = ["candidate_request", "foreign_page", "foreign_frame", "already_started", "unmatched_request",
@@ -1428,6 +1434,127 @@ function multipartApplyJobMatchProjection(lines: readonly string[] | undefined) 
   return MULTIPART_APPLY_JOB_MATCHES.includes(value as typeof MULTIPART_APPLY_JOB_MATCHES[number])
     ? { state: "observed" as const, applyJobMatch: value as typeof MULTIPART_APPLY_JOB_MATCHES[number] }
     : { state: "invalid" as const }
+}
+
+type MultipartAttemptTimelineSample = Readonly<{
+  stage: typeof MULTIPART_ATTEMPT_TIMELINE_STAGES[number]
+  state: typeof MULTIPART_ATTEMPT_STATES[number]
+  errorCode: ReturnType<typeof diagnosticSubmissionAttemptErrorCode>
+  applyAttemptsMade: typeof MULTIPART_ATTEMPT_COUNT_CATEGORIES[number]
+  applyAttemptsStarted: typeof MULTIPART_ATTEMPT_COUNT_CATEGORIES[number]
+}>
+
+function multipartAttemptTimelineProjection(value: unknown) {
+  if (!Array.isArray(value) || value.length > MULTIPART_ATTEMPT_TIMELINE_LIMIT) return { state: "invalid" as const }
+  const samples: MultipartAttemptTimelineSample[] = []
+  for (const candidate of value) {
+    const row = jsonRecord(candidate)
+    if (!row || Object.keys(row).sort().join(",") !== "applyAttemptsMade,applyAttemptsStarted,errorCode,stage,state"
+      || typeof row.stage !== "string" || !MULTIPART_ATTEMPT_TIMELINE_STAGES.includes(row.stage as MultipartAttemptTimelineSample["stage"])
+      || typeof row.state !== "string" || !MULTIPART_ATTEMPT_STATES.includes(row.state as MultipartAttemptTimelineSample["state"])
+      || typeof row.applyAttemptsMade !== "string" || !MULTIPART_ATTEMPT_COUNT_CATEGORIES.includes(row.applyAttemptsMade as MultipartAttemptTimelineSample["applyAttemptsMade"])
+      || typeof row.applyAttemptsStarted !== "string" || !MULTIPART_ATTEMPT_COUNT_CATEGORIES.includes(row.applyAttemptsStarted as MultipartAttemptTimelineSample["applyAttemptsStarted"])) {
+      return { state: "invalid" as const }
+    }
+    const errorCode = row.errorCode === null ? null : diagnosticSubmissionAttemptErrorCode(row.errorCode)
+    if (row.errorCode !== errorCode) return { state: "invalid" as const }
+    samples.push({ stage: row.stage as MultipartAttemptTimelineSample["stage"], state: row.state as MultipartAttemptTimelineSample["state"], errorCode,
+      applyAttemptsMade: row.applyAttemptsMade as MultipartAttemptTimelineSample["applyAttemptsMade"],
+      applyAttemptsStarted: row.applyAttemptsStarted as MultipartAttemptTimelineSample["applyAttemptsStarted"] })
+  }
+  return { state: "observed" as const, samples }
+}
+
+function watchMultipartAttemptTimeline(child: Child, scope: {
+  userId: string; jobId: string; approvalId: string; workerTaskId: string
+}) {
+  let stopped = false, stage: MultipartAttemptTimelineSample["stage"] = "before_apply"
+  let sampler: Promise<void> | null = null, pollPromise: Promise<void> | undefined, readCount = 0
+  const pendingStages = new Set<MultipartAttemptTimelineSample["stage"]>()
+  const observedPhases = new Set<MultipartAttemptTimelineSample["stage"]>()
+  const samples: MultipartAttemptTimelineSample[] = []
+  let previous = ""
+
+  const readStage = async (capturedStage: MultipartAttemptTimelineSample["stage"]): Promise<void> => {
+      readCount += 1
+      let sample: MultipartAttemptTimelineSample
+      try {
+        const rows = await testDb.submissionAttempt.findMany({ where: { receiptId: scope.approvalId, userId: scope.userId, jobId: scope.jobId },
+          take: 2, select: { state: true, errorCode: true } })
+        const row = rows.length === 1 ? rows[0] : undefined
+        const state = rows.length === 0 ? "missing" : rows.length > 1 ? "multiple"
+          : typeof row?.state === "string" && MULTIPART_ATTEMPT_STATES.includes(row.state as MultipartAttemptTimelineSample["state"])
+            ? row.state as MultipartAttemptTimelineSample["state"] : "other"
+        const jobEvent = child.lines.map(parseApplyJobActiveEvent).filter(event => event?.jobId === scope.workerTaskId).at(-1)
+        const countCategory = (count: number | undefined) => count === undefined ? "unobserved" : count === 0 ? "none" : count === 1 ? "one" : "multiple"
+        sample = { stage: capturedStage, state, errorCode: row ? diagnosticSubmissionAttemptErrorCode(row.errorCode) : null,
+          applyAttemptsMade: countCategory(jobEvent?.attemptsMade), applyAttemptsStarted: countCategory(jobEvent?.attemptsStarted) }
+      } catch {
+        sample = { stage: capturedStage, state: "unavailable", errorCode: null,
+          applyAttemptsMade: "unobserved", applyAttemptsStarted: "unobserved" }
+      }
+      const fingerprint = `${sample.stage}|${sample.state}|${sample.errorCode ?? "none"}|${sample.applyAttemptsMade}|${sample.applyAttemptsStarted}`
+      if (fingerprint !== previous) { samples.push(sample); previous = fingerprint }
+  }
+
+  const ensureSampler = (): Promise<void> => {
+    if (sampler) return sampler
+    sampler = (async () => {
+      while (pendingStages.size > 0 && readCount < MULTIPART_ATTEMPT_TIMELINE_MAX_READS
+        && samples.length < MULTIPART_ATTEMPT_TIMELINE_LIMIT) {
+        const next = pendingStages.values().next().value as MultipartAttemptTimelineSample["stage"] | undefined
+        if (!next) break
+        pendingStages.delete(next)
+        await readStage(next)
+      }
+    })().catch(() => undefined).finally(() => {
+      sampler = null
+      if (pendingStages.size > 0 && readCount < MULTIPART_ATTEMPT_TIMELINE_MAX_READS
+        && samples.length < MULTIPART_ATTEMPT_TIMELINE_LIMIT) void ensureSampler()
+    })
+    return sampler
+  }
+
+  const capture = async (capturedStage: MultipartAttemptTimelineSample["stage"]): Promise<void> => {
+    if (readCount >= MULTIPART_ATTEMPT_TIMELINE_MAX_READS || samples.length >= MULTIPART_ATTEMPT_TIMELINE_LIMIT) return
+    pendingStages.add(capturedStage)
+    do { await ensureSampler() }
+    while (pendingStages.size > 0 && readCount < MULTIPART_ATTEMPT_TIMELINE_MAX_READS
+      && samples.length < MULTIPART_ATTEMPT_TIMELINE_LIMIT)
+  }
+  const observer = (phase: string) => {
+    const next = phase === "candidate_request" ? "candidate_request"
+      : phase === "fence_requested" ? "fence_requested" : phase === "fence_inactive" ? "fence_inactive" : null
+    if (next && !observedPhases.has(next)) { observedPhases.add(next); stage = next; void capture(next) }
+  }
+  child.routePhaseObservers.add(observer)
+  return {
+    async observe(next: MultipartAttemptTimelineSample["stage"]) {
+      stage = next
+      await capture(next)
+    },
+    start() {
+      if (pollPromise) return
+      pollPromise = (async () => {
+        for (let polls = 0; !stopped && polls < MULTIPART_ATTEMPT_TIMELINE_MAX_POLLS
+          && readCount < MULTIPART_ATTEMPT_TIMELINE_MAX_READS && samples.length < MULTIPART_ATTEMPT_TIMELINE_LIMIT; polls += 1) {
+          await delay(15)
+          if (stopped) return
+          await capture(stage)
+        }
+      })()
+    },
+    async stop() {
+      stopped = true
+      child.routePhaseObservers.delete(observer)
+      await pollPromise
+      while (sampler) await sampler
+      if (pendingStages.size > 0 && readCount < MULTIPART_ATTEMPT_TIMELINE_MAX_READS
+        && samples.length < MULTIPART_ATTEMPT_TIMELINE_LIMIT) await ensureSampler()
+      await pollPromise
+      return multipartAttemptTimelineProjection(samples)
+    },
+  }
 }
 
 function watchMultipartFenceSnapshot(
@@ -1622,6 +1749,35 @@ describe("multipart Apply job state projection", () => {
     }
     expect(multipartApplyJobMatchProjection([])).toEqual({ state: "unobserved" })
     expect(multipartApplyJobMatchProjection([`${MULTIPART_APPLY_JOB_MATCH_PREFIX}exact_worker_task private`]))
+      .toEqual({ state: "invalid" })
+  })
+})
+
+describe("multipart submission-attempt timeline projection", () => {
+  it("keeps only bounded stage, state, and error-code enums", () => {
+    expect(multipartAttemptTimelineProjection([
+      { stage: "before_apply", state: "missing", errorCode: null, applyAttemptsMade: "unobserved", applyAttemptsStarted: "unobserved" },
+      { stage: "apply_active", state: "reserved", errorCode: null, applyAttemptsMade: "none", applyAttemptsStarted: "one" },
+      { stage: "fence_inactive", state: "failed", errorCode: "browser_manual", applyAttemptsMade: "one", applyAttemptsStarted: "multiple" },
+    ])).toEqual({ state: "observed", samples: [
+      { stage: "before_apply", state: "missing", errorCode: null, applyAttemptsMade: "unobserved", applyAttemptsStarted: "unobserved" },
+      { stage: "apply_active", state: "reserved", errorCode: null, applyAttemptsMade: "none", applyAttemptsStarted: "one" },
+      { stage: "fence_inactive", state: "failed", errorCode: "browser_manual", applyAttemptsMade: "one", applyAttemptsStarted: "multiple" },
+    ] })
+  })
+
+  it("rejects private fields, arbitrary values, and oversized timelines", () => {
+    const sample = { stage: "fence_requested", state: "failed", errorCode: "browser_manual",
+      applyAttemptsMade: "none", applyAttemptsStarted: "one" }
+    expect(multipartAttemptTimelineProjection([{ ...sample, message: "private" }]))
+      .toEqual({ state: "invalid" })
+    expect(multipartAttemptTimelineProjection([{ ...sample, stage: "private" }]))
+      .toEqual({ state: "invalid" })
+    expect(multipartAttemptTimelineProjection([{ ...sample, errorCode: "private" }]))
+      .toEqual({ state: "invalid" })
+    expect(multipartAttemptTimelineProjection([{ ...sample, applyAttemptsMade: "exact id" }])).toEqual({ state: "invalid" })
+    expect(multipartAttemptTimelineProjection(Array.from({ length: MULTIPART_ATTEMPT_TIMELINE_LIMIT + 1 }, () =>
+      ({ ...sample, state: "reserved", errorCode: null }))))
       .toEqual({ state: "invalid" })
   })
 })
@@ -3246,6 +3402,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     if (initialTurnQueuePaused) throw new Error("reviewed_multipart_turn_queue_already_paused")
     let turnQueuePaused = false, restartWorker: Child | undefined
     let fenceSnapshotObserver: ReturnType<typeof watchMultipartFenceSnapshot> | undefined
+    let attemptTimelineObserver: ReturnType<typeof watchMultipartAttemptTimeline> | undefined
     let fenceSnapshotScope: Parameters<typeof multipartSubmitFenceSnapshot>[0] | undefined
     try {
       const pendingFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
@@ -3302,8 +3459,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         userId, sessionId, jobId, applicationTaskId, fillTurnId, workerTaskId, approvalId, constraintHash,
       }
       fenceSnapshotObserver = watchMultipartFenceSnapshot(submitWorker, () => fenceSnapshotScope)
+      attemptTimelineObserver = watchMultipartAttemptTimeline(submitWorker, { userId, jobId, approvalId, workerTaskId })
+      await attemptTimelineObserver.observe("before_apply")
+      attemptTimelineObserver.start()
       submitWorkerCommands.write("start-reviewed-multipart-apply\n")
       await waitLine(submitWorker, "APPLY_WORKER_AVAILABLE")
+      await attemptTimelineObserver.observe("apply_active")
 
       receiverCommands.write("arm-reviewed-multipart-receiver\n")
       await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
@@ -3314,6 +3475,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const stats = await requestFixtureStats(), resumeInput = [...stats.browserTrace].reverse().find(value => value.startsWith("resume_input_")) ?? "resume_input_unobserved"
         throw new Error(`Reviewed multipart capture was not bound: ${JSON.stringify(multipartCaptureDiagnosticProjection(submitWorker.lines))}; ${resumeInput}`)
       }
+      await attemptTimelineObserver.observe("capture_bound")
       const receiverAccepted = await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED", 30_000).catch(() => undefined)
       if (!receiverAccepted) {
         const prefix = "REVIEWED_MULTIPART_RECEIVER_DENIED "
@@ -3339,11 +3501,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         const applyJobMatch = routeGateProjection.state === "observed" && routeGateProjection.phases.includes("fence_inactive")
           ? multipartApplyJobMatchProjection(submitWorker.lines)
           : { state: "not_applicable" as const }
+        const attemptTimeline = await attemptTimelineObserver?.stop() ?? { state: "unavailable" as const }
         throw new Error(`Reviewed multipart receiver did not accept: ${categories.at(-1) ?? "no_receiver_outcome"}; `
           + `release=${releases.at(-1) ?? "unobserved"}; releasePhases=${JSON.stringify(releasePhases)}; `
           + `receiverPhases=${JSON.stringify(receiverPhases)}; capture=${JSON.stringify(captureProjection)}; `
           + `routeGate=${JSON.stringify(routeGateProjection)}; applyJob=${JSON.stringify(applyJobState)}; applyJobMatch=${JSON.stringify(applyJobMatch)}; `
-          + `fenceSnapshot=${JSON.stringify(fenceSnapshot)}`)
+          + `fenceSnapshot=${JSON.stringify(fenceSnapshot)}; attemptTimeline=${JSON.stringify(attemptTimeline)}`)
       }
       const routeGateProjection = multipartRouteGatePhaseProjection(submitWorker.lines)
       expect(routeGateProjection.state).toBe("observed")
@@ -3457,6 +3620,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 1, reviewedReceiverAcceptedCount: 1,
         reviewedReceiverReceiptCount: 1, reviewedSubmitCount: 0, blocked: [] })
     } finally {
+      await attemptTimelineObserver?.stop()
       fenceSnapshotObserver?.stop()
       if (!exited(submitWorker)) submitWorkerCommands.write("release-reviewed-settled-terminal\n")
       await stopFixture(submitWorker).catch(() => undefined)
