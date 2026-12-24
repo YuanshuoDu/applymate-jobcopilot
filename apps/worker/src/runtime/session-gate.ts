@@ -3,6 +3,7 @@ import type { RootTaskHistoryChronologyLock } from "./context/root-task-history-
 import type { TurnExecutionOwnerFence } from "./execution-owner.js"
 import type { SteeringReconciliationScope } from "./subagents/steering-reconciliation-contract.js"
 import type { ApprovedFillResumeTerminalStepDescriptor } from "./turns/approved-fill-resume-terminal-step.js"
+import { readApprovedFillSettledTerminalProof } from "./turns/approved-fill-settled-terminal-proof.js"
 
 const terminalAdmissionBrand: unique symbol = Symbol("SessionTerminalAdmission")
 type TerminalAdmissionInput = Readonly<{ sessionId: string; userId: string; turnId: string; rootTaskId: string }>
@@ -137,7 +138,8 @@ const IDLE_APPROVED_FILL_ROOT = `session."id"=$1 AND session."userId"=$2 AND tur
   AND root."interruptRequestedAt" IS NULL AND root."completedAt" IS NULL AND root."closedAt" IS NULL
   AND root."nextAttemptAt" IS NULL AND root."failureReason" IS NULL
   AND ((root."status" IN ('waiting','waiting_for_user') AND root."leaseOwner" IS NULL AND root."leaseExpiresAt" IS NULL)
-    OR (root."status"='running' AND root."leaseOwner" IS NOT NULL AND root."leaseExpiresAt" <= wall_clock."at"))
+    OR (root."status"='running' AND root."leaseOwner" IS NOT NULL AND root."leaseExpiresAt" <= wall_clock."at")
+    OR (root."status"='running' AND root."leaseOwner"=turn."leaseOwnerId" AND root."leaseExpiresAt"=turn."leaseExpiresAt"))
   AND current_setting('app.user_id', true)=$2 AND pg_current_xact_id()::text=$7
   AND NOT EXISTS (SELECT 1 FROM "agent_events" AS stopped WHERE stopped."sessionId"=$1 AND stopped."turnId"=$3 AND stopped."type"='turn.interrupted')
   AND NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey"=$8)`
@@ -149,28 +151,33 @@ export async function rebindApprovedFillRootForTerminalAdmission(
   descriptor: ApprovedFillResumeTerminalStepDescriptor,
   chronologyLock: RootTaskHistoryChronologyLock,
 ): Promise<SessionTerminalAdmission> {
-  const { approvedFillResumeTerminalStepData } = await import("./turns/approved-fill-resume-terminal-step.js")
+  const { approvedFillResumeTerminalStepData, sameApprovedFillTerminalProof } = await import("./turns/approved-fill-resume-terminal-step.js")
   const state = approvedFillResumeTerminalStepData(descriptor)
   const proof = state?.proof
   if (!state || !proof || owner.kind !== "turn" || owner.taskId !== owner.rootTaskId || state.rootTaskId !== owner.rootTaskId
-    || proof.userId !== owner.userId || proof.sessionId !== owner.sessionId || proof.turnId !== owner.turnId
+    || proof.userId !== owner.userId || proof.sessionId !== owner.sessionId
+    || ("schemaVersion" in proof ? proof.fillTurnId !== owner.turnId : proof.turnId !== owner.turnId)
     || proof.turnOwnerId !== owner.ownerId || proof.turnLeaseVersion !== owner.leaseVersion
     || chronologyLock?.userId !== owner.userId) throw new SessionPauseRequestedError()
 
   const coordinates = [owner.sessionId, owner.userId, owner.turnId, owner.rootTaskId, owner.ownerId, owner.leaseVersion,
     chronologyLock.xid8, `agent-task-graph-stop:${owner.sessionId}:${owner.turnId}`]
-  const eligible = await client.query<{ id: string; checkedAt: Date; status: string; leaseOwner: string | null; leaseExpiresAt: Date | null }>(
+  const eligible = await client.query<{ id: string; checkedAt: Date; turnRevision: number; status: string; leaseOwner: string | null; leaseExpiresAt: Date | null }>(
     `${APPROVED_FILL_CLOCK}
-      SELECT root."id", wall_clock."at" AS "checkedAt", root."status", root."leaseOwner", root."leaseExpiresAt"
+      SELECT root."id", wall_clock."at" AS "checkedAt", turn."revision" AS "turnRevision", root."status", root."leaseOwner", root."leaseExpiresAt"
       FROM wall_clock, "agent_sessions" AS session, "agent_turns" AS turn, "sub_agent_tasks" AS root
       WHERE ${IDLE_APPROVED_FILL_ROOT} LIMIT 2`, coordinates)
   const row = eligible.rows[0]
   if (eligible.rows.length !== 1 || row?.id !== owner.rootTaskId || !(row.checkedAt instanceof Date) || !Number.isFinite(row.checkedAt.getTime())) {
     throw new SessionPauseRequestedError()
   }
-  const { readCanonicalApprovedApplicationSubmitResumeProof, sameCanonicalApprovedApplicationSubmitResumeProof } = await import("./canonical-approved-application-submit-resume-proof.js")
-  const current = await readCanonicalApprovedApplicationSubmitResumeProof(client, { lease: state.lease, rootTaskId: owner.rootTaskId, now: row.checkedAt })
-  if (!current || !sameCanonicalApprovedApplicationSubmitResumeProof(proof, current)) throw new SessionPauseRequestedError()
+  const current = "schemaVersion" in proof
+    ? state.approvals ? await readApprovedFillSettledTerminalProof(client, { lease: state.lease, rootTaskId: owner.rootTaskId,
+      applicationTaskId: proof.applicationTaskId, approvalId: proof.approvalId, approvals: state.approvals }) : null
+    : await import("./canonical-approved-application-submit-resume-proof.js").then(({ readCanonicalApprovedApplicationSubmitResumeProof }) =>
+      readCanonicalApprovedApplicationSubmitResumeProof(client, { lease: state.lease, rootTaskId: owner.rootTaskId, now: row.checkedAt }))
+  if (!current || !sameApprovedFillTerminalProof(proof, current)
+    || ("schemaVersion" in current ? false : current.turnRevision !== row.turnRevision)) throw new SessionPauseRequestedError()
 
   const rebound = await client.query<{ id: string; leaseOwner: string; attemptCount: number }>(`${APPROVED_FILL_CLOCK}
     UPDATE "sub_agent_tasks" AS root
@@ -180,7 +187,7 @@ export async function rebindApprovedFillRootForTerminalAdmission(
       AND root."status"=$9 AND root."leaseOwner" IS NOT DISTINCT FROM $10 AND root."leaseExpiresAt" IS NOT DISTINCT FROM $11
       AND turn."revision"=$12
     RETURNING root."id", root."leaseOwner", root."attemptCount"`,
-  [...coordinates, row.status, row.leaseOwner, row.leaseExpiresAt, current.turnRevision])
+  [...coordinates, row.status, row.leaseOwner, row.leaseExpiresAt, row.turnRevision])
   const root = rebound.rows[0]
   if (rebound.rowCount !== 1 || rebound.rows.length !== 1 || root?.id !== owner.rootTaskId
     || root.leaseOwner !== owner.ownerId || root.attemptCount !== 1) throw new SessionPauseRequestedError()

@@ -3,16 +3,19 @@ import { readFile, stat } from "node:fs/promises"
 import { createServer, request as httpsRequest } from "node:https"
 import { basename } from "node:path"
 import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-support.mjs"
-
+import { isReviewedSubmissionRoutePhase, isReviewedSubmissionRunnerPhase } from "./application-submission-route-protocol.js"
+import { bindReviewedMultipartBody, parseReviewedMultipartReceiverAttachment, reviewedRequestProjectionOutcome } from "./application-task-full-loop.reviewed-multipart-body.mjs"
 const HOST = "boards.greenhouse.io"
 export const REVIEWED_MULTIPART_PATH = "/example-reviewed-native/jobs/1"
 export const REVIEWED_MULTIPART_URL = "https://" + HOST + REVIEWED_MULTIPART_PATH
 const ATTEMPT = "x-applymate-fixture-attempt"
 const MAX_BODY_BYTES = 5 * 1024 * 1024 + 256 * 1024
 const MAX_RECEIPT_BYTES = 1024
+const MAX_ROUTE_PHASE_RECORDS = 64
+const APPLY_JOB_STATES = new Set(["active", "completed_before_fence", "failed_before_fence", "multiple_active", "unobserved"])
+const APPLY_JOB_MATCHES = new Set(["exact_worker_task", "same_scope_other_task_id", "no_matching_scope_event"])
 const NATIVE_HEADERS = new Set(["content-type", "content-length", "content-encoding"])
 const RECEIVER_HEADERS = new Set([...NATIVE_HEADERS, "host", ATTEMPT, "transfer-encoding"])
-
 const hash = body => createHash("sha256").update(body).digest("hex")
 const exactToken = value => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
 const multipartType = value => typeof value === "string" && value.length <= 256
@@ -28,24 +31,8 @@ function selectedHeaders(entries, wanted) {
   }
   return values
 }
-
-async function nativeAttachment(body, contentType) {
-  try {
-    const form = await new Response(body, { headers: { "content-type": contentType } }).formData()
-    const letters = form.getAll("cover_letter"), files = form.getAll("resume"), firstNames = form.getAll("first_name")
-    if (letters.length !== 1 || letters[0] !== REVIEWED_COVER_LETTER || firstNames.length !== 1
-      || typeof firstNames[0] !== "string" || !firstNames[0] || [...form.keys()].length !== 3) return null
-    const file = files[0]
-    if (files.length !== 1 || !file || typeof file === "string" || file.type !== "application/pdf"
-      || !file.size || file.size > MAX_BODY_BYTES) return null
-    const bytes = Buffer.from(await file.arrayBuffer())
-    return bytes.subarray(0, 5).toString("ascii") === "%PDF-" ? { name: file.name, bytes, firstName: firstNames[0] } : null
-  } catch { return null }
-}
-
 async function readBounded(stream, limit) {
-  const chunks = []
-  let length = 0
+  const chunks = []; let length = 0
   for await (const chunk of stream) {
     length += chunk.length
     if (length > limit) return null
@@ -53,32 +40,29 @@ async function readBounded(stream, limit) {
   }
   return Buffer.concat(chunks, length)
 }
-
 export function createReviewedSubmitReceiver(certificates, report) {
   let armed = false, spent = false, pending = null
   let reviewedReceiverRequestCount = 0, reviewedReceiverAcceptedCount = 0, reviewedReceiverReceiptCount = 0
-  const deny = (incoming, outgoing) => {
+  const deny = (incoming, outgoing, reason) => {
+    report("REVIEWED_MULTIPART_RECEIVER_DENIED " + reason)
     incoming.resume()
     if (!outgoing.destroyed) outgoing.writeHead(403, { connection: "close" }).end()
   }
   const receive = async (incoming, outgoing) => {
-    reviewedReceiverRequestCount += 1
-    if (!armed || spent || incoming.method !== "POST" || incoming.url !== REVIEWED_MULTIPART_PATH) return deny(incoming, outgoing)
+    reviewedReceiverRequestCount += 1; report("REVIEWED_MULTIPART_RECEIVER_PHASE seen")
+    if (!armed || spent || incoming.method !== "POST" || incoming.url !== REVIEWED_MULTIPART_PATH) return deny(incoming, outgoing, "route")
     const entries = []
-    for (let i = 0; i < incoming.rawHeaders.length; i += 2) {
-      entries.push({ name: incoming.rawHeaders[i], value: incoming.rawHeaders[i + 1] })
-    }
+    for (let i = 0; i < incoming.rawHeaders.length; i += 2) entries.push({ name: incoming.rawHeaders[i], value: incoming.rawHeaders[i + 1] })
     const headers = selectedHeaders(entries, RECEIVER_HEADERS), attemptToken = headers?.get(ATTEMPT)
     const contentType = headers?.get("content-type"), length = Number(headers?.get("content-length"))
     if (headers?.get("host") !== HOST || !exactToken(attemptToken) || !multipartType(contentType)
-      || headers.has("transfer-encoding") || !identityEncoding(headers.get("content-encoding"))
-      || !Number.isSafeInteger(length) || length < 1 || length > MAX_BODY_BYTES
-      || headers.get("content-length") !== String(length)) return deny(incoming, outgoing)
+      || headers.has("transfer-encoding") || !identityEncoding(headers.get("content-encoding")) || !Number.isSafeInteger(length)
+      || length < 1 || length > MAX_BODY_BYTES || headers.get("content-length") !== String(length)) return deny(incoming, outgoing, "headers")
     spent = true
     const body = await readBounded(incoming, MAX_BODY_BYTES)
-    if (body?.length !== length) return deny(incoming, outgoing)
-    const attachment = await nativeAttachment(body, contentType)
-    if (!attachment || outgoing.destroyed) return deny(incoming, outgoing)
+    if (body?.length !== length) return deny(incoming, outgoing, "body")
+    const attachment = await parseReviewedMultipartReceiverAttachment({ body, contentType, expectedCoverLetter: REVIEWED_COVER_LETTER, maxBodyBytes: MAX_BODY_BYTES })
+    if (!attachment || outgoing.destroyed) return deny(incoming, outgoing, "attachment")
     const data = JSON.stringify({ attemptToken, bodySha256: hash(body), resumeSha256: hash(attachment.bytes) })
     pending = { outgoing, data }
     reviewedReceiverAcceptedCount += 1
@@ -86,34 +70,25 @@ export function createReviewedSubmitReceiver(certificates, report) {
   }
   return {
     server: createServer(certificates, (incoming, outgoing) => {
-      void receive(incoming, outgoing).catch(() => outgoing.destroy())
+      void receive(incoming, outgoing).catch(() => { report("REVIEWED_MULTIPART_RECEIVER_PHASE error"); outgoing.destroy() })
     }),
-    arm() {
-      if (armed || spent) return false
-      armed = true
-      return true
-    },
+    arm() { if (armed || spent) return false; armed = true; return true },
     deliverReceipt() {
-      const current = pending
-      pending = null
+      const current = pending; pending = null
       if (!current || current.outgoing.destroyed) return false
-      current.outgoing.writeHead(201, { "content-type": "application/json",
-        "content-length": String(Buffer.byteLength(current.data)), connection: "close" }).end(current.data)
-      reviewedReceiverReceiptCount += 1
-      return true
+      current.outgoing.writeHead(201, { "content-type": "application/json", "content-length": String(Buffer.byteLength(current.data)), connection: "close" }).end(current.data)
+      reviewedReceiverReceiptCount += 1; return true
     },
     stats() { return { reviewedReceiverRequestCount, reviewedReceiverAcceptedCount, reviewedReceiverReceiptCount } },
   }
 }
-
 export async function createReviewedFixtureQueueWorker(queue, reviewedTransport) {
   const [{ Worker }, { createApplyJobProcessor }, { reconcileTerminalSubmitJob }, { getPool }] = await Promise.all([
     import("bullmq"), import("./apply-job-runner.js"), import("./application-submit-outbox-terminal-recovery.js"), import("../db/apply-results.js"),
   ])
   const options = { ...queue.applyWorker.opts, connection: queue.connection, autorun: false }
   await queue.applyWorker.close()
-  const worker = new Worker(queue.QUEUE_NAME,
-    createApplyJobProcessor({ isQueuePaused: () => queue.applyQueue.isPaused() }, reviewedTransport), options)
+  const worker = new Worker(queue.QUEUE_NAME, createApplyJobProcessor({ isQueuePaused: () => queue.applyQueue.isPaused() }, reviewedTransport), options)
   const reconcile = (job, status) => reconcileTerminalSubmitJob(getPool(), queue.applyQueue, job, status)
     .catch(() => { process.stderr.write("REVIEWED_MULTIPART_QUEUE_RECONCILE_FAILED\n") })
   worker.on("completed", job => reconcile(job, "completed"))
@@ -122,27 +97,47 @@ export async function createReviewedFixtureQueueWorker(queue, reviewedTransport)
   })
   return worker
 }
-
-async function captureMultipart(request, approvedAttachment, fileName, expectedFirstName) {
-  const raw = request.postDataBuffer()
-  if (!Buffer.isBuffer(raw) || !raw.length || raw.length > MAX_BODY_BYTES) return { status: "attachment_unavailable" }
-  const body = Buffer.from(raw)
-  const headers = selectedHeaders(await request.headersArray(), NATIVE_HEADERS)
-  const contentType = headers?.get("content-type")
-  if (!headers || !multipartType(contentType) || !identityEncoding(headers.get("content-encoding"))) return { status: "headers_unavailable" }
-  const attachment = await nativeAttachment(body, contentType)
-  if (!attachment) return { status: "attachment_unavailable" }
-  if (attachment.name !== fileName || !attachment.bytes.equals(approvedAttachment)) return { status: "attachment_mismatch" }
-  if (attachment.firstName !== expectedFirstName) return { status: "first_name_mismatch" }
-  // Chromium may omit the wire length while a request is paused. The complete bounded
-  // form is required here, including its validated file part and all fixture controls.
-  const length = headers.get("content-length")
-  if (length !== undefined && length !== String(body.length)) return { status: "length_mismatch" }
-  return { status: "bound", body, headers: Object.fromEntries(headers),
-    bodySha256: hash(body), resumeSha256: hash(approvedAttachment) }
+async function captureMultipart(request, page, approvedAttachment, fileName, expectedFirstName) {
+  const diagnostic = Object.fromEntries(("captureThrew requestBodyBuffer requestBodyNonempty requestBodyWithinLimit multipartContentTypeValid identityContentEncoding "
+    + "formParsed formFieldsValid filePartPresent fileMimeValid fileSizeNonempty fileSizeWithinLimit fileMetadataValid filePdfMagicValid attachmentNameMatches attachmentBytesMatch firstNameMatches routeProjection "
+    + "browserFilePresent browserFileMimeValid browserFileSizeNonempty browserFileSizeWithinLimit browserFileNameMatches browserFileBytesMatch multipartBodyReencoded finalBodyValid").split(" ").map(key => [key, false]))
+  diagnostic.routeProjection = "unavailable"
+  diagnostic.captureStage = "request_body"
+  diagnostic.captureFailureStage = "none"
+  try {
+    const raw = request.postDataBuffer()
+    diagnostic.requestBodyBuffer = Buffer.isBuffer(raw)
+    diagnostic.requestBodyNonempty = diagnostic.requestBodyBuffer && raw.length > 0
+    diagnostic.requestBodyWithinLimit = diagnostic.requestBodyNonempty && raw.length <= MAX_BODY_BYTES
+    if (!diagnostic.requestBodyWithinLimit) return { status: "attachment_unavailable", diagnostic }
+    const body = Buffer.from(raw); diagnostic.captureStage = "request_headers"
+    const headers = selectedHeaders(await request.headersArray(), NATIVE_HEADERS), contentType = headers?.get("content-type")
+    diagnostic.multipartContentTypeValid = multipartType(contentType)
+    diagnostic.identityContentEncoding = identityEncoding(headers?.get("content-encoding"))
+    if (!headers || !diagnostic.multipartContentTypeValid || !diagnostic.identityContentEncoding) return { status: "headers_unavailable", diagnostic }
+    diagnostic.routeProjection = reviewedRequestProjectionOutcome({ method: request.method(), contentType, contentEncoding: headers.get("content-encoding"), contentLength: headers.get("content-length"), body, fieldName: "cover_letter", text: REVIEWED_COVER_LETTER })
+    diagnostic.captureStage = "multipart_form"
+    const binding = await bindReviewedMultipartBody({ page, body, contentType, approvedAttachment, fileName,
+      expectedFirstName, expectedCoverLetter: REVIEWED_COVER_LETTER, maxBodyBytes: MAX_BODY_BYTES })
+    if (binding.failureStage) {
+      diagnostic.captureThrew = true
+      diagnostic.captureFailureStage = binding.failureStage
+    }
+    Object.assign(diagnostic, binding.checks)
+    if (binding.status !== "bound") return { status: "attachment_unavailable", diagnostic }
+    diagnostic.captureStage = "attachment_binding"
+    if (!diagnostic.attachmentNameMatches || (!diagnostic.attachmentBytesMatch && !diagnostic.multipartBodyReencoded)) return { status: "attachment_mismatch", diagnostic }
+    if (!diagnostic.firstNameMatches) return { status: "first_name_mismatch", diagnostic }
+    // Chromium may omit wire length while paused; still require the complete bounded and validated form.
+    const length = headers.get("content-length")
+    if (!diagnostic.multipartBodyReencoded && length !== undefined && length !== String(body.length)) return { status: "length_mismatch", diagnostic }
+    diagnostic.captureStage = "bound"
+    const nativeHeaders = Object.fromEntries(headers)
+    nativeHeaders["content-type"] = binding.contentType
+    return { status: "bound", diagnostic, body: binding.body, headers: nativeHeaders, bodySha256: hash(binding.body), resumeSha256: hash(approvedAttachment) }
+  } catch { diagnostic.captureThrew = true; diagnostic.captureFailureStage = "outer_capture"; return { status: "attachment_unavailable", diagnostic } }
 }
-
-function startProtectedPost(socketPath, ca, capture, attemptToken, signal) {
+function startProtectedPost(socketPath, ca, capture, attemptToken, signal, report) {
   let resolveStarted, resolveResponse
   const started = new Promise(resolve => { resolveStarted = resolve })
   const response = new Promise(resolve => { resolveResponse = resolve })
@@ -158,17 +153,17 @@ function startProtectedPost(socketPath, ca, capture, attemptToken, signal) {
     resolveResponse(incoming)
   })
   request.once("socket", socket => {
-    if (socket.authorized) { authorized = true; acknowledge() }
-    else socket.once("secureConnect", () => { authorized = socket.authorized === true; acknowledge() })
+    report("REVIEWED_MULTIPART_RELEASE_PHASE socket_assigned")
+    const authorize = () => { authorized = socket.authorized === true; report("REVIEWED_MULTIPART_RELEASE_PHASE " + (authorized ? "tls_authorized" : "tls_denied")); acknowledge() }
+    if (socket.authorized) authorize(); else socket.once("secureConnect", authorize)
   })
-  request.once("finish", () => { flushed = true; acknowledge() })
-  request.once("error", () => { resolveStarted("uncertain"); resolveResponse(null) })
+  request.once("finish", () => { flushed = true; report("REVIEWED_MULTIPART_RELEASE_PHASE body_flushed"); acknowledge() })
+  request.once("error", () => { report("REVIEWED_MULTIPART_RELEASE_PHASE request_error"); resolveStarted("uncertain"); resolveResponse(null) })
   request.once("close", () => { resolveStarted("uncertain"); resolveResponse(null) })
   request.end(capture.body)
   return { started, response, abort: () => request.destroy() }
 }
-
-export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, expectedFirstName, report }) {
+export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, expectedFirstName, report, applyJobState }) {
   return async (page, intent, attemptToken) => {
     if (intent.method !== "POST" || intent.url !== REVIEWED_MULTIPART_URL || page.url() !== REVIEWED_MULTIPART_URL
       || !exactToken(attemptToken) || !resumePath || !expectedFirstName) return null
@@ -177,28 +172,54 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
     const approvedAttachment = await readFile(resumePath)
     if (approvedAttachment.length !== file.size) return null
     let observed, flight, used = false, started = false, observing = false
+    let routePhaseRecordCount = 0
     const inspect = request => {
       if (observed || request.method() !== "POST" || request.url() !== intent.url || request.redirectedFrom() !== null
         || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return
-      const proof = captureMultipart(request, approvedAttachment, basename(resumePath), expectedFirstName)
-        .catch(() => ({ status: "attachment_unavailable" }))
-        .then(capture => { report("REVIEWED_MULTIPART_CAPTURE " + capture.status); return capture })
+      const proof = captureMultipart(request, page, approvedAttachment, basename(resumePath), expectedFirstName)
+        .then(capture => {
+          report("REVIEWED_MULTIPART_CAPTURE " + capture.status)
+          if (capture.diagnostic) report("REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC " + JSON.stringify(capture.diagnostic))
+          return capture
+        })
       observed = { request, proof }
     }
     page.on("request", inspect)
     page.once("close", () => page.off("request", inspect))
 
     return {
+      observeRoutePhase(phase) {
+        if (!isReviewedSubmissionRoutePhase(phase) || routePhaseRecordCount >= MAX_ROUTE_PHASE_RECORDS) return
+        routePhaseRecordCount += 1
+        report((isReviewedSubmissionRunnerPhase(phase) ? "REVIEWED_MULTIPART_RUNNER_PHASE " : "REVIEWED_MULTIPART_GATE_PHASE ") + phase)
+        if (phase === "fence_inactive" && typeof applyJobState === "function") {
+          let state = "unobserved"
+          let match
+          try {
+            const observed = applyJobState?.()
+            if (observed && typeof observed === "object" && !Array.isArray(observed)) {
+              if (APPLY_JOB_STATES.has(observed.state)) state = observed.state
+              if (APPLY_JOB_MATCHES.has(observed.match)) match = observed.match
+            }
+          } catch { /* Diagnostic only. */ }
+          report("REVIEWED_MULTIPART_APPLY_JOB_STATE " + state)
+          if (match) report("REVIEWED_MULTIPART_APPLY_JOB_MATCH " + match)
+        }
+      },
       async release(request, signal) {
-        if (used || signal.aborted) return { status: "not_started", attemptToken }
+        const notStarted = () => { report("REVIEWED_MULTIPART_RELEASE_OUTCOME not_started"); return { status: "not_started", attemptToken } }
+        if (used || signal.aborted) return notStarted()
         used = true
+        report("REVIEWED_MULTIPART_RELEASE_PHASE entered")
         page.off("request", inspect)
-        if (!observed || observed.request !== request) return { status: "not_started", attemptToken }
+        if (!observed || observed.request !== request) return notStarted()
         const capture = await observed.proof
-        if (capture.status !== "bound" || signal.aborted) return { status: "not_started", attemptToken }
-        flight = { ...startProtectedPost(socketPath, ca, capture, attemptToken, signal), capture }
+        if (capture.status !== "bound" || signal.aborted) return notStarted()
+        flight = { ...startProtectedPost(socketPath, ca, capture, attemptToken, signal, report), capture }
+        report("REVIEWED_MULTIPART_RELEASE_PHASE request_created")
         const status = await flight.started
         started = status === "started"
+        report("REVIEWED_MULTIPART_RELEASE_OUTCOME " + status)
         if (started) report("REVIEWED_MULTIPART_START_ACKNOWLEDGED")
         return { status, attemptToken }
       },

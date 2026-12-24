@@ -516,7 +516,7 @@ async function approvedTerminalSteeringFixture() {
   const query = vi.fn(async (sql: string, values?: unknown[]) => {
     if (sql.includes("pg_advisory_xact_lock")) return { rows: [] }
     if (sql.startsWith("SELECT pg_current_xact_id")) return { rows: [{ ...transaction }] }
-    if (sql.includes('SELECT root."id", wall_clock."at"')) return { rows: [{ id: scope.rootTaskId, checkedAt: date,
+    if (sql.includes('SELECT root."id", wall_clock."at"')) return { rows: [{ id: scope.rootTaskId, checkedAt: date, turnRevision: 7,
       status: "waiting_for_user", leaseOwner: null, leaseExpiresAt: null }] }
     if (sql.includes('RETURNING root."id"')) return { rows: [{ id: owner.rootTaskId, leaseOwner: owner.ownerId, attemptCount: 1 }], rowCount: 1 }
     if (sql.includes('AS "parentLeaseValid"')) return { rows: [{ ...leases }] }

@@ -12,7 +12,8 @@ import { isDeepStrictEqual } from "node:util"
 import { Prisma, PrismaClient } from "@prisma/client"
 import { hashApprovalNonce, hashApprovalScope, isApprovalHash } from "@jobcopilot/agent-protocol"
 import { bindReviewedApplicationSubmissionMaterial, canonicalJson, hashApplicationSubmissionMaterial, hashReviewedApplicationMaterialProof, isApplicationSubmissionManifest,
-  matchesApplyTaskSubmitPayload, parseReviewedApplicationFillBrowserStartEvent, REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskSubmitIdentity } from "@jobcopilot/shared"
+  matchesApplyTaskSubmitPayload, parseReviewedApplicationFillBrowserStartEvent, parseReviewedApplicationFillSource,
+  REVIEWED_APPLICATION_FILL_SOURCE_SCHEMA, type ApplyTaskSubmitIdentity } from "@jobcopilot/shared"
 import { SignJWT } from "jose"
 import { NextRequest } from "next/server"
 import { afterAll, beforeAll, describe, expect, it, onTestFailed, vi } from "vitest"
@@ -196,6 +197,7 @@ type Child = ChildProcess & {
   readonly lines: string[]
   readonly errors: string[]
   readonly runtimeObservationLines: string[]
+  readonly routePhaseObservers: Set<(phase: string) => void>
 }
 
 function captureMultipartRuntimeObservationLine(target: string[], line: string): void {
@@ -293,8 +295,9 @@ async function assertEgressBlocked(): Promise<void> {
   }
 }
 
-function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-pre-intent-worker",
+function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "reviewed-submit-worker" | "reviewed-settled-multipart-worker" | "reviewed-pre-intent-worker",
   terminalWitness: "pre-intent" | "post-intent" = "pre-intent",
+  fixtureUserId?: string,
 ): Child {
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode], {
     cwd: workerCwd,
@@ -309,14 +312,15 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST: mode === "worker" ? "true" : "false",
       BULLMQ_STALLED_INTERVAL_MS: "30000",
       ...(mode !== "site" ? {
-        APPLICATION_TASK_FULL_LOOP_USER_ID: mode === "reviewed-submit-worker" ? multipartCandidate.userId
+        APPLICATION_TASK_FULL_LOOP_USER_ID: fixtureUserId ?? (mode === "reviewed-submit-worker" || mode === "reviewed-settled-multipart-worker" ? multipartCandidate.userId
           : mode === "reviewed-pre-intent-worker"
-            ? (terminalWitness === "post-intent" ? postIntentCandidate : preIntentCandidate).userId : ids.user,
+            ? (terminalWitness === "post-intent" ? postIntentCandidate : preIntentCandidate).userId : ids.user),
       } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
   }) as Child
-  Object.defineProperties(child, { lines: { value: [] }, errors: { value: [] }, runtimeObservationLines: { value: [] } })
+  Object.defineProperties(child, { lines: { value: [] }, errors: { value: [] }, runtimeObservationLines: { value: [] },
+    routePhaseObservers: { value: new Set<(phase: string) => void>() } })
   for (const [stream, target] of [[child.stdout, child.lines], [child.stderr, child.errors]] as const) {
     let pending = ""
     stream?.setEncoding("utf8")
@@ -327,7 +331,13 @@ function spawnFixture(mode: "site" | "worker" | "reviewed-browser-probe" | "revi
       const lines = parts.map(line => line.trim()).filter(Boolean)
       target.push(...lines)
       if (target === child.lines) {
-        for (const line of lines) captureMultipartRuntimeObservationLine(child.runtimeObservationLines, line)
+        for (const line of lines) {
+          captureMultipartRuntimeObservationLine(child.runtimeObservationLines, line)
+          if (line.startsWith(MULTIPART_ROUTE_GATE_PHASE_PREFIX)) {
+            const phase = line.slice(MULTIPART_ROUTE_GATE_PHASE_PREFIX.length)
+            if (MULTIPART_ROUTE_GATE_PHASES.includes(phase)) for (const observer of child.routePhaseObservers) observer(phase)
+          }
+        }
       }
     })
   }
@@ -1350,6 +1360,582 @@ function multipartRuntimeObservationProjection(lines: readonly string[] | undefi
   return { state: "observed" as const, observations }
 }
 
+const MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX = "REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC "
+const MULTIPART_ROUTE_GATE_PHASE_PREFIX = "REVIEWED_MULTIPART_GATE_PHASE "
+const MULTIPART_APPLY_JOB_STATE_PREFIX = "REVIEWED_MULTIPART_APPLY_JOB_STATE "
+const MULTIPART_APPLY_JOB_MATCH_PREFIX = "REVIEWED_MULTIPART_APPLY_JOB_MATCH "
+const MULTIPART_ATTEMPT_FAILURE_PREFIX = "REVIEWED_MULTIPART_ATTEMPT_FAILURE_COMMITTED "
+const MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX = "REVIEWED_MULTIPART_ATTEMPT_FAILURE_STARTED "
+const MULTIPART_ATTEMPT_FAILURE_CODES = ["browser_412", "browser_manual", "browser_failed", "stale_artifact",
+  "submission_guard_denied", "reviewed_submission_invalid", "reviewed_submission_adapter_unavailable", "provider_invalid_response", "other"] as const
+const MULTIPART_ATTEMPT_FAILURE_OUTCOMES = ["row_updated", "no_row_updated", "multiple_rows_updated", "row_count_unavailable"] as const
+const MULTIPART_ATTEMPT_TIMELINE_LIMIT = 12
+const MULTIPART_ATTEMPT_TIMELINE_MAX_POLLS = 24
+const MULTIPART_ATTEMPT_TIMELINE_MAX_READS = 30
+const MULTIPART_ATTEMPT_TIMELINE_READ_TIMEOUT_MS = 500
+const MULTIPART_ATTEMPT_TIMELINE_STAGES = ["before_apply", "apply_active", "candidate_request", "fence_requested", "fence_inactive", "capture_bound"] as const
+const MULTIPART_ATTEMPT_STATES = ["missing", "multiple", "reserved", "submitted", "failed", "other", "unavailable"] as const
+const MULTIPART_ATTEMPT_COUNT_CATEGORIES = ["unobserved", "none", "one", "multiple"] as const
+const MULTIPART_APPLY_JOB_STATES = ["active", "completed_before_fence", "failed_before_fence", "multiple_active", "unobserved"] as const
+const MULTIPART_APPLY_JOB_MATCHES = ["exact_worker_task", "same_scope_other_task_id", "no_matching_scope_event"] as const
+const MULTIPART_ROUTE_GATE_PHASES = ["candidate_request", "foreign_page", "foreign_frame", "already_started", "unmatched_request",
+  "armed_intent_mismatch", "duplicate_candidate", "candidate_selected", "verification_accepted", "verification_rejected",
+  "interrupted_before_fence", "fence_requested", "fence_uncertain", "fence_stopped", "fence_inactive", "fence_ready",
+  "interrupted_after_fence", "release_invoked", "fence_error", "release_error", "queue_catch_started",
+  ...(["marker", "boundary"] as const).flatMap(phase => ["current", "scope_invalid", "selection_invalid", "selection_changed",
+    "reviewed_evidence_without_selection", "source_mismatch", "task_inactive", "attempt_rows_missing", "attempt_rows_multiple",
+    "attempt_id_missing", "attempt_identity_mismatch", "attempt_constraint_mismatch", "attempt_state_not_reserved", "approval_invalid",
+    "approval_window_invalid", "start_marker_mismatch", "material_invalid", "stopped", "stopped_unproven", "superseded",
+    "marker_write_inactive"].map(denial => "fence_" + phase + "_" + denial))]
+const MULTIPART_RUNNER_PHASE_PREFIX = "REVIEWED_MULTIPART_RUNNER_PHASE "
+const MULTIPART_RUNNER_PHASES = ["reviewed_runner_started", "reviewed_runner_returned_route_work_present",
+  "reviewed_runner_returned_route_work_absent", "reviewed_runner_threw_route_work_present", "reviewed_runner_threw_route_work_absent"] as const
+const MULTIPART_RUNNER_OUTCOMES = MULTIPART_RUNNER_PHASES.slice(1)
+const MULTIPART_CAPTURE_STAGES = ["request_body", "request_headers", "multipart_form", "attachment_binding", "bound"]
+const MULTIPART_CAPTURE_FAILURE_STAGES = ["none", "original_form_parse", "form_inspection", "request_file_read", "browser_file_evidence",
+  "multipart_rebuild", "final_form_parse", "final_form_inspection", "final_file_read", "outer_capture"]
+const MULTIPART_CAPTURE_ROUTE_PROJECTIONS = ["unavailable", "accepted", "length_mismatch", "rejected"]
+const MULTIPART_CAPTURE_BOOLEAN_KEYS = ["captureThrew", "requestBodyBuffer", "requestBodyNonempty", "requestBodyWithinLimit",
+  "multipartContentTypeValid", "identityContentEncoding", "formParsed", "formFieldsValid", "filePartPresent", "fileMimeValid",
+  "fileSizeNonempty", "fileSizeWithinLimit", "fileMetadataValid", "filePdfMagicValid", "attachmentNameMatches", "attachmentBytesMatch", "firstNameMatches",
+  "browserFilePresent", "browserFileMimeValid", "browserFileSizeNonempty", "browserFileSizeWithinLimit", "browserFileNameMatches",
+  "browserFileBytesMatch", "multipartBodyReencoded", "finalBodyValid"]
+
+function multipartCaptureDiagnosticProjection(lines: readonly string[] | undefined) {
+  if (!lines) return { state: "unavailable" as const }
+  const records = lines.filter(line => line.startsWith(MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX))
+  if (records.length === 0) return { state: "missing" as const }
+  if (records.length > 1) return { state: "ambiguous" as const }
+  try {
+    const row = jsonRecord(JSON.parse(records[0]!.slice(MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX.length)))
+    if (!row || Object.keys(row).sort().join(",") !== [...MULTIPART_CAPTURE_BOOLEAN_KEYS, "captureStage", "captureFailureStage", "routeProjection"].sort().join(",")
+      || MULTIPART_CAPTURE_BOOLEAN_KEYS.some(key => typeof row[key] !== "boolean")
+      || typeof row.captureStage !== "string" || !MULTIPART_CAPTURE_STAGES.includes(row.captureStage)
+      || typeof row.captureFailureStage !== "string" || !MULTIPART_CAPTURE_FAILURE_STAGES.includes(row.captureFailureStage)
+      || typeof row.routeProjection !== "string" || !MULTIPART_CAPTURE_ROUTE_PROJECTIONS.includes(row.routeProjection)) return { state: "invalid" as const }
+    return { state: "observed" as const, captureStage: row.captureStage, captureFailureStage: row.captureFailureStage, routeProjection: row.routeProjection,
+      checks: Object.fromEntries(MULTIPART_CAPTURE_BOOLEAN_KEYS.map(key => [key, row[key] === true])) }
+  } catch { return { state: "invalid" as const } }
+}
+
+function multipartRouteGatePhaseProjection(lines: readonly string[] | undefined) {
+  const records = (lines ?? []).filter(line => line.startsWith(MULTIPART_ROUTE_GATE_PHASE_PREFIX))
+  if (!records.length) return { state: "unobserved" as const }
+  if (records.length > 64) return { state: "invalid" as const }
+  const phases = records.map(record => record.slice(MULTIPART_ROUTE_GATE_PHASE_PREFIX.length))
+  if (phases.some(phase => !MULTIPART_ROUTE_GATE_PHASES.includes(phase))) return { state: "invalid" as const }
+  const seen = new Set(phases)
+  return { state: "observed" as const, candidateCount: boundedCount(phases.filter(phase => phase === "candidate_request").length),
+    phases: MULTIPART_ROUTE_GATE_PHASES.filter(phase => seen.has(phase)) }
+}
+
+function multipartReviewedRunnerProjection(lines: readonly string[] | undefined) {
+  const records = (lines ?? []).filter(line => line.startsWith(MULTIPART_RUNNER_PHASE_PREFIX))
+  if (records.length > 8) return { state: "invalid" as const }
+  const phases = records.map(record => record.slice(MULTIPART_RUNNER_PHASE_PREFIX.length))
+  if (phases.some(phase => !MULTIPART_RUNNER_PHASES.includes(phase as typeof MULTIPART_RUNNER_PHASES[number]))) return { state: "invalid" as const }
+  const outcomes = phases.filter(phase => phase !== "reviewed_runner_started")
+  if (outcomes.length > 1 || phases.filter(phase => phase === "reviewed_runner_started").length > 1) return { state: "invalid" as const }
+  return { state: records.length ? "observed" as const : "unobserved" as const,
+    outcome: outcomes[0] as typeof MULTIPART_RUNNER_OUTCOMES[number] | undefined ?? "unobserved" as const,
+    runnerStarted: phases.includes("reviewed_runner_started") }
+}
+
+function multipartApplyJobStateProjection(lines: readonly string[] | undefined) {
+  const records = (lines ?? []).filter(line => line.startsWith(MULTIPART_APPLY_JOB_STATE_PREFIX))
+  if (!records.length) return { state: "unobserved" as const }
+  if (records.length > 1) return { state: "ambiguous" as const }
+  const value = records[0]!.slice(MULTIPART_APPLY_JOB_STATE_PREFIX.length)
+  return MULTIPART_APPLY_JOB_STATES.includes(value as typeof MULTIPART_APPLY_JOB_STATES[number])
+    ? { state: "observed" as const, applyJobState: value as typeof MULTIPART_APPLY_JOB_STATES[number] }
+    : { state: "invalid" as const }
+}
+
+function multipartApplyJobMatchProjection(lines: readonly string[] | undefined) {
+  const records = (lines ?? []).filter(line => line.startsWith(MULTIPART_APPLY_JOB_MATCH_PREFIX))
+  if (!records.length) return { state: "unobserved" as const }
+  if (records.length > 1) return { state: "ambiguous" as const }
+  const value = records[0]!.slice(MULTIPART_APPLY_JOB_MATCH_PREFIX.length)
+  return MULTIPART_APPLY_JOB_MATCHES.includes(value as typeof MULTIPART_APPLY_JOB_MATCHES[number])
+    ? { state: "observed" as const, applyJobMatch: value as typeof MULTIPART_APPLY_JOB_MATCHES[number] }
+    : { state: "invalid" as const }
+}
+
+function multipartAttemptFailureWritesProjection(lines: readonly string[] | undefined) {
+  const records = (lines ?? []).filter(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_PREFIX))
+  if (!records.length) return { state: "unobserved" as const }
+  if (records.length > 8) return { state: "invalid" as const }
+  const writes: Array<{ code: typeof MULTIPART_ATTEMPT_FAILURE_CODES[number]; outcome: typeof MULTIPART_ATTEMPT_FAILURE_OUTCOMES[number] }> = []
+  for (const line of records) {
+    const match = /^(browser_412|browser_manual|browser_failed|stale_artifact|submission_guard_denied|reviewed_submission_invalid|reviewed_submission_adapter_unavailable|provider_invalid_response|other) (row_updated|no_row_updated|multiple_rows_updated|row_count_unavailable)$/.exec(
+      line.slice(MULTIPART_ATTEMPT_FAILURE_PREFIX.length))
+    if (!match) return { state: "invalid" as const }
+    writes.push({ code: match[1] as typeof MULTIPART_ATTEMPT_FAILURE_CODES[number],
+      outcome: match[2] as typeof MULTIPART_ATTEMPT_FAILURE_OUTCOMES[number] })
+  }
+  return { state: "observed" as const, writes }
+}
+
+function multipartAttemptFailureOrderProjection(lines: readonly string[] | undefined) {
+  if (!lines) return { state: "unavailable" as const }
+  const starts = lines.filter(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX))
+  if (starts.length > 8 || starts.some(line => !MULTIPART_ATTEMPT_FAILURE_CODES.includes(
+    line.slice(MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX.length) as typeof MULTIPART_ATTEMPT_FAILURE_CODES[number]))) return { state: "invalid" as const }
+  const commits = lines.filter(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_PREFIX))
+  const committedProjection = multipartAttemptFailureWritesProjection(lines)
+  const runnerProjection = multipartReviewedRunnerProjection(lines)
+  if (committedProjection.state === "invalid" || runnerProjection.state === "invalid") return { state: "invalid" as const }
+  const fenceRequestedIndex = lines.findIndex(line => line === MULTIPART_ROUTE_GATE_PHASE_PREFIX + "fence_requested")
+  const markerDenialIndex = lines.findIndex(line => line === MULTIPART_ROUTE_GATE_PHASE_PREFIX + "fence_marker_attempt_state_not_reserved")
+  const fenceInactiveIndex = lines.findIndex(line => line === MULTIPART_ROUTE_GATE_PHASE_PREFIX + "fence_inactive")
+  if (fenceRequestedIndex < 0 || markerDenialIndex < 0 || fenceInactiveIndex < 0) {
+    return { state: starts.length || commits.length ? "fence_unobserved" as const : "unobserved" as const }
+  }
+  const firstStartIndex = lines.findIndex(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX))
+  const firstCommitIndex = lines.findIndex(line => line.startsWith(MULTIPART_ATTEMPT_FAILURE_PREFIX))
+  const runnerOutcomeIndex = lines.findIndex(line => line.startsWith(MULTIPART_RUNNER_PHASE_PREFIX)
+    && MULTIPART_RUNNER_OUTCOMES.includes(line.slice(MULTIPART_RUNNER_PHASE_PREFIX.length) as typeof MULTIPART_RUNNER_OUTCOMES[number]))
+  return { state: "observed" as const, failureStartCount: boundedCount(starts.length), failureCommitCount: boundedCount(commits.length),
+    committedRowUpdatedCount: committedProjection.state === "observed"
+      ? boundedCount(committedProjection.writes.filter(write => write.outcome === "row_updated").length) : "unobserved" as const,
+    runnerOutcome: runnerProjection.state === "observed" ? runnerProjection.outcome : "unobserved" as const,
+    failureStartedBeforeRunnerOutcome: runnerOutcomeIndex >= 0 && firstStartIndex >= 0 && firstStartIndex < runnerOutcomeIndex,
+    failureCommittedBeforeRunnerOutcome: runnerOutcomeIndex >= 0 && firstCommitIndex >= 0 && firstCommitIndex < runnerOutcomeIndex,
+    failureStartedBeforeFenceRequest: firstStartIndex >= 0 && firstStartIndex < fenceRequestedIndex,
+    failureCommittedBeforeFenceRequest: firstCommitIndex >= 0 && firstCommitIndex < fenceRequestedIndex,
+    failureStartedBeforeMarkerDenial: firstStartIndex >= 0 && firstStartIndex < markerDenialIndex,
+    failureCommittedBeforeMarkerDenial: firstCommitIndex >= 0 && firstCommitIndex < markerDenialIndex,
+    failureStartedBeforeFenceInactive: firstStartIndex >= 0 && firstStartIndex < fenceInactiveIndex,
+    failureCommittedBeforeFenceInactive: firstCommitIndex >= 0 && firstCommitIndex < fenceInactiveIndex,
+  }
+}
+
+type MultipartAttemptTimelineSample = Readonly<{
+  stage: typeof MULTIPART_ATTEMPT_TIMELINE_STAGES[number]
+  state: typeof MULTIPART_ATTEMPT_STATES[number]
+  errorCode: ReturnType<typeof diagnosticSubmissionAttemptErrorCode>
+  applyAttemptsMade: typeof MULTIPART_ATTEMPT_COUNT_CATEGORIES[number]
+  applyAttemptsStarted: typeof MULTIPART_ATTEMPT_COUNT_CATEGORIES[number]
+}>
+
+function multipartAttemptTimelineProjection(value: unknown) {
+  if (!Array.isArray(value) || value.length > MULTIPART_ATTEMPT_TIMELINE_LIMIT) return { state: "invalid" as const }
+  const samples: MultipartAttemptTimelineSample[] = []
+  for (const candidate of value) {
+    const row = jsonRecord(candidate)
+    if (!row || Object.keys(row).sort().join(",") !== "applyAttemptsMade,applyAttemptsStarted,errorCode,stage,state"
+      || typeof row.stage !== "string" || !MULTIPART_ATTEMPT_TIMELINE_STAGES.includes(row.stage as MultipartAttemptTimelineSample["stage"])
+      || typeof row.state !== "string" || !MULTIPART_ATTEMPT_STATES.includes(row.state as MultipartAttemptTimelineSample["state"])
+      || typeof row.applyAttemptsMade !== "string" || !MULTIPART_ATTEMPT_COUNT_CATEGORIES.includes(row.applyAttemptsMade as MultipartAttemptTimelineSample["applyAttemptsMade"])
+      || typeof row.applyAttemptsStarted !== "string" || !MULTIPART_ATTEMPT_COUNT_CATEGORIES.includes(row.applyAttemptsStarted as MultipartAttemptTimelineSample["applyAttemptsStarted"])) {
+      return { state: "invalid" as const }
+    }
+    const errorCode = row.errorCode === null ? null : diagnosticSubmissionAttemptErrorCode(row.errorCode)
+    if (row.errorCode !== errorCode) return { state: "invalid" as const }
+    samples.push({ stage: row.stage as MultipartAttemptTimelineSample["stage"], state: row.state as MultipartAttemptTimelineSample["state"], errorCode,
+      applyAttemptsMade: row.applyAttemptsMade as MultipartAttemptTimelineSample["applyAttemptsMade"],
+      applyAttemptsStarted: row.applyAttemptsStarted as MultipartAttemptTimelineSample["applyAttemptsStarted"] })
+  }
+  return { state: "observed" as const, samples }
+}
+
+function watchMultipartAttemptTimeline(child: Child, scope: {
+  userId: string; jobId: string; approvalId: string; workerTaskId: string
+}) {
+  let stopped = false, stage: MultipartAttemptTimelineSample["stage"] = "before_apply"
+  let sampler: Promise<void> | null = null, pollPromise: Promise<void> | undefined, readCount = 0
+  const pendingStages = new Set<MultipartAttemptTimelineSample["stage"]>()
+  const observedPhases = new Set<MultipartAttemptTimelineSample["stage"]>()
+  const samples: MultipartAttemptTimelineSample[] = []
+  let previous = ""
+
+  const readStage = async (capturedStage: MultipartAttemptTimelineSample["stage"]): Promise<void> => {
+      readCount += 1
+      let sample: MultipartAttemptTimelineSample
+      try {
+        const rows = await testDb.$transaction(tx => tx.submissionAttempt.findMany({
+          where: { receiptId: scope.approvalId, userId: scope.userId, jobId: scope.jobId },
+          take: 2, select: { state: true, errorCode: true },
+        }), { maxWait: MULTIPART_ATTEMPT_TIMELINE_READ_TIMEOUT_MS, timeout: MULTIPART_ATTEMPT_TIMELINE_READ_TIMEOUT_MS })
+        const row = rows.length === 1 ? rows[0] : undefined
+        const state = rows.length === 0 ? "missing" : rows.length > 1 ? "multiple"
+          : typeof row?.state === "string" && MULTIPART_ATTEMPT_STATES.includes(row.state as MultipartAttemptTimelineSample["state"])
+            ? row.state as MultipartAttemptTimelineSample["state"] : "other"
+        const jobEvent = child.lines.map(parseApplyJobActiveEvent).filter(event => event?.jobId === scope.workerTaskId).at(-1)
+        const countCategory = (count: number | undefined) => count === undefined ? "unobserved" : count === 0 ? "none" : count === 1 ? "one" : "multiple"
+        sample = { stage: capturedStage, state, errorCode: row ? diagnosticSubmissionAttemptErrorCode(row.errorCode) : null,
+          applyAttemptsMade: countCategory(jobEvent?.attemptsMade), applyAttemptsStarted: countCategory(jobEvent?.attemptsStarted) }
+      } catch {
+        sample = { stage: capturedStage, state: "unavailable", errorCode: null,
+          applyAttemptsMade: "unobserved", applyAttemptsStarted: "unobserved" }
+      }
+      const fingerprint = `${sample.stage}|${sample.state}|${sample.errorCode ?? "none"}|${sample.applyAttemptsMade}|${sample.applyAttemptsStarted}`
+      if (fingerprint !== previous) { samples.push(sample); previous = fingerprint }
+  }
+
+  const ensureSampler = (): Promise<void> => {
+    if (sampler) return sampler
+    sampler = (async () => {
+      while (pendingStages.size > 0 && readCount < MULTIPART_ATTEMPT_TIMELINE_MAX_READS
+        && samples.length < MULTIPART_ATTEMPT_TIMELINE_LIMIT) {
+        const next = pendingStages.values().next().value as MultipartAttemptTimelineSample["stage"] | undefined
+        if (!next) break
+        pendingStages.delete(next)
+        await readStage(next)
+      }
+    })().catch(() => undefined).finally(() => {
+      sampler = null
+      if (pendingStages.size > 0 && readCount < MULTIPART_ATTEMPT_TIMELINE_MAX_READS
+        && samples.length < MULTIPART_ATTEMPT_TIMELINE_LIMIT) void ensureSampler()
+    })
+    return sampler
+  }
+
+  const capture = async (capturedStage: MultipartAttemptTimelineSample["stage"]): Promise<void> => {
+    if (readCount >= MULTIPART_ATTEMPT_TIMELINE_MAX_READS || samples.length >= MULTIPART_ATTEMPT_TIMELINE_LIMIT) return
+    pendingStages.add(capturedStage)
+    do { await ensureSampler() }
+    while (pendingStages.size > 0 && readCount < MULTIPART_ATTEMPT_TIMELINE_MAX_READS
+      && samples.length < MULTIPART_ATTEMPT_TIMELINE_LIMIT)
+  }
+  const observer = (phase: string) => {
+    const next = phase === "candidate_request" ? "candidate_request"
+      : phase === "fence_requested" ? "fence_requested" : phase === "fence_inactive" ? "fence_inactive" : null
+    if (next && !observedPhases.has(next)) { observedPhases.add(next); stage = next; void capture(next) }
+  }
+  child.routePhaseObservers.add(observer)
+  return {
+    async observe(next: MultipartAttemptTimelineSample["stage"]) {
+      stage = next
+      await capture(next)
+    },
+    start() {
+      if (pollPromise) return
+      pollPromise = (async () => {
+        for (let polls = 0; !stopped && polls < MULTIPART_ATTEMPT_TIMELINE_MAX_POLLS
+          && readCount < MULTIPART_ATTEMPT_TIMELINE_MAX_READS && samples.length < MULTIPART_ATTEMPT_TIMELINE_LIMIT; polls += 1) {
+          await delay(15)
+          if (stopped) return
+          await capture(stage)
+        }
+      })()
+    },
+    async stop() {
+      stopped = true
+      child.routePhaseObservers.delete(observer)
+      await pollPromise
+      while (sampler) await sampler
+      if (pendingStages.size > 0 && readCount < MULTIPART_ATTEMPT_TIMELINE_MAX_READS
+        && samples.length < MULTIPART_ATTEMPT_TIMELINE_LIMIT) await ensureSampler()
+      await pollPromise
+      return multipartAttemptTimelineProjection(samples)
+    },
+  }
+}
+
+function watchMultipartFenceSnapshot(
+  child: Child, currentScope: () => Parameters<typeof multipartSubmitFenceSnapshot>[0] | undefined,
+) {
+  let stopped = false, started = false
+  let resolveResult!: (snapshot: Awaited<ReturnType<typeof multipartSubmitFenceSnapshot>> | { state: "unavailable" | "not_observed" }) => void
+  const result = new Promise<Awaited<ReturnType<typeof multipartSubmitFenceSnapshot>> | { state: "unavailable" | "not_observed" }>(resolve => {
+    resolveResult = resolve
+  })
+  const capture = async () => {
+    if (started) return
+    started = true
+    while (!stopped && !currentScope()) await delay(1)
+    const scope = currentScope()
+    if (stopped || !scope) { resolveResult({ state: "not_observed" }); return }
+    resolveResult(await multipartSubmitFenceSnapshot(scope).catch(() => ({ state: "unavailable" as const })))
+  }
+  const observer = (phase: string) => { if (phase === "fence_inactive") void capture() }
+  child.routePhaseObservers.add(observer)
+  const projection = multipartRouteGatePhaseProjection(child.lines)
+  if (projection.state === "observed" && projection.phases.includes("fence_inactive")) void capture()
+  return {
+    result,
+    stop: () => {
+      stopped = true
+      child.routePhaseObservers.delete(observer)
+      if (!started) resolveResult({ state: "not_observed" })
+    },
+  }
+}
+
+function boundedCount(count: number): "none" | "one" | "multiple" { return count === 0 ? "none" : count === 1 ? "one" : "multiple" }
+
+async function multipartSubmitFenceSnapshot(scope: {
+  userId: string; sessionId: string; jobId: string; applicationTaskId: string; fillTurnId: string; workerTaskId: string; approvalId: string; constraintHash: string
+}) {
+  const [tasks, sessions, turns, fillers, approvals, attempts, bindings, browserStarts, startMarkers, artifacts, interrupted] = await testDb.$transaction(
+    tx => Promise.all([
+      tx.applicationTask.findMany({ where: { id: scope.applicationTaskId, userId: scope.userId, sessionId: scope.sessionId,
+        jobId: scope.jobId, fillTurnId: scope.fillTurnId }, take: 2, select: { status: true, checkpoint: true, workerTaskId: true,
+          fillTurnSessionId: true, fillTurnUserId: true } }),
+      tx.agentSession.findMany({ where: { id: scope.sessionId, userId: scope.userId }, take: 2, select: { status: true } }),
+      tx.agentTurn.findMany({ where: { id: scope.fillTurnId, sessionId: scope.sessionId, userId: scope.userId }, take: 2,
+        select: { status: true, input: true } }),
+      tx.subAgentTask.findMany({ where: { sessionId: scope.sessionId, turnId: scope.fillTurnId, role: "application_filler",
+        taskType: "application_fill_for_review" }, take: 2, select: { id: true, attemptCount: true, status: true, leaseOwner: true,
+          leaseExpiresAt: true, interruptRequestedAt: true } }),
+      tx.agentApproval.findMany({ where: { id: scope.approvalId, userId: scope.userId, sessionId: scope.sessionId,
+        turnId: scope.fillTurnId, taskId: scope.applicationTaskId, jobId: scope.jobId, type: "submit_application" }, take: 2,
+        select: { status: true, consumedAt: true, decidedAt: true, expiresAt: true, resourceHash: true, scopeHash: true,
+          toolCallId: true, payload: true } }),
+      tx.submissionAttempt.findMany({ where: { receiptId: scope.approvalId, userId: scope.userId, jobId: scope.jobId }, take: 2,
+        select: { state: true, constraintHash: true, artifactHash: true, errorCode: true } }),
+      tx.applicationTaskEvent.findMany({ where: { taskId: scope.applicationTaskId, type: "reviewed_material_source_bound" }, take: 2,
+        select: { actor: true, data: true } }),
+      tx.applicationTaskEvent.findMany({ where: { taskId: scope.applicationTaskId, type: "reviewed_application_fill_browser_started" }, take: 2,
+        select: { actor: true, data: true, createdAt: true } }),
+      tx.applicationTaskEvent.findMany({ where: { taskId: scope.applicationTaskId, type: "submission_execution_started" }, take: 2,
+        select: { actor: true } }),
+      tx.agentArtifact.findMany({ where: { id: "application:" + scope.applicationTaskId, userId: scope.userId, jobId: scope.jobId,
+        artifactType: "application", lifecycle: "base" }, take: 2, select: { hash: true } }),
+      tx.agentEvent.findMany({ where: { sessionId: scope.sessionId, turnId: scope.fillTurnId, type: "turn.interrupted" }, take: 2,
+        select: { id: true } }),
+    ]),
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+  )
+  const task = tasks[0], session = sessions[0], turn = turns[0], approval = approvals[0], attempt = attempts[0]
+  const selection = turn ? parseReviewedApplicationFillSource(turn.input) : { kind: "invalid" as const }
+  const sourceBinding = bindings[0] ? jsonRecord(bindings[0].data) : null
+  const browserEvent = browserStarts[0]
+  const browserBinding = browserStarts.length === 1 && browserEvent?.actor === "worker"
+    ? parseReviewedApplicationFillBrowserStartEvent(browserEvent.data) : null
+  const approvalPayload = approval ? jsonRecord(approval.payload) : null
+  const decidedAt = approval?.decidedAt?.getTime() ?? Number.NaN
+  const consumedAt = approval?.consumedAt?.getTime() ?? Number.NaN
+  const expiresAt = approval?.expiresAt?.getTime() ?? Number.NaN
+  const category = (value: unknown, allowed: readonly string[]) =>
+    value == null ? null : typeof value === "string" && allowed.includes(value) ? value : "other"
+  const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 100_000 ? value : null
+  return {
+    consistency: "repeatable_read_best_effort",
+    taskRows: boundedCount(tasks.length), taskStatus: category(task?.status, ["filling", "submitted", "failed", "cancelled", "pending"]),
+    taskCheckpoint: category(task?.checkpoint, ["browser_active", "form_filled", "submission_authorized", "submission_request_started",
+      "submission_uncertain", "submission_verified"]),
+    workerTaskMatches: task?.workerTaskId === scope.workerTaskId,
+    taskTurnOwnerMatches: task?.fillTurnSessionId === scope.sessionId && task.fillTurnUserId === scope.userId,
+    sessionOpen: sessions.length === 1 && !["aborted", "archived", "closed", "completed", "failed", "cancelled"].includes(session?.status ?? "missing"),
+    turnOpen: turns.length === 1 && !["interrupted", "cancelled", "completed", "failed"].includes(turn?.status ?? "missing"),
+    interruptedEventPresent: interrupted.length > 0,
+    selectedSource: selection.kind,
+    fillerRows: boundedCount(fillers.length),
+    fillerReady: fillers.length === 1 && fillers[0]?.status === "completed" && fillers[0].leaseOwner === null
+      && fillers[0].leaseExpiresAt === null && fillers[0].interruptRequestedAt === null,
+    browserFillerMatches: fillers.length === 1 && !!browserBinding && fillers[0]?.id === browserBinding.fillerTaskId
+      && browserBinding.attemptCount <= (fillers[0]?.attemptCount ?? 0),
+    approvalRows: boundedCount(approvals.length),
+    approvalStatus: category(approval?.status, ["pending", "approved", "consumed", "rejected", "expired"]),
+    approvalConsumed: approvals.length === 1 && approval?.status === "consumed" && approval.consumedAt !== null
+      && approval.scopeHash === scope.constraintHash,
+    approvalIdentityExact: approvals.length === 1 && approval?.toolCallId === "application-submit:" + scope.applicationTaskId
+      && approvalPayload?.applicationTaskId === scope.applicationTaskId && approvalPayload.jobId === scope.jobId,
+    approvalWindowValid: approvals.length === 1 && Number.isFinite(decidedAt) && Number.isFinite(consumedAt)
+      && Number.isFinite(expiresAt) && decidedAt <= consumedAt && consumedAt < expiresAt,
+    attemptRows: boundedCount(attempts.length),
+    attemptState: category(attempt?.state, ["reserved", "submitted", "uncertain", "failed", "cancelled"]),
+    attemptErrorCode: diagnosticSubmissionAttemptErrorCode(attempt?.errorCode),
+    attemptConstraintMatches: attempts.length === 1 && attempt?.constraintHash === scope.constraintHash,
+    attemptArtifactMatches: attempts.length === 1 && attempt?.artifactHash === approval?.resourceHash,
+    sourceBindingRows: boundedCount(bindings.length),
+    sourceBindingExact: bindings.length === 1 && bindings[0]?.actor === "user" && selection.kind === "selected"
+      && sourceBinding?.schemaVersion === "agent-harness.v2.reviewed-material-source-binding.v1"
+      && typeof sourceBinding.approvalId === "string" && sourceBinding.approvalId.trim() !== ""
+      && typeof sourceBinding.reviewTurnId === "string" && sourceBinding.reviewTurnId.trim() !== ""
+      && sourceBinding.userId === scope.userId
+      && sourceBinding.sessionId === scope.sessionId && sourceBinding.applicationTaskId === scope.applicationTaskId
+      && sourceBinding.jobId === scope.jobId && sourceBinding.sourceTurnId === selection.sourceTurnId,
+    browserStartRows: boundedCount(browserStarts.length),
+    browserStartExact: !!browserBinding && selection.kind === "selected" && browserBinding.userId === scope.userId
+      && browserBinding.sessionId === scope.sessionId && browserBinding.fillTurnId === scope.fillTurnId
+      && browserBinding.applicationTaskId === scope.applicationTaskId && browserBinding.jobId === scope.jobId
+      && browserBinding.proof.sourceTurnId === selection.sourceTurnId,
+    browserStartUnderLease: !!browserBinding && !!browserEvent && browserBinding.leaseOwner.length > 0
+      && browserEvent.createdAt.getTime() <= Date.parse(browserBinding.leaseExpiresAt),
+    startMarkerRows: boundedCount(startMarkers.length), noStartMarker: startMarkers.length === 0,
+    applicationArtifactRows: boundedCount(artifacts.length), applicationArtifactHashMatchesApproval: artifacts.length === 1
+      && artifacts[0]?.hash === (approval?.resourceHash ? `sha256:${approval.resourceHash}` : null),
+  }
+}
+
+describe("multipart capture diagnostic projection", () => {
+  const diagnostic = { captureThrew: false, captureStage: "multipart_form", captureFailureStage: "none", routeProjection: "length_mismatch", requestBodyBuffer: true, requestBodyNonempty: true,
+    requestBodyWithinLimit: true, multipartContentTypeValid: true, identityContentEncoding: true, formParsed: false, formFieldsValid: false,
+    filePartPresent: false, fileMimeValid: false, fileSizeNonempty: false, fileSizeWithinLimit: false, fileMetadataValid: false, filePdfMagicValid: false, attachmentNameMatches: false,
+    attachmentBytesMatch: false, firstNameMatches: false, browserFilePresent: false, browserFileMimeValid: false, browserFileSizeNonempty: false,
+    browserFileSizeWithinLimit: false, browserFileNameMatches: false, browserFileBytesMatch: false, multipartBodyReencoded: false, finalBodyValid: false }
+
+  it("keeps only the fixed capture stage and boolean checks", () => {
+    const projected = multipartCaptureDiagnosticProjection([MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX + JSON.stringify(diagnostic)])
+    expect(projected).toEqual({ state: "observed", captureStage: "multipart_form", captureFailureStage: "none", routeProjection: "length_mismatch", checks: {
+      captureThrew: false, requestBodyBuffer: true, requestBodyNonempty: true, requestBodyWithinLimit: true,
+      multipartContentTypeValid: true, identityContentEncoding: true, formParsed: false, formFieldsValid: false,
+      filePartPresent: false, fileMimeValid: false, fileSizeNonempty: false, fileSizeWithinLimit: false, fileMetadataValid: false, filePdfMagicValid: false, attachmentNameMatches: false,
+      attachmentBytesMatch: false, firstNameMatches: false, browserFilePresent: false, browserFileMimeValid: false, browserFileSizeNonempty: false,
+      browserFileSizeWithinLimit: false, browserFileNameMatches: false, browserFileBytesMatch: false, multipartBodyReencoded: false, finalBodyValid: false,
+    } })
+  })
+
+  it("rejects extra fields, invalid stages, duplicates, and missing records", () => {
+    expect(multipartCaptureDiagnosticProjection([])).toEqual({ state: "missing" })
+    expect(multipartCaptureDiagnosticProjection(["unrelated child output"])).toEqual({ state: "missing" })
+    expect(multipartCaptureDiagnosticProjection([MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX + JSON.stringify({ ...diagnostic, message: "private" })]))
+      .toEqual({ state: "invalid" })
+    expect(multipartCaptureDiagnosticProjection([MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX + JSON.stringify({ ...diagnostic, captureStage: "private" })]))
+      .toEqual({ state: "invalid" })
+    expect(multipartCaptureDiagnosticProjection([MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX + JSON.stringify({ ...diagnostic, captureFailureStage: "private" })]))
+      .toEqual({ state: "invalid" })
+    const line = MULTIPART_CAPTURE_DIAGNOSTIC_PREFIX + JSON.stringify(diagnostic)
+    expect(multipartCaptureDiagnosticProjection([line, line])).toEqual({ state: "ambiguous" })
+  })
+})
+
+describe("multipart route gate phase projection", () => {
+  it("keeps the fixed union across a bounded number of observed requests", () => {
+    expect(multipartRouteGatePhaseProjection([
+      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}candidate_request`,
+      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_inactive`,
+      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}candidate_request`,
+      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}verification_accepted`,
+      `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}release_invoked`,
+    ])).toEqual({ state: "observed", candidateCount: "multiple",
+      phases: ["candidate_request", "verification_accepted", "fence_inactive", "release_invoked"] })
+    expect(multipartRouteGatePhaseProjection([])).toEqual({ state: "unobserved" })
+    expect(multipartRouteGatePhaseProjection([`${MULTIPART_ROUTE_GATE_PHASE_PREFIX}private_input`])).toEqual({ state: "invalid" })
+    expect(multipartRouteGatePhaseProjection(Array.from({ length: 65 }, () => `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_inactive`)))
+      .toEqual({ state: "invalid" })
+  })
+})
+
+describe("multipart reviewed runner projection", () => {
+  it("keeps only the fixed runner outcome phases and route-work presence", () => {
+    expect(multipartReviewedRunnerProjection([
+      `${MULTIPART_RUNNER_PHASE_PREFIX}reviewed_runner_started`,
+      `${MULTIPART_RUNNER_PHASE_PREFIX}reviewed_runner_returned_route_work_present`,
+    ])).toEqual({ state: "observed", outcome: "reviewed_runner_returned_route_work_present", runnerStarted: true })
+    expect(multipartReviewedRunnerProjection([])).toEqual({ state: "unobserved", outcome: "unobserved", runnerStarted: false })
+    expect(multipartReviewedRunnerProjection([`${MULTIPART_RUNNER_PHASE_PREFIX}private_input`])).toEqual({ state: "invalid" })
+    expect(multipartReviewedRunnerProjection([
+      `${MULTIPART_RUNNER_PHASE_PREFIX}reviewed_runner_started`, `${MULTIPART_RUNNER_PHASE_PREFIX}reviewed_runner_started`,
+    ])).toEqual({ state: "invalid" })
+  })
+})
+
+describe("multipart Apply job state projection", () => {
+  it("keeps one fixed synthetic-job state and rejects missing, duplicate, or arbitrary output", () => {
+    const line = `${MULTIPART_APPLY_JOB_STATE_PREFIX}failed_before_fence`
+    expect(multipartApplyJobStateProjection([line])).toEqual({ state: "observed", applyJobState: "failed_before_fence" })
+    expect(multipartApplyJobStateProjection([])).toEqual({ state: "unobserved" })
+    expect(multipartApplyJobStateProjection([line, line])).toEqual({ state: "ambiguous" })
+    expect(multipartApplyJobStateProjection([`${MULTIPART_APPLY_JOB_STATE_PREFIX}active private`])).toEqual({ state: "invalid" })
+    expect(multipartApplyJobStateProjection(["unrelated child output"])).toEqual({ state: "unobserved" })
+  })
+
+  it("keeps only the fixed scoped-task match enum and rejects unknown output", () => {
+    for (const applyJobMatch of MULTIPART_APPLY_JOB_MATCHES) {
+      expect(multipartApplyJobMatchProjection([`${MULTIPART_APPLY_JOB_MATCH_PREFIX}${applyJobMatch}`]))
+        .toEqual({ state: "observed", applyJobMatch })
+    }
+    expect(multipartApplyJobMatchProjection([])).toEqual({ state: "unobserved" })
+    expect(multipartApplyJobMatchProjection([`${MULTIPART_APPLY_JOB_MATCH_PREFIX}exact_worker_task private`]))
+      .toEqual({ state: "invalid" })
+  })
+})
+
+describe("multipart committed failure-write projection", () => {
+  it("distinguishes an actual row transition from a committed zero-row update", () => {
+    expect(multipartAttemptFailureWritesProjection([
+      `${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_manual row_updated`,
+      `${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_failed no_row_updated`,
+      `${MULTIPART_ATTEMPT_FAILURE_PREFIX}other multiple_rows_updated`,
+      `${MULTIPART_ATTEMPT_FAILURE_PREFIX}provider_invalid_response row_count_unavailable`,
+    ])).toEqual({ state: "observed", writes: [
+      { code: "browser_manual", outcome: "row_updated" },
+      { code: "browser_failed", outcome: "no_row_updated" },
+      { code: "other", outcome: "multiple_rows_updated" },
+      { code: "provider_invalid_response", outcome: "row_count_unavailable" },
+    ] })
+    expect(multipartAttemptFailureWritesProjection([])).toEqual({ state: "unobserved" })
+    expect(multipartAttemptFailureWritesProjection([`${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_manual private`]))
+      .toEqual({ state: "invalid" })
+    expect(multipartAttemptFailureWritesProjection(Array.from({ length: 9 }, () =>
+      `${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_manual row_updated`))).toEqual({ state: "invalid" })
+  })
+})
+
+describe("multipart failure-write ordering projection", () => {
+  it("keeps only bounded write counts and order around the exact fence denial", () => {
+    const start = `${MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX}browser_manual`
+    const commit = `${MULTIPART_ATTEMPT_FAILURE_PREFIX}browser_manual row_updated`
+    const runnerStarted = `${MULTIPART_RUNNER_PHASE_PREFIX}reviewed_runner_started`
+    const runnerReturned = `${MULTIPART_RUNNER_PHASE_PREFIX}reviewed_runner_returned_route_work_absent`
+    const runnerThrew = `${MULTIPART_RUNNER_PHASE_PREFIX}reviewed_runner_threw_route_work_present`
+    const requested = `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_requested`
+    const denied = `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_marker_attempt_state_not_reserved`
+    const inactive = `${MULTIPART_ROUTE_GATE_PHASE_PREFIX}fence_inactive`
+    expect(multipartAttemptFailureOrderProjection([runnerStarted, requested, start, commit, runnerReturned, denied, inactive])).toEqual({
+      state: "observed", failureStartCount: "one", failureCommitCount: "one", committedRowUpdatedCount: "one",
+      runnerOutcome: "reviewed_runner_returned_route_work_absent", failureStartedBeforeRunnerOutcome: true,
+      failureCommittedBeforeRunnerOutcome: true,
+      failureStartedBeforeFenceRequest: false, failureCommittedBeforeFenceRequest: false,
+      failureStartedBeforeMarkerDenial: true, failureCommittedBeforeMarkerDenial: true,
+      failureStartedBeforeFenceInactive: true, failureCommittedBeforeFenceInactive: true,
+    })
+    expect(multipartAttemptFailureOrderProjection([requested, runnerStarted, runnerReturned, start, denied, commit, inactive])).toEqual({
+      state: "observed", failureStartCount: "one", failureCommitCount: "one", committedRowUpdatedCount: "one",
+      runnerOutcome: "reviewed_runner_returned_route_work_absent", failureStartedBeforeRunnerOutcome: false,
+      failureCommittedBeforeRunnerOutcome: false,
+      failureStartedBeforeFenceRequest: false, failureCommittedBeforeFenceRequest: false,
+      failureStartedBeforeMarkerDenial: true, failureCommittedBeforeMarkerDenial: false,
+      failureStartedBeforeFenceInactive: true, failureCommittedBeforeFenceInactive: true,
+    })
+    expect(multipartAttemptFailureOrderProjection([requested, denied, runnerStarted, start, inactive, runnerThrew, commit])).toEqual({
+      state: "observed", failureStartCount: "one", failureCommitCount: "one", committedRowUpdatedCount: "one",
+      runnerOutcome: "reviewed_runner_threw_route_work_present", failureStartedBeforeRunnerOutcome: true,
+      failureCommittedBeforeRunnerOutcome: false,
+      failureStartedBeforeFenceRequest: false, failureCommittedBeforeFenceRequest: false,
+      failureStartedBeforeMarkerDenial: false, failureCommittedBeforeMarkerDenial: false,
+      failureStartedBeforeFenceInactive: true, failureCommittedBeforeFenceInactive: false,
+    })
+    expect(multipartAttemptFailureOrderProjection([start])).toEqual({ state: "fence_unobserved" })
+    expect(multipartAttemptFailureOrderProjection([])).toEqual({ state: "unobserved" })
+    expect(multipartAttemptFailureOrderProjection([`${MULTIPART_ATTEMPT_FAILURE_STARTED_PREFIX}private`])).toEqual({ state: "invalid" })
+    expect(multipartAttemptFailureOrderProjection(Array.from({ length: 9 }, () => start))).toEqual({ state: "invalid" })
+  })
+})
+
+describe("multipart submission-attempt timeline projection", () => {
+  it("keeps only bounded stage, state, and error-code enums", () => {
+    expect(multipartAttemptTimelineProjection([
+      { stage: "before_apply", state: "missing", errorCode: null, applyAttemptsMade: "unobserved", applyAttemptsStarted: "unobserved" },
+      { stage: "apply_active", state: "reserved", errorCode: null, applyAttemptsMade: "none", applyAttemptsStarted: "one" },
+      { stage: "fence_inactive", state: "failed", errorCode: "browser_manual", applyAttemptsMade: "one", applyAttemptsStarted: "multiple" },
+    ])).toEqual({ state: "observed", samples: [
+      { stage: "before_apply", state: "missing", errorCode: null, applyAttemptsMade: "unobserved", applyAttemptsStarted: "unobserved" },
+      { stage: "apply_active", state: "reserved", errorCode: null, applyAttemptsMade: "none", applyAttemptsStarted: "one" },
+      { stage: "fence_inactive", state: "failed", errorCode: "browser_manual", applyAttemptsMade: "one", applyAttemptsStarted: "multiple" },
+    ] })
+  })
+
+  it("rejects private fields, arbitrary values, and oversized timelines", () => {
+    const sample = { stage: "fence_requested", state: "failed", errorCode: "browser_manual",
+      applyAttemptsMade: "none", applyAttemptsStarted: "one" }
+    expect(multipartAttemptTimelineProjection([{ ...sample, message: "private" }]))
+      .toEqual({ state: "invalid" })
+    expect(multipartAttemptTimelineProjection([{ ...sample, stage: "private" }]))
+      .toEqual({ state: "invalid" })
+    expect(multipartAttemptTimelineProjection([{ ...sample, errorCode: "private" }]))
+      .toEqual({ state: "invalid" })
+    expect(multipartAttemptTimelineProjection([{ ...sample, applyAttemptsMade: "exact id" }])).toEqual({ state: "invalid" })
+    expect(multipartAttemptTimelineProjection(Array.from({ length: MULTIPART_ATTEMPT_TIMELINE_LIMIT + 1 }, () =>
+      ({ ...sample, state: "reserved", errorCode: null }))))
+      .toEqual({ state: "invalid" })
+  })
+})
+
 describe("multipart runtime observation projection", () => {
   it("keeps only the fixed phase and machine category", () => {
     const privateText = "private error text, material, body, and identity"
@@ -2366,7 +2952,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   }
 
   async function assertReviewedApprovedFillTerminal(fill: ReviewedFillWitness, rootTaskId: string, pendingLeaseVersion: number,
-    before: Awaited<ReturnType<typeof readReviewedFillHistory>>, order: "pre_intent" | "post_intent" = "pre_intent",
+    before: Awaited<ReturnType<typeof readReviewedFillHistory>>, order: "pre_intent" | "post_intent" | "settled" = "pre_intent",
   ) {
     const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash } = fill
     const scope = { sessionId, turnId: fillTurnId }, waitItemId = "agent-wait:approval:" + approvalId
@@ -2424,11 +3010,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     try { final = jsonRecord(JSON.parse(turn.finalResponse ?? "")) }
     catch { throw new Error("reviewed_" + order + "_final_receipt_invalid") }
     const itemContent = jsonRecord(item.content), response = jsonString(final, "response")
+    const expectedEvidence = order === "settled" ? "approved-application-submit-settled" : "approved-application-fill-completed"
+    const expectedResponse = order === "settled" ? "The application was submitted successfully." : undefined
     expect(final?.schemaVersion === "agent-harness.v2.final" && final.completed === true && final.terminalReason === "goal_satisfied"
       && final.stepCount === stepCount && final.toolCallCount === rootResult?.toolCallCount
-      && isDeepStrictEqual(final.evidenceRefs, ["approved-application-fill-completed"])
-      && response?.startsWith("Task-reported results:") === true && itemContent?.text === response
-      && isDeepStrictEqual(itemContent.final, final), "grounded Fill receipt matches the persisted final Item").toBe(true)
+      && isDeepStrictEqual(final.evidenceRefs, [expectedEvidence])
+      && (expectedResponse ? response === expectedResponse : response?.startsWith("Task-reported results:") === true) && itemContent?.text === response
+      && isDeepStrictEqual(itemContent?.final, final), "grounded Fill receipt matches the persisted final Item").toBe(true)
 
     expect(wakeEvents.map(event => event.type)).toEqual(["approval.resolved", "turn.wakeup", "turn.resumed"])
     const [resolved, wake, resumed] = wakeEvents
@@ -2948,18 +3536,28 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   it("requires the actual native multipart attachment before one protected submission and receipt", async ({ onTestFinished }) => {
     if (!reviewedBrowserContained) await witnessBrowserContainment()
     const receiver = site, receiverCommands = receiver?.stdin
-    if (!receiver || !receiverCommands) throw new Error("reviewed_multipart_receiver_unavailable")
+    if (!receiver || !receiverCommands || !turnQueue) throw new Error("reviewed_multipart_receiver_unavailable")
     await stopFixture(worker)
-    const submitWorker = spawnFixture("reviewed-submit-worker")
+    const fillWorker = spawnFixture("worker", "pre-intent", multipartCandidate.userId)
+    worker = fillWorker
+    await waitLine(fillWorker, "WORKER_READY", 90_000)
+    const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash, fillerTaskId, fillerAttemptCount } =
+      await witnessReviewedFill("multipart", onTestFinished)
+    await stopFixture(fillWorker)
+    const submitWorker = spawnFixture("reviewed-settled-multipart-worker")
     worker = submitWorker
     const submitWorkerCommands = submitWorker.stdin
     if (!submitWorkerCommands) throw new Error("reviewed_multipart_worker_command_unavailable")
     await waitLine(submitWorker, "WORKER_READY", 90_000)
-    const { userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash, fillerTaskId, fillerAttemptCount } =
-      await witnessReviewedFill("multipart", onTestFinished)
+    submitWorkerCommands.write("start-reviewed-wakeups\n")
+    await waitLine(submitWorker, "REVIEWED_WAKEUP_CONSUMER_READY")
     const fillScope = { id: fillTurnId, userId, sessionId }
-    let nativeBound = false
-    let holdTimeoutDiagnostics: Promise<[MultipartWakeDiagnostic, MultipartWakeDiagnostic]> | undefined
+    const turns = turnQueue, initialTurnQueuePaused = await turns.isPaused()
+    if (initialTurnQueuePaused) throw new Error("reviewed_multipart_turn_queue_already_paused")
+    let turnQueuePaused = false, restartWorker: Child | undefined
+    let fenceSnapshotObserver: ReturnType<typeof watchMultipartFenceSnapshot> | undefined
+    let attemptTimelineObserver: ReturnType<typeof watchMultipartAttemptTimeline> | undefined
+    let fenceSnapshotScope: Parameters<typeof multipartSubmitFenceSnapshot>[0] | undefined
     try {
       const pendingFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
         select: { status: true, executionMode: true, rootTaskId: true, leaseVersion: true } })
@@ -2972,6 +3570,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null },
         select: { id: true },
       }), 30_000)
+      const before = await readReviewedFillHistory({ sessionId, turnId: fillTurnId })
       await assertNoReviewedSubmit(sessionId, applicationTaskId)
       expect(await testDb.submissionAttempt.count({ where: { receiptId: approvalId, userId, jobId } })).toBe(0)
       expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 0, reviewedReceiverAcceptedCount: 0, reviewedReceiverReceiptCount: 0 })
@@ -2986,59 +3585,102 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(read.status).toBe(200)
       const nonce = jsonString(await jsonResponse(read), "receiptNonce")
       if (!nonce) throw new Error("reviewed_multipart_submit_nonce_unavailable")
+      const pendingApproval = await testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { scopeHash: true } })
+      if (!isApprovalHash(pendingApproval.scopeHash)) throw new Error("reviewed_multipart_submit_scope_hash_unavailable")
       const approve = () => POST(apiRequest(actionPath, token, "POST", {
         type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
       }), { params: Promise.resolve({ id: sessionId }) })
       const observationScope = JSON.stringify({ userId, sessionId, fillTurnId, applicationTaskId, rootTaskId, approvalId })
-      submitWorkerCommands.write(`arm-reviewed-multipart-runtime-observation ${observationScope}\narm-reviewed-multipart-final ${fillTurnId}\n`)
-      await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_ARMED")
+      submitWorkerCommands.write(`arm-reviewed-multipart-runtime-observation ${observationScope}\n`)
+      await waitLine(submitWorker, "REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")
       expect(submitWorker.lines.includes("REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")).toBe(true)
+      expect(submitWorker.lines.includes("APPLY_WORKER_AVAILABLE")).toBe(false)
+      turnQueuePaused = true
+      await turns.pause()
+      expect(await turns.isPaused()).toBe(true)
       const approvalResponse = await approve()
       expect(approvalResponse.status).toBe(200)
-      const wakeScope = { userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId, priorLeaseVersion: pendingFill.leaseVersion }
-      const atApprovalAck = captureMultipartWakeDiagnostic(wakeScope, approvalResponse, submitWorker)
       const dispatches = await testDb.agentOutbox.findMany({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })
       expect(dispatches).toHaveLength(1)
       const dispatch = dispatches[0]!, workerTaskId = jsonString(dispatch.payload, "workerTaskId"), constraintHash = jsonString(dispatch.payload, "constraintHash")
-      if (!workerTaskId || !constraintHash) throw new Error("reviewed_multipart_submit_dispatch_scope_invalid")
-      expect(dispatch.payload).toMatchObject({ userId, sessionId, jobId, applicationTaskId, fillTurnId, receiptId: approvalId })
+      if (!workerTaskId || !constraintHash || constraintHash !== pendingApproval.scopeHash) throw new Error("reviewed_multipart_submit_dispatch_scope_invalid")
+      expect(dispatch.payload).toMatchObject({ userId, sessionId, jobId, applicationTaskId, fillTurnId, receiptId: approvalId, workerTaskId, constraintHash })
+      const settledSubmitScope = JSON.stringify({ userId, sessionId, jobId, fillTurnId, applicationTaskId, approvalId,
+        constraintHash, rootTaskId, workerTaskId })
+      submitWorkerCommands.write(`arm-reviewed-settled-multipart ${settledSubmitScope}\n`)
+      await waitLine(submitWorker, "REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED")
+      fenceSnapshotScope = {
+        userId, sessionId, jobId, applicationTaskId, fillTurnId, workerTaskId, approvalId, constraintHash,
+      }
+      fenceSnapshotObserver = watchMultipartFenceSnapshot(submitWorker, () => fenceSnapshotScope)
+      attemptTimelineObserver = watchMultipartAttemptTimeline(submitWorker, { userId, jobId, approvalId, workerTaskId })
+      await attemptTimelineObserver.observe("before_apply")
+      attemptTimelineObserver.start()
+      submitWorkerCommands.write("start-reviewed-multipart-apply\n")
+      await waitLine(submitWorker, "APPLY_WORKER_AVAILABLE")
+      await attemptTimelineObserver.observe("apply_active")
 
-      // The persisted approval pauses the Fill Turn. The real decision wakes its Root.
-      await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_HELD").catch((error: unknown) => {
-        if (error instanceof Error && error.message.startsWith("Fixture line REVIEWED_MULTIPART_FINAL_HELD missing;")) {
-          holdTimeoutDiagnostics = Promise.all([atApprovalAck, captureMultipartWakeDiagnostic(wakeScope, undefined, submitWorker)])
-        }
-        throw error
-      })
-      const activeFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
-        select: { status: true, executionMode: true, rootTaskId: true, leaseVersion: true, leaseOwnerId: true, leaseExpiresAt: true } })
-      expect(activeFill).toMatchObject({ status: "in_progress", executionMode: "canonical_task_graph", rootTaskId, leaseOwnerId: expect.any(String) })
-      expect(activeFill.leaseVersion).toBeGreaterThan(pendingFill.leaseVersion)
-      expect(Boolean(activeFill.leaseExpiresAt && activeFill.leaseExpiresAt > new Date())).toBe(true)
       receiverCommands.write("arm-reviewed-multipart-receiver\n")
       await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")
-      submitWorkerCommands.write("start-reviewed-multipart-apply\n")
 
       const capture = await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE", 60_000)
-      nativeBound = capture === "REVIEWED_MULTIPART_CAPTURE bound"
-      if (nativeBound) {
-        await Promise.all([waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED"),
-          waitLine(submitWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
-        expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 1, reviewedReceiverAcceptedCount: 1, reviewedReceiverReceiptCount: 0 })
-        const locked = await testDb.$queryRaw<Array<{ checkpoint: string }>>`
-          SELECT task."checkpoint" FROM "application_tasks" AS task
-          JOIN "agent_sessions" AS session ON session."id" = task."sessionId" AND session."userId" = task."userId"
-          JOIN "agent_turns" AS turn ON turn."id" = task."fillTurnId" AND turn."sessionId" = session."id" AND turn."userId" = session."userId"
-          WHERE task."id" = ${applicationTaskId} AND task."userId" = ${userId} AND task."jobId" = ${jobId}
-            AND task."sessionId" = ${sessionId} AND task."fillTurnId" = ${fillTurnId} AND task."workerTaskId" = ${workerTaskId}
-          FOR UPDATE OF session, turn, task NOWAIT`
-        expect(locked).toEqual([{ checkpoint: "submission_request_started" }])
-        receiverCommands.write("release-reviewed-multipart-receipt\n")
-        await waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_VERIFIED")
-      } else {
-        expect(["attachment_unavailable", "attachment_mismatch", "headers_unavailable", "length_mismatch", "first_name_mismatch"]
-          .map(status => `REVIEWED_MULTIPART_CAPTURE ${status}`)).toContain(capture)
+      if (capture !== "REVIEWED_MULTIPART_CAPTURE bound") {
+        await waitLine(submitWorker, "REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC", 2_000).catch(() => undefined)
+        const stats = await requestFixtureStats(), resumeInput = [...stats.browserTrace].reverse().find(value => value.startsWith("resume_input_")) ?? "resume_input_unobserved"
+        throw new Error(`Reviewed multipart capture was not bound: ${JSON.stringify(multipartCaptureDiagnosticProjection(submitWorker.lines))}; ${resumeInput}`)
       }
+      await attemptTimelineObserver.observe("capture_bound")
+      const receiverAccepted = await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ACCEPTED", 30_000).catch(() => undefined)
+      if (!receiverAccepted) {
+        const prefix = "REVIEWED_MULTIPART_RECEIVER_DENIED "
+        const categories = receiver.lines.filter(line => line.startsWith(prefix)).map(line => line.slice(prefix.length))
+          .filter(category => ["route", "headers", "body", "attachment"].includes(category))
+        const releasePrefix = "REVIEWED_MULTIPART_RELEASE_OUTCOME "
+        const releases = submitWorker.lines.filter(line => line.startsWith(releasePrefix)).map(line => line.slice(releasePrefix.length))
+          .filter(outcome => ["started", "uncertain", "not_started"].includes(outcome))
+        const releasePhasePrefix = "REVIEWED_MULTIPART_RELEASE_PHASE "
+        const releasePhases = submitWorker.lines.filter(line => line.startsWith(releasePhasePrefix)).map(line => line.slice(releasePhasePrefix.length))
+          .filter(phase => ["entered", "request_created", "socket_assigned", "tls_authorized", "tls_denied", "body_flushed", "request_error"].includes(phase))
+        const receiverPhasePrefix = "REVIEWED_MULTIPART_RECEIVER_PHASE "
+        const receiverPhases = receiver.lines.filter(line => line.startsWith(receiverPhasePrefix)).map(line => line.slice(receiverPhasePrefix.length))
+          .filter(phase => ["seen", "error"].includes(phase))
+        const captureProjection = multipartCaptureDiagnosticProjection(submitWorker.lines)
+        const routeGateProjection = multipartRouteGatePhaseProjection(submitWorker.lines)
+        const fenceSnapshot = routeGateProjection.state === "observed" && routeGateProjection.phases.includes("fence_inactive")
+          ? await fenceSnapshotObserver?.result ?? { state: "unavailable" as const }
+          : { state: "not_applicable" as const }
+        const applyJobState = routeGateProjection.state === "observed" && routeGateProjection.phases.includes("fence_inactive")
+          ? multipartApplyJobStateProjection(submitWorker.lines)
+          : { state: "not_applicable" as const }
+        const applyJobMatch = routeGateProjection.state === "observed" && routeGateProjection.phases.includes("fence_inactive")
+          ? multipartApplyJobMatchProjection(submitWorker.lines)
+          : { state: "not_applicable" as const }
+        const attemptTimeline = await attemptTimelineObserver?.stop() ?? { state: "unavailable" as const }
+        const failureWrites = multipartAttemptFailureWritesProjection(submitWorker.lines)
+        const failureOrder = multipartAttemptFailureOrderProjection(submitWorker.lines)
+        throw new Error(`Reviewed multipart receiver did not accept: ${categories.at(-1) ?? "no_receiver_outcome"}; `
+          + `release=${releases.at(-1) ?? "unobserved"}; releasePhases=${JSON.stringify(releasePhases)}; `
+          + `receiverPhases=${JSON.stringify(receiverPhases)}; capture=${JSON.stringify(captureProjection)}; `
+          + `routeGate=${JSON.stringify(routeGateProjection)}; applyJob=${JSON.stringify(applyJobState)}; applyJobMatch=${JSON.stringify(applyJobMatch)}; `
+          + `fenceSnapshot=${JSON.stringify(fenceSnapshot)}; attemptTimeline=${JSON.stringify(attemptTimeline)}; failureOrder=${JSON.stringify(failureOrder)}; `
+          + `attemptFailureWrites=${JSON.stringify(failureWrites)}`)
+      }
+      const routeGateProjection = multipartRouteGatePhaseProjection(submitWorker.lines)
+      expect(routeGateProjection.state).toBe("observed")
+      if (routeGateProjection.state !== "observed") throw new Error("reviewed_multipart_route_gate_unobserved")
+      expect(routeGateProjection.phases).toContain("release_invoked")
+      await Promise.all([waitLine(submitWorker, "REVIEWED_MULTIPART_START_ACKNOWLEDGED"), waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_OBSERVING")])
+      expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 1, reviewedReceiverAcceptedCount: 1, reviewedReceiverReceiptCount: 0 })
+      const locked = await testDb.$queryRaw<Array<{ checkpoint: string }>>`
+        SELECT task."checkpoint" FROM "application_tasks" AS task
+        JOIN "agent_sessions" AS session ON session."id" = task."sessionId" AND session."userId" = task."userId"
+        JOIN "agent_turns" AS turn ON turn."id" = task."fillTurnId" AND turn."sessionId" = session."id" AND turn."userId" = session."userId"
+        WHERE task."id" = ${applicationTaskId} AND task."userId" = ${userId} AND task."jobId" = ${jobId}
+          AND task."sessionId" = ${sessionId} AND task."fillTurnId" = ${fillTurnId} AND task."workerTaskId" = ${workerTaskId}
+        FOR UPDATE OF session, turn, task NOWAIT`
+      expect(locked).toEqual([{ checkpoint: "submission_request_started" }])
+      receiverCommands.write("release-reviewed-multipart-receipt\n")
+      await waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_VERIFIED")
 
       await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
       const [attempt, terminalTask, approvedReceipt] = await Promise.all([
@@ -3052,40 +3694,97 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }
       expect(attempt).toMatchObject({ userId, jobId, receiptId: approvalId, constraintHash, artifactHash: resourceHash })
       expect(decision).toEqual({ status: "consumed", consumedAt: expect.any(Date) })
-      if (nativeBound) {
-        expect(attempt).toMatchObject({ state: "submitted", responseRef: `application:${applicationTaskId}`, errorCode: null })
-        expect(terminalTask).toMatchObject({ status: "submitted", checkpoint: "submission_verified", workerTaskId, fillTurnId })
-        const starts = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
-          type: "submission_execution_started", actor: "worker" }, select: { data: true } })
-        expect(starts).toEqual([{ data: expect.objectContaining({ applicationTaskId, userId, jobId, sessionId,
-          fillTurnId, workerTaskId, approvalId, constraintHash }) }])
-      } else {
-        expect(attempt.state).not.toBe("submitted")
-        expect(attempt.responseRef).toBeNull()
-        expect(submitWorker.lines).not.toContain("REVIEWED_MULTIPART_START_ACKNOWLEDGED")
-        expect(submitWorker.lines).not.toContain("REVIEWED_MULTIPART_RECEIPT_VERIFIED")
-      }
+      expect(attempt).toMatchObject({ state: "submitted", responseRef: `application:${applicationTaskId}`, errorCode: null })
+      expect(terminalTask).toMatchObject({ status: "submitted", checkpoint: "submission_verified", workerTaskId, fillTurnId })
+      const starts = await testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+        type: "submission_execution_started", actor: "worker" }, select: { data: true } })
+      expect(starts).toEqual([{ data: expect.objectContaining({ applicationTaskId, userId, jobId, sessionId,
+        fillTurnId, workerTaskId, approvalId, constraintHash }) }])
       const { isReplayableSubmitState } = await import("@/lib/apply-queue-client")
       const replay = await approve()
       expect(replay.status).toBe(isReplayableSubmitState(terminalTask.status, terminalTask.checkpoint) ? 200 : 409)
       if (replay.status === 200) expect(await jsonResponse(replay)).toMatchObject({ queued: true, taskId: workerTaskId, duplicate: true })
       expect(await testDb.agentOutbox.count({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })).toBe(1)
-      const delivered = nativeBound ? 1 : 0
-      expect(await requestFixtureStats()).toMatchObject({ reviewedSubmitCount: 0, blocked: [], reviewedReceiverRequestCount: delivered,
-        reviewedReceiverAcceptedCount: delivered, reviewedReceiverReceiptCount: delivered })
-    } finally {
-      if (!exited(submitWorker)) submitWorkerCommands.write("release-reviewed-multipart-final\n")
-      if (holdTimeoutDiagnostics) {
-        try {
-          const [approvalAck, holdTimeout] = await holdTimeoutDiagnostics
-          console.error("reviewed_multipart_wake_diagnostic " + JSON.stringify({ approvalAck, holdTimeout }))
-        } catch { /* The original fixture timeout owns the test outcome. */ }
+      expect(await requestFixtureStats()).toMatchObject({ reviewedSubmitCount: 0, blocked: [], reviewedReceiverRequestCount: 1,
+        reviewedReceiverAcceptedCount: 1, reviewedReceiverReceiptCount: 1 })
+
+      const held = await pollReviewed("reviewed_settled_wakeup_not_parked", async () => {
+        const checkpoint = await reviewedWakeupCheckpoint(userId, sessionId, fillTurnId, "agent-wait:approval:" + approvalId)
+        return checkpoint.turn?.status === "queued" && checkpoint.turn.leaseVersion === pendingFill.leaseVersion
+          && !checkpoint.turn.leased && checkpoint.wakeup?.eventCount === 1 && checkpoint.wakeup?.outbox?.published
+          && checkpoint.dispatch?.published && checkpoint.queue.paused && checkpoint.queue.exactJob
+          && (checkpoint.queue.state === "waiting" || checkpoint.queue.state === "paused")
+          && checkpoint.queue.attemptsStarted === 0 && checkpoint.queue.attemptsMade === 0 ? checkpoint : null
+      }, 30_000)
+      const dispatchAfterWake = await testDb.agentOutbox.findUniqueOrThrow({ where: { idempotencyKey: `turn-dispatch:${fillTurnId}` },
+        select: { attemptCount: true, publishedAt: true } })
+      const generation = held.queue.generation
+      const resumedJobId = generation === null ? null : `agent-turn-${Buffer.from(fillTurnId, "utf8").toString("base64url")}-${generation}`
+      if (!resumedJobId || generation !== dispatchAfterWake.attemptCount - 1 || !dispatchAfterWake.publishedAt) {
+        throw new Error("reviewed_settled_dispatch_generation_invalid")
       }
+      const parkedJob = await turns.getJob(resumedJobId)
+      expect(parkedJob?.id).toBe(resumedJobId)
+      expect(await parkedJob?.getState()).toMatch(/^(waiting|paused)$/)
+      expect(parkedJob?.attemptsStarted).toBe(0)
+      expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 1, reviewedReceiverAcceptedCount: 1,
+        reviewedReceiverReceiptCount: 1, reviewedSubmitCount: 0, blocked: [] })
+
+      const readSettledSnapshot = async () => {
+        const [turn, root, history, items, receipts, task, attemptRow, approvalRow] = await Promise.all([
+          testDb.agentTurn.findUniqueOrThrow({ where: { id: fillTurnId }, select: { status: true, revision: true, leaseVersion: true,
+            leaseOwnerId: true, leaseExpiresAt: true, rootTaskId: true, finalResponse: true, completedAt: true } }),
+          testDb.subAgentTask.findUniqueOrThrow({ where: { id: rootTaskId }, select: { status: true, result: true, completedAt: true,
+            leaseOwner: true, leaseExpiresAt: true } }),
+          readReviewedFillHistory({ sessionId, turnId: fillTurnId }),
+          testDb.agentItem.findMany({ where: { sessionId, turnId: fillTurnId, status: "completed", type: "agent_message", phase: "final_answer" },
+            orderBy: { revision: "asc" }, select: { id: true, taskId: true, stepId: true, revision: true, content: true, completedAt: true } }),
+          testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: { in: ["submission_execution_started", "submission_terminal_observed"] } },
+            orderBy: { createdAt: "asc" }, select: { type: true, actor: true, data: true } }),
+          testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId }, select: { status: true, checkpoint: true, workerTaskId: true,
+            fillTurnId: true, updatedAt: true } }),
+          testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
+          testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true, resourceHash: true } }),
+        ])
+        return { turn, root, history, items, receipts, task, attemptRow, approvalRow }
+      }
+      submitWorkerCommands.write(`arm-reviewed-settled-terminal ${fillTurnId}\n`)
+      await waitLine(submitWorker, "REVIEWED_MULTIPART_TERMINAL_BARRIER_ARMED")
+      await turns.resume()
+      turnQueuePaused = false
+      await waitLine(submitWorker, `TURN_JOB_ACTIVE ${resumedJobId} turnId=${fillTurnId}`, 30_000)
+      await waitLine(submitWorker, "REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD", 60_000)
+      await assertReviewedApprovedFillTerminal({ userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash,
+        fillerTaskId, fillerAttemptCount }, rootTaskId, pendingFill.leaseVersion, before, "settled")
+      const settledSnapshot = await readSettledSnapshot()
+      expect(settledSnapshot.receipts.filter(event => event.type === "submission_execution_started")).toHaveLength(1)
+      expect(settledSnapshot.receipts.filter(event => event.type === "submission_terminal_observed")).toHaveLength(1)
+
+      submitWorker.kill("SIGKILL")
+      if (!await waitExit(submitWorker, 5_000)) throw new Error("reviewed_settled_original_worker_kill_unconfirmed")
+      worker = restartWorker = spawnFixture("reviewed-settled-multipart-worker")
+      await waitLine(restartWorker, "WORKER_READY", 90_000)
+      expect(await waitLine(restartWorker, `TURN_JOB_ACTIVE ${resumedJobId} turnId=${fillTurnId}`, 120_000))
+        .toBe(`TURN_JOB_ACTIVE ${resumedJobId} turnId=${fillTurnId}`)
+      const completed = await waitLine(restartWorker, `TURN_JOB_COMPLETED ${resumedJobId} turnId=${fillTurnId}`, 30_000)
+      expect(completed).toContain("status=skipped")
+      const completedJob = await turns.getJob(resumedJobId)
+      expect(await completedJob?.getState()).toBe("completed")
+      expect(completedJob?.attemptsStarted).toBeGreaterThanOrEqual(2)
+      expect(completedJob?.stalledCounter).toBeGreaterThanOrEqual(1)
+      expect(isDeepStrictEqual(await readSettledSnapshot(), settledSnapshot),
+        "same terminal Step, final receipt, and one submission after same-job ACK recovery").toBe(true)
+      expect(await requestFixtureStats()).toMatchObject({ reviewedReceiverRequestCount: 1, reviewedReceiverAcceptedCount: 1,
+        reviewedReceiverReceiptCount: 1, reviewedSubmitCount: 0, blocked: [] })
+    } finally {
+      await attemptTimelineObserver?.stop()
+      fenceSnapshotObserver?.stop()
+      if (!exited(submitWorker)) submitWorkerCommands.write("release-reviewed-settled-terminal\n")
+      await stopFixture(submitWorker).catch(() => undefined)
+      await stopFixture(restartWorker).catch(() => undefined)
+      if (turnQueuePaused) await turns.resume()
     }
-    expect((await reviewedTurnTerminal(userId, sessionId, fillTurnId)).status).toBe("completed")
-    process.stdout.write(nativeBound
-      ? "REVIEWED_MULTIPART_HOST_DELIVERED_EXACT_ATTACHMENT_AND_RECEIPT\n"
-      : "REVIEWED_MULTIPART_HOST_FAIL_CLOSED_ZERO_PRIVATE_REQUESTS\n")
+    process.stdout.write("REVIEWED_MULTIPART_HOST_DELIVERED_EXACT_ATTACHMENT_SETTLED_AND_ACK_RECOVERED\n")
   }, 300_000)
 })
 

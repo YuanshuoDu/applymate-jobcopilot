@@ -80,6 +80,7 @@ async function prepare(claimedProof = proof) {
   const lease = await claimApprovedFillTerminalLease({ pool, payload, now, leaseMs: 60_000, dispatchGeneration: 6 })
   const receipt = lease && getApprovedFillTerminalClaim(lease)
   if (!lease || !receipt) throw new Error("Synthetic claim unavailable")
+  if ("schemaVersion" in receipt) throw new Error("Unexpected settled receipt in legacy terminal Step test")
   const owner: TurnExecutionOwnerFence = { ...lease, kind: "turn", taskId: proof.rootTaskId, rootTaskId: proof.rootTaskId }
   const plan = { lease, proof: receipt, rootTaskId: proof.rootTaskId, ordinal: 2, inputThroughSequence: 4n,
     modelProfileSnapshot: { provider: "test", nested: { first: 1, second: 2 } }, stepCount: 3, toolCallCount: 1 }
@@ -93,7 +94,7 @@ async function prepare(claimedProof = proof) {
 type Prepared = Awaited<ReturnType<typeof prepare>>
 type Rows = { step: Row | null; events: Row[]; outboxes: Row[] }
 
-function fixture(options: { stopped?: boolean; xidDrift?: boolean; appendFailure?: Error; omitOutbox?: boolean } = {}) {
+function fixture(options: { stopped?: boolean; pendingStop?: boolean; xidDrift?: boolean; appendFailure?: Error; omitOutbox?: boolean } = {}) {
   let persisted: Rows = { step: null, events: [], outboxes: [] }
   let transaction: Rows | undefined
   let tenant: unknown
@@ -121,7 +122,9 @@ function fixture(options: { stopped?: boolean; xidDrift?: boolean; appendFailure
     if (sql.includes("current_setting")) return { rows: [{ xid8: options.xidDrift ? "101" : "100", userId: tenant }] }
     if (sql.includes('AS "xid8"')) return { rows: [{ xid8: "100" }] }
     if (sql.includes('AS "checkedAt"')) {
-      const stopped = options.stopped && sql.includes(`stopped."type"='turn.interrupted'`) && args[6] === `agent-task-graph-stop:${proof.sessionId}:${proof.turnId}`
+      const exactStopKey = `agent-task-graph-stop:${proof.sessionId}:${proof.turnId}`
+      const stopped = (options.stopped || options.pendingStop) && sql.includes(`stopped."type"='turn.interrupted'`)
+        && sql.includes('FROM "agent_outbox"') && args[6] === exactStopKey
       return { rows: stopped ? [] : [{ id: proof.turnId, checkedAt }] }
     }
     if (sql.includes('"taskId"=$3 AND "idempotencyKey"=$4')) return { rows: [anchor] }
@@ -265,7 +268,7 @@ describe("approved Fill atomic terminal Step", () => {
     expect(test.query.mock.calls.at(-1)).toEqual(["ROLLBACK"])
   })
 
-  it.each([{ stopped: true }, { xidDrift: true }])("writes nothing under a durable Stop or a different transaction", async options => {
+  it.each([{ stopped: true }, { pendingStop: true }, { xidDrift: true }])("writes nothing under Stop or a different terminal transaction", async options => {
     const candidate = await prepare()
     const test = fixture(options)
     readProof.mockClear()
@@ -273,6 +276,11 @@ describe("approved Fill atomic terminal Step", () => {
     expect(readProof).not.toHaveBeenCalled()
     noWrites(test)
     expect(test.query.mock.calls.at(-1)).toEqual(["ROLLBACK"])
+    if ("pendingStop" in options) {
+      const stopFence = test.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_outbox"'))
+      expect(stopFence?.[1]).toEqual([proof.turnId, proof.sessionId, proof.userId, proof.rootTaskId, payload.ownerId,
+        proof.turnLeaseVersion, `agent-task-graph-stop:${proof.sessionId}:${proof.turnId}`])
+    }
   })
 
   it("discards all Step and event writes when the second append fails or an outbox receipt is missing", async () => {

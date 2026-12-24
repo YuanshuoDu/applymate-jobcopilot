@@ -2,6 +2,7 @@ import { linkAbortSignals } from "../interrupt/bridge.js"
 import { RootAbortController } from "../interrupt/registry.js"
 import { isSessionPauseRequestedError } from "../session-gate.js"
 import { claimApprovedFillTerminalLease, getApprovedFillTerminalClaim, hasApprovedFillTerminalCandidateState } from "./approved-fill-terminal-claim.js"
+import { claimApprovedFillSettledTerminalLease, hasSettledApprovedFillCandidate, protectedApprovedFillSettledTerminalAdmission } from "./approved-fill-settled-terminal-claim.js"
 import { claimTurnLease, expireTurnLease, releaseTurnLease, TurnLeaseError, type LeasePool, type TurnJobPayload, type TurnLease } from "./lease.js"
 import { turnJobId } from "./recovery-scanner-common.js"
 import { safePersistedInterrupt, startInterruptProbe } from "./turn-interrupt-probe.js"
@@ -9,7 +10,7 @@ import type { RunTurnJobOptions, TurnExecutionResult } from "./turn-queue.js"
 
 /** Process-local opt-in supplied by the guarded constructor. Queue data cannot carry it. */
 export const protectedApprovedFillTerminalAdmission = Symbol("protectedApprovedFillTerminalAdmission")
-export type ApprovedFillTerminalAdmission = typeof protectedApprovedFillTerminalAdmission
+export type ApprovedFillTerminalAdmission = typeof protectedApprovedFillTerminalAdmission | typeof protectedApprovedFillSettledTerminalAdmission
 
 /** Use the existing job identity to recover a generation for the durable dispatch check. */
 function dispatchGeneration(turnId: string, jobId: string | undefined): number | undefined {
@@ -36,6 +37,14 @@ export async function claimCanonicalTurnQueueLease(input: Readonly<{
     } else if (await hasApprovedFillTerminalCandidateState(pool, payload)) {
       return null
     }
+  }
+  if (input.approvedFillTerminalAdmission === protectedApprovedFillSettledTerminalAdmission) {
+    const generation = dispatchGeneration(payload.turnId, jobId)
+    if (generation !== undefined) {
+      const lease = await claimApprovedFillSettledTerminalLease({ pool, payload, now: now(), leaseMs, dispatchGeneration: generation })
+      if (lease) return lease
+    }
+    if (await hasSettledApprovedFillCandidate(pool, payload)) return null
   }
   try {
     return await claimTurnLease(pool, payload, now(), leaseMs)

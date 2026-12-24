@@ -7,6 +7,7 @@ import { chmod, readFile, unlink } from "node:fs/promises"
 import { HOST, REVIEWED_COVER_LETTER, REVIEWED_FILL_BRIDGE_PATH, REVIEWED_SOURCE_GOAL,
   fixtureModel, required, reviewedChildModel, reviewedMultipartFinalGate, reviewedPlanModel, safeBlockedTarget } from "./application-task-full-loop.fixture-support.mjs"
 import { applicationFillStageTrace, traceApplicationFillExecutor } from "./application-task-full-loop.trace-support.mjs"
+import { createSettledMultipartFixtureSupport } from "./application-task-full-loop.multipart-settled.fixture-support.mjs"
 import { createReviewedFixtureQueueWorker, createReviewedSubmitReceiver, provisionReviewedSubmitTransport,
   REVIEWED_MULTIPART_PATH, REVIEWED_MULTIPART_URL } from "./application-task-full-loop.reviewed-submit-transport.mjs"
 
@@ -16,6 +17,69 @@ const REVIEWED_FORM_PATH = "/example-reviewed/jobs/1"
 const REVIEWED_CONTAINMENT_PATH = "/__reviewed-submit-containment"
 const REVIEWED_BROWSER_DENIAL = "reviewed-browser-write-denied"
 const stageObserver = process.env.APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST === "true" ? applicationFillStageTrace() : undefined
+
+const SUBMISSION_FAILURE_CODES = new Set(["browser_412", "browser_manual", "browser_failed", "stale_artifact",
+  "submission_guard_denied", "reviewed_submission_invalid", "reviewed_submission_adapter_unavailable", "provider_invalid_response"])
+function observeSettledSubmitFailureWrites(pool, report, readScope) {
+  let writeCount = 0, startedCount = 0
+  const wrappedClients = new WeakSet()
+  const originalConnect = pool.connect
+  const wrapClient = client => {
+    if (!client || typeof client !== "object" || typeof client.query !== "function" || wrappedClients.has(client)) return client
+    wrappedClients.add(client)
+    const pendingFailureWrites = []
+    const originalQuery = client.query.bind(client)
+    client.query = function (...args) {
+      const statement = args[0], values = args[1]
+      const scope = readScope()
+      const matchesScope = scope && Array.isArray(values) && values[1] === scope.userId && values[2] === scope.jobId
+        && values[3] === scope.approvalId && values[4] === scope.constraintHash
+      const failureCode = matchesScope && pendingFailureWrites.length < 8 && typeof statement === "string"
+        && statement.includes('UPDATE "submission_attempt" SET "state" = \'failed\'')
+        ? Array.isArray(values) && typeof values[0] === "string" && SUBMISSION_FAILURE_CODES.has(values[0]) ? values[0] : "other"
+        : null
+      const commit = typeof statement === "string" && /^\s*COMMIT\s*;?\s*$/i.test(statement)
+      const rollback = typeof statement === "string" && /^\s*ROLLBACK\s*;?\s*$/i.test(statement)
+      if (failureCode && startedCount < 8) {
+        startedCount += 1
+        try { report("REVIEWED_MULTIPART_ATTEMPT_FAILURE_STARTED " + failureCode) } catch { /* Diagnostic only. */ }
+      }
+      const result = originalQuery(...args)
+      if (failureCode) return Promise.resolve(result).then(value => {
+        const rowCount = value && typeof value === "object" && Number.isSafeInteger(value.rowCount) ? value.rowCount : null
+        pendingFailureWrites.push({ code: failureCode, rowCount })
+        return value
+      })
+      if (!commit && !rollback) return result
+      return Promise.resolve(result).then(value => {
+        if (commit && writeCount < 8) {
+          for (const write of pendingFailureWrites) {
+            if (writeCount >= 8) break
+            writeCount += 1
+            const outcome = write.rowCount === 1 ? "row_updated" : write.rowCount === 0 ? "no_row_updated"
+              : Number.isSafeInteger(write.rowCount) && write.rowCount > 1 ? "multiple_rows_updated" : "row_count_unavailable"
+            try { report("REVIEWED_MULTIPART_ATTEMPT_FAILURE_COMMITTED " + write.code + " " + outcome) } catch { /* Diagnostic only. */ }
+          }
+        }
+        pendingFailureWrites.length = 0
+        return value
+      }, error => {
+        pendingFailureWrites.length = 0
+        throw error
+      })
+    }
+    return client
+  }
+  pool.connect = function (...args) {
+    if (typeof args[0] === "function") {
+      const callback = args[0]
+      args[0] = (error, client, release) => callback(error, wrapClient(client), release)
+      return originalConnect.apply(this, args)
+    }
+    return Promise.resolve(originalConnect.apply(this, args)).then(wrapClient)
+  }
+}
+
 const tls = async () => {
   const cert = await readFile(required("AGENT_TEST_TLS_CERT_PATH"))
   const key = await readFile(required("AGENT_TEST_TLS_KEY_PATH"))
@@ -84,6 +148,9 @@ async function startSite() {
         } else if (event === "input" && field === "cover_letter" && trace.valueHash === reviewedHash) {
           reviewedMaterialExactCount += 1
           browserTrace.push("input:cover_letter")
+        } else if (event === "resume_input" && field === "resume" && ["true", "false"].includes(trace.present)
+          && ["true", "false"].includes(trace.nonempty)) {
+          browserTrace.push(trace.present !== "true" ? "resume_input_missing" : trace.nonempty === "true" ? "resume_input_nonempty" : "resume_input_empty")
         } else if (event === "input" && ["first_name", "work_authorization"].includes(field)) {
           browserTrace.push(`input:${field}`)
           if (Number.isFinite(elapsedMs) && elapsedMs >= 0 && Number.isSafeInteger(length) && length >= 0) {
@@ -111,6 +178,11 @@ async function startSite() {
             const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(event.target.value));
             const valueHash = [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, '0')).join('');
             const trace = new URLSearchParams({ event: 'input', field: 'cover_letter', valueHash });
+            fetch('/__trace?' + trace, { method: 'POST', keepalive: true }).catch(() => {});
+          });
+          document.getElementById('resume')?.addEventListener('change', event => {
+            const file = event.target?.files?.[0];
+            const trace = new URLSearchParams({ event: 'resume_input', field: 'resume', present: String(Boolean(file)), nonempty: String(Boolean(file && file.size > 0)) });
             fetch('/__trace?' + trace, { method: 'POST', keepalive: true }).catch(() => {});
           });
         </script>`)
@@ -275,7 +347,7 @@ async function runUnroutedReviewedPostProbe() {
   say("REVIEWED_BROWSER_NATIVE_POST_DENIED")
 }
 
-async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false } = {}) {
+async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, reviewedSettled = false } = {}) {
   const userId = required("APPLICATION_TASK_FULL_LOOP_USER_ID")
   if (!userId.startsWith("full-loop-user-")) throw new Error("application_task_full_loop_synthetic_user_required")
   const databaseUrl = required("AGENT_RUNTIME_PG_TEST_URL")
@@ -288,6 +360,11 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     || process.env.CLOAK_PROXY_URL !== "http://127.0.0.1:9443") throw new Error("application_task_full_loop_service_guard_failed")
   const { Pool } = await import("pg")
   const pool = new Pool({ connectionString: databaseUrl, max: 8 })
+  let settledAttemptFailureScope
+  if (reviewedSettled) {
+    const { getPool } = await import("../db/apply-results.js")
+    observeSettledSubmitFailureWrites(getPool(), say, () => settledAttemptFailureScope)
+  }
   const noOpProjection = { start: async () => undefined, finish: async () => undefined }
   const [{ createCanonicalTurnRuntime }, { loadCanonicalTurnState }, { loadApplicationFillPreparation },
     { createMultipartRuntimeObserver, armMultipartRuntimeObservation, armMultipartFinalGate }, { createOptionalProductionChildExecutor }, { startProductionAgentRuntime },
@@ -302,7 +379,8 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
   ])
   if (reviewedPreIntent && !await queue.applyQueue.isPaused()) throw new Error("reviewed_pre_intent_queue_not_paused")
   const approvedFillTerminalAdmission = reviewedPreIntent
-    ? (await import("../runtime/turns/turn-queue-admission.ts")).protectedApprovedFillTerminalAdmission : undefined
+    ? (await import("../runtime/turns/turn-queue-admission.ts")).protectedApprovedFillTerminalAdmission
+    : reviewedSettled ? (await import("../runtime/turns/approved-fill-settled-terminal-claim.ts")).protectedApprovedFillSettledTerminalAdmission : undefined
   const flags = { ...resolveProductionAgentFlags(), taskGraphPlanningEnabled: true, childExecutionEnabled: true,
     coordinationEnabled: true, consumeWaitOutcomes: true, canonicalAutomationEnabled: false, turnBoundaryCompactionEnabled: false }
   const taskGraphCommandPort = flags.taskGraphPlanningEnabled
@@ -315,8 +393,10 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
   })
   let bootstrap
   const multipartGate = reviewedSubmit ? reviewedMultipartFinalGate(userId, say) : undefined,
+    settledMultipart = reviewedSettled ? createSettledMultipartFixtureSupport(say) : undefined,
     observer = createMultipartRuntimeObserver(reviewedSubmit, userId, say, createCanonicalTurnRuntime,
       loadCanonicalTurnState, loadApplicationFillPreparation)
+  const runtimeFactory = settledMultipart ? settledMultipart.wrapRuntimeFactory(observer.factory) : observer.factory
   await withCloakContext(userId, async page => {
     const response = await page.goto("https://boards.greenhouse.io/example/jobs/1")
     if (response?.status() !== 200) throw new Error("application_task_full_loop_browser_warmup_http_status_unexpected")
@@ -327,7 +407,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
     createOptionalProductionChildExecutor: options => traceApplicationFillExecutor(options.enabled
       ? createOptionalProductionChildExecutor({ ...options, authorizeUsage, modelRuntimeFactory: ({ task }) => reviewedChildModel(task, pool, userId),
         ...(stageObserver ? { applicationFillStageObserver: stageObserver } : {}) }) : undefined),
-    createCanonicalTurnRuntime: (runtimePool, productionOptions) => observer.factory(runtimePool, {
+    createCanonicalTurnRuntime: (runtimePool, productionOptions) => runtimeFactory(runtimePool, {
       ...productionOptions, ...taskGraphTemplatesModule.taskGraphRuntimeOptions(taskGraphCommandPort),
       modelRuntimeFactory: ({ state }) => state.goal === REVIEWED_SOURCE_GOAL ? reviewedPlanModel() : fixtureModel({ beforeFinalResponse: multipartGate?.beforeFinalResponse }), authorizeUsage,
     }),
@@ -356,20 +436,61 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
   })
   const publisher = outbox.startApplicationSubmitOutboxPublisher(pool, queue.applyQueue, { pollMs: 250 })
   let applyWorker = queue.applyWorker
+  const reviewedApplyJobs = new Map()
+  const readReviewedApplyJobIdentity = job => {
+    const data = job?.data
+    if (typeof job?.id !== "string" || !data || data.operation !== "submit") return null
+    const identity = { userId: data.userId, sessionId: data.sessionId, fillTurnId: data.fillTurnId,
+      applicationTaskId: data.applicationTaskId, jobId: data.jobId, approvalId: data.receiptId, constraintHash: data.constraintHash }
+    return Object.values(identity).every(value => typeof value === "string" && value.length > 0)
+      ? { identity, workerTaskId: job.id } : null
+  }
+  const recordReviewedApplyJob = (job, status) => {
+    const observed = readReviewedApplyJobIdentity(job)
+    if (!observed) return
+    if (!reviewedApplyJobs.has(job.id) && reviewedApplyJobs.size >= 16) reviewedApplyJobs.delete(reviewedApplyJobs.keys().next().value)
+    const previous = reviewedApplyJobs.get(job.id), activeCount = status === "active"
+      ? (previous?.activeCount ?? 0) + 1 : Math.max(0, previous?.activeCount ?? 1) - 1
+    reviewedApplyJobs.set(job.id, { ...observed, status: activeCount ? "active" : status, activeCount })
+  }
+  const reviewedApplyJobState = identity => {
+    const expectedWorkerTaskId = "apply-submit-" + createHash("sha256")
+      .update(JSON.stringify([identity.applicationTaskId, identity.fillTurnId, identity.approvalId])).digest("hex")
+    const matches = [...reviewedApplyJobs.values()].filter(record => Object.keys(record.identity).every(key => record.identity[key] === identity[key]))
+    const match = matches.some(record => record.workerTaskId === expectedWorkerTaskId) ? "exact_worker_task"
+      : matches.length ? "same_scope_other_task_id" : "no_matching_scope_event"
+    const active = matches.filter(record => record.activeCount > 0)
+    if (active.reduce((count, record) => count + record.activeCount, 0) > 1) return { state: "multiple_active", match }
+    const expected = matches.find(record => record.workerTaskId === expectedWorkerTaskId)
+    if (expected?.activeCount === 1) return { state: "active", match }
+    if (expected?.status === "failed") return { state: "failed_before_fence", match }
+    if (expected?.status === "completed") return { state: "completed_before_fence", match }
+    return { state: "unobserved", match }
+  }
   if (multipartGate) {
     const [ca, { getPersonaValue }] = await Promise.all([
       readFile(required("AGENT_TEST_TLS_CA_PATH")), import("../flows/helpers.js"),
     ])
     const socketPath = required("APPLICATION_TASK_FULL_LOOP_SOCKET_PATH") + ".rs"
     applyWorker = await createReviewedFixtureQueueWorker(queue, (scope, task) =>
-      multipartGate.holding && multipartGate.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId) && task.applyUrl === REVIEWED_MULTIPART_URL
+      task.applyUrl === REVIEWED_MULTIPART_URL
+        && ((multipartGate.holding && multipartGate.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId))
+          || settledMultipart?.matchesSubmitScope(scope))
         ? provisionReviewedSubmitTransport({ socketPath, ca, resumePath: task.resumeTempPath,
-          expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say }) : undefined,
+          expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say,
+          ...(reviewedSettled ? { applyJobState: () => reviewedApplyJobState(scope) } : {}) }) : undefined,
     )
   }
-  applyWorker.on("active", job => say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`))
+  applyWorker.on("active", job => {
+    recordReviewedApplyJob(job, "active")
+    say(`APPLY_JOB_ACTIVE ${job?.id ?? "unknown"} attemptsMade=${job?.attemptsMade ?? -1} attemptsStarted=${job?.attemptsStarted ?? -1} stalledCounter=${job?.stalledCounter ?? -1}`)
+  })
+  applyWorker.on("completed", job => recordReviewedApplyJob(job, "completed"))
   applyWorker.on("stalled", (jobId, previousState) => say(`APPLY_JOB_STALLED ${jobId} previousState=${previousState}`))
-  applyWorker.on("failed", (job, error) => say(`APPLY_JOB_FAILED ${job?.id ?? "unknown"} ${error.message}`))
+  applyWorker.on("failed", (job, error) => {
+    recordReviewedApplyJob(job, "failed")
+    say(`APPLY_JOB_FAILED ${job?.id ?? "unknown"} ${error.message}`)
+  })
   const turns = bootstrap?.turns.worker
   turns?.on("active", job => say(`TURN_JOB_ACTIVE ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"}`))
   turns?.on("completed", (job, result) => say(`TURN_JOB_COMPLETED ${job?.id ?? "unknown"} turnId=${job?.data?.turnId ?? "unknown"} status=${result?.status ?? "unknown"}`))
@@ -383,8 +504,17 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
   subagents?.on("error", error => say(`SUBAGENT_WORKER_ERROR ${error.message}`))
   subagents?.on("stalled", jobId => say(`SUBAGENT_JOB_STALLED ${jobId}`))
   if (!turns || !subagents) throw new Error("canonical_turn_or_subagent_consumer_missing")
-  const startApplyWorker = () => { void applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED")) }
-  if (!multipartGate && !reviewedPreIntent) startApplyWorker()
+  let applyWorkerStarting = false
+  const startApplyWorker = () => {
+    if (applyWorker.isRunning() || applyWorkerStarting) return
+    applyWorkerStarting = true
+    void applyWorker.waitUntilReady().then(() => {
+      if (applyWorker.isRunning()) return
+      void applyWorker.run().catch(() => say("APPLY_WORKER_RUN_FAILED"))
+      say("APPLY_WORKER_AVAILABLE")
+    }).catch(() => say("APPLY_WORKER_READY_FAILED"))
+  }
+  if (!multipartGate && !reviewedPreIntent && !reviewedSettled) startApplyWorker()
   say("CANONICAL_TURN_AND_SUBAGENT_CONSUMERS_READY")
   say("WORKER_READY")
   process.stdin.setEncoding("utf8")
@@ -402,10 +532,20 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
       return
     }
     armMultipartRuntimeObservation(commands, observer.observation, say)
+    if (settledMultipart?.armFromCommands(commands)) {
+      const prefix = "arm-reviewed-settled-multipart "
+      const command = commands.find(value => value.startsWith(prefix))
+      try {
+        const scope = JSON.parse(command.slice(prefix.length))
+        settledAttemptFailureScope = { userId: scope.userId, jobId: scope.jobId, approvalId: scope.approvalId, constraintHash: scope.constraintHash }
+      } catch { settledAttemptFailureScope = undefined }
+    }
+    settledMultipart?.armTerminalFromCommands(commands)
+    settledMultipart?.releaseFromCommands(commands)
     if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
-    if (commands.includes("shutdown")) { multipartGate?.release(); process.stdin.pause(); resolve(false); return }
+    if (commands.includes("shutdown")) { multipartGate?.release(); settledMultipart?.release(); process.stdin.pause(); resolve(false); return }
     armMultipartFinalGate(commands, multipartGate)
-    if (multipartGate?.holding && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()
+    if ((multipartGate?.holding || settledMultipart?.transportArmed) && commands.includes("start-reviewed-multipart-apply") && !applyWorker.isRunning()) startApplyWorker()
     if (!reviewedWakeups && commands.includes("start-reviewed-wakeups")) {
       reviewedWakeups = import("../runtime/wakeup/consumer.ts").then(({ startAgentWakeupConsumer }) => {
         const consumer = startAgentWakeupConsumer(pool)
@@ -430,6 +570,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false }
 if (mode === "site") await startSite()
 else if (mode === "worker") await startWorker()
 else if (mode === "reviewed-submit-worker") await startWorker({ reviewedSubmit: true })
+else if (mode === "reviewed-settled-multipart-worker") await startWorker({ reviewedSubmit: true, reviewedSettled: true })
 else if (mode === "reviewed-pre-intent-worker") await startWorker({ reviewedPreIntent: true })
 else if (mode === "reviewed-browser-probe") {
   try { await runUnroutedReviewedPostProbe() }

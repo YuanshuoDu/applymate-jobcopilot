@@ -13,12 +13,12 @@ import type { ApplyTask, HarnessResult } from "../harness/agent-harness.js";
 import type { Page } from "playwright-core";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { SUBMISSION_START_OBSERVATION_TIMEOUT_MS } from "./apply-job-finalization.js";
-import { createApplicationSubmissionRouteHandler, waitForSubmissionAcknowledgement, type ReviewedSubmissionRelease, type SubmissionRequestProtection } from "./application-submission-route-gate.js";
+import { createApplicationSubmissionRouteHandler, waitForSubmissionAcknowledgement, type ReviewedSubmissionRelease, type ReviewedSubmissionRoutePhaseObserver, type SubmissionRequestProtection } from "./application-submission-route-gate.js";
 import { isReviewedSubmissionReceipt, runApplyBrowserStrategy, runApplySubmitStrategy, type ReviewedBrowserSubmission, type ReviewedSubmissionReceipt } from "./apply-browser-strategy.js";
 import { persistApplyJobOutcome } from "./apply-job-outcomes.js";
 import { matchesReviewedGreenhouseSubmitRequest } from "./reviewed-greenhouse-submit-request.js";
 export type ProtectReviewedSubmitTransport = (page: Page, intent: SubmissionRequestIntent, attemptToken: string) =>
-  Promise<Readonly<{ release: ReviewedSubmissionRelease; observeReceipt(signal: AbortSignal): Promise<ReviewedSubmissionReceipt> }> | null>;
+  Promise<Readonly<{ release: ReviewedSubmissionRelease; observeReceipt(signal: AbortSignal): Promise<ReviewedSubmissionReceipt>; observeRoutePhase?: ReviewedSubmissionRoutePhaseObserver }> | null>;
 
 export async function runApplyBrowserSession(
   context: ApplyJobRunContext, protectReviewedTransport?: ProtectReviewedSubmitTransport,
@@ -201,11 +201,11 @@ async function prepareProtectedReviewedForm(page: Page, protect: ProtectReviewed
     const transport = await protect(page, form.intent, attemptToken);
     if (typeof transport?.release !== "function" || typeof transport.observeReceipt !== "function") return null;
     let released = false;
-    const release: ReviewedSubmissionRelease = async (request, signal) => {
+    const release: ReviewedSubmissionRelease = Object.assign(async (request: Parameters<ReviewedSubmissionRelease>[0], signal: Parameters<ReviewedSubmissionRelease>[1]): ReturnType<ReviewedSubmissionRelease> => {
       if (released) return { status: "uncertain", attemptToken };
       released = true;
       return transport.release(request, signal);
-    };
+    }, { observeRoutePhase: transport.observeRoutePhase });
     return { form, attemptToken, release, observeReceipt: transport.observeReceipt.bind(transport) };
   } catch { return null; }
 }

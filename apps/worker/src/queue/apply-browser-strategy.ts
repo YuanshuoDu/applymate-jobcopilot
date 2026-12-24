@@ -18,7 +18,7 @@ import { replayPattern } from "../patterns/replay.js";
 import type { Page } from "playwright-core";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { APPLY_TIMEOUT_MS } from "./apply-job-finalization.js";
-import type { ReviewedSubmissionRelease } from "./application-submission-route-gate.js";
+import { observeReviewedSubmissionRunner, type ReviewedSubmissionRelease } from "./application-submission-route-protocol.js";
 export type ReviewedSubmissionReceipt = Readonly<{ status: "received" | "unavailable" | "uncertain"; attemptToken: string }>;
 export type ReviewedBrowserSubmission = Readonly<{
   attemptToken: string; release: ReviewedSubmissionRelease;
@@ -62,7 +62,7 @@ export async function runApplySubmitStrategy(
   const submitReviewed = canSubmitReviewed ? createReviewedBrowserSubmitProvider({
     run: async input => {
       if (!reviewedBrowser) return { status: "manual", turns: 0, durationMs: 0, error: UNCONFIRMED_SUBMISSION_MESSAGE, log: [] };
-      const { result, receipt } = await reviewedBrowser.run(input, release!);
+      const { result, receipt } = await observeReviewedSubmissionRunner(() => reviewedBrowser.run(input, release!), () => state.submissionRouteState.work !== null, release!.observeRoutePhase);
       if (state.submissionRouteState.work) await state.submissionRouteState.work;
       const confirmed = isReviewedSubmissionReceipt(receipt, reviewedBrowser.attemptToken) && receipt.status === "received"
         && state.submissionRequestStarted && !state.submissionAcknowledgementUncertain && !state.submissionFenceUnavailable;

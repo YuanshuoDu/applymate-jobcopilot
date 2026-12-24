@@ -15,6 +15,8 @@ vi.mock("./canonical-reviewed-application-review-turn.js", () => ({ runCanonical
 const approvedFill = vi.hoisted(() => ({ readClaim: vi.fn(), prepare: vi.fn() }))
 vi.mock("./turns/approved-fill-terminal-claim.js", () => ({ getApprovedFillTerminalClaim: approvedFill.readClaim }))
 vi.mock("./canonical-approved-application-submit-resume.js", () => ({ prepareApprovedApplicationFillTerminal: approvedFill.prepare }))
+const settledFill = vi.hoisted(() => ({ prepare: vi.fn() }))
+vi.mock("./canonical-approved-application-submit-settled-resume.js", () => ({ prepareCanonicalApprovedApplicationSubmitSettledResume: settledFill.prepare }))
 
 import { prepareCanonicalTurnWithReview } from "./canonical-reviewed-application-review-dispatch.js"
 
@@ -34,6 +36,7 @@ describe("canonical reviewed application review dispatch", () => {
     review.run.mockReset().mockResolvedValue(pending)
     approvedFill.readClaim.mockReset()
     approvedFill.prepare.mockReset()
+    settledFill.prepare.mockReset()
   })
 
   it("routes the exact private Fill claim through owned read-only restoration and the terminal writer", async () => {
@@ -69,6 +72,18 @@ describe("canonical reviewed application review dispatch", () => {
     expect(f.rootTasks.ensure).not.toHaveBeenCalled()
     expect(review.run).not.toHaveBeenCalled()
     expect(f.finishOrder).toEqual([])
+  })
+
+  it("routes only a schema-versioned settled proof through the settled-only caller", async () => {
+    const f = fixture({ intent: undefined })
+    const proof = Object.freeze({ schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1", rootTaskId: f.state.rootTaskId })
+    const commit = vi.fn(async () => ({ status: "completed", finalItemId: "final-submitted", events: [] }))
+    approvedFill.readClaim.mockImplementation(current => current === lease ? proof : undefined)
+    settledFill.prepare.mockResolvedValue({ commit })
+    await expect(f.execute()).resolves.toMatchObject({ earlyResult: { status: "completed" } })
+    expect(settledFill.prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ lease, proof, state: f.state }))
+    expect(approvedFill.prepare).not.toHaveBeenCalled()
+    expect(f.prepare).not.toHaveBeenCalled()
   })
 
   it("parks the exact Root and projects only its stable approval Wait", async () => {
