@@ -1262,8 +1262,8 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
     usageRouteMocks.database = createPgUsageDatabase(executionPool)
     usageRouteMocks.resolveAiAccess.mockResolvedValue("allowed")
     usageRouteMocks.getEffectiveEntitlements.mockResolvedValue({ limits: { ai_credits: 10 } })
-    usageRouteMocks.loadWorkerAiConfig.mockResolvedValue({
-      provider: "anthropic", model: "fixture-root-budget-model", apiKey: "server-only-root-budget-key",
+    usageRouteMocks.loadWorkerAgentAiRoute.mockResolvedValue({
+      source: "agent", config: { provider: "anthropic", model: "fixture-root-budget-model", credentialSource: "user" },
     })
     const secret = "fixture-root-budget-worker-secret"
     vi.stubEnv("AGENT_WORKER_SECRET", secret)
