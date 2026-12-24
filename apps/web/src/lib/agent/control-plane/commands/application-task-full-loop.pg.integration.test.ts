@@ -3505,11 +3505,17 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           ? multipartApplyJobMatchProjection(submitWorker.lines)
           : { state: "not_applicable" as const }
         const attemptTimeline = await attemptTimelineObserver?.stop() ?? { state: "unavailable" as const }
+        const failureWritePrefix = "REVIEWED_MULTIPART_ATTEMPT_FAILURE_WRITE "
+        const failureWriteCodes = submitWorker.lines.filter(line => line.startsWith(failureWritePrefix))
+          .map(line => line.slice(failureWritePrefix.length))
+          .filter(code => code === "other" || SAFE_SUBMISSION_ATTEMPT_ERROR_CODE_SET.has(code))
+          .slice(-8)
         throw new Error(`Reviewed multipart receiver did not accept: ${categories.at(-1) ?? "no_receiver_outcome"}; `
           + `release=${releases.at(-1) ?? "unobserved"}; releasePhases=${JSON.stringify(releasePhases)}; `
           + `receiverPhases=${JSON.stringify(receiverPhases)}; capture=${JSON.stringify(captureProjection)}; `
           + `routeGate=${JSON.stringify(routeGateProjection)}; applyJob=${JSON.stringify(applyJobState)}; applyJobMatch=${JSON.stringify(applyJobMatch)}; `
-          + `fenceSnapshot=${JSON.stringify(fenceSnapshot)}; attemptTimeline=${JSON.stringify(attemptTimeline)}`)
+          + `fenceSnapshot=${JSON.stringify(fenceSnapshot)}; attemptTimeline=${JSON.stringify(attemptTimeline)}; `
+          + `attemptFailureWrites=${JSON.stringify(failureWriteCodes)}`)
       }
       const routeGateProjection = multipartRouteGatePhaseProjection(submitWorker.lines)
       expect(routeGateProjection.state).toBe("observed")

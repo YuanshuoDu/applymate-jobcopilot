@@ -17,6 +17,37 @@ const REVIEWED_FORM_PATH = "/example-reviewed/jobs/1"
 const REVIEWED_CONTAINMENT_PATH = "/__reviewed-submit-containment"
 const REVIEWED_BROWSER_DENIAL = "reviewed-browser-write-denied"
 const stageObserver = process.env.APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST === "true" ? applicationFillStageTrace() : undefined
+
+const SUBMISSION_FAILURE_CODES = new Set(["browser_412", "browser_manual", "browser_failed", "stale_artifact",
+  "submission_guard_denied", "reviewed_submission_invalid", "reviewed_submission_adapter_unavailable", "provider_invalid_response"])
+function observeSettledSubmitFailureWrites(pool, report, isArmed) {
+  let writeCount = 0
+  const originalConnect = pool.connect
+  const wrapClient = client => {
+    if (!client || typeof client.query !== "function") return client
+    const originalQuery = client.query.bind(client)
+    client.query = function (...args) {
+      const statement = args[0], values = args[1]
+      if (isArmed() && writeCount < 8 && typeof statement === "string"
+        && statement.includes('UPDATE "submission_attempt" SET "state" = \'failed\'')) {
+        writeCount += 1
+        const code = Array.isArray(values) && typeof values[0] === "string" && SUBMISSION_FAILURE_CODES.has(values[0]) ? values[0] : "other"
+        report("REVIEWED_MULTIPART_ATTEMPT_FAILURE_WRITE " + code)
+      }
+      return originalQuery(...args)
+    }
+    return client
+  }
+  pool.connect = function (...args) {
+    if (typeof args[0] === "function") {
+      const callback = args[0]
+      args[0] = (error, client, release) => callback(error, wrapClient(client), release)
+      return originalConnect.apply(this, args)
+    }
+    return Promise.resolve(originalConnect.apply(this, args)).then(wrapClient)
+  }
+}
+
 const tls = async () => {
   const cert = await readFile(required("AGENT_TEST_TLS_CERT_PATH"))
   const key = await readFile(required("AGENT_TEST_TLS_KEY_PATH"))
@@ -297,6 +328,11 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     || process.env.CLOAK_PROXY_URL !== "http://127.0.0.1:9443") throw new Error("application_task_full_loop_service_guard_failed")
   const { Pool } = await import("pg")
   const pool = new Pool({ connectionString: databaseUrl, max: 8 })
+  let settledAttemptFailureTracing = false
+  if (reviewedSettled) {
+    const { getPool } = await import("../db/apply-results.js")
+    observeSettledSubmitFailureWrites(getPool(), say, () => settledAttemptFailureTracing)
+  }
   const noOpProjection = { start: async () => undefined, finish: async () => undefined }
   const [{ createCanonicalTurnRuntime }, { loadCanonicalTurnState }, { loadApplicationFillPreparation },
     { createMultipartRuntimeObserver, armMultipartRuntimeObservation, armMultipartFinalGate }, { createOptionalProductionChildExecutor }, { startProductionAgentRuntime },
@@ -464,7 +500,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
       return
     }
     armMultipartRuntimeObservation(commands, observer.observation, say)
-    settledMultipart?.armFromCommands(commands)
+    if (settledMultipart?.armFromCommands(commands)) settledAttemptFailureTracing = true
     settledMultipart?.armTerminalFromCommands(commands)
     settledMultipart?.releaseFromCommands(commands)
     if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
