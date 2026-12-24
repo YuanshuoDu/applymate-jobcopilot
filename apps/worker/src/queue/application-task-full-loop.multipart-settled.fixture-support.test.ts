@@ -2,8 +2,15 @@ import { describe, expect, it, vi } from "vitest"
 // @ts-expect-error The approved test-only MJS fixture intentionally has no public TypeScript declaration.
 import { createSettledMultipartFixtureSupport } from "./application-task-full-loop.multipart-settled.fixture-support.mjs"
 
-const scope = Object.freeze({ userId: "user-a", sessionId: "session-a", fillTurnId: "turn-a", applicationTaskId: "task-a",
-  rootTaskId: "root-a", approvalId: "approval-a" })
+const scope = Object.freeze({ userId: "user-a", sessionId: "session-a", jobId: "job-a", fillTurnId: "turn-a", applicationTaskId: "task-a",
+  rootTaskId: "root-a", approvalId: "approval-a", constraintHash: "a".repeat(64), workerTaskId: "worker-task-a" })
+const submitIdentity = Object.freeze({ userId: scope.userId, sessionId: scope.sessionId, jobId: scope.jobId,
+  fillTurnId: scope.fillTurnId, applicationTaskId: scope.applicationTaskId, approvalId: scope.approvalId, constraintHash: scope.constraintHash })
+const submitStart = (executionId = "11111111-1111-4111-8111-111111111111") => Object.freeze({ ...submitIdentity,
+  turnId: scope.fillTurnId, workerTaskId: scope.workerTaskId, executionId })
+const withoutField = (value: Record<string, unknown>, field: string) => Object.fromEntries(
+  Object.entries(value).filter(([key]) => key !== field),
+)
 
 describe("settled multipart test-only fixture barrier", () => {
   it("arms transport only for the exact closed synthetic scope", () => {
@@ -14,6 +21,42 @@ describe("settled multipart test-only fixture barrier", () => {
     expect(fixture.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId)).toBe(true)
     expect(fixture.matchesScope(scope.userId, "foreign-session", scope.fillTurnId)).toBe(false)
     expect(fixture.matchesScope(scope.userId, scope.sessionId, "foreign-turn")).toBe(false)
+    expect(fixture.matchesSubmitScope(submitStart())).toBe(true)
+    expect(fixture.matchesSubmitScope(submitStart())).toBe(true)
+    expect(fixture.matchesSubmitScope(scope)).toBe(false)
+    expect(fixture.matchesSubmitScope({ ...submitStart(), rootTaskId: scope.rootTaskId })).toBe(false)
+    expect(fixture.matchesSubmitScope({ ...submitStart(), userId: "foreign-user" })).toBe(false)
+    expect(fixture.matchesSubmitScope({ ...submitStart(), sessionId: "foreign-session" })).toBe(false)
+    expect(fixture.matchesSubmitScope({ ...submitStart(), fillTurnId: "foreign-fill-turn" })).toBe(false)
+    expect(fixture.matchesSubmitScope({ ...submitStart(), jobId: "foreign-job" })).toBe(false)
+    expect(fixture.matchesSubmitScope({ ...submitStart(), applicationTaskId: "foreign-task" })).toBe(false)
+    expect(fixture.matchesSubmitScope({ ...submitStart(), approvalId: "foreign-approval" })).toBe(false)
+    expect(fixture.matchesSubmitScope(withoutField(submitStart(), "constraintHash"))).toBe(false)
+    expect(fixture.matchesSubmitScope({ ...submitStart(), constraintHash: "b".repeat(64) })).toBe(false)
+    expect(fixture.matchesSubmitScope({ ...submitStart(), workerTaskId: "foreign-worker-task" })).toBe(false)
+    expect(fixture.matchesSubmitScope(withoutField(submitStart(), "workerTaskId"))).toBe(false)
+    expect(fixture.matchesSubmitScope({ ...submitStart(), turnId: "foreign-turn" })).toBe(false)
+    expect(fixture.matchesSubmitScope(withoutField(submitStart(), "turnId"))).toBe(false)
+    expect(emit).toHaveBeenCalledExactlyOnceWith("REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED")
+  })
+
+  it("rejects an invalid constraint hash in the closed arm scope", () => {
+    const emit = vi.fn(), fixture = createSettledMultipartFixtureSupport(emit)
+    expect(fixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify({ ...scope, constraintHash: "invalid" })])).toBe(false)
+    expect(fixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify(withoutField(scope, "constraintHash"))])).toBe(false)
+    expect(fixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify(withoutField(scope, "workerTaskId"))])).toBe(false)
+    expect(fixture.transportArmed).toBe(false)
+    expect(emit).not.toHaveBeenCalled()
+  })
+
+  it("rejects missing or malformed execution ids and binds the first accepted id privately", () => {
+    const emit = vi.fn(), fixture = createSettledMultipartFixtureSupport(emit)
+    expect(fixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify(scope)])).toBe(true)
+    const missingExecution = withoutField(submitStart(), "executionId")
+    expect(fixture.matchesSubmitScope(missingExecution)).toBe(false)
+    expect(fixture.matchesSubmitScope({ ...submitStart(), executionId: "malformed" })).toBe(false)
+    expect(fixture.matchesSubmitScope(submitStart("22222222-2222-4222-8222-222222222222"))).toBe(true)
+    expect(fixture.matchesSubmitScope(submitStart("33333333-3333-4333-8333-333333333333"))).toBe(false)
     expect(emit).toHaveBeenCalledExactlyOnceWith("REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED")
   })
 

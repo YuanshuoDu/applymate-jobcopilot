@@ -3274,16 +3274,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(read.status).toBe(200)
       const nonce = jsonString(await jsonResponse(read), "receiptNonce")
       if (!nonce) throw new Error("reviewed_multipart_submit_nonce_unavailable")
+      const pendingApproval = await testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { scopeHash: true } })
+      if (!isApprovalHash(pendingApproval.scopeHash)) throw new Error("reviewed_multipart_submit_scope_hash_unavailable")
       const approve = () => POST(apiRequest(actionPath, token, "POST", {
         type: "approval_response", approvalId, decision: "approved", receiptNonce: nonce,
       }), { params: Promise.resolve({ id: sessionId }) })
       const observationScope = JSON.stringify({ userId, sessionId, fillTurnId, applicationTaskId, rootTaskId, approvalId })
-      submitWorkerCommands.write(`arm-reviewed-multipart-runtime-observation ${observationScope}\narm-reviewed-settled-multipart ${observationScope}\n`)
-      await waitLine(submitWorker, "REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED")
+      submitWorkerCommands.write(`arm-reviewed-multipart-runtime-observation ${observationScope}\n`)
+      await waitLine(submitWorker, "REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")
       expect(submitWorker.lines.includes("REVIEWED_MULTIPART_RUNTIME_OBSERVATION_ARMED")).toBe(true)
-      submitWorkerCommands.write("start-reviewed-multipart-apply\n")
-      await waitLine(submitWorker, "APPLY_WORKER_AVAILABLE")
-      fenceSnapshotObserver = watchMultipartFenceSnapshot(submitWorker, () => fenceSnapshotScope)
+      expect(submitWorker.lines.includes("APPLY_WORKER_AVAILABLE")).toBe(false)
       turnQueuePaused = true
       await turns.pause()
       expect(await turns.isPaused()).toBe(true)
@@ -3292,11 +3292,18 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const dispatches = await testDb.agentOutbox.findMany({ where: { topic: "application.submit.dispatch", aggregateId: sessionId } })
       expect(dispatches).toHaveLength(1)
       const dispatch = dispatches[0]!, workerTaskId = jsonString(dispatch.payload, "workerTaskId"), constraintHash = jsonString(dispatch.payload, "constraintHash")
-      if (!workerTaskId || !constraintHash) throw new Error("reviewed_multipart_submit_dispatch_scope_invalid")
-      expect(dispatch.payload).toMatchObject({ userId, sessionId, jobId, applicationTaskId, fillTurnId, receiptId: approvalId })
+      if (!workerTaskId || !constraintHash || constraintHash !== pendingApproval.scopeHash) throw new Error("reviewed_multipart_submit_dispatch_scope_invalid")
+      expect(dispatch.payload).toMatchObject({ userId, sessionId, jobId, applicationTaskId, fillTurnId, receiptId: approvalId, workerTaskId, constraintHash })
+      const settledSubmitScope = JSON.stringify({ userId, sessionId, jobId, fillTurnId, applicationTaskId, approvalId,
+        constraintHash, rootTaskId, workerTaskId })
+      submitWorkerCommands.write(`arm-reviewed-settled-multipart ${settledSubmitScope}\n`)
+      await waitLine(submitWorker, "REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED")
       fenceSnapshotScope = {
         userId, sessionId, jobId, applicationTaskId, fillTurnId, workerTaskId, approvalId, constraintHash,
       }
+      fenceSnapshotObserver = watchMultipartFenceSnapshot(submitWorker, () => fenceSnapshotScope)
+      submitWorkerCommands.write("start-reviewed-multipart-apply\n")
+      await waitLine(submitWorker, "APPLY_WORKER_AVAILABLE")
 
       receiverCommands.write("arm-reviewed-multipart-receiver\n")
       await waitLine(receiver, "REVIEWED_MULTIPART_RECEIVER_ARMED")

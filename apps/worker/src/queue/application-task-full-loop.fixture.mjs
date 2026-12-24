@@ -388,7 +388,7 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
   const reviewedApplyJobState = identity => {
     const expectedWorkerTaskId = "apply-submit-" + createHash("sha256")
       .update(JSON.stringify([identity.applicationTaskId, identity.fillTurnId, identity.approvalId])).digest("hex")
-    const matches = [...reviewedApplyJobs.values()].filter(record => Object.keys(identity).every(key => record.identity[key] === identity[key]))
+    const matches = [...reviewedApplyJobs.values()].filter(record => Object.keys(record.identity).every(key => record.identity[key] === identity[key]))
     const match = matches.some(record => record.workerTaskId === expectedWorkerTaskId) ? "exact_worker_task"
       : matches.length ? "same_scope_other_task_id" : "no_matching_scope_event"
     const active = matches.filter(record => record.activeCount > 0)
@@ -405,8 +405,9 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     ])
     const socketPath = required("APPLICATION_TASK_FULL_LOOP_SOCKET_PATH") + ".rs"
     applyWorker = await createReviewedFixtureQueueWorker(queue, (scope, task) =>
-      ((multipartGate.holding && multipartGate.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId))
-        || settledMultipart?.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId)) && task.applyUrl === REVIEWED_MULTIPART_URL
+      task.applyUrl === REVIEWED_MULTIPART_URL
+        && ((multipartGate.holding && multipartGate.matchesScope(scope.userId, scope.sessionId, scope.fillTurnId))
+          || settledMultipart?.matchesSubmitScope(scope))
         ? provisionReviewedSubmitTransport({ socketPath, ca, resumePath: task.resumeTempPath,
           expectedFirstName: getPersonaValue(task.persona, "firstName"), report: say,
           ...(reviewedSettled ? { applyJobState: () => reviewedApplyJobState(scope) } : {}) }) : undefined,
