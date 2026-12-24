@@ -73,52 +73,64 @@ export async function bindReviewedMultipartBody({ page, body, contentType, appro
   expectedFirstName, expectedCoverLetter, maxBodyBytes }) {
   const checks = blankChecks()
   if (!Buffer.isBuffer(body) || body.length === 0 || body.length > maxBodyBytes) return { status: "attachment_unavailable", checks }
-  const form = await new Response(body, { headers: { "content-type": contentType } }).formData()
-  checks.formParsed = true
-  const parsed = exactForm(form, expectedCoverLetter, expectedFirstName)
-  const file = parsed.file
-  checks.formFieldsValid = parsed.fieldsValid
-  checks.filePartPresent = parsed.filePresent
-  checks.fileMimeValid = parsed.filePresent && file.type === "application/pdf"
-  checks.fileSizeNonempty = parsed.filePresent && file.size > 0
-  checks.fileSizeWithinLimit = parsed.filePresent && file.size <= maxBodyBytes
-  checks.fileMetadataValid = checks.filePartPresent && checks.fileMimeValid && checks.fileSizeNonempty && checks.fileSizeWithinLimit
-  checks.attachmentNameMatches = parsed.filePresent && file.name === fileName
-  checks.firstNameMatches = parsed.fieldsValid
-  const requestFileBytes = checks.fileSizeNonempty ? Buffer.from(await file.arrayBuffer()) : null
-  checks.attachmentBytesMatch = Boolean(requestFileBytes?.equals(approvedAttachment))
-  const approvedPdf = approvedAttachment.subarray(0, 5).toString("ascii") === "%PDF-"
-  checks.filePdfMagicValid = approvedPdf
-  const browser = await selectedFileEvidence(page, { attachmentHash: sha256(approvedAttachment), fileName, maxBodyBytes })
-  for (const key of ["browserFilePresent", "browserFileMimeValid", "browserFileSizeNonempty", "browserFileSizeWithinLimit",
-    "browserFileNameMatches", "browserFileBytesMatch"]) checks[key] = browser[key] === true
+  let failureStage = "original_form_parse"
+  try {
+    const form = await new Response(body, { headers: { "content-type": contentType } }).formData()
+    checks.formParsed = true
+    failureStage = "form_inspection"
+    const parsed = exactForm(form, expectedCoverLetter, expectedFirstName)
+    const file = parsed.file
+    checks.formFieldsValid = parsed.fieldsValid
+    checks.filePartPresent = parsed.filePresent
+    checks.fileMimeValid = parsed.filePresent && file.type === "application/pdf"
+    checks.fileSizeNonempty = parsed.filePresent && file.size > 0
+    checks.fileSizeWithinLimit = parsed.filePresent && file.size <= maxBodyBytes
+    checks.fileMetadataValid = checks.filePartPresent && checks.fileMimeValid && checks.fileSizeNonempty && checks.fileSizeWithinLimit
+    checks.attachmentNameMatches = parsed.filePresent && file.name === fileName
+    checks.firstNameMatches = parsed.fieldsValid
+    failureStage = "request_file_read"
+    const requestFileBytes = checks.fileSizeNonempty ? Buffer.from(await file.arrayBuffer()) : null
+    checks.attachmentBytesMatch = Boolean(requestFileBytes?.equals(approvedAttachment))
+    const approvedPdf = approvedAttachment.subarray(0, 5).toString("ascii") === "%PDF-"
+    checks.filePdfMagicValid = approvedPdf
+    failureStage = "browser_file_evidence"
+    const browser = await selectedFileEvidence(page, { attachmentHash: sha256(approvedAttachment), fileName, maxBodyBytes })
+    for (const key of ["browserFilePresent", "browserFileMimeValid", "browserFileSizeNonempty", "browserFileSizeWithinLimit",
+      "browserFileNameMatches", "browserFileBytesMatch"]) checks[key] = browser[key] === true
 
-  if (!checks.formFieldsValid || !checks.filePartPresent || !checks.fileMimeValid || !checks.fileSizeWithinLimit || !approvedPdf
-    || !checks.browserFilePresent || !checks.browserFileMimeValid || !checks.browserFileSizeNonempty
-    || !checks.browserFileSizeWithinLimit || !checks.browserFileNameMatches || !checks.browserFileBytesMatch) {
-    return { status: "attachment_unavailable", checks }
-  }
+    if (!checks.formFieldsValid || !checks.filePartPresent || !checks.fileMimeValid || !checks.fileSizeWithinLimit || !approvedPdf
+      || !checks.browserFilePresent || !checks.browserFileMimeValid || !checks.browserFileSizeNonempty
+      || !checks.browserFileSizeWithinLimit || !checks.browserFileNameMatches || !checks.browserFileBytesMatch) {
+      return { status: "attachment_unavailable", checks }
+    }
 
-  let finalBody = body, finalContentType = contentType
-  if (checks.fileSizeNonempty) {
-    if (!checks.attachmentNameMatches || !checks.attachmentBytesMatch) return { status: "attachment_unavailable", checks }
-  } else {
-    const rebuilt = rebuildMultipart(parsed.entries, approvedAttachment, fileName)
-    if (!rebuilt) return { status: "attachment_unavailable", checks }
-    finalBody = Buffer.from(await rebuilt.arrayBuffer())
-    finalContentType = rebuilt.headers.get("content-type") ?? ""
-    checks.multipartBodyReencoded = true
-  }
+    let finalBody = body, finalContentType = contentType
+    if (checks.fileSizeNonempty) {
+      if (!checks.attachmentNameMatches || !checks.attachmentBytesMatch) return { status: "attachment_unavailable", checks }
+    } else {
+      failureStage = "multipart_rebuild"
+      const rebuilt = rebuildMultipart(parsed.entries, approvedAttachment, fileName)
+      if (!rebuilt) return { status: "attachment_unavailable", checks }
+      finalBody = Buffer.from(await rebuilt.arrayBuffer())
+      finalContentType = rebuilt.headers.get("content-type") ?? ""
+      checks.multipartBodyReencoded = true
+    }
 
-  if (finalBody.length === 0 || finalBody.length > maxBodyBytes || !finalContentType.startsWith("multipart/form-data; boundary=")) {
-    return { status: "attachment_unavailable", checks }
+    if (finalBody.length === 0 || finalBody.length > maxBodyBytes || !finalContentType.startsWith("multipart/form-data; boundary=")) {
+      return { status: "attachment_unavailable", checks }
+    }
+    failureStage = "final_form_parse"
+    const finalForm = await new Response(finalBody, { headers: { "content-type": finalContentType } }).formData()
+    failureStage = "final_form_inspection"
+    const final = exactForm(finalForm, expectedCoverLetter, expectedFirstName)
+    failureStage = "final_file_read"
+    const finalBytes = final.filePresent ? Buffer.from(await final.file.arrayBuffer()) : Buffer.alloc(0)
+    checks.finalBodyValid = final.fieldsValid && final.filePresent && final.file.type === "application/pdf"
+      && final.file.size > 0 && final.file.size <= maxBodyBytes && final.file.name === fileName && finalBytes.equals(approvedAttachment)
+      && finalBytes.subarray(0, 5).toString("ascii") === "%PDF-"
+    return checks.finalBodyValid ? { status: "bound", body: finalBody, contentType: finalContentType, checks }
+      : { status: "attachment_unavailable", checks }
+  } catch {
+    return { status: "attachment_unavailable", checks, failureStage }
   }
-  const finalForm = await new Response(finalBody, { headers: { "content-type": finalContentType } }).formData()
-  const final = exactForm(finalForm, expectedCoverLetter, expectedFirstName)
-  const finalBytes = final.filePresent ? Buffer.from(await final.file.arrayBuffer()) : Buffer.alloc(0)
-  checks.finalBodyValid = final.fieldsValid && final.filePresent && final.file.type === "application/pdf"
-    && final.file.size > 0 && final.file.size <= maxBodyBytes && final.file.name === fileName && finalBytes.equals(approvedAttachment)
-    && finalBytes.subarray(0, 5).toString("ascii") === "%PDF-"
-  return checks.finalBodyValid ? { status: "bound", body: finalBody, contentType: finalContentType, checks }
-    : { status: "attachment_unavailable", checks }
 }

@@ -20,13 +20,14 @@ async function encodedForm(resumeBytes: Uint8Array) {
   return { body: Buffer.from(await request.arrayBuffer()), contentType: request.headers.get("content-type") ?? "" }
 }
 
-function pageWithFile(overrides: Record<string, boolean> = {}) {
+function pageWithFile(overrides: Record<string, boolean> = {}, throwOnEvaluate = false) {
   const evidence = { browserFilePresent: true, browserFileMimeValid: true, browserFileSizeNonempty: true,
     browserFileSizeWithinLimit: true, browserFileNameMatches: true, browserFileBytesMatch: true, ...overrides }
   return { locator: vi.fn(() => ({ count: vi.fn().mockResolvedValue(1),
-    evaluate: vi.fn((_operation: unknown, expected: { attachmentHash: string }) => {
+    evaluate: vi.fn(async (_operation: unknown, expected: { attachmentHash: string }) => {
+      if (throwOnEvaluate) throw new Error("private fixture detail")
       expect(expected.attachmentHash).toBe(attachmentHash)
-      return Promise.resolve(evidence)
+      return evidence
     }),
   })) }
 }
@@ -84,6 +85,21 @@ describe("reviewed multipart body binding", () => {
       finalBodyValid: true })
     if (result.status !== "bound") throw new Error("Validated multipart body was unavailable")
     expect(result.body.equals(original.body)).toBe(true)
+  })
+
+  it("reports only a fixed helper stage when multipart or browser evidence throws", async () => {
+    const original = await encodedForm(approvedAttachment)
+    const malformed = await capture(original.body, "multipart/form-data")
+    expect(malformed.status).toBe("attachment_unavailable")
+    if (malformed.status !== "attachment_unavailable") throw new Error("Malformed multipart request was accepted")
+    expect(malformed.failureStage).toBe("original_form_parse")
+
+    const browserFailure = await capture(original.body, original.contentType, pageWithFile({}, true))
+    expect(browserFailure.status).toBe("attachment_unavailable")
+    if (browserFailure.status !== "attachment_unavailable") throw new Error("Browser evidence failure was accepted")
+    expect(browserFailure.failureStage).toBe("browser_file_evidence")
+    expect(browserFailure.checks.formParsed).toBe(true)
+    expect(browserFailure.checks.browserFilePresent).toBe(false)
   })
 
   it.each([
