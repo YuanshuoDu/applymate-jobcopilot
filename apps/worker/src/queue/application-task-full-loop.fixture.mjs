@@ -20,7 +20,7 @@ const stageObserver = process.env.APPLICATION_TASK_FULL_LOOP_STAGE_OBSERVER_TEST
 
 const SUBMISSION_FAILURE_CODES = new Set(["browser_412", "browser_manual", "browser_failed", "stale_artifact",
   "submission_guard_denied", "reviewed_submission_invalid", "reviewed_submission_adapter_unavailable", "provider_invalid_response"])
-function observeSettledSubmitFailureWrites(pool, report, isArmed) {
+function observeSettledSubmitFailureWrites(pool, report, readScope) {
   let writeCount = 0
   const wrappedClients = new WeakSet()
   const originalConnect = pool.connect
@@ -30,7 +30,10 @@ function observeSettledSubmitFailureWrites(pool, report, isArmed) {
     const originalQuery = client.query.bind(client)
     client.query = function (...args) {
       const statement = args[0], values = args[1]
-      if (isArmed() && writeCount < 8 && typeof statement === "string"
+      const scope = readScope()
+      const matchesScope = scope && Array.isArray(values) && values[1] === scope.userId && values[2] === scope.jobId
+        && values[3] === scope.approvalId && values[4] === scope.constraintHash
+      if (matchesScope && writeCount < 8 && typeof statement === "string"
         && statement.includes('UPDATE "submission_attempt" SET "state" = \'failed\'')) {
         writeCount += 1
         const code = Array.isArray(values) && typeof values[0] === "string" && SUBMISSION_FAILURE_CODES.has(values[0]) ? values[0] : "other"
@@ -330,10 +333,10 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
     || process.env.CLOAK_PROXY_URL !== "http://127.0.0.1:9443") throw new Error("application_task_full_loop_service_guard_failed")
   const { Pool } = await import("pg")
   const pool = new Pool({ connectionString: databaseUrl, max: 8 })
-  let settledAttemptFailureTracing = false
+  let settledAttemptFailureScope
   if (reviewedSettled) {
     const { getPool } = await import("../db/apply-results.js")
-    observeSettledSubmitFailureWrites(getPool(), say, () => settledAttemptFailureTracing)
+    observeSettledSubmitFailureWrites(getPool(), say, () => settledAttemptFailureScope)
   }
   const noOpProjection = { start: async () => undefined, finish: async () => undefined }
   const [{ createCanonicalTurnRuntime }, { loadCanonicalTurnState }, { loadApplicationFillPreparation },
@@ -502,7 +505,14 @@ async function startWorker({ reviewedSubmit = false, reviewedPreIntent = false, 
       return
     }
     armMultipartRuntimeObservation(commands, observer.observation, say)
-    if (settledMultipart?.armFromCommands(commands)) settledAttemptFailureTracing = true
+    if (settledMultipart?.armFromCommands(commands)) {
+      const prefix = "arm-reviewed-settled-multipart "
+      const command = commands.find(value => value.startsWith(prefix))
+      try {
+        const scope = JSON.parse(command.slice(prefix.length))
+        settledAttemptFailureScope = { userId: scope.userId, jobId: scope.jobId, approvalId: scope.approvalId, constraintHash: scope.constraintHash }
+      } catch { settledAttemptFailureScope = undefined }
+    }
     settledMultipart?.armTerminalFromCommands(commands)
     settledMultipart?.releaseFromCommands(commands)
     if (commands.includes("release-reviewed-multipart-final")) multipartGate?.release()
