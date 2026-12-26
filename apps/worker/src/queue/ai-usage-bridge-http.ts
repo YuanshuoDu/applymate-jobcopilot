@@ -33,6 +33,27 @@ export class UsageBridgeError extends Error {
   }
 }
 
+const rootSettingsConflictFields = [
+  "userId", "sessionId", "turnId", "stepId", "leaseOwnerId", "leaseVersion", "provider", "model", "modelSettingsVersion",
+] as const
+type RootSettingsConflictIdentity = Record<Exclude<typeof rootSettingsConflictFields[number], "leaseVersion">, string>
+  & { readonly leaseVersion: number }
+const rejectedRootSettingsAuthorizations = new WeakMap<UsageBridgeError, readonly unknown[]>()
+
+export function matchesRejectedRootSettingsAuthorize(value: unknown, identity: RootSettingsConflictIdentity): boolean {
+  if (!(value instanceof UsageBridgeError)) return false
+  const rejected = rejectedRootSettingsAuthorizations.get(value)
+  return rejected !== undefined && rootSettingsConflictFields.every((field, index) => rejected[index] === identity[field])
+}
+
+function recordRejectedRootSettingsAuthorize(error: UsageBridgeError, input: unknown): void {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return
+  const row = input as Record<string, unknown>
+  if (row.startProtocolVersion !== 1 || row.featureKey !== "autoApply" || row.attemptId !== "route-1"
+    || Object.hasOwn(row, "executionOwner") || typeof row.modelSettingsVersion !== "string") return
+  rejectedRootSettingsAuthorizations.set(error, rootSettingsConflictFields.map(field => row[field]))
+}
+
 function safeCode(value: unknown, fallback: string): string {
   return typeof value === "string" && /^[a-z0-9_.-]{1,64}$/i.test(value) ? value : fallback
 }
@@ -74,6 +95,10 @@ export async function postWorkerUsageRequest(
     const request = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : {}
     if (request.operation === "authorize" && response.status === 429 && row.code === "output_budget_exhausted") {
       trustedWorkerBudgetDenials.add(error)
+    }
+    if (request.operation === "authorize" && response.status === 409 && code === "model_settings_version_conflict"
+      && row.error === code && Object.keys(row).length === 2) {
+      recordRejectedRootSettingsAuthorize(error, request.input)
     }
     throw error
   }
