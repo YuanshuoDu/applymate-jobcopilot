@@ -420,11 +420,17 @@ type GateQueueReadback = {
   readback: "skipped" | "same_count" | "changed" | "unavailable"
   states: GateQueueStatePresence | null
 }
+type GateTurnJobIdentityReadback = {
+  identity: "match" | "mismatch" | "missing" | "unavailable"
+  state: GatePendingQueueState | "completed" | "failed" | "unknown"
+  lock: "unknown"
+}
 type GatePredecessorQueueDiagnostic = {
   phase: "runnable_queue_contents"
   apply: GateQueueReadback
   turn: GateQueueReadback
   subagent: GateQueueReadback
+  multipartTurnJob: GateTurnJobIdentityReadback
 }
 
 async function gateQueueReadback(queue: InstanceType<typeof Queue>, initialPendingCount: number): Promise<GateQueueReadback> {
@@ -448,6 +454,32 @@ async function gateQueueReadback(queue: InstanceType<typeof Queue>, initialPendi
     return { initiallyNonempty: true, readback: currentPendingCount === initialPendingCount ? "same_count" : "changed", states }
   } catch {
     return { initiallyNonempty: true, readback: "unavailable", states: null }
+  }
+}
+
+async function gateTurnJobIdentityReadback(
+  queue: InstanceType<typeof Queue>, identity: Readonly<{ sessionId: string; turnId: string; ownerId: string; generation: number }> | null,
+): Promise<GateTurnJobIdentityReadback> {
+  const unavailable: GateTurnJobIdentityReadback = { identity: "unavailable", state: "unknown", lock: "unknown" }
+  if (!identity || !Number.isSafeInteger(identity.generation) || identity.generation < 0) return unavailable
+  try {
+    const { turnJobId } = await import("../../../../../../worker/src/runtime/turns/recovery-scanner-common")
+    const expectedJobId = turnJobId(identity.turnId, identity.generation)
+    const job = await queue.getJob(expectedJobId)
+    if (!job) return { identity: "missing", state: "unknown", lock: "unknown" }
+    const observedState = await job.getState()
+    const states = new Set<string>([...GATE_PENDING_QUEUE_STATES, "completed", "failed"])
+    const state = states.has(observedState) ? observedState as GatePendingQueueState | "completed" | "failed" : "unknown"
+    return {
+      identity: job.id === expectedJobId && isDeepStrictEqual(job.data, {
+        sessionId: identity.sessionId, turnId: identity.turnId, ownerId: identity.ownerId,
+      }) ? "match" : "mismatch",
+      state,
+      // Queue.getJob/getState do not expose a supported read-only lock projection. Keep lock evidence unknown.
+      lock: "unknown",
+    }
+  } catch {
+    return unavailable
   }
 }
 
@@ -6669,6 +6701,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
   let closedMultipartReceiverEvidence: ClosedMultipartReceiverEvidence | null = null
   let reviewedBrowserContained = false
   let gatePredecessorQueueDiagnostic: GatePredecessorQueueDiagnostic | null = null
+  let multipartTurnQueueIdentityForDiagnostic: Readonly<{
+    sessionId: string; turnId: string; ownerId: string; generation: number
+  }> | null = null
 
   beforeAll(async () => {
     // This fixture creates a TaskGraph-bound fill; exercise the matching production PATCH route.
@@ -6734,6 +6769,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       const readbacks = await Promise.all(queues.map((queue, index) => gateQueueReadback(queue!, pendingCounts[index]!)))
       gatePredecessorQueueDiagnostic = {
         phase: "runnable_queue_contents", apply: readbacks[0]!, turn: readbacks[1]!, subagent: readbacks[2]!,
+        multipartTurnJob: await gateTurnJobIdentityReadback(turnQueue!, multipartTurnQueueIdentityForDiagnostic),
       }
       // The first queue read remains authoritative for this guard, even if its bounded readback changed or failed.
       throw new Error("gate_predecessor_queue_not_idle")
@@ -10855,6 +10891,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           && isDeepStrictEqual(dispatchAfterRow.payload, { sessionId, turnId: fillTurnId, ownerId: recoveredOwner })
           && recoveredTurn.leaseVersion === Number(reclaim.queuedLeaseVersion) + 1
         expect(Boolean(linkExact), "one exact reclaim, linked dispatch generation and terminal ACK").toBe(true)
+        const priorDispatchGeneration = priorDispatch && Number.isSafeInteger(priorDispatch.attemptCount) && priorDispatch.attemptCount > 0
+          ? priorDispatch.attemptCount - 1 : null
+        if (linkExact && priorDispatchGeneration !== null && cutTurn.leaseOwnerId) {
+          multipartTurnQueueIdentityForDiagnostic = {
+            sessionId, turnId: fillTurnId, ownerId: cutTurn.leaseOwnerId, generation: priorDispatchGeneration,
+          }
+        }
         const root = roots[0], terminal = terminalEvents[0], interruptedStep = interruptedSteps[0], stepEvent = stepEvents[0]
         expect(roots.length === 1 && root?.id === rootTaskId && root.rootTaskId === rootTaskId && root.status === "interrupted"
           && root.attemptCount === cutRoot.attemptCount && root.leaseOwner === null && root.leaseExpiresAt === null
