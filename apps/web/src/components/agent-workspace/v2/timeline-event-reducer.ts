@@ -1,8 +1,11 @@
+import { parseTaskGraphSnapshot, TASK_GRAPH_MAX_IDENTIFIER_LENGTH } from '@jobcopilot/agent-protocol'
+
 import { isApprovalLedgerEventType, parseApprovalLedgerEvent } from './approval-ledger-parser'
 import { reduceApprovalLedger } from './approval-ledger-view'
 import { reduceCognitiveAgenda } from './timeline-cognitive-agenda'
 import { parseQuestionInputItem, parseQuestionTerminalEvent } from './question-input-parser'
 import { normalizeTimelineEvent, normalizeTimelineItem } from './timeline-event-normalizer'
+import { reduceNoProgressCancellation, reduceStaleNoProgressEvidence } from './timeline-no-progress-follow-up-replay'
 import { reduceTimelineDelta, questionTerminalItem, upsertTimelineItem } from './timeline-reducer-items'
 import { appendFallbackEvent, appendTimelineEvent, isAfter, isRecord, itemFromTimelineEvent } from './timeline-reducer-utils'
 import { reduceTimelineSteeringMarkers, STEERING_MARKER_EVENT_TYPE, STEERING_MARKER_MAX_EVENTS, type TimelineSteeringMarkerEvent, type TimelineSteeringMarkerState } from './timeline-steering-markers'
@@ -13,7 +16,7 @@ const KNOWN_EVENT_TYPES = new Set([
   'turn.started', 'turn.wakeup', 'turn.resumed', 'turn.completed', 'turn.failed',
   'task.started', 'task.completed', 'task.interrupted', 'task.failed',
   'step.started', 'step.completed', 'item.started', 'item.delta', 'item.completed', 'item.failed',
-  'input.accepted', 'input.consumed', 'tool_call.started', 'tool_call.completed', 'tool_call.failed',
+  'input.accepted', 'input.consumed', 'input.cancelled', 'tool_call.started', 'tool_call.completed', 'tool_call.failed',
   'policy.decision', 'approval.requested', 'approval.resolved', 'approval.consumed', 'approval.expired',
   'question.answered', 'question.cancelled', 'external_action.reserved', 'stream.overflow', 'cognitive.agenda', STEERING_MARKER_EVENT_TYPE,
 ])
@@ -25,6 +28,7 @@ const LIFECYCLE_EVENT_TYPES = new Set([
   'turn.started', 'turn.wakeup', 'turn.resumed', 'turn.completed', 'turn.failed',
   'task.started', 'task.completed', 'task.interrupted', 'task.failed',
   'step.started', 'step.completed', 'item.started', 'item.completed', 'item.failed',
+  'input.cancelled',
   'tool_call.started', 'tool_call.completed', 'tool_call.failed',
   'approval.requested', 'approval.resolved', 'approval.consumed', 'approval.expired',
   'question.answered', 'question.cancelled', 'external_action.reserved',
@@ -34,13 +38,35 @@ function isLifecycleEvent(event: TimelineEvent): boolean {
   return LIFECYCLE_EVENT_TYPES.has(event.type) && (!event.type.startsWith('task.') || event.taskId !== null)
 }
 
-function isTaskGraphDelta(event: TimelineEvent, state: TimelineState): boolean {
-  if (event.type !== 'item.delta' || !event.itemId) return false
-  const existing = state.itemsById[event.itemId]
-  if (existing?.sessionId === event.sessionId && existing.type === 'task_graph') return true
-  const payload = isRecord(event.payload) ? event.payload : null
-  const item = payload && isRecord(payload.item) ? payload.item : null
-  return item?.id === event.itemId && item.sessionId === event.sessionId && item.type === 'task_graph'
+function isTaskGraphDelta(payload: unknown, existing: TimelineItem | undefined): boolean {
+  return existing?.type === 'task_graph' || (isRecord(payload) && (
+    payload.type === 'task_graph' || (isRecord(payload.item) && payload.item.type === 'task_graph')
+  ))
+}
+
+function durableTaskGraphRevision(event: TimelineEvent, state: TimelineState): number | null {
+  if (!event.itemId || !event.taskId || event.sequence === null || !isRecord(event.payload)) return null
+  const payload = event.payload
+  const { revision } = payload
+  if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision <= 0
+    || (event.revision !== undefined && event.revision !== revision)) return null
+
+  const item = normalizeTimelineItem(payload.item)
+  if (!item || item.type !== 'task_graph' || item.id !== event.itemId || item.sessionId !== event.sessionId
+    || item.turnId !== event.turnId || item.revision !== revision || !item.taskId?.trim()
+    || item.taskId.trim() !== item.taskId || item.taskId.length > TASK_GRAPH_MAX_IDENTIFIER_LENGTH) return null
+  const existing = state.itemsById[item.id]
+  if (existing && (existing.type !== 'task_graph' || existing.id !== item.id || existing.sessionId !== item.sessionId
+    || existing.turnId !== item.turnId || existing.taskId !== item.taskId)) return null
+  const rootItemIds = Object.hasOwn(state.itemIdsByTaskId, item.taskId) ? state.itemIdsByTaskId[item.taskId] : undefined
+  if (rootItemIds?.some(id => id !== item.id && state.itemsById[id]?.type === 'task_graph')) return null
+
+  const snapshot = parseTaskGraphSnapshot(item.content)
+  if (!snapshot) return null
+  if (payload.kind === 'proposal') return item.taskId === event.taskId ? revision : null
+  if (payload.kind !== 'lifecycle' || event.taskId === item.taskId || !isRecord(payload.event)) return null
+  const { nodeKey } = payload.event
+  return snapshot.nodes.some(node => node.key === nodeKey && node.taskId === event.taskId) ? revision : null
 }
 
 export function reduceTimelineEvent(state: TimelineState, value: unknown): TimelineState {
@@ -48,9 +74,10 @@ export function reduceTimelineEvent(state: TimelineState, value: unknown): Timel
   if (isRecord(value) && isApprovalLedgerEventType(value.type)) return reduceApprovalEvent(state, value)
   const event = normalizeTimelineEvent(value)
   if (!event || event.sessionId !== state.sessionId || state.processedEventIds[event.id]) return state
+  if (event.type === 'input.cancelled') return reduceNoProgressCancellation(state, event)
   const markerState = event.type === STEERING_MARKER_EVENT_TYPE ? reduceMarkerEvent(state, event) : null
   if (event.type === STEERING_MARKER_EVENT_TYPE && !markerState) return state
-  if (event.sequence !== null && !isAfter(event.sequence, state.lastSequence)) return state
+  if (event.sequence !== null && !isAfter(event.sequence, state.lastSequence)) return reduceStaleNoProgressEvidence(state, value, event) ?? state
   const processedEventIds: Record<string, true> = { ...state.processedEventIds, [event.id]: true }
   let next: TimelineState = {
     ...state,
@@ -61,16 +88,21 @@ export function reduceTimelineEvent(state: TimelineState, value: unknown): Timel
     ...next,
     ...appendTimelineEvent(next.events, event),
     lastEventId: event.id,
-    lifecycleRevision: isLifecycleEvent(event) || isTaskGraphDelta(event, state)
-      ? state.lifecycleRevision + 1
-      : state.lifecycleRevision,
+    lifecycleRevision: isLifecycleEvent(event) ? state.lifecycleRevision + 1 : state.lifecycleRevision,
   }
   if (markerState) return { ...next, steeringMarkers: markerState.state, steeringMarkerEvents: markerState.events }
   if (event.type === 'cognitive.agenda') next = { ...next, cognitiveAgenda: reduceCognitiveAgenda(next.cognitiveAgenda, event) }
   if (event.type === 'stream.overflow') return { ...next, snapshotRequired: true, connection: 'reconnecting' }
   if (event.type === 'item.delta') {
-    const existingRevision = state.itemsById[event.itemId ?? '']?.revision ?? 0
-    return reduceTimelineDelta(next, { ...event, kind: 'delta', revision: event.revision ?? existingRevision + 1 }, event.id)
+    const existing = event.itemId ? state.itemsById[event.itemId] : undefined
+    if (isTaskGraphDelta(event.payload, existing)) {
+      const revision = durableTaskGraphRevision(event, state)
+      if (revision === null) return next
+      const updated = reduceTimelineDelta(next, { ...event, kind: 'delta', revision }, event.id)
+      return updated.itemsById === next.itemsById ? updated : { ...updated, lifecycleRevision: next.lifecycleRevision + 1 }
+    }
+    const revision = event.revision ?? (existing?.revision ?? 0) + 1
+    return reduceTimelineDelta(next, { ...event, kind: 'delta', revision }, event.id)
   }
   if (event.type === 'item.started' && isRecord(event.payload) && event.payload.waitKind === 'question' && !isRecord(event.payload.item)) return next
   if (!event.itemId) return KNOWN_EVENT_TYPES.has(event.type) ? next : addUnknownEvent(next, event)

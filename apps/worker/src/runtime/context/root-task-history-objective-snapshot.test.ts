@@ -1,8 +1,13 @@
 import { createHash } from "node:crypto"
 import { Buffer } from "node:buffer"
 import type pg from "pg"
+import type { ModelAdapter } from "@jobcopilot/agent-model"
+import { buildModelRequest } from "../turns/turn-engine-messages.js"
+import { toRepositoryJson } from "../turns/turn-engine-output.js"
 import { describe, expect, it, vi } from "vitest"
-import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
+import { projectRootTaskHistory, type ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
+import { EXPLICIT_OBJECTIVE_HISTORY_ORIGIN } from "./root-task-history-origin.js"
+import { rootTaskHistoryObjectiveCountsKey } from "./root-task-history-objective-snapshot-counts.js"
 import type { RootTaskHistoryFence } from "./root-task-history-fence.js"
 import type { RootTaskHistoryNodeLesson } from "./root-task-history-lesson-schema.js"
 import type { RootTaskHistorySessionAuthorization } from "./root-task-history-session-memory.js"
@@ -247,5 +252,150 @@ describe("root task history objective snapshot", () => {
     const sourceFuture = { ...outcome, terminalXid8: "100", terminalWitnessEventId: "terminal-witness-current" }
     await expect(withRootTaskHistoryObjectiveSnapshot(input(orphanFake.client, vi.fn(async () => [sourceFuture]))))
       .rejects.toMatchObject({ code: "persistence_conflict" })
+  })
+})
+
+function countSource(): ValidatedRootTaskHistoryOutcome {
+  const projection = {
+    schemaVersion: "agent-harness.v2.task-graph.result-projection", trust: "untrusted", availability: "available", evidenceCount: 0,
+  }
+  const samples = [1, 2, 3].map(index => ({ jobId: "private-reported-count-job-" + index, evidenceKinds: [] }))
+  return { ...outcome, sourceNodeOrdinals: [1, 2, 3], taskGraph: { revision: 1, nodes: [
+    { ...outcome.taskGraph.nodes[0]!, resultProjection: { ...projection, role: "scout", status: "partial", candidateCount: 5,
+      candidates: samples.map(sample => ({ ...sample, source: "other" })) } },
+    { ...outcome.taskGraph.nodes[0]!, templateId: "analyst", resultProjection: { ...projection, role: "analyst", status: "partial",
+      findingCount: 6, findings: samples.map(sample => ({ ...sample, score: 3 })) } },
+    { ...outcome.taskGraph.nodes[0]!, resultProjection: { ...projection, role: "scout", status: "completed", candidateCount: 0, candidates: [] } },
+  ] as ValidatedRootTaskHistoryOutcome["taskGraph"]["nodes"] } }
+}
+
+function countInput(fake: ReturnType<typeof fakeClient>) {
+  return { ...input(fake.client, vi.fn(async () => [countSource()])), includeCertifiedReportedCounts: true as const,
+    fence: { ...fence, currentOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN } }
+}
+
+function requestWithHistory(outcomes: readonly ValidatedRootTaskHistoryOutcome[]) {
+  const history = projectRootTaskHistory(outcomes, true)
+  const model: ModelAdapter = {
+    id: "count-fixture", stream() { throw new Error("Unplanned model call") },
+    profile: { provider: "fixture", model: "fixture", nativeTools: false, structuredOutput: false, streaming: true,
+      continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false, supportsReasoningSummary: false,
+      supportsResponseContinuation: false, supportsProviderConversation: false, supportsBackgroundResponse: false,
+      maxContextTokens: null, maxOutputTokens: null, costClass: "low" },
+  }
+  if (!history) throw new Error("Expected retained historical nodes")
+  return buildModelRequest({
+    context: {
+      schemaVersion: "agent-harness.v2", sessionId: authorization.sessionId, turnId: "turn-current", stepId: "step-current",
+      inputThroughSequence: 0n, consumedInputIds: [], canonicalJson: "",
+      blocks: [{ id: "observation:" + history.id, layer: "tool_observation", role: "data", trust: "external_untrusted",
+        source: "tool_or_subagent", content: toRepositoryJson(history.content) }],
+    },
+    model, tools: [], sessionId: authorization.sessionId, turnId: "turn-current", stepId: "step-current", userId: authorization.userId,
+    taskId: "root-current", rootTaskId: "root-current", signal: new AbortController().signal,
+  }).messages
+}
+
+describe("certified Objective history reported counts", () => {
+  it("writes one private companion and restores 5, 6, and a real zero in cold and replayed model requests", async () => {
+    const fake = fakeClient(), current = countInput(fake), comparison = fakeClient()
+    const { includeCertifiedReportedCounts: _mode, ...legacy } = countInput(comparison)
+    const previous = await withRootTaskHistoryObjectiveSnapshot(legacy)
+    const captured = await withRootTaskHistoryObjectiveSnapshot(current)
+    expect(previous?.reused).toBe(false)
+    expect(captured?.reused).toBe(false)
+    expect(fake.events).toHaveLength(2)
+    expect(fake.outboxes).toHaveLength(2)
+    const [base, companion] = fake.events
+    expect(JSON.stringify(base)).toBe(JSON.stringify(comparison.events[0]))
+    expect(JSON.stringify(fake.outboxes[0])).toBe(JSON.stringify(comparison.outboxes[0]))
+    expect(companion).toMatchObject({ type: base?.type, sessionId: base?.sessionId, turnId: base?.turnId, taskId: base?.taskId,
+      sequence: "2", idempotencyKey: rootTaskHistoryObjectiveCountsKey(String(base?.id)),
+      payload: { snapshotEventId: base?.id, entries: [
+        { outcomePosition: 1, nodeOrdinal: 1, role: "scout", count: 5, resultStatus: "partial" },
+        { outcomePosition: 1, nodeOrdinal: 2, role: "analyst", count: 6, resultStatus: "partial" },
+        { outcomePosition: 1, nodeOrdinal: 3, role: "scout", count: 0, resultStatus: "completed" },
+      ] },
+    })
+    expect(fake.outboxes[1]).toMatchObject({ topic: "agent.events", idempotencyKey: "agent-event:" + companion?.id,
+      payload: { eventId: companion?.id, payload: companion?.payload } })
+    const cold = requestWithHistory(captured!.outcomes)
+    const messages = JSON.stringify(cold)
+    expect(messages).toContain('"role":"user"')
+    expect(messages).toContain("UNTRUSTED_DATA")
+    expect(messages).toContain('\\"candidateCount\\":5')
+    expect(messages).toContain('\\"findingCount\\":6')
+    expect(messages).toContain('\\"candidateCount\\":0')
+    for (const privateValue of ["private-reported-count-job-", "sourceRootTaskId", "snapshotEventId", "snapshotDigest", "old-root"]) {
+      expect(messages).not.toContain(privateValue)
+    }
+
+    const noSource = vi.fn(async () => { throw new Error("Replay must use the persisted base and companion") })
+    const { includeCertifiedReportedCounts: _enabled, ...oldOptions } = current
+    const beforeOldRead = fake.calls.length
+    const old = await withRootTaskHistoryObjectiveSnapshot({ ...oldOptions, loadOutcomes: noSource })
+    expect(old?.reused).toBe(true)
+    expect(requestWithHistory(old!.outcomes)).toEqual(requestWithHistory(previous!.outcomes))
+    expect(fake.calls.slice(beforeOldRead).flatMap(call => call.values)).not.toContain(companion?.idempotencyKey)
+
+    // A replay begins from stored JSON values, independently of the capture objects.
+    fake.events.splice(0, fake.events.length, ...JSON.parse(JSON.stringify(fake.events)) as Record<string, unknown>[])
+    fake.outboxes.splice(0, fake.outboxes.length, ...JSON.parse(JSON.stringify(fake.outboxes)) as Record<string, unknown>[])
+    const replay = await withRootTaskHistoryObjectiveSnapshot({ ...current, loadOutcomes: noSource })
+    expect(replay?.reused).toBe(true)
+    expect(requestWithHistory(replay!.outcomes)).toEqual(cold)
+    expect(noSource).not.toHaveBeenCalled()
+    expect(current.loadOutcomes).toHaveBeenCalledExactlyOnceWith(fake.client, expect.any(Object))
+    expect(fake.events).toHaveLength(2)
+    expect(fake.outboxes).toHaveLength(2)
+    expect(fake.calls.some(call => /BEGIN|COMMIT|ROLLBACK/.test(call.sql))).toBe(false)
+  })
+
+  it.each(["missing row", "foreign row", "duplicate row", "wrong sequence", "bad outbox", "absent outbox", "malformed body"])(
+    "keeps the validated base and reports unknown amounts with %s", async fault => {
+      const fake = fakeClient(), current = countInput(fake)
+      const capture = await withRootTaskHistoryObjectiveSnapshot(current)
+      const companion = fake.events[1]!, outbox = fake.outboxes[1]!
+      switch (fault) {
+        case "missing row": fake.events.pop(); break
+        case "foreign row": companion.sessionId = "foreign-session"; break
+        case "duplicate row": fake.events.push({ ...companion, id: "different-sidecar-id" }); break
+        case "wrong sequence": companion.sequence = "3"; break
+        case "bad outbox": outbox.idempotencyKey = "wrong-idempotency-key"; break
+        case "absent outbox": fake.outboxes.pop(); break
+        case "malformed body": companion.payload = { ...companion.payload as object, snapshotDigest: "altered" }; break
+      }
+      const noSource = vi.fn(async () => { throw new Error("No replay source read") })
+      const replay = await withRootTaskHistoryObjectiveSnapshot({ ...current, loadOutcomes: noSource })
+      expect(replay?.reused).toBe(true)
+      expect(replay?.outcomes).toEqual(capture?.outcomes)
+      expect(JSON.stringify(requestWithHistory(replay!.outcomes))).not.toContain("reportedOutput")
+      expect(noSource).not.toHaveBeenCalled()
+    },
+  )
+
+  it("keeps the old snapshot immutable and does not backfill it when enrichment becomes available", async () => {
+    const fake = fakeClient(), current = countInput(fake)
+    const { includeCertifiedReportedCounts: _mode, ...legacy } = current
+    await withRootTaskHistoryObjectiveSnapshot(legacy)
+    const replay = await withRootTaskHistoryObjectiveSnapshot(current)
+    expect(replay?.reused).toBe(true)
+    expect(fake.events).toHaveLength(1)
+    expect(fake.outboxes).toHaveLength(1)
+    expect(current.loadOutcomes).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(requestWithHistory(replay!.outcomes))).not.toContain("reportedOutput")
+  })
+
+  it("never tries the count channel for missing consent or a different origin", async () => {
+    const fake = fakeClient(), current = countInput(fake)
+    const noConsent = await withRootTaskHistoryObjectiveSnapshot({ ...current, authorization: { ...authorization, consentEnabled: false } })
+    expect(noConsent).toBeUndefined()
+    expect(fake.calls).toEqual([])
+    expect(current.loadOutcomes).not.toHaveBeenCalled()
+    const ordinary = await withRootTaskHistoryObjectiveSnapshot({ ...current, fence })
+    expect(ordinary?.reused).toBe(false)
+    expect(fake.events).toHaveLength(1)
+    expect(fake.outboxes).toHaveLength(1)
+    expect(JSON.stringify(requestWithHistory(ordinary!.outcomes))).not.toContain("reportedOutput")
   })
 })

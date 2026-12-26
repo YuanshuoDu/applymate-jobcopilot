@@ -40,6 +40,7 @@ type Scenario = {
   readonly state?: Partial<CanonicalTurnState>
   readonly secondConflict?: boolean
   readonly schemaRepair?: boolean
+  readonly pendingLocationRenewal?: boolean
   readonly rejectClosure?: "row" | "event" | "model-failed"
   readonly abortOnDenial?: boolean
   readonly pauseOnNewStep?: boolean
@@ -133,7 +134,8 @@ async function fixture(scenario: Scenario = {}) {
   const state: CanonicalTurnState = { scope: { userId: lease.userId }, source: "user", goal: "Keep the original plan",
     turnInput: { goal: "Keep the original plan", intent: exactIntent }, intent: exactIntent,
     snapshot, modelProfileSnapshot: {}, budgetSnapshot: {}, toolPolicySnapshot: {}, ...scenario.state }
-  const model = await createCanonicalRootModel({ lease, state, rootTaskId, factory: routing.createRootRuntime, authorize, ordinaryObjective: true })
+  const model = await createCanonicalRootModel({ lease, state, rootTaskId, factory: routing.createRootRuntime, authorize, ordinaryObjective: true,
+    pendingLocationRenewal: scenario.pendingLocationRenewal })
   const executeTool = vi.fn<TurnExecutionOptions["executeTool"]>(async ({ call }) => ({
     id: call.id, toolName: call.toolName, toolVersion: "1", status: "completed", output: { result: "verified-before-refresh" }, errorCode: null,
   }))
@@ -182,6 +184,14 @@ async function fixture(scenario: Scenario = {}) {
 }
 
 describe("same-lease settings refresh", () => {
+  it("keeps an exact renewal-step ordinal pinned when model settings change during a pending location renewal", async () => {
+    const run = await fixture({ pendingLocationRenewal: true })
+    expect(canRefreshRootSettings(run.options.model)).toBe(false)
+    await expect(runTurnExecutionLoop(run.options)).resolves.toMatchObject({ status: "failed", errorCode: code, stepCount: 2 })
+    expect(run.providerCalls).toHaveLength(1)
+    expect(run.loadAgentRoute).toHaveBeenCalledTimes(1)
+  })
+
   it("continues the same Root after settled work, with new settings, a fresh context and the same hard budget", async () => {
     const run = await fixture()
     await expect(runTurnExecutionLoop(run.options)).resolves.toMatchObject({ status: "completed", stepCount: 3, toolCallCount: 1 })

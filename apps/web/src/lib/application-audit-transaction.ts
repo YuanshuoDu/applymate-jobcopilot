@@ -1,7 +1,9 @@
 import { Prisma } from '@prisma/client'
 import { db } from '@/lib/db'
+import { acquireSourceMaterialFence } from '@/lib/agent/source-material-fence'
 
 type AuditScope = { userId: string; jobId: string }
+type ApplicationAuditLockOptions = { sourceMaterialFence?: boolean }
 
 export class AuditMaterialBusyError extends Error {
   constructor() { super('Application materials are being changed') }
@@ -13,10 +15,15 @@ function lockNotAvailable(error: unknown): boolean {
   return value.code === '55P03' || value.meta?.code === '55P03' || (value.cause !== error && lockNotAvailable(value.cause))
 }
 
-/** A short tenant-scoped transaction serializes decisions for one application. */
-export async function withApplicationAuditLock<T>(scope: AuditScope, run: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T | null> {
+/** Optionally takes the shared user source fence before the Job lock in one short transaction. */
+export async function withApplicationAuditLock<T>(
+  scope: AuditScope,
+  run: (tx: Prisma.TransactionClient) => Promise<T>,
+  options?: ApplicationAuditLockOptions,
+): Promise<T | null> {
   try {
     return await db.$transaction(async tx => {
+      if (options?.sourceMaterialFence === true) await acquireSourceMaterialFence(tx, [scope.userId])
       const jobs = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
         SELECT "id" FROM "Job" WHERE "id" = ${scope.jobId} AND "userId" = ${scope.userId} FOR UPDATE
       `)

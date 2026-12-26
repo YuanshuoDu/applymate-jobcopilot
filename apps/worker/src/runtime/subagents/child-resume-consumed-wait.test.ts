@@ -6,12 +6,17 @@ vi.mock("./child-resume-source-wait-lifecycle.js", () => ({ inspectChildWaitSour
 import { loadChildConsumedWaitResume } from "./child-resume-consumed-wait.js"
 import { loadChildWaitCallRecovery } from "./child-resume-wait-call-recovery.js"
 import { childWaitClaimEventKey } from "./child-durable-wait-replay.js"
+import { SPONSORSHIP_OBSERVATION_PUBLIC_SCHEMA } from "./sponsorship-observation-contract.js"
 import type { DurableWaitResume } from "./child-resume-observations.js"
 import type { SubagentLease } from "./types.js"
 
 type Row = Record<string, unknown>
+function record(value: unknown): Row | null { return value && typeof value === "object" && !Array.isArray(value) ? value as Row : null }
 const now = new Date("2026-10-22T10:00:00.000Z")
 const phoneId = "subagent-00000000-0000-4000-8000-000000000001"
+const sponsorshipFrame = { jobId: "11111111-1111-4111-8111-111111111111", sourceRef: "saved_job_listing",
+  observation: { schemaVersion: SPONSORSHIP_OBSERVATION_PUBLIC_SCHEMA, status: "not_checked", reason: "not_performed" },
+  guidance: "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source." } as const
 const child = { id: "parent-1", userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
   path: "/root-1/parent-1", depth: 1, role: "scout", taskType: "research", status: "running", goal: "", constraints: [], successCriteria: [],
   allowedActions: ["wait_subagents"], context: {}, expectedOutputSchema: {}, modelProfileSnapshot: {}, result: null, failureReason: null,
@@ -21,7 +26,8 @@ const child = { id: "parent-1", userId: "user-1", sessionId: "session-1", turnId
 function fixture(options: { ids?: string[]; targetIds?: unknown; inputIds?: unknown; requestIds?: unknown; outcomeIds?: unknown;
   outcomeTaskId?: unknown; outcomeTaskIds?: string[]; receiptIds?: unknown; receiptWaitId?: unknown; receiptTaskIds?: unknown; targetParentId?: string;
   mode?: unknown; inputMode?: unknown; requestMode?: unknown; status?: unknown; outcomeStatus?: unknown; sourceAttempt?: number;
-  matchedIds?: unknown; outcomeMatchedIds?: unknown; taskStatuses?: unknown[]; inputTimeoutMs?: unknown; requestTimeoutMs?: unknown;
+  matchedIds?: unknown; outcomeMatchedIds?: unknown; taskStatuses?: unknown[]; targetRole?: string; targetTaskType?: string;
+  targetStatus?: string; includeSponsorshipFrame?: boolean; waitId?: string; inputTimeoutMs?: unknown; requestTimeoutMs?: unknown;
   deadlineAt?: string | Date; receiptDeadlineAt?: string; missingReceipt?: boolean; sourceLifecycleMarker?: boolean; note?: string } = {}) {
   const ids = options.ids ?? [phoneId], targetIds = options.targetIds ?? ids
   const deadlineAt = options.deadlineAt ?? "2026-10-22T10:05:00.000Z"
@@ -29,24 +35,28 @@ function fixture(options: { ids?: string[]; targetIds?: unknown; inputIds?: unkn
   const mode = options.mode ?? "any", status = options.status ?? "ready", matchedIds = options.matchedIds ?? [ids[0]]
   const taskStatuses = options.taskStatuses ?? ids.map((_, index) => index === 0 ? "completed" : "running")
   const outcomeTaskIds = options.outcomeTaskIds ?? ids
+  const waitId = options.waitId ?? "wait-1"
   const outcomeTasks = outcomeTaskIds.map((taskId, index) => ({ taskId: index === 0 ? options.outcomeTaskId ?? taskId : taskId,
-    status: taskStatuses[ids.indexOf(taskId)], role: "writer", result: { answer: 42, ...(taskId === ids[0] && options.note ? { note: options.note } : {}) }, failureReason: null }))
-  const outcome = { waitId: "wait-1", status: options.outcomeStatus ?? status, taskIds: options.outcomeIds ?? ids, deadlineAt: deadlineIso,
+    status: taskStatuses[ids.indexOf(taskId)], role: options.targetRole ?? "writer", result: { answer: 42,
+      ...(taskId === ids[0] && options.note ? { note: options.note } : {}),
+      ...(taskId === ids[0] && options.includeSponsorshipFrame ? { sponsorshipObservations: [sponsorshipFrame] } : {}) }, failureReason: null }))
+  const outcome = { waitId, status: options.outcomeStatus ?? status, taskIds: options.outcomeIds ?? ids, deadlineAt: deadlineIso,
     matchedTaskIds: options.outcomeMatchedIds ?? matchedIds, tasks: outcomeTasks }
   const input = { idempotencyKey: "wait-key", taskIds: options.inputIds ?? ids, mode: options.inputMode ?? mode, timeoutMs: options.inputTimeoutMs ?? 5_000 }
   const row: Row = {
-    waitId: "wait-1", stepId: "step-1", targetTaskIds: targetIds, idempotencyKey: "wait-key", mode, status, deadlineAt, resolvedAt: now,
+    waitId, stepId: "step-1", targetTaskIds: targetIds, idempotencyKey: "wait-key", mode, status, deadlineAt, resolvedAt: now,
     matchedTaskIds: matchedIds, waitResult: { request: { targetTaskIds: options.requestIds ?? ids, mode: options.requestMode ?? mode,
       timeoutMs: options.requestTimeoutMs ?? 5_000 }, outcome, ...(options.sourceLifecycleMarker ? { sourceLifecycleRecovery: { ownerId: "private-marker" } } : {}) },
     attempt: options.sourceAttempt ?? 1, ordinal: 0, continuationStepId: "step-2", continuationOrdinal: 1, continuationLatestOrdinal: 1,
     callContent: { toolCallId: "call-1", toolName: "wait_subagents", input }, callStatus: options.missingReceipt ? "started" : "completed",
     sourceItemId: options.missingReceipt ? null : "item-result-1", resultContent: options.missingReceipt ? null : {
-      toolCallId: "call-1", output: { waitId: options.receiptWaitId ?? "wait-1", status: "waiting", taskIds: options.receiptIds ?? ids,
+      toolCallId: "call-1", output: { waitId: options.receiptWaitId ?? waitId, status: "waiting", taskIds: options.receiptIds ?? ids,
         deadlineAt: options.receiptDeadlineAt ?? deadlineIso, matchedTaskIds: [], tasks: options.receiptTaskIds ?? [] }, errorCode: null,
     }, resultStatus: options.missingReceipt ? null : "completed",
   }
   const targets = ids.map((id, index) => ({ id, parentTaskId: index === 0 ? options.targetParentId ?? child.id : child.id,
-    rootTaskId: child.rootTaskId, sessionId: child.sessionId, turnId: child.turnId, userId: child.userId }))
+    rootTaskId: child.rootTaskId, sessionId: child.sessionId, turnId: child.turnId, userId: child.userId,
+    status: options.targetStatus ?? taskStatuses[index], role: options.targetRole ?? "writer", taskType: options.targetTaskType ?? "research" }))
   const queries: string[] = []
   const client = { async query(sql: string) {
     queries.push(sql)
@@ -129,6 +139,29 @@ describe("consumed child wait resume", () => {
     expect(resumed).toMatchObject({ input: { taskIds: [phoneId] }, output: { taskIds: [phoneId], tasks: [{ taskId: phoneId }] } })
     expect(JSON.stringify(resumed)).toContain(phoneId)
     expect(JSON.stringify(resumed)).not.toContain("+353 87 123 4567")
+  })
+
+  it("rehydrates only persisted sponsorship frames for exact completed Scout targets", async () => {
+    const eligible = fixture({ waitId: "22222222-2222-4222-8222-222222222222", includeSponsorshipFrame: true,
+      targetRole: "scout", targetTaskType: "job_discovery", targetStatus: "completed" })
+    const resumed = await loadChildConsumedWaitResume(eligible.client as never, child)
+    const resumedTasks = Array.isArray(record(resumed?.output)?.tasks) ? record(resumed?.output)!.tasks as unknown[] : []
+    expect(record(record(resumedTasks[0])?.result)).toMatchObject({ sponsorshipObservations: [sponsorshipFrame] })
+    const targetRead = eligible.queries.find(sql => sql.includes('task."id" = ANY($1::text[])'))
+    expect(targetRead).toContain('task."status"')
+    expect(targetRead).toContain('task."role"')
+    expect(targetRead).toContain('task."taskType"')
+    expect(targetRead).not.toContain("FOR SHARE")
+
+    for (const target of [
+      { targetRole: "writer", targetTaskType: "research", targetStatus: "completed" },
+      { targetRole: "scout", targetTaskType: "job_discovery", targetStatus: "failed" },
+    ]) {
+      const staleOrForeign = fixture({ waitId: "22222222-2222-4222-8222-222222222222", includeSponsorshipFrame: true, ...target })
+      const replay = await loadChildConsumedWaitResume(staleOrForeign.client as never, child)
+      const replayTasks = Array.isArray(record(replay?.output)?.tasks) ? record(replay?.output)!.tasks as unknown[] : []
+      expect(record(record(replayTasks[0])?.result)).not.toHaveProperty("sponsorshipObservations")
+    }
   })
 
   it("passes the projected resolution timestamp into source lifecycle validation", async () => {
