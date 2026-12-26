@@ -7,12 +7,13 @@ import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-v
 import { TASK_GRAPH_REPAIR_RECEIPT_SCHEMA_VERSION } from "./task-graph-command-port.js"
 import { TASK_GRAPH_EMPTY_ANALYST_VERIFIER_VERSION } from "./task-graph-verification-report.js"
 
-const { loadGraph, readFailureReport } = vi.hoisted(() => ({ loadGraph: vi.fn(), readFailureReport: vi.fn() }))
+const { loadGraph, readFailureReport, readSponsorship } = vi.hoisted(() => ({ loadGraph: vi.fn(), readFailureReport: vi.fn(), readSponsorship: vi.fn() }))
 vi.mock("./task-graph-pg-state.js", () => ({ loadTaskGraph: loadGraph }))
 vi.mock("./durable-wait-historical-failure-proof.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("./durable-wait-historical-failure-proof.js")>(),
   readConsumedTaskGraphFailureReport: readFailureReport,
 }))
+vi.mock("./sponsorship-observation-binder.js", () => ({ readSponsorshipWaitObservationsWithClient: readSponsorship }))
 
 const lease: TurnLease = {
   turnId: "turn-1", sessionId: "session-1", ownerId: "worker-1", userId: "user-1", leaseVersion: 2,
@@ -29,11 +30,11 @@ function outputOf(content: unknown): OutcomeOutput {
   return output as OutcomeOutput
 }
 
-function fixture(input: { waitStatus?: string; mode?: "any" | "all"; matchedTaskIds?: string[]; archivedTargetTaskIds?: unknown; archivedMatchedTaskIds?: unknown; waitTargetTaskIds?: unknown; waitMatchedTaskIds?: unknown; consumed?: boolean; corruptConsumed?: boolean; missingConsumedOutcome?: boolean; storedReport?: unknown; storedReceipt?: unknown; snapshot?: unknown; archivedTargetStatuses?: string[]; archivedTargetRole?: string; targetStatus?: string; targetStatuses?: string[]; targetResults?: unknown[]; targetFailureReasons?: Array<string | null>; targetRole?: string; targetTaskTypes?: string[]; targetAttemptCounts?: number[]; targetRootTaskId?: string; foreign?: boolean; failUpdate?: boolean; large?: boolean; targetCount?: number; malformed?: boolean; sessionStatus?: string; sessionSource?: string; closeBeforeUpdate?: boolean } = {}) {
+function fixture(input: { waitStatus?: string; mode?: "any" | "all"; matchedTaskIds?: string[]; archivedTargetTaskIds?: unknown; archivedMatchedTaskIds?: unknown; waitTargetTaskIds?: unknown; waitMatchedTaskIds?: unknown; consumed?: boolean; corruptConsumed?: boolean; missingConsumedOutcome?: boolean; storedReport?: unknown; storedReceipt?: unknown; snapshot?: unknown; archivedTargetStatuses?: string[]; archivedTargetRole?: string; archivedTargetResults?: unknown[]; targetStatus?: string; targetStatuses?: string[]; targetResults?: unknown[]; targetFailureReasons?: Array<string | null>; targetRole?: string; targetTaskTypes?: string[]; targetAttemptCounts?: number[]; targetRootTaskId?: string; foreign?: boolean; failUpdate?: boolean; large?: boolean; targetCount?: number; malformed?: boolean; sessionStatus?: string; sessionSource?: string; closeBeforeUpdate?: boolean } = {}) {
   const targetIds = Array.from({ length: input.targetCount ?? 1 }, (_, index) => `child-${index + 1}`)
   const mode = input.mode ?? "all"
   const matchedTaskIds = input.matchedTaskIds ?? targetIds
-  const outcome = { waitId: input.corruptConsumed ? "wait-other" : "wait-1", status: "ready", targetTaskIds: input.archivedTargetTaskIds ?? targetIds, matchedTaskIds: input.archivedMatchedTaskIds ?? matchedTaskIds, tasks: targetIds.map((taskId, index) => ({ taskId, status: input.archivedTargetStatuses?.[index] ?? input.targetStatuses?.[index] ?? "completed", ...(input.archivedTargetRole !== undefined ? { role: input.archivedTargetRole } : {}), result: null, failureReason: null, ...(input.storedReport ? { verificationReport: input.storedReport } : {}), ...(input.storedReceipt ? { repairReceipt: input.storedReceipt } : {}) })) }
+  const outcome = { waitId: input.corruptConsumed ? "wait-other" : "wait-1", status: "ready", targetTaskIds: input.archivedTargetTaskIds ?? targetIds, matchedTaskIds: input.archivedMatchedTaskIds ?? matchedTaskIds, tasks: targetIds.map((taskId, index) => ({ taskId, status: input.archivedTargetStatuses?.[index] ?? input.targetStatuses?.[index] ?? "completed", ...(input.archivedTargetRole !== undefined ? { role: input.archivedTargetRole } : {}), result: input.archivedTargetResults?.[index] ?? null, failureReason: null, ...(input.storedReport ? { verificationReport: input.storedReport } : {}), ...(input.storedReceipt ? { repairReceipt: input.storedReceipt } : {}) })) }
   const result: Record<string, unknown> = input.consumed ? { request: { mode }, ...(input.missingConsumedOutcome ? {} : { outcome }) } : { request: { mode } }
   const wait: Record<string, unknown> = { id: "wait-1", userId: "user-1", sessionId: "session-1", turnId: "turn-1", parentTaskId: "root-1", stepId: "step-1", targetTaskIds: input.waitTargetTaskIds ?? targetIds, mode, status: input.waitStatus ?? "ready", matchedTaskIds: input.waitMatchedTaskIds ?? matchedTaskIds, result, suspendedAt: now, consumedAt: input.consumed ? now : null }
   const state: { wait: Record<string, unknown>; consumedAt: Date | null; result: Record<string, unknown>; updates: number; sessionStatus: string; sessionSource: string; targetStatuses: string[] | null } = { wait, consumedAt: input.consumed ? now : null, result, updates: 0, sessionStatus: input.sessionStatus ?? "running", sessionSource: input.sessionSource ?? "automation", targetStatuses: input.targetStatuses ? [...input.targetStatuses] : null }
@@ -51,7 +52,7 @@ function fixture(input: { waitStatus?: string; mode?: "any" | "all"; matchedTask
       if (sql.includes('FROM "sub_agent_tasks"') && sql.includes("ANY($1::text[])")) return { rows: input.foreign ? [] : targetIds.map((id, index) => {
         const status = state.targetStatuses?.[index] ?? input.targetStatus ?? "completed"
         const defaultResult = input.malformed ? (() => { const value: Record<string, unknown> = { bigint: BigInt(1) }; value.circular = value; return value })() : { safe: input.large ? "x".repeat(10_000) : true, secret: "hide-me" }
-        return { id, rootTaskId: input.targetRootTaskId ?? "root-1", turnId: "turn-1", sessionId: "session-1", userId: "user-1", role: input.targetRole ?? "scout", taskType: input.targetTaskTypes?.[index] ?? "scout", attemptCount: input.targetAttemptCounts?.[index] ?? 1, status, result: input.targetResults?.[index] ?? defaultResult, failureReason: input.targetFailureReasons?.[index] ?? (status === "failed" ? "provider failed" : null) }
+        return { id, parentTaskId: "root-1", rootTaskId: input.targetRootTaskId ?? "root-1", turnId: "turn-1", sessionId: "session-1", userId: "user-1", role: input.targetRole ?? "scout", taskType: input.targetTaskTypes?.[index] ?? "scout", attemptCount: input.targetAttemptCounts?.[index] ?? 1, status, context: {}, result: input.targetResults?.[index] ?? defaultResult, failureReason: input.targetFailureReasons?.[index] ?? (status === "failed" ? "provider failed" : null) }
       }), rowCount: input.foreign ? 0 : targetIds.length }
       if (sql.includes('FROM "agent_items"')) return { rows: [{ content: input.snapshot ?? legacyWaitSnapshot(targetIds) }], rowCount: 1 }
       if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ id: "root-1", rootTaskId: "root-1", turnId: "turn-1", sessionId: "session-1", userId: "user-1" }], rowCount: 1 }
@@ -137,7 +138,7 @@ function consumedEmptyAnalystFixture(archivedReport: unknown, currentReport: unk
 }
 
 describe("durable wait outcome consumer", () => {
-  beforeEach(() => { loadGraph.mockReset(); readFailureReport.mockReset() })
+  beforeEach(() => { loadGraph.mockReset(); readFailureReport.mockReset(); readSponsorship.mockReset() })
   it("projects a ready all result and consumes it once", async () => {
     const fake = fixture()
     const projections = await consumeDurableWaitOutcomes({ client: fake.client as never, lease, turn, now })
@@ -167,6 +168,34 @@ describe("durable wait outcome consumer", () => {
     const fake = fixture({ targetRole: "analyst" })
     const projections = await consumeDurableWaitOutcomes({ client: fake.client as never, lease, turn, now })
     expect(projections[0]?.content).toMatchObject({ output: { tasks: [{ taskId: "child-1", role: "analyst" }] } })
+  })
+
+  it("persists only caller-read sponsorship status for a completed matched Scout and replays its canonical Job ID", async () => {
+    const jobId = "11111111-1111-4111-8111-111111111111"
+    const frame = { jobId, sourceRef: "saved_job_listing", observation: { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "not_checked", reason: "not_performed" }, guidance: "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source." }
+    const scout = { structuredResult: { schemaVersion: "agent-harness.v2.role-result.v1", role: "scout", status: "completed", candidates: [{ jobId, source: "greenhouse", url: "https://jobs.example/1" }] } }
+    readSponsorship.mockResolvedValue([frame])
+    const fresh = fixture({ targetRole: "scout", targetTaskTypes: ["job_discovery"], targetResults: [scout] })
+    const generated = outputOf((await consumeDurableWaitOutcomes({ client: fresh.client as never, lease, turn, now }))[0]!.content)
+    expect(generated.tasks[0]?.result).toMatchObject({ sponsorshipObservations: [{ jobId, observation: { status: "not_checked" } }] })
+    expect(fresh.state.result).toMatchObject({ outcome: { tasks: [{ result: { sponsorshipObservations: [{ jobId }] } }] } })
+    expect(readSponsorship).toHaveBeenCalledTimes(1)
+
+    const replay = fixture({ consumed: true, targetRole: "scout", targetTaskTypes: ["job_discovery"], archivedTargetRole: "scout", targetResults: [scout], archivedTargetResults: [{ ...scout, sponsorshipObservations: [frame] }] })
+    const restored = outputOf((await consumeDurableWaitOutcomes({ client: replay.client as never, lease, turn, now }))[0]!.content)
+    expect(restored.tasks[0]?.result).toMatchObject({ sponsorshipObservations: [{ jobId, observation: { status: "not_checked" } }] })
+    expect(replay.state.updates).toBe(0)
+    expect(readSponsorship).toHaveBeenCalledTimes(1)
+  })
+
+  it("strips forged task result status and preserves the wait when the optional reader throws", async () => {
+    const forged = { sponsorshipObservations: [{ jobId: "11111111-1111-4111-8111-111111111111", claim: "eligible" }] }
+    const fake = fixture({ targetRole: "scout", targetTaskTypes: ["job_discovery"], targetResults: [forged] })
+    readSponsorship.mockRejectedValue(new Error("private SQL details"))
+    const output = outputOf((await consumeDurableWaitOutcomes({ client: fake.client as never, lease, turn, now }))[0]!.content)
+    expect(output.status).toBe("ready")
+    expect(JSON.stringify(output)).not.toContain("sponsorshipObservations")
+    expect(JSON.stringify(output)).not.toContain("private SQL details")
   })
 
   it("projects only a strict bounded report whose criteria match the immutable snapshot", async () => {

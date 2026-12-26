@@ -47,6 +47,7 @@ export async function createCanonicalRootModel(input: Readonly<{
   factory?: CanonicalTurnRuntimeOptions["modelRuntimeFactory"]
   authorize?: UsageAuthorizer
   ordinaryObjective: boolean
+  pendingLocationRenewal?: boolean
 }>): Promise<ModelAdapter> {
   const { lease, state, rootTaskId, factory, authorize = defaultAuthorization } = input
   const { turnInput, ...modelState } = state; void turnInput
@@ -56,7 +57,7 @@ export async function createCanonicalRootModel(input: Readonly<{
   const runtime = await createRuntime()
   const model = modelWithUsage(runtime, lease, authorize)
   const { modelSettingsVersion } = modelUsageSettingsVersionInput(runtime.adapter)
-  if (input.ordinaryObjective && ordinaryUserObjective(state) && factory && isHarnessRoutedAdapter(runtime.adapter)
+  if (input.ordinaryObjective && !input.pendingLocationRenewal && ordinaryUserObjective(state) && factory && isHarnessRoutedAdapter(runtime.adapter)
     && modelSettingsVersion !== undefined) {
     reloads.set(model, {
       lease, rootTaskId,

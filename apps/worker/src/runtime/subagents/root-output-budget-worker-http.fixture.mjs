@@ -57,6 +57,10 @@ async function run(pool, ids) {
   const rootAdapter = bindModelUsageSettingsVersion({
     id: "fixture-root-http", profile,
     async *stream(request) {
+      if (ids.expectNoProvider === true) {
+        report({ type: "unexpected_execution" })
+        throw new Error("unexpected_provider_invocation")
+      }
       if (++rootCalls !== 1 || request.tools?.some(tool => tool.name === "scout.delegate")) {
         report({ type: "unexpected_execution" })
         throw new Error("unexpected_root_execution")
