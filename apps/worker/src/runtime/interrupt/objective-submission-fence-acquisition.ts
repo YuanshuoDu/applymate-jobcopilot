@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from "pg"
 export const OBJECTIVE_SUBMISSION_FENCE_ACQUISITION_TIMEOUT_MS = 8_000
 
 type PermitRelease = () => void
-type Cancellation = "cancelled" | "timed_out"
+type AcquisitionDisposition = "cancelled" | "timed_out" | "unavailable"
 type PermitWaiter = {
   signal: AbortSignal
   resolve: (release: PermitRelease | null) => void
@@ -127,11 +127,11 @@ export function createObjectiveSubmissionFenceAcquisition(input: Readonly<{
   timeoutMs?: number
 }> = {}) {
   const controller = new AbortController()
-  let cancellation: Cancellation | null = null
+  let disposition: AcquisitionDisposition | null = null
   const parent = input.parentSignal
   const onParentAbort = (): void => {
-    if (cancellation !== null) return
-    cancellation = "cancelled"
+    if (disposition !== null) return
+    disposition = "cancelled"
     controller.abort()
   }
   if (parent?.aborted) onParentAbort()
@@ -142,8 +142,8 @@ export function createObjectiveSubmissionFenceAcquisition(input: Readonly<{
     : Number.isSafeInteger(input.timeoutMs) && input.timeoutMs > 0
       ? input.timeoutMs : OBJECTIVE_SUBMISSION_FENCE_ACQUISITION_TIMEOUT_MS
   const timer = timeoutMs === undefined ? null : setTimeout(() => {
-    if (cancellation !== null) return
-    cancellation = "timed_out"
+    if (disposition !== null) return
+    disposition = "timed_out"
     controller.abort()
   }, timeoutMs)
   timer?.unref?.()
@@ -166,7 +166,7 @@ export function createObjectiveSubmissionFenceAcquisition(input: Readonly<{
 
   return {
     signal: controller.signal,
-    cancellation: (): Cancellation | null => cancellation,
+    cancellation: (): AcquisitionDisposition | null => disposition,
     async acquirePermit(): Promise<PermitRelease | null> {
       const release = await acquirePermit(controller.signal)
       if (!release) return null
@@ -185,6 +185,12 @@ export function createObjectiveSubmissionFenceAcquisition(input: Readonly<{
       if (controller.signal.aborted) return null
       const previous = latePoolCheckouts.get(pool)
       if (previous) {
+        // An options-free caller cannot bound this wait. Decline so its caller releases
+        // the shared permit instead of pinning every caller behind a late checkout.
+        if (timeoutMs === undefined) {
+          if (disposition === null) disposition = "unavailable"
+          return null
+        }
         const drained = await Promise.race([previous.then(() => true), abortPromise(controller.signal).then(() => false)])
         if (!drained || controller.signal.aborted) return null
         if (latePoolCheckouts.get(pool) === previous) latePoolCheckouts.delete(pool)

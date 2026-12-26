@@ -91,6 +91,48 @@ describe("application submission Stop probe", () => {
     expect(boundary?.release).toHaveBeenCalledOnce();
   });
 
+  it("reports a same-pool late checkout as unavailable and resumes ordinary submission after it drains", async () => {
+    const lateClient = { query: vi.fn(), release: vi.fn() }
+    const lateCheckout = deferred<typeof lateClient>()
+    const fallback = fakePool()
+    const connect = vi.fn().mockImplementationOnce(() => lateCheckout.promise).mockImplementation(fallback.connect)
+    const pool = { connect } as unknown as Pool
+    const controller = new AbortController()
+    const stoppedAttempt = acquireApplicationSubmissionStartFence(pool, scope, { signal: controller.signal, timeoutMs: 1_000 })
+    let recoveredFence: Awaited<ReturnType<typeof acquireApplicationSubmissionStartFence>> | null = null
+    let recoveredFenceReleased = false
+
+    try {
+      await vi.waitFor(() => expect(connect).toHaveBeenCalledOnce())
+      controller.abort()
+      await expect(stoppedAttempt).resolves.toMatchObject({ state: "cancelled" })
+
+      await expect(acquireApplicationSubmissionStartFence(pool, scope)).resolves.toMatchObject({ state: "unavailable" })
+      expect(connect).toHaveBeenCalledOnce()
+      expect(requestFence).not.toHaveBeenCalled()
+      expect(fallback.clients).toHaveLength(0)
+
+      lateCheckout.resolve(lateClient)
+      await vi.waitFor(() => expect(lateClient.release).toHaveBeenCalledOnce())
+
+      const recovered = await acquireApplicationSubmissionStartFence(pool, scope)
+      recoveredFence = recovered
+      expect(recovered.state).toBe("ready")
+      expect(connect).toHaveBeenCalledTimes(3)
+      expect(fallback.clients).toHaveLength(2)
+      expect(requestFence).toHaveBeenCalledTimes(2)
+      recoveredFenceReleased = true
+      await recovered.release(false)
+      expect(fallback.clients[1]?.query).toHaveBeenLastCalledWith("ROLLBACK")
+    } finally {
+      lateCheckout.resolve(lateClient)
+      if (recoveredFence && !recoveredFenceReleased) {
+        recoveredFenceReleased = true
+        try { await recoveredFence.release(false) } catch { /* Keep cleanup from masking the test failure. */ }
+      }
+    }
+  })
+
   it("serializes probes while one request boundary owns the in-process permit", async () => {
     const { pool, clients, connect } = fakePool();
     const first = await acquireApplicationSubmissionStartFence(pool, scope);

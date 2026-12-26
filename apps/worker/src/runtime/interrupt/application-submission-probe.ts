@@ -33,7 +33,7 @@ export async function acquireApplicationSubmissionStartFence(
     acquisition.dispose()
   }
   permitRelease = await acquisition.acquirePermit()
-  if (!permitRelease) return declined(acquisition.cancellation() === "timed_out" ? "unavailable" : "cancelled", releasePermitOnce)
+  if (!permitRelease) return declined(acquisitionFailureState(acquisition), releasePermitOnce)
   let markerClient: PoolClient | undefined
   let boundaryClient: PoolClient | undefined
   let markerLease: ObjectiveSubmissionFenceClient | undefined
@@ -58,7 +58,7 @@ export async function acquireApplicationSubmissionStartFence(
   try {
     markerLease = (await acquisition.connect(pool)) ?? undefined
     markerClient = markerLease?.queryClient
-    if (!markerClient) return declined(acquisition.cancellation() === "timed_out" ? "unavailable" : "cancelled", releasePermitOnce)
+    if (!markerClient) return declined(acquisitionFailureState(acquisition), releasePermitOnce)
     const markerConnection = markerClient
     if (acquisition.signal.aborted) {
       releaseReservedMarkerClient()
@@ -165,6 +165,9 @@ export async function acquireApplicationSubmissionStartFence(
     throw error
   }
 }
+
+const acquisitionFailureState = (acquisition: ReturnType<typeof createObjectiveSubmissionFenceAcquisition>): ApplicationSubmissionStartFence["state"] =>
+  acquisition.cancellation() === "timed_out" || acquisition.cancellation() === "unavailable" ? "unavailable" : "cancelled"
 
 async function declined(
   state: ApplicationSubmissionStartFence["state"],

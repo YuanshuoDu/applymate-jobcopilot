@@ -78,6 +78,78 @@ describe("Objective submission fence acquisition", () => {
     first.dispose(); next.dispose()
   })
 
+  it("does not hold the shared permit behind an unresolved late checkout on the options-free path", async () => {
+    const checkout = deferred<PoolClient>()
+    const lateClient = fakeClient()
+    const connect = vi.fn().mockImplementationOnce(() => checkout.promise).mockResolvedValueOnce(fakeClient())
+    const pool = { connect } as unknown as Pick<Pool, "connect">
+    const objectiveController = new AbortController()
+    const objective = createObjectiveSubmissionFenceAcquisition({ parentSignal: objectiveController.signal, timeoutMs: 1_000 })
+    const objectivePermit = await objective.acquirePermit()
+    const objectivePending = objective.connect(pool)
+    let ordinaryPermit: (() => void) | null = null
+    let successorPermit: (() => void) | null = null
+    const ordinary = createObjectiveSubmissionFenceAcquisition()
+    const successor = createObjectiveSubmissionFenceAcquisition()
+
+    try {
+      await Promise.resolve()
+      expect(connect).toHaveBeenCalledOnce()
+      objectiveController.abort()
+      await expect(objectivePending).resolves.toBeNull()
+      objectivePermit?.()
+
+      ordinaryPermit = await ordinary.acquirePermit()
+      const ordinaryPending = ordinary.connect(pool)
+      let settled = false
+      void ordinaryPending.then(() => { settled = true })
+      await vi.waitFor(() => expect(settled).toBe(true), { timeout: 100 })
+      await expect(ordinaryPending).resolves.toBeNull()
+      expect(ordinary.cancellation()).toBe("unavailable")
+      expect(connect).toHaveBeenCalledOnce()
+      ordinaryPermit?.()
+      ordinaryPermit = null
+
+      successorPermit = await successor.acquirePermit()
+      expect(successorPermit).toEqual(expect.any(Function))
+      successorPermit?.()
+      successorPermit = null
+
+      checkout.resolve(lateClient)
+      await vi.waitFor(() => expect(lateClient.release).toHaveBeenCalledOnce())
+      expect(lateClient.release).toHaveBeenCalledOnce()
+      expect(connect).toHaveBeenCalledOnce()
+    } finally {
+      checkout.resolve(lateClient)
+      objectivePermit?.()
+      ordinaryPermit?.()
+      successorPermit?.()
+      objective.dispose()
+      ordinary.dispose()
+      successor.dispose()
+    }
+  })
+
+  it("keeps an options-free acquisition successful when no late checkout is outstanding", async () => {
+    const client = fakeClient()
+    const connect = vi.fn().mockResolvedValue(client)
+    const acquisition = createObjectiveSubmissionFenceAcquisition()
+    const permit = await acquisition.acquirePermit()
+
+    try {
+      const tracked = await acquisition.connect({ connect } as unknown as Pick<Pool, "connect">)
+
+      expect(tracked?.client).toBe(client)
+      expect(acquisition.cancellation()).toBeNull()
+      expect(connect).toHaveBeenCalledOnce()
+      tracked?.release()
+      expect(client.release).toHaveBeenCalledOnce()
+    } finally {
+      permit?.()
+      acquisition.dispose()
+    }
+  })
+
   it("does not dispatch pool checkout or SQL after a synchronous abort", async () => {
     const checkoutController = new AbortController()
     const checkout = vi.fn().mockResolvedValue(fakeClient())
