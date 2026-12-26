@@ -1,6 +1,26 @@
 import type { PoolClient } from "pg"
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
+import { readSettledApprovedFillDependencyPark, reviewedFillDependencyWaitReceipt } from "../../queue/settled-approved-fill-dependency-park.js"
+import type { CanonicalApprovedApplicationSubmitResumeProof } from "../canonical-approved-application-submit-resume-proof.js"
+
+const resumedApproval = vi.hoisted(() => ({ proof: null as unknown, wake: false, disposition: "blocked" as string,
+  calls: [] as Array<{ kind: string; args: unknown[] }> }))
+vi.mock("../canonical-approved-application-submit-resume-proof.js", () => ({
+  readCanonicalApprovedApplicationSubmitResumeProof: async (...args: unknown[]) => {
+    resumedApproval.calls.push({ kind: "canonical", args }); return resumedApproval.proof
+  },
+}))
+vi.mock("../wakeup/application-fill-terminal-only-receipt.js", () => ({
+  hasExactApprovedFillWake: async (...args: unknown[]) => {
+    resumedApproval.calls.push({ kind: "wake", args }); return resumedApproval.wake
+  },
+}))
+vi.mock("../wakeup/reviewed-fill-wake-disposition.js", () => ({
+  readReviewedFillWakeDisposition: async (...args: unknown[]) => {
+    resumedApproval.calls.push({ kind: "disposition", args }); return resumedApproval.disposition
+  },
+}))
 import {
   ACTIVE_REVIEWED_FILL_STEP_ORIGIN_SCHEMA,
   ACTIVE_REVIEWED_FILL_STEP_ORIGIN_TOPIC,
@@ -32,11 +52,34 @@ const root = {
   leaseStartedAt: start, turnLeaseExpiresAt: expiry,
 }
 const application = { id: "application-1", userId: owner.userId, sessionId: owner.sessionId, jobId: "job-1",
-  fillTurnId: owner.turnId, fillTurnSessionId: owner.sessionId, fillTurnUserId: owner.userId }
+  fillTurnId: owner.turnId, fillTurnSessionId: owner.sessionId, fillTurnUserId: owner.userId,
+  status: "filling", checkpoint: "submission_authorized" }
+const resumedProof: CanonicalApprovedApplicationSubmitResumeProof = {
+  userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId,
+  turnOwnerId: owner.ownerId, turnLeaseVersion: owner.leaseVersion, turnRevision: 7,
+  applicationTaskId: application.id, jobId: application.jobId, fillerTaskId: "filler-1", fillerAttemptCount: 1,
+  graphRevision: 2, graphFingerprint: "a".repeat(64), approvalId: `application-fill:${application.id}:${owner.turnId}`,
+  waitItemId: `agent-wait:approval:application-fill:${application.id}:${owner.turnId}`, approvalRevision: 3,
+  resourceHash: "b".repeat(64), materialHash: "c".repeat(64), answersHash: "d".repeat(64), approvalScopeHash: "e".repeat(64),
+  state: "submission_authorized", workerTaskId: "submit-worker", outboxId: "submit-outbox",
+}
+const dependencyWaitId = "wait-dc89ff18-13a3-4ba7-8970-8935b7f9d24a"
+const dependencyIdentity = { userId: owner.userId, sessionId: owner.sessionId, fillTurnId: owner.turnId, rootTaskId: owner.rootTaskId,
+  applicationTaskId: application.id, jobId: application.jobId, approvalId: `application-fill:${application.id}:${owner.turnId}` }
+const dependencyProof = { waitId: dependencyWaitId, stepCount: 2, toolCallCount: 2, fillerTaskId: "filler-1",
+  fillerAttemptCount: 1, waitStepId: "wait-step", waitToolCallId: "wait-call" }
+const dependencyResult = { status: "waiting_for_dependency", waitId: dependencyWaitId, stepCount: 2, toolCallCount: 2, finalItemId: null }
+const dependencyConsumedAt = new Date("2030-01-01T00:00:20.000Z")
+const dependencyReceipt = { ...reviewedFillDependencyWaitReceipt(dependencyIdentity, dependencyProof, dependencyConsumedAt), createdAt: dependencyConsumedAt }
+const dependencyWait = { id: dependencyWaitId, userId: owner.userId, sessionId: owner.sessionId, consumedAt: dependencyConsumedAt }
+const dependencyFiller = { id: dependencyProof.fillerTaskId, attemptCount: dependencyProof.fillerAttemptCount, status: "completed",
+  taskType: "application_fill_for_review", leaseOwner: null, leaseExpiresAt: null, interruptRequestedAt: null,
+  completedAt: dependencyConsumedAt, closedAt: null, nextAttemptAt: null, failureReason: null }
 const write = { owner, turn, stepId: "step-1", stepOrdinal: 0, stepAttempt: 1, inputThroughSequence: 4n }
 
 function client(overrides: {
   rootRows?: unknown[]; appRows?: unknown[]; dbClock?: unknown; outboxRows?: unknown[]; insertAck?: boolean
+  dependencyReceipts?: unknown[]; dependencyWaitRows?: unknown[]; dependencyFillerRows?: unknown[]
 } = {}) {
   const calls: Array<{ sql: string; values?: unknown[] }> = []
   let stored: unknown[] = overrides.outboxRows ?? []
@@ -44,6 +87,9 @@ function client(overrides: {
     calls.push({ sql, values })
     if (sql.includes('FROM "sub_agent_tasks" root JOIN "agent_turns"')) return { rows: overrides.rootRows ?? [root], rowCount: (overrides.rootRows ?? [root]).length }
     if (sql.includes('FROM "application_tasks"')) return { rows: overrides.appRows ?? [application], rowCount: (overrides.appRows ?? [application]).length }
+    if (sql.includes('FROM "application_task_events"')) return { rows: overrides.dependencyReceipts ?? [], rowCount: (overrides.dependencyReceipts ?? []).length }
+    if (sql.includes('FROM "agent_wait_conditions"')) return { rows: overrides.dependencyWaitRows ?? [], rowCount: (overrides.dependencyWaitRows ?? []).length }
+    if (sql.includes('FROM "sub_agent_tasks" AS filler')) return { rows: overrides.dependencyFillerRows ?? [], rowCount: (overrides.dependencyFillerRows ?? []).length }
     if (sql.includes("clock_timestamp()")) return { rows: [{ now: overrides.dbClock ?? now }], rowCount: 1 }
     if (sql.startsWith('SELECT "id","topic","aggregateId","idempotencyKey","payload"')) return { rows: stored, rowCount: stored.length }
     if (sql.startsWith('INSERT INTO "agent_outbox"')) {
@@ -65,6 +111,13 @@ async function create(fake = client()): Promise<{ fake: ReturnType<typeof client
 }
 
 describe("active reviewed Fill Step origin", () => {
+  beforeEach(() => {
+    resumedApproval.proof = null
+    resumedApproval.wake = false
+    resumedApproval.disposition = "blocked"
+    resumedApproval.calls.length = 0
+  })
+
   it("records a closed identity row after the actual Step insert on the caller's client", async () => {
     const fake = client()
     const saved = await retainActiveReviewedFillStepOriginWithClient({ client: fake.client, ...write, mode: "created" })
@@ -112,6 +165,23 @@ describe("active reviewed Fill Step origin", () => {
     expect(foreign.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
   })
 
+  it("does not treat a valid consumed child Wait as a submitted application outcome", async () => {
+    const settled = client({ rootRows: [{ ...root, result: dependencyResult }], dependencyReceipts: [dependencyReceipt],
+      dependencyWaitRows: [dependencyWait], dependencyFillerRows: [dependencyFiller] })
+    await expect(readSettledApprovedFillDependencyPark(settled.client, dependencyIdentity, dependencyResult))
+      .resolves.toMatchObject({ waitId: dependencyWaitId, fillerTaskId: "filler-1" })
+    const proofReads = settled.calls.length
+    let error: unknown
+    try { await retainActiveReviewedFillStepOriginWithClient({ client: settled.client, ...write, mode: "created" }) } catch (caught) { error = caught }
+    expect(error).toMatchObject({ name: "TurnEnginePersistenceConflict", message: "active_reviewed_fill_step_origin_unconfirmed" })
+    const diagnostic = error && typeof error === "object"
+      ? Object.getOwnPropertyDescriptor(error, "activeReviewedFillStepOriginDiagnostic") : undefined
+    expect(diagnostic).toMatchObject({ value: "active_reviewed_fill_origin_prior_wait_dependency_invalid", enumerable: false })
+    expect(settled.calls.slice(proofReads).some(call => call.sql.includes('FROM "application_task_events"'))).toBe(false)
+    expect(settled.calls.slice(proofReads).some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+    expect(settled.calls.some(call => call.sql.includes('FROM "application_task_events"'))).toBe(true)
+  })
+
   it("does not write when expiry passes while owner locks are acquired", async () => {
     const fake = client({ dbClock: new Date("2030-01-01T00:01:01.000Z") })
     await expect(retainActiveReviewedFillStepOriginWithClient({ client: fake.client, ...write, mode: "created" }))
@@ -127,17 +197,67 @@ describe("active reviewed Fill Step origin", () => {
     await expect(retainActiveReviewedFillStepOriginWithClient({ client: resumed.client, ...write, mode: "created" }))
       .resolves.toMatchObject({ origin: { rootAttemptCount: 1 } })
 
-    for (const result of [
-      { ...priorWait, waitId: "dependency-wait" },
-      { ...priorWait, status: "waiting_for_dependency" },
-      { ...priorWait, structuredResult: { arbitrary: true } },
-      { ...priorWait, stepCount: -1 },
-    ]) {
+    const invalid = [
+      ["prior_wait_id_mismatch", { ...priorWait, waitId: "dependency-wait" }],
+      ["prior_wait_id_missing", { ...priorWait, waitId: null }],
+      ["prior_wait_dependency", { ...priorWait, status: "waiting_for_dependency" }],
+      ["prior_wait_shape", { ...priorWait, structuredResult: { arbitrary: true } }],
+      ["prior_wait_counts", { ...priorWait, stepCount: -1 }],
+      ["prior_wait_final_item", { ...priorWait, finalItemId: "unexpected" }],
+    ] as const
+    for (const [stage, result] of invalid) {
       const rejected = client({ rootRows: [{ ...root, result }] })
-      await expect(retainActiveReviewedFillStepOriginWithClient({ client: rejected.client, ...write, mode: "created" }))
-        .rejects.toThrow("active_reviewed_fill_step_origin_unconfirmed")
+      let error: unknown
+      try { await retainActiveReviewedFillStepOriginWithClient({ client: rejected.client, ...write, mode: "created" }) } catch (caught) { error = caught }
+      expect(error).toMatchObject({ name: "TurnEnginePersistenceConflict", message: "active_reviewed_fill_step_origin_unconfirmed" })
+      const diagnostic = error && typeof error === "object"
+        ? Object.getOwnPropertyDescriptor(error, "activeReviewedFillStepOriginDiagnostic") : undefined
+      expect(diagnostic)
+        .toMatchObject({ value: `active_reviewed_fill_origin_${stage}_invalid`, enumerable: false })
       expect(rejected.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
     }
+  })
+
+  it("accepts a settled dependency result only after the same approval wake is durably resumed", async () => {
+    resumedApproval.proof = resumedProof
+    resumedApproval.wake = true
+    resumedApproval.disposition = "ordinary"
+    const fake = client({ rootRows: [{ ...root, result: dependencyResult }] })
+    await expect(retainActiveReviewedFillStepOriginWithClient({ client: fake.client, ...write, mode: "created" }))
+      .resolves.toMatchObject({ origin: { stepId: write.stepId, rootAttemptCount: 1 } })
+    expect(resumedApproval.calls.map(call => call.kind)).toEqual(["canonical", "wake", "disposition"])
+    const [canonical, wake, disposition] = resumedApproval.calls
+    expect(canonical?.args[1]).toMatchObject({ lease: { userId: owner.userId, sessionId: owner.sessionId,
+      turnId: owner.turnId, ownerId: owner.ownerId, leaseVersion: owner.leaseVersion,
+      leaseStartedAt: start, leaseExpiresAt: expiry }, rootTaskId: owner.rootTaskId, now })
+    expect(wake?.args[1]).toMatchObject({ turnId: owner.turnId, ownerId: owner.ownerId, leaseVersion: owner.leaseVersion })
+    expect(disposition?.args[1]).toEqual({ userId: owner.userId, sessionId: owner.sessionId, fillTurnId: owner.turnId,
+      rootTaskId: owner.rootTaskId, applicationTaskId: application.id, approvalId: resumedProof.approvalId,
+      itemId: resumedProof.waitItemId, toolCallId: `application-submit:${application.id}` })
+    expect(disposition?.args[3]).toMatchObject({ approvalRevision: resumedProof.approvalRevision, turnRevision: turn.revision })
+    expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(true)
+  })
+
+  it.each([
+    ["missing canonical proof", null, true, "ordinary"],
+    ["wrong owner", { ...resumedProof, turnOwnerId: "foreign-owner" }, true, "ordinary"],
+    ["wrong application", { ...resumedProof, applicationTaskId: "other-application" }, true, "ordinary"],
+    ["approval not yet authorized", { ...resumedProof, state: "form_filled" as const }, true, "ordinary"],
+    ["missing exact wake lineage", resumedProof, false, "ordinary"],
+    ["Stop or Pause denied", resumedProof, true, "blocked"],
+    ["dependency remains parked", resumedProof, true, "parked"],
+  ])("rejects a dependency result with %s", async (_label, proof, wake, disposition) => {
+    resumedApproval.proof = proof
+    resumedApproval.wake = wake
+    resumedApproval.disposition = disposition
+    const fake = client({ rootRows: [{ ...root, result: dependencyResult }] })
+    let caught: unknown
+    try { await retainActiveReviewedFillStepOriginWithClient({ client: fake.client, ...write, mode: "created" }) }
+    catch (error: unknown) { caught = error }
+    expect(caught).toMatchObject({ name: "TurnEnginePersistenceConflict", message: "active_reviewed_fill_step_origin_unconfirmed" })
+    if (caught && typeof caught === "object") expect(Object.getOwnPropertyDescriptor(caught, "activeReviewedFillStepOriginDiagnostic"))
+      .toMatchObject({ value: "active_reviewed_fill_origin_prior_wait_dependency_invalid", enumerable: false })
+    expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
   })
 
   it("requires a recorded time inside the original Turn lease and a signed-bigint cursor", async () => {
@@ -163,6 +283,19 @@ describe("active reviewed Fill Step origin", () => {
     const fake = client(overrides)
     await expect(retainActiveReviewedFillStepOriginWithClient({ client: fake.client, ...write, mode: "created" }))
       .rejects.toThrow("active_reviewed_fill_step_origin_unconfirmed")
+    expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
+  })
+
+  it("keeps the rejection unchanged while attaching only a fixed non-enumerable stage", async () => {
+    const fake = client({ rootRows: [] })
+    let caught: unknown
+    try { await retainActiveReviewedFillStepOriginWithClient({ client: fake.client, ...write, mode: "created" }) }
+    catch (error) { caught = error }
+    expect(caught).toMatchObject({ name: "TurnEnginePersistenceConflict", message: "active_reviewed_fill_step_origin_unconfirmed" })
+    if (!(caught instanceof Error)) throw new Error("expected persistence conflict")
+    const diagnostic = Object.getOwnPropertyDescriptor(caught, "activeReviewedFillStepOriginDiagnostic")
+    expect(diagnostic).toMatchObject({ value: "active_reviewed_fill_origin_root_scope_invalid", enumerable: false })
+    expect(JSON.stringify(caught)).not.toContain("activeReviewedFillStepOriginDiagnostic")
     expect(fake.calls.some(call => call.sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
   })
 

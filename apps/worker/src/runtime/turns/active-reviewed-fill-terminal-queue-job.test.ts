@@ -25,7 +25,8 @@ describe("private active reviewed Fill queue routing", () => {
     expect(now).not.toHaveBeenCalled()
   })
   it.each([undefined, otherPool])("denies reserved jobs unless the same trusted pool is present", async terminalPool => {
-    await expect(routeActiveReviewedFillQueueJob({ ...input, terminalPool })).resolves.toEqual({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable" })
+    await expect(routeActiveReviewedFillQueueJob({ ...input, terminalPool })).resolves.toEqual({ status: "skipped",
+      reasonCode: "active_reviewed_fill_unavailable", terminalStage: "worker_capability" })
     expect(mocks.consume).not.toHaveBeenCalled()
     expect(pool.connect).not.toHaveBeenCalled()
     expect(now).not.toHaveBeenCalled()
@@ -34,19 +35,21 @@ describe("private active reviewed Fill queue routing", () => {
     "keeps malformed reserved suffix %s in the private path", async ownerId => {
       mocks.consume.mockResolvedValueOnce(null)
       await expect(routeActiveReviewedFillQueueJob({ ...input, payload: { ...payload, ownerId } }))
-        .resolves.toEqual({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable" })
+        .resolves.toEqual({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable", terminalStage: "input" })
       expect(mocks.consume).toHaveBeenCalledOnce()
     },
   )
   it("passes the actual Bull job ID, same pool and lease clock to the consumer", async () => {
     mocks.consume.mockResolvedValueOnce({ status: "completed", finalItemId: "final-1", events: [] })
     await expect(routeActiveReviewedFillQueueJob(input)).resolves.toEqual({ status: "completed" })
-    expect(mocks.consume).toHaveBeenCalledExactlyOnceWith({ pool, payload, jobId, now: nowValue, leaseMs: 60_000 })
+    expect(mocks.consume).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ pool, payload, jobId, now: nowValue, leaseMs: 60_000,
+      onStage: expect.any(Function) }))
   })
   it("passes the process-local signer only for a reserved owner and exact pool", async () => {
     mocks.consume.mockResolvedValueOnce({ status: "interrupted" })
     await expect(routeActiveReviewedFillQueueJob({ ...input, accountingSigner: signer })).resolves.toEqual({ status: "completed" })
-    expect(mocks.consume).toHaveBeenCalledExactlyOnceWith({ pool, payload, jobId, now: nowValue, leaseMs: 60_000, accountingSigner: signer })
+    expect(mocks.consume).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ pool, payload, jobId, now: nowValue, leaseMs: 60_000,
+      accountingSigner: signer, onStage: expect.any(Function) }))
     mocks.consume.mockClear()
     await expect(routeActiveReviewedFillQueueJob({ ...input, terminalPool: otherPool, accountingSigner: signer })).resolves.toMatchObject({ status: "skipped" })
     await expect(routeActiveReviewedFillQueueJob({ ...input, payload: { ...payload, ownerId: "ordinary-owner" }, accountingSigner: signer })).resolves.toBeUndefined()
@@ -54,20 +57,29 @@ describe("private active reviewed Fill queue routing", () => {
   })
   it.each([undefined, "wrong-generation", turnJobId(payload.turnId, 16)])("passes an uncertain job ID through for claim validation", async id => {
     mocks.consume.mockResolvedValueOnce(null)
-    await expect(routeActiveReviewedFillQueueJob({ ...input, jobId: id })).resolves.toEqual({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable" })
+    await expect(routeActiveReviewedFillQueueJob({ ...input, jobId: id })).resolves.toEqual({ status: "skipped",
+      reasonCode: "active_reviewed_fill_unavailable", terminalStage: "input" })
     expect(mocks.consume).toHaveBeenCalledWith(expect.objectContaining({ jobId: id }))
   })
   it("does not turn a replay or unavailable claim into a successful completion", async () => {
     mocks.consume.mockResolvedValue(null)
-    await expect(routeActiveReviewedFillQueueJob(input)).resolves.toEqual({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable" })
-    await expect(routeActiveReviewedFillQueueJob(input)).resolves.toEqual({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable" })
+    await expect(routeActiveReviewedFillQueueJob(input)).resolves.toEqual({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable", terminalStage: "input" })
+    await expect(routeActiveReviewedFillQueueJob(input)).resolves.toEqual({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable", terminalStage: "input" })
     expect(mocks.consume).toHaveBeenCalledTimes(2)
+  })
+  it("returns only the terminal consumer fixed stage on an unavailable claim", async () => {
+    mocks.consume.mockImplementationOnce(async ({ onStage }: { onStage?: (stage: "settled_proof") => void }) => {
+      onStage?.("settled_proof")
+      return null
+    })
+    await expect(routeActiveReviewedFillQueueJob(input)).resolves.toEqual({ status: "skipped",
+      reasonCode: "active_reviewed_fill_unavailable", terminalStage: "settled_proof" })
   })
   it("propagates unknown commit and routes a retry through the same private consumer", async () => {
     const unknown = new Error("commit acknowledgement unknown")
     mocks.consume.mockRejectedValueOnce(unknown).mockResolvedValueOnce(null)
     await expect(routeActiveReviewedFillQueueJob(input)).rejects.toBe(unknown)
-    await expect(routeActiveReviewedFillQueueJob(input)).resolves.toEqual({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable" })
+    await expect(routeActiveReviewedFillQueueJob(input)).resolves.toEqual({ status: "skipped", reasonCode: "active_reviewed_fill_unavailable", terminalStage: "input" })
     expect(mocks.consume).toHaveBeenCalledTimes(2)
   })
 })

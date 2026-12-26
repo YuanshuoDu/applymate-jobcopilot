@@ -18,8 +18,14 @@ import { withTurnTerminalTransaction } from "./turn-engine-terminal-transaction.
 import type { AtomicTurnCompletionResult } from "./turn-engine-types.js"
 import { verifyActiveReviewedFillTerminalResult, type ActiveReviewedFillInterruptedTerminalResult } from "./active-reviewed-fill-interrupted-terminal.js"
 import type { ActiveReviewedFillAccountingSigner } from "./active-reviewed-fill-accounting-signature.js"
+import type { ActiveReviewedFillInterruptedStepProofStage } from "./active-reviewed-fill-interrupted-step-proof.js"
 type Row = Record<string, unknown>
 type SettledInput = Parameters<typeof readApprovedFillSettledTerminalProof>[1]
+export type ActiveReviewedFillTerminalStage = "input" | "owner_lookup" | "transaction" | "chronology" | "session" | "admission" | "turn" |
+  "reclaim_receipt" | "dispatch_link" | "queue_coordinates" | "turn_claim" | "root_rebind" | "settled_proof" | "terminal_callback" |
+  "terminal_verification" | "dispatch_ack" | "interrupted_step_proof" | "interrupted_terminal_write" | "settled_accounting" |
+  `settled_accounting_after_interrupted_proof_${ActiveReviewedFillInterruptedStepProofStage}` |
+  "settled_terminal_admission" | "settled_terminal_write" | "worker_capability"
 const proofBrand: unique symbol = Symbol("ActiveReviewedFillTerminalTransactionProof")
 export type ActiveReviewedFillTerminalTransactionProof = Readonly<{ [proofBrand]: true }>
 type ScopedProof = Readonly<{ lease: TurnLease; proof: ApprovedFillSettledTerminalProof; firstTerminalEventDigest?: string; accountingSigner?: ActiveReviewedFillAccountingSigner; reclaim: ActiveReviewedFillReclaimRecord;
@@ -41,35 +47,51 @@ export function inspectActiveReviewedFillTerminalTransactionProof(
 /** Claims and completes only the linked active reviewed Fill inside one canonical terminal transaction. */
 export async function withActiveReviewedFillTerminalClaim(input: Readonly<{
   pool: Pool; payload: TurnJobPayload; jobId: string | undefined; now: Date; leaseMs: number; accountingSigner?: ActiveReviewedFillAccountingSigner
+  onStage?: (stage: ActiveReviewedFillTerminalStage) => void
 }>, complete: (client: PoolClient, chronologyLock: RootTaskHistoryChronologyLock,
   capability: ActiveReviewedFillTerminalTransactionProof) => Promise<AtomicTurnCompletionResult | ActiveReviewedFillInterruptedTerminalResult>): Promise<AtomicTurnCompletionResult | ActiveReviewedFillInterruptedTerminalResult | null> {
+  const observe = (stage: ActiveReviewedFillTerminalStage) => { try { input.onStage?.(stage) } catch { /* Diagnostics cannot affect recovery. */ } }
+  observe("input")
   const payload = parseTurnJobPayload(input.payload)
   if (!payload) return null
   const generation = dispatchGeneration(payload.turnId, input.jobId)
   if (generation === undefined || !validDate(input.now) || !validLeaseWindow(input.leaseMs)) return null
+  observe("owner_lookup")
   const ownerHint = await readOwnerHint(input.pool, payload)
   if (!ownerHint) return null
   try {
+    observe("transaction")
     return await withTurnTerminalTransaction(input.pool, ownerHint.userId,
       { guarded: true, reviewedFillSourceFence: true, requireCommitAcknowledgement: true }, async client => {
+      observe("chronology")
       const chronologyLock = await acquireRootTaskHistoryChronologyLock(client, ownerHint.userId)
+      observe("session")
       const session = await client.query<Row>(`SELECT "id","userId","status" FROM "agent_sessions"
         WHERE "id"=$1 AND "userId"=$2 AND "status"='running' FOR UPDATE`, [payload.sessionId, ownerHint.userId])
       if (session.rows.length !== 1 || session.rows[0]?.id !== payload.sessionId || session.rows[0]?.userId !== ownerHint.userId) throw new LeaseUnavailable()
+      observe("admission")
       await assertSessionWorkAdmission(client, { userId: ownerHint.userId, sessionId: payload.sessionId, turnId: payload.turnId })
+      observe("turn")
       const turns = await client.query<Row>(`SELECT "id","sessionId","userId","rootTaskId","source","executionMode","status",
           "leaseOwnerId","leaseVersion","leaseStartedAt","leaseExpiresAt","revision","completedAt","error"
         FROM "agent_turns" WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3 FOR UPDATE`, [payload.turnId, payload.sessionId, ownerHint.userId])
       const turn = turns.rows[0]
       if (turns.rows.length !== 1 || !turn || !queuedTurnMatches(turn, payload, ownerHint, input.now)) throw new LeaseUnavailable()
       const approvals = Object.freeze(createPgApprovalStore(input.pool, { userId: ownerHint.userId }))
+      observe("reclaim_receipt")
       const reclaim = await readActiveReviewedFillReclaimReceipt(client, { userId: ownerHint.userId, sessionId: payload.sessionId, turnId: payload.turnId })
       if (!reclaim || !validReclaim(reclaim, ownerHint, input.now)) throw new LeaseUnavailable()
+      observe("dispatch_link")
       const link = await readActiveReviewedFillDispatchLinkForClaim(client, reclaim)
       if (!link || !matchesQueue(link, reclaim, payload, input.jobId!, generation)) throw new LeaseUnavailable()
+      observe("queue_coordinates")
       if (!queuedCoordinatesMatch(turn, link)) throw new LeaseUnavailable()
+      observe("turn_claim")
       const lease = await claimTurn(client, payload, ownerHint.userId, link, input.now, input.leaseMs)
-      if (!lease || !await rebindActiveReviewedFillReclaimedRoot(client, reclaim, lease, input.now)) throw new LeaseUnavailable()
+      if (!lease) throw new LeaseUnavailable()
+      observe("root_rebind")
+      if (!await rebindActiveReviewedFillReclaimedRoot(client, reclaim, lease, input.now)) throw new LeaseUnavailable()
+      observe("settled_proof")
       let firstTerminalEventDigest: string | undefined
       const proof = await readApprovedFillSettledTerminalProof(client, { lease, rootTaskId: reclaim.receipt.rootTaskId,
         applicationTaskId: reclaim.receipt.applicationTaskId, approvalId: reclaim.receipt.approvalId, approvals,
@@ -86,11 +108,14 @@ export async function withActiveReviewedFillTerminalClaim(input: Readonly<{
       let result: AtomicTurnCompletionResult | ActiveReviewedFillInterruptedTerminalResult
       let inspected = false
       try {
+        observe("terminal_callback")
         result = await complete(client, chronologyLock, token)
         inspected = proofCapabilities.get(token)?.inspected === true
       }
       finally { proofCapabilities.delete(token) }
+      observe("terminal_verification")
       if (!inspected || !await verifyActiveReviewedFillTerminalResult(client, lease, reclaim, result)) throw new LeaseUnavailable()
+      observe("dispatch_ack")
       if (!await acknowledgeDispatch(client, link, payload, generation)) throw new LeaseUnavailable()
       return result
     })
@@ -208,7 +233,6 @@ function matchesSettledProof(proof: ApprovedFillSettledTerminalProof, reclaim: A
     && proof.submissionAttemptId === r.reservationId && proof.artifactHash === r.artifactHash
     && proof.executionId === r.executionId && proof.startedEventId === r.startEventId
 }
-
 
 function dispatchGeneration(turnId: string, jobId: string | undefined): number | undefined {
   if (typeof jobId !== "string" || jobId.length > 2048) return undefined

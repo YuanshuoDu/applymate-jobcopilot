@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { isAbsolute, resolve } from "node:path"
-import { assertParkedSettledRole, observeParkedSettledShutdownStage, parkedSettledApplyPhaseMarker, readParkedSettledCommand, waitForParkedSettledWorker } from "./application-task-full-loop.parked-settled-apply-observation.fixture.mjs"
+import { assertParkedSettledRole, observeParkedSettledResources, observeParkedSettledShutdownStage, parkedSettledApplyPhaseMarker, readParkedSettledCommand, scheduleParkedSettledResourceSamples, startParkedSettledTimeoutOriginObserver, waitForParkedSettledWorker } from "./application-task-full-loop.parked-settled-apply-observation.fixture.mjs"
 
 const DATABASE = "applymate_agent_brain_ci"
 const DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:5432/${DATABASE}`
@@ -126,16 +126,16 @@ async function resolveExactIntent(pool, userId, workerTaskId, destination, match
   })
 }
 
-async function assertRunnableQueue(queue, expected, allowTarget) {
-  if (await queue.applyQueue.isPaused() !== true || await queue.applyQueue.getWorkersCount() !== 0) {
-    throw new Error("parked_settled_apply_queue_not_idle")
-  }
+async function assertRunnableQueue(queue, expected, allowTarget, setPhase) {
+  setPhase("worker_queue_pause_check")
+  if (await queue.applyQueue.isPaused() !== true) throw new Error("parked_settled_apply_queue_not_idle")
+  setPhase("worker_queue_worker_count_check")
+  if (await queue.applyQueue.getWorkersCount() !== 0) throw new Error("parked_settled_apply_queue_not_idle")
+  setPhase("worker_queue_runnable_check")
   const jobs = await queue.applyQueue.getJobs(RUNNABLE, 0, 1)
-  if (jobs.length > 1 || (!allowTarget && jobs.length > 0)
-    || (jobs.length === 1 && (!expected || !matchesParkedSettledApplyJob(jobs[0], expected)))) {
-    throw new Error("parked_settled_apply_queue_conflict")
-  }
+  if (jobs.length > 1 || (!allowTarget && jobs.length > 0) || (jobs.length === 1 && (!expected || !matchesParkedSettledApplyJob(jobs[0], expected)))) throw new Error("parked_settled_apply_queue_conflict")
   if (expected) {
+    setPhase("worker_queue_target_fresh_check")
     const job = await queue.applyQueue.getJob(expected.workerTaskId)
     if (job && (!matchesParkedSettledApplyJob(job, expected) || !["waiting", "paused", "wait"].includes(await job.getState())
       || job.attemptsMade !== 0 || job.attemptsStarted !== 0)) throw new Error("parked_settled_apply_target_not_fresh")
@@ -159,44 +159,44 @@ export function createParkedSettledResumeStageObserver(report) {
 }
 
 export async function runParkedSettledFillWorker({ env, input, report, platform = process.platform }) {
-  const guard = requireProtectedFixture(env, platform)
+  const guard = requireProtectedFixture(env, platform), timeoutObserver = startParkedSettledTimeoutOriginObserver()
   const { Pool } = await import("pg")
   const workerPool = new Pool({ connectionString: guard.worker.connectionString, max: 4, connectionTimeoutMillis: 5_000 })
   const nominationPool = new Pool({ connectionString: guard.nomination.connectionString, max: 1, connectionTimeoutMillis: 5_000 })
   let queue, applyWorker, applyRun, privateRuntime, applyResultsPool, closeSlots, redis, wakeObserver, releaseResumeObserver,
     runFailed = false, phase = "worker_start_command"
   try {
-    await Promise.all([assertParkedSettledRole(workerPool, guard.worker.login, false, DATABASE), assertParkedSettledRole(nominationPool, guard.nomination.login, true, DATABASE)])
-    const [queueModule, privateModule, transportModule, shared, cloak, redisModule, applyResults, wakeDiagnostic, holdValidators, wakeTypes] = await Promise.all([
+    phase = "worker_role_validation"; await Promise.all([assertParkedSettledRole(workerPool, guard.worker.login, false, DATABASE), assertParkedSettledRole(nominationPool, guard.nomination.login, true, DATABASE)])
+    phase = "worker_runtime_modules"; const [queueModule, privateModule, transportModule, shared, cloak, redisModule, applyResults, wakeDiagnostic, holdValidators, wakeTypes] = await Promise.all([
       import("./apply-queue.js"), import("./private-settled-fill-runtime.js"), import("./application-task-full-loop.reviewed-submit-transport.mjs"),
       import("@jobcopilot/shared"), import("../cloak/pool.js"), import("../redis.js"), import("../db/apply-results.js"),
       import("./application-task-full-loop.parked-settled-wake-diagnostic.fixture.mjs"),
       import("../runtime/wakeup/settled-fill-hold.js"), import("../runtime/wakeup/types.js"),
     ])
     queue = queueModule
-    await queue.applyWorker.close()
-    applyResultsPool = applyResults.getPool()
+    phase = "worker_apply_worker_close"; await queue.applyWorker.close()
+    phase = "worker_apply_results_pool"; applyResultsPool = applyResults.getPool()
     closeSlots = cloak.closeAllSlots
     redis = redisModule
     const destination = transportModule.REVIEWED_MULTIPART_URL
-    await assertRunnableQueue(queue, undefined, false)
-    const prepared = await privateModule.preparePrivateSettledFillRuntime({ workerPool, submitQueue: queue.applyQueue, nomination: { pool: nominationPool, owners: [guard.userId] } })
-    wakeObserver = wakeDiagnostic.observeParkedSettledWakeFailures(
+    phase = "worker_queue_idle_check"; await assertRunnableQueue(queue, undefined, false, value => { phase = value })
+    phase = "worker_private_runtime_prepare"; const prepared = await privateModule.preparePrivateSettledFillRuntime({ workerPool, submitQueue: queue.applyQueue, nomination: { pool: nominationPool, owners: [guard.userId] } })
+    phase = "worker_wake_observer"; wakeObserver = wakeDiagnostic.observeParkedSettledWakeFailures(
       workerPool, guard.userId, report,
       { exactApprovedFillWait: holdValidators.exactApprovedFillWait, scopeMatches: holdValidators.scopeMatches, parseWakeup: wakeTypes.parseWakeup })
-    try {
+    phase = "worker_resume_observer"; try {
       const { registerSettledFillResumeObserver } = await import("./settled-approved-fill-resume-observation.js")
       releaseResumeObserver = registerSettledFillResumeObserver(workerPool, createParkedSettledResumeStageObserver(report))
     } catch { /* Failure to observe must not affect the real operation. */ }
-    privateRuntime = await privateModule.startPrivateSettledFillRuntime(prepared)
-    report("PARKED_SETTLED_FILL_READY")
+    phase = "worker_private_runtime_start"; privateRuntime = await privateModule.startPrivateSettledFillRuntime(prepared)
+    phase = "worker_ready_marker"; report("PARKED_SETTLED_FILL_READY")
     const line = await readParkedSettledCommand(input)
     const match = /^run-parked-settled-apply (apply-submit-[a-f0-9]{64})$/.exec(line)
     if (!match) throw new Error("parked_settled_apply_command_invalid")
     phase = "worker_exact_intent"
     const expected = await resolveExactIntent(workerPool, guard.userId, match[1], destination, shared.matchesApplyTaskSubmitPayload)
     phase = "worker_queue_preflight"
-    await assertRunnableQueue(queue, expected, true)
+    await assertRunnableQueue(queue, expected, true, value => { phase = value })
     phase = "worker_guarded_setup"
     const ca = await (await import("node:fs/promises")).readFile(env.AGENT_TEST_TLS_CA_PATH)
     const socketPath = guard.socket + ".rs"
@@ -244,5 +244,7 @@ export async function runParkedSettledFillWorker({ env, input, report, platform 
     try { await observeParkedSettledShutdownStage(report, "worker_pool_close", () => workerPool.end()) } catch {}
     try { await observeParkedSettledShutdownStage(report, "nomination_pool_close", () => nominationPool.end()) } catch {}
     try { await observeParkedSettledShutdownStage(report, "redis_close", () => redis?.closeSharedRedisConnections()) } catch {}
+    observeParkedSettledResources(report, process.stdin)
+    scheduleParkedSettledResourceSamples(report, process.stdin, () => process.getActiveResourcesInfo(), timeoutObserver)
   }
 }
