@@ -187,6 +187,13 @@ const FRESH_WAIT_DIAGNOSTIC_STAGES = new Set([
   "read_wait", "inspect_wait", "read_graph", "validate_wait", "verify_scout", "verify_analyst",
   "verify_projected_graph", "complete",
 ])
+const FRESH_ANALYST_STREAM_STAGES = new Set([
+  "not_started", "request_scope_check", "request_scope_rejected", "round_started", "dependency_context_read", "dependency_context_ready",
+  "dependency_shape_check", "dependency_rejected", "dependency_verification_check", "dependency_verification_rejected",
+  "tool_contract_check", "tool_unavailable", "jobs_get_requested", "unexpected_round", "second_round_entered",
+  "jobs_get_receipt_check", "jobs_get_receipt_rejected", "jobs_get_receipt_accepted",
+  "final_payload_emitted", "final_completion_emitted",
+])
 const FRESH_WAIT_DIAGNOSTIC_STATUSES = new Set([
   "queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed",
 ])
@@ -589,6 +596,8 @@ describeWithServices("independent TaskGraph waves through production child Worke
     const acceptedPlanRevisions: number[] = []
     let rootWaitRead = false
     let freshWaitFailure: Readonly<Record<string, unknown>> | undefined
+    let independentAnalystStage = "not_started"
+    let independentAnalystRound = 0
     let repair1WaitFailure: Readonly<Record<string, unknown>> | undefined
     let repair2WaitFailure: Readonly<Record<string, unknown>> | undefined
     let childToolsSeen = new Set<string>()
@@ -908,7 +917,11 @@ describeWithServices("independent TaskGraph waves through production child Worke
                     const durableChildren = rootTaskId && turnId
                       ? await freshWaitDurableChildDiagnostic(db, request, { sessionId, turnId, rootTaskId, userId })
                       : { available: false, reason: "root_scope_missing" }
-                    freshWaitFailure = { ...projection, durableChildren }
+                    freshWaitFailure = { ...projection, durableChildren,
+                      analystStream: {
+                        stage: safeDiagnosticEnum(independentAnalystStage, FRESH_ANALYST_STREAM_STAGES),
+                        round: Math.min(3, Math.max(0, independentAnalystRound)),
+                      } }
                   }
                   catch { freshWaitFailure = { available: false, stage: safeDiagnosticEnum(checkStage, FRESH_WAIT_DIAGNOSTIC_STAGES) } }
                   throw error
@@ -935,11 +948,17 @@ describeWithServices("independent TaskGraph waves through production child Worke
           const adapter: ModelAdapter = {
             id: `p3-1854-scripted-${task.role}`, profile,
             async *stream(request: HarnessModelRequest) {
+              if (task.role === "analyst") independentAnalystStage = "request_scope_check"
               if (request.metadata.userId !== userId || request.metadata.sessionId !== sessionId
                 || request.metadata.turnId !== turnId || request.metadata.taskId !== task.id) {
+                if (task.role === "analyst") independentAnalystStage = "request_scope_rejected"
                 throw new Error("Child model request escaped its exact task scope")
               }
               round += 1
+              if (task.role === "analyst") {
+                independentAnalystRound = Math.min(3, round)
+                independentAnalystStage = "round_started"
+              }
               if (task.role === "scout") {
                 if (round === 1) {
                   expect(request.tools.map(tool => record(tool)?.name)).toContain("jobs.search")
@@ -968,26 +987,48 @@ describeWithServices("independent TaskGraph waves through production child Worke
                 yield { type: "completed", finishReason: "stop" }; return
               }
               if (round === 1) {
+                independentAnalystStage = "dependency_context_read"
                 const deps = dependencyContext(request), items = deps.items as unknown[]
+                independentAnalystStage = "dependency_context_ready"
                 const source = items.map(record).find(item => item?.dependencyKey === "independent-scout")
                 const result = record(source?.result), candidates = Array.isArray(result?.candidates) ? result.candidates.map(record) : []
+                independentAnalystStage = "dependency_shape_check"
                 if (source?.role !== "scout" || source.taskStatus !== "completed" || candidates.length !== 1
-                  || candidates[0]?.jobId !== jobId) throw new Error("Analyst did not receive the persisted Scout result")
-                expectPassedVerification({ taskGraphVerificationReport: source.verification }, ["independent-candidate-count"])
-                expect(request.tools.map(tool => record(tool)?.name)).toContain("jobs.get")
+                  || candidates[0]?.jobId !== jobId) {
+                  independentAnalystStage = "dependency_rejected"
+                  throw new Error("Analyst did not receive the persisted Scout result")
+                }
+                independentAnalystStage = "dependency_verification_check"
+                try { expectPassedVerification({ taskGraphVerificationReport: source.verification }, ["independent-candidate-count"]) }
+                catch (error) { independentAnalystStage = "dependency_verification_rejected"; throw error }
+                independentAnalystStage = "tool_contract_check"
+                if (!request.tools.map(tool => record(tool)?.name).includes("jobs.get")) {
+                  independentAnalystStage = "tool_unavailable"
+                  throw new Error("Analyst did not receive the jobs.get tool")
+                }
                 childToolsSeen.add(`jobs.get:${task.id}`)
+                independentAnalystStage = "jobs_get_requested"
                 yield { type: "tool_call_completed", callId, name: "jobs.get", arguments: { jobId } }
                 yield { type: "completed", finishReason: "tool_calls" }; return
               }
-              if (round !== 2) throw new Error("Analyst Worker received an unexpected model round")
+              if (round !== 2) {
+                independentAnalystStage = "unexpected_round"
+                throw new Error("Analyst Worker received an unexpected model round")
+              }
+              independentAnalystStage = "second_round_entered"
               const pair = latestPair(request, callId), output = record(pair?.result), job = record(output?.job)
+              independentAnalystStage = "jobs_get_receipt_check"
               if (pair?.name !== "jobs.get" || pair.isError || job?.id !== jobId || job.source !== "greenhouse") {
+                independentAnalystStage = "jobs_get_receipt_rejected"
                 throw new Error("Analyst did not observe the actual jobs.get result")
               }
+              independentAnalystStage = "jobs_get_receipt_accepted"
               const evidence = { id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "greenhouse" }
+              independentAnalystStage = "final_payload_emitted"
               yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed",
                 findings: [{ jobId, score: 8.5, evidenceIds: [evidence.id] }], evidence: [evidence],
                 summary: "Analyzed the synthetic Scout result using the job record" }) }
+              independentAnalystStage = "final_completion_emitted"
               yield { type: "completed", finishReason: "stop" }
             },
           }
