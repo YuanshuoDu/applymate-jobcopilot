@@ -463,21 +463,23 @@ async function gateTurnJobIdentityReadback(
   const unavailable: GateTurnJobIdentityReadback = { identity: "unavailable", state: "unknown", lock: "unknown" }
   if (!identity || !Number.isSafeInteger(identity.generation) || identity.generation < 0) return unavailable
   try {
-    const { turnJobId } = await import("../../../../../../worker/src/runtime/turns/recovery-scanner-common")
-    const expectedJobId = turnJobId(identity.turnId, identity.generation)
-    const job = await queue.getJob(expectedJobId)
-    if (!job) return { identity: "missing", state: "unknown", lock: "unknown" }
-    const observedState = await job.getState()
-    const states = new Set<string>([...GATE_PENDING_QUEUE_STATES, "completed", "failed"])
-    const state = states.has(observedState) ? observedState as GatePendingQueueState | "completed" | "failed" : "unknown"
-    return {
-      identity: job.id === expectedJobId && isDeepStrictEqual(job.data, {
-        sessionId: identity.sessionId, turnId: identity.turnId, ownerId: identity.ownerId,
-      }) ? "match" : "mismatch",
-      state,
-      // Queue.getJob/getState do not expose a supported read-only lock projection. Keep lock evidence unknown.
-      lock: "unknown",
-    }
+    return await beforeDeadline<GateTurnJobIdentityReadback>(async () => {
+      const { turnJobId } = await import("../../../../../../worker/src/runtime/turns/recovery-scanner-common")
+      const expectedJobId = turnJobId(identity.turnId, identity.generation)
+      const job = await queue.getJob(expectedJobId)
+      if (!job) return { identity: "missing", state: "unknown", lock: "unknown" }
+      const observedState = await job.getState()
+      const states = new Set<string>([...GATE_PENDING_QUEUE_STATES, "completed", "failed"])
+      const state = states.has(observedState) ? observedState as GatePendingQueueState | "completed" | "failed" : "unknown"
+      return {
+        identity: job.id === expectedJobId && isDeepStrictEqual(job.data, {
+          sessionId: identity.sessionId, turnId: identity.turnId, ownerId: identity.ownerId,
+        }) ? "match" : "mismatch",
+        state,
+        // Queue.getJob/getState do not expose a supported read-only lock projection. Keep lock evidence unknown.
+        lock: "unknown",
+      }
+    }, Date.now() + 1_000)
   } catch {
     return unavailable
   }
