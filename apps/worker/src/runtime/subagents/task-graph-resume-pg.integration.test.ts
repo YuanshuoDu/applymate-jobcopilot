@@ -1649,6 +1649,7 @@ async function readCoverageRepairProofStages(pool: Pick<Pool, "connect">,
       ? targetContract?.criteria.find(criterion => criterion.id === relation.criterionIds[0]) : undefined
     const relationValid = Boolean(relation && relation.graphRootTaskId === scope.rootTaskId && relation.nodeKey === targetNode.key
       && relation.taskId === targetNode.taskId && repairNode.templateId === "analyst" && targetNode.templateId === "analyst"
+      && !targetNode.nativeDelegation && !targetNode.repairOf
       && !repairNode.nativeDelegation && repairNode.verificationDisposition === "typed" && targetNode.verificationDisposition === "typed"
       && relationCriterion?.check.kind === "findings_cover_each_scout_candidates_gte"
       && canonicalTaskGraphJson(repairNode.dependsOn) === canonicalTaskGraphJson(targetNode.dependsOn)
@@ -1739,6 +1740,7 @@ async function readCoverageRepairProofStages(pool: Pick<Pool, "connect">,
     const originalProvenance: CoverageRepairStage = Boolean(targetTask.status === "failed" && targetTask.failureReason === "task_graph_verification_failed"
       && targetTask.role === "analyst" && targetTask.taskType === "job_analysis"
       && targetEnvelope?.status === "completed" && targetResult?.role === "analyst" && Array.isArray(targetResult.findings)
+      && targetResult.findings.length > 0
       && targetReport?.verifierVersion === TASK_GRAPH_VERIFIER_VERSION
       && targetReport?.status === "failed" && targetReport.reasonCode === "criterion_not_met" && !targetReport.dependencyBindings
       && targetReport.criteria.filter(criterion => criterion.status !== "passed").length === 1
