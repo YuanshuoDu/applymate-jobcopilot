@@ -132,6 +132,9 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
     let submissionCandidateSeen = false;
     const objectiveSubmitRouteStage = {
       routeInvocationSeen: false,
+      requestEventSeen: false,
+      requestEventTargetPostSeen: false,
+      requestEventArmedIntentSeen: false,
       mainFrameSeen: false,
       normalizedTargetMatched: false,
       postMethodMatched: false,
@@ -139,8 +142,9 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
     };
     const submissionRouteState: {
       cleanup: (() => Promise<void>) | null;
+      observerCleanup: (() => void) | null;
       work: Promise<void> | null;
-    } = { cleanup: null, work: null };
+    } = { cleanup: null, observerCleanup: null, work: null };
     let objectiveSubmissionRouteLifecycle: ReturnType<typeof createObjectiveSubmissionRouteLifecycle> | null = null;
     const cancelObjectiveSubmissionRoute = (): void => {
       const lifecycle = objectiveSubmissionRouteLifecycle;
@@ -718,6 +722,38 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
                 };
 
                 await submissionContext.route(routeMatcher, routeHandler);
+                const requestObserver = (request: import("playwright-core").Request): void => {
+                  if (!objectiveMode) return;
+                  objectiveSubmitRouteStage.requestEventSeen = true;
+                  try {
+                    const requestMethod = request.method().toUpperCase();
+                    const requestTargetsArmedAction = matchesSubmissionRequest(requestIntent, {
+                      url: () => request.url(),
+                      method: () => requestIntent.method,
+                    });
+                    if (!requestTargetsArmedAction || requestMethod !== "POST") return;
+                    objectiveSubmitRouteStage.requestEventTargetPostSeen = true;
+                    const armedIntent = armedSubmissionIntent;
+                    if (armedIntent && matchesSubmissionRequest(armedIntent, request)) {
+                      objectiveSubmitRouteStage.requestEventArmedIntentSeen = true;
+                    }
+                  } catch {
+                    // This is observation only. Do not affect browser routing.
+                  }
+                };
+                try {
+                  submissionContext.on("request", requestObserver);
+                  submissionRouteState.observerCleanup = () => {
+                    try {
+                      submissionContext.off("request", requestObserver);
+                    } catch {
+                      // Diagnostic listener cleanup must not alter submit behavior.
+                    }
+                    submissionRouteState.observerCleanup = null;
+                  };
+                } catch {
+                  // Diagnostic observer availability must not alter submit behavior.
+                }
                 submissionRouteState.cleanup = async () => { await submissionContext.unroute(routeMatcher, routeHandler); };
                 armedSubmissionIntent = requestIntent;
                 submissionFenceTimer = setTimeout(() => {
@@ -1003,6 +1039,9 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
             requestStarted: submissionRequestStarted,
             requestForwarded: submissionRequestForwarded,
             routeInvocationSeen: objectiveSubmitRouteStage.routeInvocationSeen,
+            requestEventSeen: objectiveSubmitRouteStage.requestEventSeen,
+            requestEventTargetPostSeen: objectiveSubmitRouteStage.requestEventTargetPostSeen,
+            requestEventArmedIntentSeen: objectiveSubmitRouteStage.requestEventArmedIntentSeen,
             mainFrameSeen: objectiveSubmitRouteStage.mainFrameSeen,
             normalizedTargetMatched: objectiveSubmitRouteStage.normalizedTargetMatched,
             postMethodMatched: objectiveSubmitRouteStage.postMethodMatched,
@@ -1282,6 +1321,7 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
       // Fail-safe review is preferable to an accidental duplicate application.
       return;
     } finally {
+      submissionRouteState.observerCleanup?.();
       stopProbe?.stop();
       cancelObjectiveSubmissionRoute();
       const objectiveRouteSettled = objectiveMode ? await settleObjectiveSubmissionRoute(false) : true;

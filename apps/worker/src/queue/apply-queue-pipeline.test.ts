@@ -33,6 +33,8 @@ const mocks = vi.hoisted(() => {
     pages: vi.fn(() => [fakePage]),
     route: vi.fn(async (_matcher: unknown, handler: unknown) => { mocks.routeHandler = handler }),
     unroute: vi.fn().mockResolvedValue(undefined),
+    on: vi.fn(),
+    off: vi.fn(),
   };
   const fakePage = {
     goto: vi.fn().mockResolvedValue(undefined),
@@ -74,6 +76,7 @@ const mocks = vi.hoisted(() => {
     objectiveMaterial: undefined as unknown,
     acquireStartFence: vi.fn(),
     routeHandler: undefined as unknown,
+    requestListener: undefined as unknown,
     submissionEvents: [] as string[],
     gotoCountAtToolExecution: null as number | null,
     detectCaptcha: vi.fn().mockResolvedValue(false),
@@ -331,6 +334,14 @@ describe("apply-queue Phase 5 pipeline", () => {
     mocks.fakeContext.close.mockReset().mockResolvedValue(undefined);
     mocks.fakeContext.route.mockReset().mockImplementation(async (_matcher: unknown, handler: unknown) => { mocks.routeHandler = handler });
     mocks.fakeContext.unroute.mockReset().mockResolvedValue(undefined);
+    mocks.fakeContext.on.mockReset().mockImplementation((_event: unknown, listener: unknown) => {
+      mocks.requestListener = listener;
+      return mocks.fakeContext;
+    });
+    mocks.fakeContext.off.mockReset().mockImplementation((_event: unknown, listener: unknown) => {
+      if (mocks.requestListener === listener) mocks.requestListener = undefined;
+      return mocks.fakeContext;
+    });
     mocks.withCloakContext.mockImplementation(async (_userId: string, fn: (page: typeof mocks.fakePage) => Promise<void>) => {
       await fn(mocks.fakePage);
     });
@@ -556,12 +567,73 @@ describe("apply-queue Phase 5 pipeline", () => {
       const payload = JSON.parse(records[0]!.slice(prefix.length)) as unknown;
       expect(Object.keys(payload as Record<string, unknown>)).toEqual([
         "armed", "candidateSeen", "fenceEntered", "taskInactive", "fenceUnavailable", "stopped", "requestStarted", "requestForwarded",
-        "routeInvocationSeen", "mainFrameSeen", "normalizedTargetMatched", "postMethodMatched", "armedIntentMatched",
+        "routeInvocationSeen", "requestEventSeen", "requestEventTargetPostSeen", "requestEventArmedIntentSeen",
+        "mainFrameSeen", "normalizedTargetMatched", "postMethodMatched", "armedIntentMatched",
       ]);
       expect(payload).toEqual({ armed: false, candidateSeen: false, fenceEntered: false, taskInactive: false,
         fenceUnavailable: false, stopped: false, requestStarted: false, requestForwarded: false,
-        routeInvocationSeen: false, mainFrameSeen: false, normalizedTargetMatched: false,
+        routeInvocationSeen: false, requestEventSeen: false, requestEventTargetPostSeen: false,
+        requestEventArmedIntentSeen: false, mainFrameSeen: false, normalizedTargetMatched: false,
         postMethodMatched: false, armedIntentMatched: false });
+    } finally {
+      log.mockRestore();
+    }
+  }, 15_000);
+
+  it.each([
+    { name: "exact approved POST whose route callback is missed", target: true, method: "POST",
+      routeInvoked: false, targetPostSeen: true, armedIntentSeen: true },
+    { name: "safe GET observed before route dispatch", target: false, method: "GET",
+      routeInvoked: true, targetPostSeen: false, armedIntentSeen: false },
+  ])("captures a $name request event", async probe => {
+    const approvedUrl = "https://boards.greenhouse.io/acme/jobs/123";
+    mocks.readApplyQueueMaterialMode.mockResolvedValueOnce("objective");
+    mocks.loadTaskContext.mockResolvedValueOnce({ applyUrl: approvedUrl, persona: { fullName: "Ada Lovelace" },
+      coverLetterText: null, jobTitle: "Engineer", jobCompany: "Example", jobKeywords: "typescript",
+      confirmedAnswers: {}, resumeTempPath: undefined });
+    mocks.detectFlow.mockReturnValue("greenhouse");
+    mocks.fakePage.url.mockReturnValue(approvedUrl);
+    mocks.objectiveMaterial = { approvedApplyUrl: approvedUrl, reviewedResumeContent: {},
+      reviewedCoverLetter: "Reviewed letter", confirmedAnswers: {} };
+    mocks.objectiveSubmit.mockImplementationOnce(async (input: {
+      task: { beforeSubmit?: (intent: { url: string; method: string }) => Promise<boolean> };
+    }) => {
+      const intent = { url: `${approvedUrl}/application`, method: "POST" };
+      await expect(input.task.beforeSubmit?.(intent)).resolves.toBe(true);
+      const requestListener = mocks.requestListener as ((request: unknown) => void) | undefined;
+      expect(requestListener).toEqual(expect.any(Function));
+      const observedRequest = {
+        url: () => probe.target ? intent.url : `${approvedUrl}/unrelated`,
+        method: () => probe.method,
+      };
+      requestListener?.(observedRequest);
+      if (probe.routeInvoked) {
+        const handler = mocks.routeHandler as ((route: unknown) => Promise<void>) | undefined;
+        expect(handler).toEqual(expect.any(Function));
+        const frame = mocks.fakePage.mainFrame();
+        await handler?.({
+          request: () => ({ ...observedRequest, frame: () => frame, isNavigationRequest: () => false }),
+          fallback: vi.fn().mockResolvedValue(undefined),
+          abort: vi.fn().mockResolvedValue(undefined),
+          continue: vi.fn().mockResolvedValue(undefined),
+        });
+      }
+      return { status: "manual", error: "Route callback not observed", durationMs: 7 };
+    });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      await expect(runApplyJob()).resolves.toBeUndefined();
+      const prefix = "OBJECTIVE_SUBMIT_BOUNDARY ";
+      const records = log.mock.calls.flatMap(([value]) => typeof value === "string" && value.startsWith(prefix) ? [value] : []);
+      expect(records).toHaveLength(1);
+      const payload = JSON.parse(records[0]!.slice(prefix.length)) as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        routeInvocationSeen: probe.routeInvoked,
+        requestEventSeen: true,
+        requestEventTargetPostSeen: probe.targetPostSeen,
+        requestEventArmedIntentSeen: probe.armedIntentSeen,
+      });
+      expect(mocks.fakeContext.off).toHaveBeenCalledWith("request", expect.any(Function));
     } finally {
       log.mockRestore();
     }

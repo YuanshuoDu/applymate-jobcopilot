@@ -447,13 +447,15 @@ type Child = ChildProcess & { readonly lines: string[]; readonly errors: string[
 type ObjectiveSubmitBoundary = Readonly<{
   armed: boolean; candidateSeen: boolean; fenceEntered: boolean; taskInactive: boolean
   fenceUnavailable: boolean; stopped: boolean; requestStarted: boolean; requestForwarded: boolean
-  routeInvocationSeen: boolean; mainFrameSeen: boolean; normalizedTargetMatched: boolean
+  routeInvocationSeen: boolean; requestEventSeen: boolean; requestEventTargetPostSeen: boolean
+  requestEventArmedIntentSeen: boolean; mainFrameSeen: boolean; normalizedTargetMatched: boolean
   postMethodMatched: boolean; armedIntentMatched: boolean
 }>
 type ObjectiveSubmitBoundaryTrace = Readonly<{ child: Child; lineOffset: number }>
 const OBJECTIVE_SUBMIT_BOUNDARY_PREFIX = "OBJECTIVE_SUBMIT_BOUNDARY "
 const OBJECTIVE_SUBMIT_BOUNDARY_KEYS = ["armed", "candidateSeen", "fenceEntered", "taskInactive",
-  "fenceUnavailable", "stopped", "requestStarted", "requestForwarded", "routeInvocationSeen", "mainFrameSeen",
+  "fenceUnavailable", "stopped", "requestStarted", "requestForwarded", "routeInvocationSeen",
+  "requestEventSeen", "requestEventTargetPostSeen", "requestEventArmedIntentSeen", "mainFrameSeen",
   "normalizedTargetMatched", "postMethodMatched", "armedIntentMatched"] as const
 type FixtureStats = {
   submitCount: number
@@ -979,7 +981,8 @@ describe("Objective browser event diagnostic window", () => {
 describe("Objective submit boundary diagnostic window", () => {
   const boundary: ObjectiveSubmitBoundary = { armed: true, candidateSeen: true, fenceEntered: true,
     taskInactive: false, fenceUnavailable: false, stopped: false, requestStarted: true, requestForwarded: false,
-    routeInvocationSeen: true, mainFrameSeen: true, normalizedTargetMatched: true, postMethodMatched: true,
+    routeInvocationSeen: true, requestEventSeen: true, requestEventTargetPostSeen: true,
+    requestEventArmedIntentSeen: true, mainFrameSeen: true, normalizedTargetMatched: true, postMethodMatched: true,
     armedIntentMatched: true }
   const marker = OBJECTIVE_SUBMIT_BOUNDARY_PREFIX + JSON.stringify(boundary)
 
@@ -1491,7 +1494,10 @@ function objectiveSubmitBoundaryFromLines(lines: readonly string[] | undefined,
       fenceEntered: row.fenceEntered as boolean, taskInactive: row.taskInactive as boolean,
       fenceUnavailable: row.fenceUnavailable as boolean, stopped: row.stopped as boolean,
       requestStarted: row.requestStarted as boolean, requestForwarded: row.requestForwarded as boolean,
-      routeInvocationSeen: row.routeInvocationSeen as boolean, mainFrameSeen: row.mainFrameSeen as boolean,
+      routeInvocationSeen: row.routeInvocationSeen as boolean, requestEventSeen: row.requestEventSeen as boolean,
+      requestEventTargetPostSeen: row.requestEventTargetPostSeen as boolean,
+      requestEventArmedIntentSeen: row.requestEventArmedIntentSeen as boolean,
+      mainFrameSeen: row.mainFrameSeen as boolean,
       normalizedTargetMatched: row.normalizedTargetMatched as boolean, postMethodMatched: row.postMethodMatched as boolean,
       armedIntentMatched: row.armedIntentMatched as boolean }
   } catch {
