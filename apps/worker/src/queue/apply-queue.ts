@@ -130,6 +130,13 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
     let submissionFenceTimer: ReturnType<typeof setTimeout> | null = null;
     let armedSubmissionIntent: SubmissionRequestIntent | null = null;
     let submissionCandidateSeen = false;
+    const objectiveSubmitRouteStage = {
+      routeInvocationSeen: false,
+      mainFrameSeen: false,
+      normalizedTargetMatched: false,
+      postMethodMatched: false,
+      armedIntentMatched: false,
+    };
     const submissionRouteState: {
       cleanup: (() => Promise<void>) | null;
       work: Promise<void> | null;
@@ -474,6 +481,7 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
                 // immediately fall through every known unrelated request.
                 const routeMatcher = (): boolean => true;
                 const routeHandler = async (route: import("playwright-core").Route): Promise<void> => {
+                  if (objectiveMode) objectiveSubmitRouteStage.routeInvocationSeen = true;
                   if (queueCatchStarted || routeLifecycle?.signal.aborted) {
                     await route.abort("aborted").catch(() => undefined);
                     return;
@@ -491,6 +499,8 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
                     await route.abort("aborted").catch(() => undefined);
                     return;
                   }
+                  const isMainFrameRequest = requestPage === page && requestFrame === submissionFrame;
+                  if (objectiveMode && isMainFrameRequest) objectiveSubmitRouteStage.mainFrameSeen = true;
                   let requestMethod: string;
                   let isNavigationRequest: boolean;
                   try {
@@ -513,6 +523,10 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
                   } catch {
                     await route.abort("aborted").catch(() => undefined);
                     return;
+                  }
+                  if (objectiveMode && isMainFrameRequest && requestTargetsArmedAction) {
+                    objectiveSubmitRouteStage.normalizedTargetMatched = true;
+                    if (requestMethod === "POST") objectiveSubmitRouteStage.postMethodMatched = true;
                   }
                   if (requestPage !== page) {
                     // A tab that existed before the final submit was armed is
@@ -571,7 +585,12 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
                     }
                     return;
                   }
-                  if (!armedIntent || !matchesSubmissionRequest(armedIntent, request)) {
+                  const armedIntentMatches = Boolean(armedIntent && matchesSubmissionRequest(armedIntent, request));
+                  if (objectiveMode && isMainFrameRequest && requestTargetsArmedAction
+                    && requestMethod === "POST" && armedIntentMatches) {
+                    objectiveSubmitRouteStage.armedIntentMatched = true;
+                  }
+                  if (!armedIntentMatches) {
                     // Only the source page's exact main-frame URL+method is a
                     // candidate. A method-changed request at this action URL
                     // must never escape via fallback.
@@ -983,6 +1002,11 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
             stopped: turnStopped,
             requestStarted: submissionRequestStarted,
             requestForwarded: submissionRequestForwarded,
+            routeInvocationSeen: objectiveSubmitRouteStage.routeInvocationSeen,
+            mainFrameSeen: objectiveSubmitRouteStage.mainFrameSeen,
+            normalizedTargetMatched: objectiveSubmitRouteStage.normalizedTargetMatched,
+            postMethodMatched: objectiveSubmitRouteStage.postMethodMatched,
+            armedIntentMatched: objectiveSubmitRouteStage.armedIntentMatched,
           }));
         }
 

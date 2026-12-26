@@ -447,11 +447,14 @@ type Child = ChildProcess & { readonly lines: string[]; readonly errors: string[
 type ObjectiveSubmitBoundary = Readonly<{
   armed: boolean; candidateSeen: boolean; fenceEntered: boolean; taskInactive: boolean
   fenceUnavailable: boolean; stopped: boolean; requestStarted: boolean; requestForwarded: boolean
+  routeInvocationSeen: boolean; mainFrameSeen: boolean; normalizedTargetMatched: boolean
+  postMethodMatched: boolean; armedIntentMatched: boolean
 }>
 type ObjectiveSubmitBoundaryTrace = Readonly<{ child: Child; lineOffset: number }>
 const OBJECTIVE_SUBMIT_BOUNDARY_PREFIX = "OBJECTIVE_SUBMIT_BOUNDARY "
 const OBJECTIVE_SUBMIT_BOUNDARY_KEYS = ["armed", "candidateSeen", "fenceEntered", "taskInactive",
-  "fenceUnavailable", "stopped", "requestStarted", "requestForwarded"] as const
+  "fenceUnavailable", "stopped", "requestStarted", "requestForwarded", "routeInvocationSeen", "mainFrameSeen",
+  "normalizedTargetMatched", "postMethodMatched", "armedIntentMatched"] as const
 type FixtureStats = {
   submitCount: number
   reviewedSubmitCount: number
@@ -975,7 +978,9 @@ describe("Objective browser event diagnostic window", () => {
 
 describe("Objective submit boundary diagnostic window", () => {
   const boundary: ObjectiveSubmitBoundary = { armed: true, candidateSeen: true, fenceEntered: true,
-    taskInactive: false, fenceUnavailable: false, stopped: false, requestStarted: true, requestForwarded: false }
+    taskInactive: false, fenceUnavailable: false, stopped: false, requestStarted: true, requestForwarded: false,
+    routeInvocationSeen: true, mainFrameSeen: true, normalizedTargetMatched: true, postMethodMatched: true,
+    armedIntentMatched: true }
   const marker = OBJECTIVE_SUBMIT_BOUNDARY_PREFIX + JSON.stringify(boundary)
 
   it("reads one exact fixed boolean record from the captured Worker window", () => {
@@ -990,7 +995,7 @@ describe("Objective submit boundary diagnostic window", () => {
     expect(objectiveSubmitBoundaryFromLines([OBJECTIVE_SUBMIT_BOUNDARY_PREFIX
       + JSON.stringify({ ...boundary, privateValue: "hidden" })], 0)).toBeUndefined()
     expect(objectiveSubmitBoundaryFromLines([OBJECTIVE_SUBMIT_BOUNDARY_PREFIX
-      + JSON.stringify({ ...boundary, stopped: 0 })], 0)).toBeUndefined()
+      + JSON.stringify({ ...boundary, postMethodMatched: 0 })], 0)).toBeUndefined()
   })
 
   it("rejects duplicate keys and invalid line offsets", () => {
@@ -1485,7 +1490,10 @@ function objectiveSubmitBoundaryFromLines(lines: readonly string[] | undefined,
     return { armed: row.armed as boolean, candidateSeen: row.candidateSeen as boolean,
       fenceEntered: row.fenceEntered as boolean, taskInactive: row.taskInactive as boolean,
       fenceUnavailable: row.fenceUnavailable as boolean, stopped: row.stopped as boolean,
-      requestStarted: row.requestStarted as boolean, requestForwarded: row.requestForwarded as boolean }
+      requestStarted: row.requestStarted as boolean, requestForwarded: row.requestForwarded as boolean,
+      routeInvocationSeen: row.routeInvocationSeen as boolean, mainFrameSeen: row.mainFrameSeen as boolean,
+      normalizedTargetMatched: row.normalizedTargetMatched as boolean, postMethodMatched: row.postMethodMatched as boolean,
+      armedIntentMatched: row.armedIntentMatched as boolean }
   } catch {
     return undefined
   }
