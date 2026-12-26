@@ -18,6 +18,6 @@ describe("scheduled Gate recovery extraction", () => {
     expect(sql).toContain('execution."checkpoint" = \'gate\'')
     expect(sql).toContain('execution."state"->>\'nextStage\' = \'gate\'')
     expect(sql).toContain("LIMIT $2 FOR UPDATE OF session, turn, execution, root SKIP LOCKED")
-    expect(args).toEqual([now, 7])
+    expect(args).toEqual([now, 7, null, null, null, null])
   })
 })

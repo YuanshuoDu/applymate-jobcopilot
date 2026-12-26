@@ -29,3 +29,19 @@ pnpm --filter @jobcopilot/web exec tsx scripts/verify-rls.ts
 The verifier creates a temporary `NOBYPASSRLS` role, runs the policy inside a
 rolled-back transaction, checks two tenant contexts and the empty-context case,
 then drops the temporary role.
+
+## Worker recovery scanner cursor
+
+The recovery scanner cursor is global scheduling metadata and is separate from
+candidate tenant rows. Its migration creates `applymate_recovery_scanner` and
+grants that role only the fixed lock/write functions for the three lane cursor
+rows. A pre-existing role with unsafe attributes, a parent-role membership, or
+candidate-role membership makes the migration fail; the migration does not
+silently rewrite existing role attributes or assign a Worker principal. It is
+not granted to `CURRENT_USER`; the candidate role has no table or function
+access. The Worker scanner remains on its existing safe path unless
+`APPLYMATE_DURABLE_RECOVERY_SCANNER_ENABLED=true` is set and its database login
+has explicit membership in `applymate_recovery_scanner`. No production Worker
+principal is assigned by this migration. Cross-process fairness is not active
+until a Worker-only principal is verified and all recovery scanner instances
+use the durable protocol.
