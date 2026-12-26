@@ -193,6 +193,10 @@ const FRESH_WAIT_DIAGNOSTIC_STATUSES = new Set([
 const FRESH_WAIT_DIAGNOSTIC_ROLES = new Set(["scout", "analyst"])
 const FRESH_WAIT_DIAGNOSTIC_RECEIPT_STATUSES = new Set(["ready", "waiting", "timed_out", "failed", "error"])
 const FRESH_WAIT_DIAGNOSTIC_GRAPH_KINDS = new Set(["task_graph_current"])
+const FRESH_WAIT_FAILURE_REASONS = new Set([
+  "task_graph_verification_failed", "task_graph_verification_unverified", "tool_execution_failed", "turn_execution_failed",
+  "lease_lost", "attempt_limit_exhausted", "deadline_exceeded", "budget_exhausted", "invalid_structured_result",
+])
 
 function safeDiagnosticEnum(value: unknown, allowed: ReadonlySet<string>): string {
   return typeof value === "string" && allowed.has(value) ? value : value == null ? "missing" : "other"
@@ -463,6 +467,59 @@ function freshWaitFailureProjection(request: HarnessModelRequest, callId: string
     independentAnalystStatus: safeDiagnosticEnum(analyst?.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
     originalScoutStillFailed: original?.status === "failed",
     independentAnalystCompleted: analyst?.status === "completed",
+  }
+}
+
+async function freshWaitDurableChildDiagnostic(pool: Pool, request: HarnessModelRequest, scope: Readonly<{
+  sessionId: string; turnId: string; rootTaskId: string; userId: string
+}>): Promise<Readonly<Record<string, unknown>>> {
+  try {
+    const graph = graphFromRequest(request)
+    const nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record).filter((node): node is Row => node !== null) : []
+    const taskIds = ["independent-scout", "independent-analyst"].map(key => {
+      const taskId = nodes.find(node => node.key === key)?.taskId
+      return typeof taskId === "string" && taskId.length > 0 ? taskId : null
+    })
+    if (taskIds.some(taskId => taskId === null)) return { available: false, reason: "graph_task_binding_missing" }
+    const query: QueryConfig<unknown[]> & { query_timeout: number } = {
+      text: `SELECT task."role", task."status", task."failureReason", task."result",
+           latest."status" AS "latestStepStatus", latest."errorCode" AS "latestStepErrorCode",
+           latest."finishReason" AS "latestStepFinishReason"
+         FROM "sub_agent_tasks" AS task
+         JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+         LEFT JOIN LATERAL (
+           SELECT step."status", step."errorCode", step."finishReason"
+           FROM "agent_steps" AS step
+           WHERE step."sessionId" = task."sessionId" AND step."turnId" = task."turnId" AND step."taskId" = task."id"
+           ORDER BY step."ordinal" DESC, step."attempt" DESC LIMIT 1
+         ) AS latest ON true
+         WHERE task."id" = ANY($1::text[]) AND task."sessionId" = $2 AND task."turnId" = $3
+           AND task."rootTaskId" = $4 AND task."parentTaskId" = $4 AND task."role" = ANY($6::text[])
+           AND turn."rootTaskId" = $4 AND session."userId" = $5 AND turn."userId" = $5
+         ORDER BY task."role" LIMIT 3`,
+      values: [taskIds, scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, [...FRESH_WAIT_DIAGNOSTIC_ROLES]],
+      query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+    }
+    const result = await pool.query<{
+      role: string; status: string; failureReason: string | null; result: unknown
+      latestStepStatus: string | null; latestStepErrorCode: string | null; latestStepFinishReason: string | null
+    }, unknown[]>(query)
+    return {
+      available: true,
+      reportedTaskCount: result.rows.length,
+      tasks: result.rows.map(task => ({
+        role: safeDiagnosticEnum(task.role, FRESH_WAIT_DIAGNOSTIC_ROLES),
+        status: safeDiagnosticEnum(task.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
+        failureReason: task.failureReason === null ? "none" : safeDiagnosticEnum(task.failureReason, FRESH_WAIT_FAILURE_REASONS),
+        resultPresent: task.result !== null,
+        latestStepStatus: safeDiagnosticEnum(task.latestStepStatus, ROOT_DIAGNOSTIC_STATUSES),
+        latestStepErrorCode: safeDiagnosticEnum(task.latestStepErrorCode, ROOT_DIAGNOSTIC_ERROR_CODES),
+        latestStepFinishReason: safeDiagnosticEnum(task.latestStepFinishReason, ROOT_DIAGNOSTIC_FINISH_REASONS),
+      })),
+    }
+  } catch {
+    return { available: false, reason: "exact_child_projection_unavailable" }
   }
 }
 
@@ -805,7 +862,13 @@ describeWithServices("independent TaskGraph waves through production child Worke
                   yield { type: "text_delta", text: "The independent Scout and Analyst completed, but the original candidate-count criterion remains failed; the Objective is unresolved." }
                   yield { type: "completed", finishReason: "stop" }; return
                 } catch (error) {
-                  try { freshWaitFailure = freshWaitFailureProjection(request, rootCall("fresh-wait"), checkStage) }
+                  try {
+                    const projection = freshWaitFailureProjection(request, rootCall("fresh-wait"), checkStage)
+                    const durableChildren = rootTaskId && turnId
+                      ? await freshWaitDurableChildDiagnostic(db, request, { sessionId, turnId, rootTaskId, userId })
+                      : { available: false, reason: "root_scope_missing" }
+                    freshWaitFailure = { ...projection, durableChildren }
+                  }
                   catch { freshWaitFailure = { available: false, stage: safeDiagnosticEnum(checkStage, FRESH_WAIT_DIAGNOSTIC_STAGES) } }
                   throw error
                 }
