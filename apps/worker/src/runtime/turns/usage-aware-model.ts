@@ -1,6 +1,6 @@
 import type { HarnessModelRequest, ModelAdapter, ModelStreamEvent } from "@jobcopilot/agent-model"
 import { hasSharedAiPrice } from "@jobcopilot/shared"
-
+import { modelUsageSettingsVersionInput, recoverModelSettingsVersionDenial } from "../model-usage-settings-version.js"
 import type { WorkerUsageAuthorizationInput, WorkerUsageAuthorization, WorkerUsageSettlementInput } from "../../queue/ai-usage-bridge.js"
 import { resolveStartedOutput, settleWorkerUsage } from "../../queue/ai-usage-bridge.js"
 import type { ExecutionOwnerFence } from "../execution-owner.js"
@@ -130,9 +130,9 @@ async function runAuthorized<T>(
       await settleRouteError(active, "provider_rerouted")
     }
     active = current
-    current.authorizationPromise ??= Promise.resolve().then(() => options.authorize(
-      authInput(options.owner, request.metadata.stepId, route, options.featureKey ?? "autoApply", request.maxOutputTokens),
-    )).then(value => { current.authorization = value; return value })
+    current.authorizationPromise ??= Promise.resolve().then(() => options.authorize({
+      ...authInput(options.owner, request.metadata.stepId, route, options.featureKey ?? "autoApply", request.maxOutputTokens), ...modelUsageSettingsVersionInput(adapter),
+    })).then(value => { current.authorization = value; return value })
     const value = await current.authorizationPromise
     if (request.signal.aborted) throw interrupted()
     return value
@@ -211,7 +211,7 @@ async function runAuthorized<T>(
       if (providerAttemptedForReservation) await settleTree("consumed").catch(() => undefined)
       else await settleTree("released").catch(() => undefined)
     }
-    throw error
+    throw await recoverModelSettingsVersionDenial(error, active?.authorizationPromise)
   }
 }
 

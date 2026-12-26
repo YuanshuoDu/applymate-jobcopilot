@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { POST } from "./route"
+import { UsageBrokerError } from "@/lib/agent/control-plane/usage-broker"
 
 const mocks = vi.hoisted(() => ({
   admitWorkerAiUsage: vi.fn(), startAiUsage: vi.fn(), settleAiUsage: vi.fn(), resolveAiAccess: vi.fn(),
@@ -22,7 +24,6 @@ const admission = {
 
 describe("internal agent runtime usage route", () => {
   beforeEach(() => {
-    vi.resetModules()
     Object.values(mocks).forEach(mock => mock.mockReset())
     vi.stubEnv("AGENT_WORKER_SECRET", "secret")
     mocks.resolveAiAccess.mockResolvedValue("allowed")
@@ -31,7 +32,6 @@ describe("internal agent runtime usage route", () => {
   })
 
   it("authenticates the Worker and sends only the usage identity to locked admission", async () => {
-    const { POST } = await import("./route")
     const response = await POST(new Request("http://localhost/api/internal/agent-runtime/usage", {
       method: "POST", headers: { "x-agent-worker-secret": "secret", "content-type": "application/json" },
       body: JSON.stringify({ operation: "authorize", input: { ...admission, credentialSource: "user", route: "agent",
@@ -42,8 +42,35 @@ describe("internal agent runtime usage route", () => {
     expect(mocks.admitWorkerAiUsage).toHaveBeenCalledWith(expect.anything(), admission)
   })
 
+  it("passes the settings version on authorize and echoes only the broker's verified result", async () => {
+    const input = { ...admission, modelSettingsVersion: "739" }
+    const result = { operationId: "agent-usage-1", startProtocolVersion: 1, outputReservationRequired: true, maxOutputTokens: 128 }
+    mocks.admitWorkerAiUsage.mockResolvedValueOnce({ ...result, modelSettingsVersion: "739" }).mockResolvedValueOnce(result)
+    const request = () => new Request("http://localhost", { method: "POST",
+      headers: { "x-agent-worker-secret": "secret", "content-type": "application/json" },
+      body: JSON.stringify({ operation: "authorize", input }) }) as never
+    await expect((await POST(request())).json()).resolves.toEqual({ status: "authorized", ...result, modelSettingsVersion: "739" })
+    expect(mocks.admitWorkerAiUsage).toHaveBeenCalledWith(expect.anything(), input)
+    await expect((await POST(request())).json()).resolves.toEqual({ status: "authorized", ...result })
+  })
+
+  it.each([
+    { operation: "authorize", modelSettingsVersion: 739 },
+    { operation: "authorize", modelSettingsVersion: "00739" },
+    { operation: "start", modelSettingsVersion: "739" },
+    { operation: "release", modelSettingsVersion: "739" },
+    { operation: "settle", modelSettingsVersion: "739" },
+  ])("rejects malformed or out-of-operation settings proofs on $operation", async ({ operation, modelSettingsVersion }) => {
+    const response = await POST(new Request("http://localhost", { method: "POST",
+      headers: { "x-agent-worker-secret": "secret", "content-type": "application/json" },
+      body: JSON.stringify({ operation, input: { ...admission, modelSettingsVersion } }) }) as never)
+    expect(response.status).toBe(400)
+    expect(mocks.admitWorkerAiUsage).not.toHaveBeenCalled()
+    expect(mocks.startAiUsage).not.toHaveBeenCalled()
+    expect(mocks.settleAiUsage).not.toHaveBeenCalled()
+  })
+
   it("echoes an explicitly negotiated output-budget classification version on success", async () => {
-    const { POST } = await import("./route")
     const input = { ...admission, outputBudgetClassificationVersion: 1 }
     const response = await POST(new Request("http://localhost/api/internal/agent-runtime/usage", {
       method: "POST", headers: { "x-agent-worker-secret": "secret", "content-type": "application/json" },
@@ -56,8 +83,6 @@ describe("internal agent runtime usage route", () => {
   })
 
   it("keeps legacy 429 bodies unchanged and adds classification only for a negotiated request", async () => {
-    const { POST } = await import("./route")
-    const { UsageBrokerError } = await import("@/lib/agent/control-plane/usage-broker")
     mocks.admitWorkerAiUsage.mockRejectedValue(new UsageBrokerError(
       "output_budget_exhausted", 429, "output_budget_exhausted", "active_reservation_hold",
     ))
@@ -77,8 +102,6 @@ describe("internal agent runtime usage route", () => {
   })
 
   it("returns the configured-zero classification only on negotiated exhaustion", async () => {
-    const { POST } = await import("./route")
-    const { UsageBrokerError } = await import("@/lib/agent/control-plane/usage-broker")
     mocks.admitWorkerAiUsage.mockRejectedValue(new UsageBrokerError(
       "output_budget_exhausted", 429, "output_budget_exhausted", "configured_zero_limit",
     ))
@@ -92,7 +115,6 @@ describe("internal agent runtime usage route", () => {
   })
 
   it("rejects unsupported classification versions and their use outside authorization", async () => {
-    const { POST } = await import("./route")
     const request = (body: unknown) => new Request("http://localhost", {
       method: "POST", headers: { "x-agent-worker-secret": "secret", "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -106,14 +128,12 @@ describe("internal agent runtime usage route", () => {
   })
 
   it("fails closed for missing secret, exhausted credits, or an untrusted model", async () => {
-    const { POST } = await import("./route")
     const request = (headers: Record<string, string>, body = { operation: "authorize", input: admission }) => new Request("http://localhost", { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) }) as never
     expect((await POST(request({}))).status).toBe(401)
     mocks.resolveAiAccess.mockResolvedValue("exhausted")
     expect((await POST(request({ "x-agent-worker-secret": "secret" }))).status).toBe(429)
     expect(mocks.admitWorkerAiUsage).not.toHaveBeenCalled()
     mocks.resolveAiAccess.mockResolvedValue("allowed")
-    const { UsageBrokerError } = await import("@/lib/agent/control-plane/usage-broker")
     mocks.admitWorkerAiUsage.mockRejectedValue(new UsageBrokerError("model_not_authorized", 403))
     const response = await POST(request({ "x-agent-worker-secret": "secret" }))
     expect(response.status).toBe(403)
@@ -126,7 +146,6 @@ describe("internal agent runtime usage route", () => {
       ...common,
       executionOwner: { kind: "task", taskId: "child-1", rootTaskId: "root-1", ownerId: "child-worker", attemptCount: 2 },
     }
-    const { POST } = await import("./route")
     const request = (input: unknown) => new Request("http://localhost", { method: "POST", headers: { "x-agent-worker-secret": "secret", "content-type": "application/json" }, body: JSON.stringify({ operation: "authorize", input }) }) as never
     expect((await POST(request(child))).status).toBe(200)
     expect(mocks.admitWorkerAiUsage).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ executionOwner: child.executionOwner }))
@@ -134,7 +153,6 @@ describe("internal agent runtime usage route", () => {
   })
 
   it("settles through the same authenticated endpoint without rechecking model configuration", async () => {
-    const { POST } = await import("./route")
     const response = await POST(new Request("http://localhost", {
       method: "POST", headers: { "x-agent-worker-secret": "secret", "content-type": "application/json" },
       body: JSON.stringify({ operation: "settle", input: { operationId: "agent-usage-1", userId: "user-1", provider: "minimax", model: "MiniMax-M3", status: "error", inputTokens: 2, outputTokens: 0, estimatedCostUsd: 0, errorCode: "provider_error" } }),
@@ -145,7 +163,6 @@ describe("internal agent runtime usage route", () => {
   })
 
   it("preserves unknown usage dimensions as null instead of coercing them to zero", async () => {
-    const { POST } = await import("./route")
     const input = { operationId: "agent-usage-1", userId: "user-1", provider: "minimax", model: "MiniMax-M3", status: "error", inputTokens: null, outputTokens: null, estimatedCostUsd: null }
     const response = await POST(new Request("http://localhost", {
       method: "POST", headers: { "x-agent-worker-secret": "secret", "content-type": "application/json" },
@@ -156,7 +173,6 @@ describe("internal agent runtime usage route", () => {
   })
 
   it("claims provider start with the same worker secret and returns the admitted cap", async () => {
-    const { POST } = await import("./route")
     const startInput = { ...admission, operationId: "agent-usage-1" }
     const response = await POST(new Request("http://localhost", {
       method: "POST", headers: { "x-agent-worker-secret": "secret", "content-type": "application/json" },
@@ -169,7 +185,6 @@ describe("internal agent runtime usage route", () => {
   })
 
   it("rejects a start request without the original owner fence", async () => {
-    const { POST } = await import("./route")
     const response = await POST(new Request("http://localhost", {
       method: "POST", headers: { "x-agent-worker-secret": "secret", "content-type": "application/json" },
       body: JSON.stringify({ operation: "start", input: { operationId: "agent-usage-1", userId: admission.userId, provider: admission.provider, model: admission.model, startProtocolVersion: 1 } }),
@@ -179,7 +194,6 @@ describe("internal agent runtime usage route", () => {
   })
 
   it("releases a deterministic pre-provider route reservation through the authenticated endpoint", async () => {
-    const { POST } = await import("./route")
     const response = await POST(new Request("http://localhost", {
       method: "POST", headers: { "x-agent-worker-secret": "secret", "content-type": "application/json" },
       body: JSON.stringify({ operation: "release", input: admission }),

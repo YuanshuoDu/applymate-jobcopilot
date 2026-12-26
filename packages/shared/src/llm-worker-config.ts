@@ -1,6 +1,6 @@
 import pg from "pg";
 import { credentialContext, decryptSecret } from "./secret-crypto.js";
-
+import { parseWorkerRouteSettingsVersion, requireMatchingWorkerRouteSettingsVersion } from "./llm-worker-route-settings-version.js";
 export type Provider = "minimax" | "openai" | "anthropic" | "deepseek" | "qwen" | "zhipu" | "kimi" | "custom";
 
 export interface AiConfig {
@@ -21,14 +21,13 @@ export const APPLYMATE_BACKING: AiConfig = {
 export type WorkerAgentAiRoute = Readonly<{
   source: "agent" | "legacy";
   config: AiConfig;
+  settingsVersion?: string;
 }>;
-
 type AiQueryClient = {
   query: (text: string, values?: unknown[]) => Promise<{ rows: unknown[] }>;
 };
 
 let sharedPool: pg.Pool | null = null;
-
 export function getWorkerAiPool(): pg.Pool {
   if (!sharedPool) sharedPool = new pg.Pool({ connectionString: process.env.DATABASE_URL ?? "postgresql://localhost:5432/applymate", max: 2 });
   return sharedPool;
@@ -37,21 +36,32 @@ export function getWorkerAiPool(): pg.Pool {
 /** Load the legacy Worker route, preserving AutoApply and platform fallback selection. */
 export async function loadWorkerAiConfig(userId: string): Promise<AiConfig> {
   const client = await getWorkerAiPool().connect();
-  try { return await resolveLegacyWorkerAiConfig(client, await loadUserPreferences(client, userId)); }
-  finally { client.release(); }
+  try {
+    const { rows } = await client.query(`SELECT preferences FROM "User" WHERE id = $1`, [userId]);
+    const row = rows[0] as { preferences?: unknown } | undefined;
+    return await resolveLegacyWorkerAiConfig(client, await decryptWorkerAiSettings(row?.preferences, userId));
+  } finally { client.release(); }
 }
 
 /** Load the Agent override once and identify whether the legacy route was used. */
-export async function loadWorkerAgentAiRoute(userId: string): Promise<WorkerAgentAiRoute> {
+export async function loadWorkerAgentAiRoute(
+  userId: string, versionCheck?: { expectedVersion?: string },
+): Promise<WorkerAgentAiRoute> {
   const client = await getWorkerAiPool().connect();
   try {
-    const rawPreferences = await readUserPreferences(client, userId);
+    const { rows } = await client.query(`SELECT preferences, xmin::text AS "settingsVersion" FROM "User" WHERE id = $1`, [userId]);
+    const row = rows[0] as { preferences?: unknown; settingsVersion?: unknown } | undefined;
+    if (!row) throw new Error("AI Agent owner settings are unavailable");
+    const rawPreferences = row.preferences;
+    const settingsVersion = parseWorkerRouteSettingsVersion(row.settingsVersion);
     const aiSettings = asRecord(asRecord(rawPreferences).aiSettings);
     const features = asRecord(aiSettings.features);
     const override = features.agent;
-    if (override === undefined || override === null) {
+    const source = override === undefined || override === null ? "legacy" : "agent";
+    if (versionCheck) requireMatchingWorkerRouteSettingsVersion(settingsVersion, versionCheck.expectedVersion);
+    if (source === "legacy") {
       const preferences = await decryptWorkerAiSettings(rawPreferences, userId);
-      return { source: "legacy", config: await resolveLegacyWorkerAiConfig(client, preferences) };
+      return { source: "legacy", settingsVersion, config: await resolveLegacyWorkerAiConfig(client, preferences) };
     }
 
     const configured = strictAgentConfig(override);
@@ -59,20 +69,10 @@ export async function loadWorkerAgentAiRoute(userId: string): Promise<WorkerAgen
     const platformKey = userKey ? undefined : getServerKey(configured.provider);
     const apiKey = userKey || platformKey;
     if (!apiKey) throw new Error("AI Agent model route has no authorized credential");
-    return { source: "agent", config: { ...configured, apiKey, credentialSource: userKey ? "user" : "platform" } };
+    return { source: "agent", settingsVersion, config: { ...configured, apiKey, credentialSource: userKey ? "user" : "platform" } };
   } finally {
     client.release();
   }
-}
-
-async function loadUserPreferences(client: AiQueryClient, userId: string): Promise<unknown> {
-  return decryptWorkerAiSettings(await readUserPreferences(client, userId), userId);
-}
-
-async function readUserPreferences(client: AiQueryClient, userId: string): Promise<unknown> {
-  const result = await client.query(`SELECT preferences FROM "User" WHERE id = $1`, [userId]);
-  const row = result.rows[0] as { preferences?: unknown } | undefined;
-  return row?.preferences;
 }
 
 async function decryptAgentUserKey(aiSettings: Record<string, unknown>, config: AiConfig, userId: string): Promise<string | undefined> {

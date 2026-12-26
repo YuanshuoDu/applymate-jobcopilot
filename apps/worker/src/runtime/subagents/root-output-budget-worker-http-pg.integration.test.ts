@@ -7,16 +7,21 @@ import { fileURLToPath } from "node:url"
 import { Pool } from "pg"
 import { describe, expect, it, vi } from "vitest"
 
-const usageRouteMocks = vi.hoisted(() => ({ loadAgentRoute: vi.fn() }))
+const usageRouteMocks = vi.hoisted(() => ({ loadAgentRoute: vi.fn(), useActualAgentRoute: false }))
 
 vi.mock("@/lib/entitlements", () => ({
   resolveAiAccess: async () => "allowed",
   getEffectiveEntitlements: async () => ({ limits: { ai_credits: 10 } }),
 }))
-vi.mock("@jobcopilot/shared/llm", async importOriginal => ({
-  ...await importOriginal<typeof import("@jobcopilot/shared/llm")>(),
-  loadWorkerAgentAiRoute: usageRouteMocks.loadAgentRoute,
-}))
+vi.mock("@jobcopilot/shared/llm", async importOriginal => {
+  const actual = await importOriginal<typeof import("@jobcopilot/shared/llm")>()
+  return {
+    ...actual,
+    loadWorkerAgentAiRoute: (...args: Parameters<typeof actual.loadWorkerAgentAiRoute>) => usageRouteMocks.useActualAgentRoute
+      ? actual.loadWorkerAgentAiRoute(...args)
+      : usageRouteMocks.loadAgentRoute(...args),
+  }
+})
 
 const database = process.env.AGENT_RUNTIME_PG_TEST_URL
 const redis = process.env.AGENT_TURN_REDIS_TEST_URL
@@ -34,7 +39,7 @@ if (enabled && (
 )) throw new Error("The Worker HTTP budget test requires the catalog's disposable loopback PostgreSQL and Redis services")
 
 type UsageInput = {
-  userId: string; provider?: string; model?: string; sessionId?: string; turnId?: string; stepId?: string; attemptId?: string
+  userId: string; provider?: string; model?: string; modelSettingsVersion?: string; sessionId?: string; turnId?: string; stepId?: string; attemptId?: string
   operationId?: string; startProtocolVersion?: number; outputTokens?: number; leaseOwnerId?: string; leaseVersion?: number
   executionOwner?: {
     kind: "turn" | "task"; leaseOwnerId?: string; leaseVersion?: number
@@ -43,11 +48,16 @@ type UsageInput = {
 }
 type Exchange = {
   operation: "authorize" | "start" | "settle" | "release"; input: UsageInput
-  status: number; code?: string; cap?: number; operationId?: string
+  status: number; code?: string; cap?: number; operationId?: string; modelSettingsVersion?: string
+  boundaryMode: "current" | "omit_authorize_request_version" | "omit_authorize_response_version"
+  workerRequestHadSettingsVersion: boolean; brokerRequestHadSettingsVersion: boolean
+  webResponseHadSettingsVersion: boolean; workerReceivedSettingsVersion: boolean; webEchoMatchedWorkerRequest: boolean
 }
 type Marker = { type: "worker_ready" | "root_started" | "scout_spawned" | "unexpected_execution" | "worker_failed"; cap?: number; stage?: string }
 type WorkerExit = Readonly<{ state: "exited"; code: number | null; signal: NodeJS.Signals | null }>
   | Readonly<{ state: "spawn_failed" | "unconfirmed" }>
+
+type BoundaryMode = Exchange["boundaryMode"]
 
 function observeExit(child: ChildProcess): Promise<WorkerExit> {
   return new Promise(resolve => child.once("exit", (code, signal) => resolve({ state: "exited", code, signal })))
@@ -85,7 +95,7 @@ async function body(request: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf8")
 }
 
-async function loopbackRoute(post: (request: Request) => Promise<Response>, exchanges: Exchange[]) {
+async function loopbackRoute(post: (request: Request) => Promise<Response>, exchanges: Exchange[], boundaryMode: BoundaryMode = "current") {
   const server = createServer(async (request, response) => {
     try {
       if (request.method !== "POST" || request.url !== usagePath || request.socket.remoteAddress !== "127.0.0.1") {
@@ -94,23 +104,42 @@ async function loopbackRoute(post: (request: Request) => Promise<Response>, exch
       }
       const raw = await body(request)
       const { operation, input } = JSON.parse(raw) as Pick<Exchange, "operation" | "input">
+      const forwarded = JSON.parse(raw) as Pick<Exchange, "operation" | "input">
+      const workerRequestHadSettingsVersion = Object.hasOwn(input, "modelSettingsVersion")
+      if (boundaryMode === "omit_authorize_request_version" && operation === "authorize") {
+        delete forwarded.input.modelSettingsVersion
+      }
+      const brokerRequestHadSettingsVersion = Object.hasOwn(forwarded.input, "modelSettingsVersion")
       const secret = request.headers["x-agent-worker-secret"]
       const actual = await post(new Request(`http://127.0.0.1${usagePath}`, {
         method: "POST", headers: { "content-type": "application/json", "x-agent-worker-secret": typeof secret === "string" ? secret : "" },
-        body: raw,
+        body: JSON.stringify(forwarded),
       }))
-      const payload = await actual.text()
-      const { code, maxOutputTokens: cap, operationId } = JSON.parse(payload) as { code?: string; maxOutputTokens?: number; operationId?: string }
-      const { userId, provider, model, sessionId, turnId, stepId, attemptId, startProtocolVersion, outputTokens, leaseOwnerId, leaseVersion, executionOwner } = input
+      const actualPayload = JSON.parse(await actual.text()) as {
+        code?: string; maxOutputTokens?: number; operationId?: string; modelSettingsVersion?: string
+      }
+      const webResponseHadSettingsVersion = Object.hasOwn(actualPayload, "modelSettingsVersion")
+      const webEchoMatchedWorkerRequest = typeof input.modelSettingsVersion === "string"
+        && actualPayload.modelSettingsVersion === input.modelSettingsVersion
+      const deliveredPayload = { ...actualPayload }
+      if (boundaryMode === "omit_authorize_response_version" && operation === "authorize" && actual.status === 200) {
+        delete deliveredPayload.modelSettingsVersion
+      }
+      const { code, maxOutputTokens: cap, operationId, modelSettingsVersion } = deliveredPayload
+      const workerReceivedSettingsVersion = Object.hasOwn(deliveredPayload, "modelSettingsVersion")
+      const { userId, provider, model, modelSettingsVersion: inputSettingsVersion, sessionId, turnId, stepId, attemptId,
+        startProtocolVersion, outputTokens, leaseOwnerId, leaseVersion, executionOwner } = input
       const owner = executionOwner && {
         kind: executionOwner.kind, taskId: executionOwner.taskId, rootTaskId: executionOwner.rootTaskId,
         ownerId: executionOwner.ownerId, attemptCount: executionOwner.attemptCount,
       }
-      exchanges.push({ operation, status: actual.status, code, cap, operationId, input: {
-        userId, provider, model, sessionId, turnId, stepId, attemptId, startProtocolVersion, outputTokens, leaseOwnerId, leaseVersion,
+      exchanges.push({ operation, status: actual.status, code, cap, operationId, modelSettingsVersion, boundaryMode,
+        workerRequestHadSettingsVersion, brokerRequestHadSettingsVersion, webResponseHadSettingsVersion,
+        workerReceivedSettingsVersion, webEchoMatchedWorkerRequest, input: {
+        userId, provider, model, modelSettingsVersion: inputSettingsVersion, sessionId, turnId, stepId, attemptId, startProtocolVersion, outputTokens, leaseOwnerId, leaseVersion,
         executionOwner: owner, operationId: input.operationId,
       } })
-      response.writeHead(actual.status, { "content-type": "application/json" }).end(payload)
+      response.writeHead(actual.status, { "content-type": "application/json" }).end(JSON.stringify(deliveredPayload))
     } catch {
       response.writeHead(500).end()
     }
@@ -130,7 +159,7 @@ async function loopbackRoute(post: (request: Request) => Promise<Response>, exch
   }
 }
 
-function launchWorker(ids: { userId: string; sessionId: string; turnId: string; jobId: string }, url: string, secret: string) {
+function launchWorker(ids: { userId: string; sessionId: string; turnId: string; jobId: string; settingsVersion: string; expectNoProvider?: boolean }, url: string, secret: string) {
   const markers: Marker[] = []
   // Only synthetic fixture settings enter the subprocess. The usage bridge uses native fetch.
   const env = {
@@ -252,10 +281,7 @@ describePg("Worker HTTP shared Root output budget on disposable services", () =>
     }
     vi.stubEnv("AGENT_WORKER_SECRET", secret)
     vi.stubEnv("AGENT_ROOT_MAX_OUTPUT_TOKENS", "64")
-    usageRouteMocks.loadAgentRoute.mockReset().mockResolvedValue({
-      source: "agent",
-      config: { ...rootModelProfile, credentialSource: "platform" },
-    })
+    usageRouteMocks.loadAgentRoute.mockReset()
     // @ts-expect-error The Worker Vitest alias loads the Web module at runtime.
     const { db } = await import("@/lib/db")
     try {
@@ -263,6 +289,7 @@ describePg("Worker HTTP shared Root output budget on disposable services", () =>
       const { AgentCommandService } = await import("@/lib/agent/control-plane/commands/agent-command-service")
       // @ts-expect-error The Worker Vitest alias loads the actual Web POST handler at runtime.
       const { POST } = await import("@/app/api/internal/agent-runtime/usage/route")
+      usageRouteMocks.useActualAgentRoute = false
       await pool.query('INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)', [userId, `${userId}@example.invalid`])
       await pool.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "updatedAt")
         VALUES ($1, $2, 'Synthetic fixture employer', 'Software Engineer', CURRENT_TIMESTAMP)`, [jobId, userId])
@@ -276,16 +303,33 @@ describePg("Worker HTTP shared Root output budget on disposable services", () =>
         WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'queued' AND "leaseOwnerId" IS NULL`,
       [turnId, sessionId, userId])
       expect(persistedSnapshot.rows).toEqual([{ modelProfileSnapshot: {} }])
+      const { rows: [ownerVersion] } = await pool.query<{ settingsVersion: string }>(
+        'SELECT xmin::text AS "settingsVersion" FROM "User" WHERE "id" = $1', [userId],
+      )
+      const settingsVersion = ownerVersion?.settingsVersion
+      if (!settingsVersion || !/^[1-9][0-9]{0,9}$/.test(settingsVersion) || Number(settingsVersion) > 0xffff_ffff) {
+        throw new Error("fixture_settings_version_unavailable")
+      }
+      usageRouteMocks.loadAgentRoute.mockImplementation(async (routeUserId: string) => {
+        if (routeUserId !== userId) throw new Error("fixture_route_owner_mismatch")
+        const { rows: [currentOwner] } = await pool.query<{ settingsVersion: string }>(
+          'SELECT xmin::text AS "settingsVersion" FROM "User" WHERE "id" = $1', [routeUserId],
+        )
+        if (!currentOwner?.settingsVersion) throw new Error("fixture_route_version_unavailable")
+        return { source: "agent", config: { ...rootModelProfile, credentialSource: "platform" }, settingsVersion: currentOwner.settingsVersion }
+      })
       server = await loopbackRoute(POST, exchanges)
-      worker = launchWorker({ userId, sessionId, turnId, jobId }, server.url, secret)
+      worker = launchWorker({ userId, sessionId, turnId, jobId, settingsVersion }, server.url, secret)
       await worker.waitForMarker("worker_ready", 60_000)
       await worker.waitForMarker("root_started")
       expect(worker.markers.filter(marker => marker.type === "root_started")).toEqual([{ type: "root_started", cap: 64 }])
       expect(exchanges.map(({ operation, status, cap }) => ({ operation, status, cap }))).toEqual([
         { operation: "authorize", status: 200, cap: 64 }, { operation: "start", status: 200, cap: 64 },
       ])
-      expect(usageRouteMocks.loadAgentRoute).toHaveBeenCalledWith(userId)
+      expect(usageRouteMocks.loadAgentRoute).toHaveBeenCalledWith(userId, { expectedVersion: settingsVersion })
       expect(exchanges[0]?.input).toMatchObject(rootModelProfile)
+      expect(exchanges[0]?.input.modelSettingsVersion).toBe(settingsVersion)
+      expect(exchanges[0]?.modelSettingsVersion).toBe(settingsVersion)
 
       const reservations = () => pool.query<Reservation>(`SELECT "id", "userId", "rootTaskId", "taskId", "sessionId", "turnId", "stepId",
         "executionOwnerKind", "executionOwnerId", "executionOwnerVersion", "attempt", "attemptId", "status",
@@ -317,6 +361,7 @@ describePg("Worker HTTP shared Root output budget on disposable services", () =>
       await expect.poll(() => exchanges[2] && [exchanges[2].operation, exchanges[2].status, exchanges[2].code],
         { timeout: 20_000 }).toEqual(["authorize", 429, "output_budget_exhausted"])
       const denied = exchanges[2]!
+      expect(denied.input.modelSettingsVersion).toBe(settingsVersion)
       expect(denied).toMatchObject({ operation: "authorize", status: 429, code: "output_budget_exhausted", input: {
         userId, sessionId, turnId, startProtocolVersion: 1,
         executionOwner: { kind: "task", rootTaskId: root.taskId, attemptCount: 1 },
@@ -370,6 +415,157 @@ describePg("Worker HTTP shared Root output budget on disposable services", () =>
         }
       } finally {
         await db.$disconnect()
+        await pool.end()
+        vi.unstubAllEnvs()
+      }
+    }
+  }, 150_000)
+
+  it("fails closed across versionless Worker and older broker HTTP boundaries", async () => {
+    const pool = new Pool({ connectionString: database, max: 8 })
+    const suffix = randomUUID()
+    const userId = `mixed-version-user-${suffix}`
+    const jobId = `mixed-version-job-${suffix}`
+    const secret = randomUUID()
+    const rootModelProfile = { provider: "anthropic", model: "fixture-root-http-budget" }
+    const scenarios = [
+      { name: "versionless-worker", boundaryMode: "omit_authorize_request_version" as const },
+      { name: "older-broker", boundaryMode: "omit_authorize_response_version" as const },
+    ]
+    const sessionIds: string[] = []
+    const exchanges: Exchange[] = []
+    let activeServer: Awaited<ReturnType<typeof loopbackRoute>> | undefined
+    let activeWorker: ReturnType<typeof launchWorker> | undefined
+    let disconnectWebDb: (() => Promise<void>) | undefined
+    vi.stubEnv("AGENT_WORKER_SECRET", secret)
+    vi.stubEnv("AGENT_ROOT_MAX_OUTPUT_TOKENS", "64")
+    vi.stubEnv("ANTHROPIC_API_KEY", "synthetic-mixed-version-http-key")
+    usageRouteMocks.loadAgentRoute.mockReset()
+    usageRouteMocks.useActualAgentRoute = true
+    try {
+      // @ts-expect-error The Worker Vitest alias loads the Web command service at runtime.
+      const { AgentCommandService } = await import("@/lib/agent/control-plane/commands/agent-command-service")
+      // @ts-expect-error The Worker Vitest alias loads the actual Web POST handler at runtime.
+      const { POST } = await import("@/app/api/internal/agent-runtime/usage/route")
+      // @ts-expect-error The Worker Vitest alias loads the Web Prisma client at runtime.
+      const { db: webDb } = await import("@/lib/db")
+      disconnectWebDb = () => webDb.$disconnect()
+      await pool.query(`INSERT INTO "User" ("id", "email", "preferences", "updatedAt")
+        VALUES ($1, $2, $3::jsonb, CURRENT_TIMESTAMP)`, [userId, `${userId}@example.invalid`, JSON.stringify({
+        aiSettings: { features: { agent: rootModelProfile } },
+      })])
+      await pool.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "updatedAt")
+        VALUES ($1, $2, 'Synthetic fixture employer', 'Software Engineer', CURRENT_TIMESTAMP)`, [jobId, userId])
+      const { rows: [owner] } = await pool.query<{ settingsVersion: string }>(
+        'SELECT xmin::text AS "settingsVersion" FROM "User" WHERE "id" = $1', [userId],
+      )
+      const settingsVersion = owner?.settingsVersion
+      if (!settingsVersion || !/^[1-9][0-9]{0,9}$/.test(settingsVersion) || Number(settingsVersion) > 0xffff_ffff) {
+        throw new Error("fixture_settings_version_unavailable")
+      }
+
+      for (const scenario of scenarios) {
+        const sessionId = `mixed-version-session-${scenario.name}-${suffix}`
+        sessionIds.push(sessionId)
+        await pool.query(`INSERT INTO "agent_sessions" ("id", "userId", "goal", "status", "source", "updatedAt")
+          VALUES ($1, $2, 'Verify mixed-version usage admission', 'running', 'test', CURRENT_TIMESTAMP)`, [sessionId, userId])
+        const { turnId } = await new AgentCommandService(webDb).start({
+          sessionId, userId, source: "user", clientMessageId: `${suffix}-${scenario.name}`,
+          content: [{ type: "text", text: "Use the synthetic fixture route." }],
+        }) as { turnId: string }
+        const { rows: [persisted] } = await pool.query<{ modelProfileSnapshot: unknown }>(`SELECT "modelProfileSnapshot" FROM "agent_turns"
+          WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'queued' AND "leaseOwnerId" IS NULL`,
+        [turnId, sessionId, userId])
+        expect(persisted?.modelProfileSnapshot).toEqual({})
+        const exchangeStart = exchanges.length
+        activeServer = await loopbackRoute(POST, exchanges, scenario.boundaryMode)
+        activeWorker = launchWorker({ userId, sessionId, turnId, jobId, settingsVersion, expectNoProvider: true }, activeServer.url, secret)
+        await activeWorker.waitForMarker("worker_ready", 60_000)
+        await expect.poll(async () => {
+          const { rows: [turn] } = await pool.query<{ status: string }>(
+            'SELECT "status" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3',
+            [turnId, sessionId, userId],
+          )
+          return turn?.status
+        }, { timeout: 30_000 }).toBe("failed")
+
+        const observed = exchanges.slice(exchangeStart)
+        const boundaryProjection = (exchange: Exchange | undefined) => exchange ? {
+          operation: exchange.operation, status: exchange.status, code: exchange.code ?? null,
+          boundaryMode: exchange.boundaryMode, workerRequestHadSettingsVersion: exchange.workerRequestHadSettingsVersion,
+          brokerRequestHadSettingsVersion: exchange.brokerRequestHadSettingsVersion,
+          webResponseHadSettingsVersion: exchange.webResponseHadSettingsVersion,
+          workerReceivedSettingsVersion: exchange.workerReceivedSettingsVersion,
+          webEchoMatchedWorkerRequest: exchange.webEchoMatchedWorkerRequest,
+        } : null
+        expect(activeWorker.markers.some(marker => marker.type === "root_started" || marker.type === "unexpected_execution")).toBe(false)
+        expect(observed.some(exchange => exchange.operation === "start")).toBe(false)
+        if (scenario.boundaryMode === "omit_authorize_request_version") {
+          expect(observed).toHaveLength(1)
+          expect(boundaryProjection(observed[0])).toEqual({
+            operation: "authorize", status: 409, code: "model_settings_version_conflict",
+            boundaryMode: scenario.boundaryMode, workerRequestHadSettingsVersion: true,
+            brokerRequestHadSettingsVersion: false, webResponseHadSettingsVersion: false,
+            workerReceivedSettingsVersion: false, webEchoMatchedWorkerRequest: false,
+          })
+          const { rows: [usageCount] } = await pool.query<{ count: number }>(
+            'SELECT count(*)::int AS "count" FROM ai_usage_events WHERE "user_id" = $1', [userId],
+          )
+          const { rows: [reservationCount] } = await pool.query<{ count: number }>(
+            'SELECT count(*)::int AS "count" FROM "agent_root_usage_reservations" WHERE "sessionId" = $1', [sessionId],
+          )
+          expect(usageCount?.count).toBe(0)
+          expect(reservationCount?.count).toBe(0)
+        } else {
+          expect(observed.map(({ operation, status }) => [operation, status])).toEqual([["authorize", 200], ["release", 200]])
+          expect(boundaryProjection(observed[0])).toEqual({
+            operation: "authorize", boundaryMode: scenario.boundaryMode, workerRequestHadSettingsVersion: true,
+            brokerRequestHadSettingsVersion: true, webResponseHadSettingsVersion: true,
+            webEchoMatchedWorkerRequest: true, workerReceivedSettingsVersion: false,
+            status: 200, code: null,
+          })
+          expect(boundaryProjection(observed[1])).toEqual({
+            operation: "release", status: 200, boundaryMode: scenario.boundaryMode,
+            workerRequestHadSettingsVersion: false, brokerRequestHadSettingsVersion: false,
+            webResponseHadSettingsVersion: false, workerReceivedSettingsVersion: false, webEchoMatchedWorkerRequest: false,
+            code: null,
+          })
+          const { rows: [releasedUsage, ...extraUsage] } = await pool.query(`SELECT status, provider_started_at AS "providerStartedAt",
+            input_tokens AS "inputTokens", output_tokens AS "outputTokens", estimated_cost_usd AS "estimatedCostUsd",
+            error_code AS "errorCode" FROM ai_usage_events WHERE "user_id" = $1`, [userId])
+          expect(extraUsage.length).toBe(0)
+          expect(releasedUsage).toEqual({ status: "released", providerStartedAt: null, inputTokens: 0, outputTokens: 0,
+            estimatedCostUsd: 0, errorCode: "cancelled_before_provider" })
+          const { rows: [releasedReservation, ...extraReservations] } = await pool.query(`SELECT "status", "startedAt", "releasedAt", "settledAt"
+            FROM "agent_root_usage_reservations" WHERE "sessionId" = $1 AND "turnId" = $2`, [sessionId, turnId])
+          expect(extraReservations.length).toBe(0)
+          expect(releasedReservation).toEqual({ status: "released", startedAt: null, releasedAt: expect.any(Date), settledAt: null })
+          expect((await pool.query('SELECT "used" FROM ai_budgets WHERE "user_id" = $1', [userId])).rows).toEqual([{ used: 0 }])
+        }
+        const stopped = await shutdown(activeWorker.child, activeWorker.exit, () => activeWorker!.send("shutdown"))
+        expect(stopped).toEqual({ state: "exited", code: 0, signal: null })
+        activeWorker = undefined
+        await activeServer.close()
+        activeServer = undefined
+      }
+    } finally {
+      const finalWorkerExit = activeWorker
+        ? await shutdown(activeWorker.child, activeWorker.exit, () => activeWorker!.send("shutdown"))
+        : undefined
+      activeWorker = undefined
+      await activeServer?.close()
+      usageRouteMocks.useActualAgentRoute = false
+      try {
+        const sharedLlm = await import("@jobcopilot/shared/llm")
+        sharedLlm.closeSharedPool()
+        if (finalWorkerExit?.state !== "unconfirmed") {
+          for (const sessionId of sessionIds) await pool.query('DELETE FROM "agent_outbox" WHERE "aggregateId" = $1', [sessionId])
+          await pool.query("DELETE FROM ai_usage_events WHERE user_id = $1", [userId])
+          await pool.query("DELETE FROM ai_budgets WHERE user_id = $1", [userId])
+          await pool.query('DELETE FROM "User" WHERE "id" = $1', [userId])
+        }
+      } finally {
+        await disconnectWebDb?.()
         await pool.end()
         vi.unstubAllEnvs()
       }

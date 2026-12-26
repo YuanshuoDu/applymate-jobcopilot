@@ -76,7 +76,7 @@ async function main() {
 
   // Dynamic imports occur only after the disposable environment checks.
   const [worker, canonical, flagsModule, graph, graphTemplates, child, usage, production,
-    executionProjection, sessionProjection, wakeupModule, eventOutboxModule, redis] = await Promise.all([
+    executionProjection, sessionProjection, wakeupModule, eventOutboxModule, redis, modelVersion] = await Promise.all([
     import('../apps/worker/src/queue/production-worker-runtime.ts'),
     import('../apps/worker/src/runtime/canonical-turn-runtime.ts'),
     import('../apps/worker/src/runtime/production-agent-flags.ts'),
@@ -90,6 +90,7 @@ async function main() {
     import('../apps/worker/src/runtime/wakeup/consumer.ts'),
     import('../apps/worker/src/runtime/events/outbox-consumer.ts'),
     import('../apps/worker/src/redis.ts'),
+    import('../apps/worker/src/runtime/model-usage-settings-version.ts'),
   ])
   redisModule = redis
   const flags = flagsModule.resolveProductionAgentFlags()
@@ -100,11 +101,17 @@ async function main() {
   let completed = false
   let capturedSession = null
   let capturedTurn = null
-  const modelRuntimeFactory = ({ userId: owner, state }) => {
+  const modelRuntimeFactory = async ({ userId: owner, state }) => {
     process.stdout.write('SYNTHETIC_MODEL_FACTORY_ENTERED\n')
     if (owner !== userId || state.goal !== goal) throw new Error('Unexpected model owner or goal')
+    const { rows } = await pool.query(
+      `SELECT xmin::text AS "settingsVersion" FROM "User" WHERE "id" = $1
+        AND COALESCE("preferences" #> '{aiSettings,features,agent}', 'null'::jsonb) = 'null'::jsonb`,
+      [owner],
+    )
+    if (rows.length !== 1) throw new Error('Expected the synthetic owner fallback route')
     return {
-      adapter: {
+      adapter: modelVersion.bindModelUsageSettingsVersion({
         id: 'synthetic-fixture-question-model', profile,
         async *stream(request) {
           process.stdout.write('SYNTHETIC_MODEL_STREAM_ENTERED\n')
@@ -131,7 +138,7 @@ async function main() {
           yield { type: 'usage', inputTokens: 10, outputTokens: 4, estimatedCostUsd: 0 }
           yield { type: 'completed', finishReason: 'stop' }
         },
-      },
+      }, { settingsVersion: rows[0].settingsVersion }),
       registry: {}, candidates: [],
     }
   }
