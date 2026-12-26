@@ -194,6 +194,11 @@ const FRESH_ANALYST_STREAM_STAGES = new Set([
   "jobs_get_receipt_check", "jobs_get_receipt_rejected", "jobs_get_receipt_accepted",
   "final_payload_emitted", "final_completion_emitted",
 ])
+const REPAIR_SCOUT_STREAM_STAGES = new Set([
+  "not_started", "request_scope_check", "request_scope_rejected", "round_started", "search_tool_contract_check",
+  "search_requested", "search_receipt_check", "search_receipt_rejected", "empty_result_validated",
+  "result_payload_emitted", "completion_emitted", "unexpected_round",
+])
 const FRESH_WAIT_DIAGNOSTIC_STATUSES = new Set([
   "queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed",
 ])
@@ -600,6 +605,8 @@ describeWithServices("independent TaskGraph waves through production child Worke
     let independentAnalystRound = 0
     let repair1WaitFailure: Readonly<Record<string, unknown>> | undefined
     let repair2WaitFailure: Readonly<Record<string, unknown>> | undefined
+    let repairScoutStage = "not_started"
+    let repairScoutRound = 0
     let childToolsSeen = new Set<string>()
     let rootStage: RootStage = "initial_plan"
     let phase: AcceptancePhase = "service_probe"
@@ -627,7 +634,9 @@ describeWithServices("independent TaskGraph waves through production child Worke
         selectedWaveCount: selectedWaveKeys.length, childToolCount: childToolsSeen.size, rootWaitRead, runtimeImports,
         ...(kind === "failure" && freshWaitFailure ? { freshWait: freshWaitFailure } : {}),
         ...(kind === "failure" && repair1WaitFailure ? { repair1Wait: repair1WaitFailure } : {}),
-        ...(kind === "failure" && repair2WaitFailure ? { repair2Wait: repair2WaitFailure } : {}) }))
+        ...(kind === "failure" && repair2WaitFailure ? { repair2Wait: repair2WaitFailure } : {}),
+        ...(kind === "failure" ? { repairScout: { stage: safeDiagnosticEnum(repairScoutStage, REPAIR_SCOUT_STREAM_STAGES),
+          round: Math.min(3, Math.max(0, repairScoutRound)) } } : {}) }))
     }
     const diagnosticTimer = setTimeout(() => emitDiagnostic("watchdog"), 150_000)
     let testFailureObserved = false
@@ -943,33 +952,48 @@ describeWithServices("independent TaskGraph waves through production child Worke
             || task.rootTaskId !== rootTaskId || task.parentTaskId !== rootTaskId
             || (task.role !== "scout" && task.role !== "analyst")) throw new Error("Child Worker escaped exact synthetic owner/Root scope")
           let round = 0
+          const repairOneScout = task.role === "scout" && task.goal === "Retry the original Dublin search once"
           const searchInput = { target: "Software Engineer", location: "Dublin", page: 1, limit: 10 }
           const callId = `p3-1854-read:${task.id}:${task.attemptCount}`
           const adapter: ModelAdapter = {
             id: `p3-1854-scripted-${task.role}`, profile,
             async *stream(request: HarnessModelRequest) {
+              if (repairOneScout) repairScoutStage = "request_scope_check"
               if (task.role === "analyst") independentAnalystStage = "request_scope_check"
               if (request.metadata.userId !== userId || request.metadata.sessionId !== sessionId
                 || request.metadata.turnId !== turnId || request.metadata.taskId !== task.id) {
+                if (repairOneScout) repairScoutStage = "request_scope_rejected"
                 if (task.role === "analyst") independentAnalystStage = "request_scope_rejected"
                 throw new Error("Child model request escaped its exact task scope")
               }
               round += 1
+              if (repairOneScout) {
+                repairScoutRound = Math.min(3, round)
+                repairScoutStage = "round_started"
+              }
               if (task.role === "analyst") {
                 independentAnalystRound = Math.min(3, round)
                 independentAnalystStage = "round_started"
               }
               if (task.role === "scout") {
                 if (round === 1) {
+                  if (repairOneScout) repairScoutStage = "search_tool_contract_check"
                   expect(request.tools.map(tool => record(tool)?.name)).toContain("jobs.search")
                   childToolsSeen.add(`jobs.search:${task.id}`)
+                  if (repairOneScout) repairScoutStage = "search_requested"
                   yield { type: "tool_call_completed", callId, name: "jobs.search", arguments: searchInput }
+                  if (repairOneScout) repairScoutStage = "completion_emitted"
                   yield { type: "completed", finishReason: "tool_calls" }; return
                 }
-                if (round !== 2) throw new Error("Scout Worker received an unexpected model round")
+                if (round !== 2) {
+                  if (repairOneScout) repairScoutStage = "unexpected_round"
+                  throw new Error("Scout Worker received an unexpected model round")
+                }
+                if (repairOneScout) repairScoutStage = "search_receipt_check"
                 const pair = latestPair(request, callId), output = record(pair?.result)
                 const jobs = Array.isArray(output?.jobs) ? output.jobs.map(record) : []
                 if (pair?.name !== "jobs.search" || pair.isError || output?.page !== 1 || typeof output.hasMore !== "boolean") {
+                  if (repairOneScout) repairScoutStage = "search_receipt_rejected"
                   throw new Error("Scout did not observe the actual jobs.search result")
                 }
                 if (task.goal.includes("independently")) {
@@ -981,9 +1005,12 @@ describeWithServices("independent TaskGraph waves through production child Worke
                     summary: "Found one synthetic owner-scoped Dublin role" }) }
                 } else {
                   if (jobs.length !== 0 || output.hasMore !== false) throw new Error("Exhausted Scout unexpectedly found a candidate")
+                  if (repairOneScout) repairScoutStage = "empty_result_validated"
+                  if (repairOneScout) repairScoutStage = "result_payload_emitted"
                   yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
                     candidates: [], evidence: [], summary: "No matching result on the synthetic first search page" }) }
                 }
+                if (repairOneScout) repairScoutStage = "completion_emitted"
                 yield { type: "completed", finishReason: "stop" }; return
               }
               if (round === 1) {
