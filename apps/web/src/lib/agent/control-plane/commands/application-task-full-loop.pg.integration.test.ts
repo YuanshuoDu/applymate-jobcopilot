@@ -990,6 +990,11 @@ describe("Objective submit boundary diagnostic window", () => {
     expect(objectiveSubmitBoundaryFromLines([marker, "unrelated", marker], 1)).toEqual(boundary)
   })
 
+  it("projects only the closed boundary record or a fixed unavailable value", () => {
+    expect(objectiveSubmitBoundaryDiagnosticLine(boundary)).toBe(marker)
+    expect(objectiveSubmitBoundaryDiagnosticLine(undefined)).toBe(`${OBJECTIVE_SUBMIT_BOUNDARY_PREFIX}unavailable`)
+  })
+
   it("fails closed on absent, repeated, malformed, extra, or non-boolean records", () => {
     expect(objectiveSubmitBoundaryFromLines(undefined, 0)).toBeUndefined()
     expect(objectiveSubmitBoundaryFromLines([marker], 1)).toBeUndefined()
@@ -1505,6 +1510,10 @@ function objectiveSubmitBoundaryFromLines(lines: readonly string[] | undefined,
   }
 }
 
+function objectiveSubmitBoundaryDiagnosticLine(value: ObjectiveSubmitBoundary | undefined): string {
+  return OBJECTIVE_SUBMIT_BOUNDARY_PREFIX + (value ? JSON.stringify(value) : "unavailable")
+}
+
 async function reviewedSourceStructuredResult(taskStatus: string, value: unknown, role: "writer" | "reviewer") {
   const { projectTaskGraphResult } = await import("../../../../../../worker/src/runtime/subagents/task-graph-result-projection")
   const projection = projectTaskGraphResult(role, taskStatus, value)
@@ -1748,6 +1757,7 @@ type SelectedJobFullLoopPhase = "cleanup_started" | "cleanup_completed" | "setup
   | "objective_single_source_completed" | "objective_single_worker_ready" | "objective_single_review_started"
   | "objective_single_approval_pending" | "objective_single_approval_accepted" | "objective_single_handoff_published"
   | "objective_single_fill_ready" | "objective_single_submit_approved" | "objective_single_completed"
+  | "submit_dispatch_rows_validated" | "submit_outbox_published" | "submit_timeout_snapshot_started"
   | "objective_restore_review_started" | "objective_restore_approval_accepted" | "objective_restore_rejected"
   | "objective_wave_source_ready" | "objective_wave_set_issued" | "objective_wave_stale_retired"
   | "objective_wave_five_decided" | "objective_wave_first_handoff" | "objective_wave_completed"
@@ -3935,13 +3945,19 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(jsonString(submitDispatch.payload, "constraintHash")).toBe(submitConstraintHash)
       const submitWorkerTaskId = jsonString(submitDispatch.payload, "workerTaskId")
       if (!submitWorkerTaskId) throw new Error("Submit outbox Worker task identity is missing")
+      selectedJobFullLoopPhase("submit_dispatch_rows_validated")
       await waitForOutboxPublished(submitDispatch.id)
+      selectedJobFullLoopPhase("submit_outbox_published")
 
       let submittedTask: ApplicationTaskRow
       try {
         submittedTask = await waitForReviewedApplicationTask(selectedJobId,
           task => task.status === "submitted" && task.checkpoint === "submission_verified", 120_000)
       } catch {
+        const objectiveSubmitBoundary = objectiveSubmitBoundaryFromLines(
+          objectiveSubmitBoundaryTrace?.child.lines, objectiveSubmitBoundaryTrace?.lineOffset)
+        selectedJobFullLoopPhase("submit_timeout_snapshot_started")
+        process.stdout.write(`${objectiveSubmitBoundaryDiagnosticLine(objectiveSubmitBoundary)}\n`)
         const diagnostic = await objectiveSubmitTimeoutSnapshot({ sessionId, jobId: selectedJobId,
           applicationTaskId: applicationTaskId!, fillTurnId, approvalId: submitApproval.id,
           constraintHash: submitConstraintHash, workerTaskId: submitWorkerTaskId, slotOrdinal: selectedFixtureOrdinal,
