@@ -3,7 +3,9 @@ import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, taskGrap
 import type { Queryable } from "./pg-store-persistence.js"
 import { canonicalTaskGraphJson, parseTaskGraphSnapshot, taskGraphItemId, taskGraphSnapshot, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import type { TaskGraphSourceProvenance } from "./task-graph-pg-source-provenance.js"
-import { assertTaskGraphRepairRetryHasProgress, findTaskGraphRepairRootTarget, type TaskGraphRepairRetryAttempt } from "./task-graph-repair-retry-witness.js"
+import { collectTaskGraphRepairRetryExhaustedCriteria, findTaskGraphRepairRootTarget, type TaskGraphRepairRetryAttempt } from "./task-graph-repair-retry-witness.js"
+import { createTaskGraphRepairRetryError, type TaskGraphRepairRetryBlock } from "./task-graph-repair-retry-feedback.js"
+import { createRepairRepetitionEvidence } from "./task-graph-repair-repetition.js"
 import { isTerminalSubagentStatus } from "./types.js"
 
 export async function validateTaskGraphRepairTargets(
@@ -22,7 +24,11 @@ export async function validateTaskGraphRepairTargets(
   const snapshot = stored.rows[0] ? parseTaskGraphSnapshot((stored.rows[0] as Record<string, unknown>).content) : undefined
   if (!snapshot || canonicalTaskGraphJson(snapshot) !== canonicalTaskGraphJson(taskGraphSnapshot(current, priorTaskIds))) throw new Error("task_graph_repair_snapshot_invalid")
   assertNoLineageRepairConflict(snapshot.nodes, current.nodes, proposals, scope.rootTaskId)
-  for (const proposal of proposals) {
+  const retryBlocks: TaskGraphRepairRetryBlock[] = []
+  let repetitionFacts: Parameters<typeof createRepairRepetitionEvidence>[0] | undefined
+  let canReportPositions = true
+  for (const [nodeIndex, proposal] of input.proposal.nodes.entries()) {
+    if (!proposal.repairOf) continue
     const relation = proposal.repairOf!
     const target = snapshot.nodes.find(node => node.key === relation.nodeKey)
     const ids = target?.verification?.criteria.map(item => item.id) ?? []
@@ -53,10 +59,30 @@ export async function validateTaskGraphRepairTargets(
     if (priorRepairs.length) {
       const attempts = await loadPriorRepairAttempts(client, scope, priorRepairs, provenance)
       if (hasResolvingRepairReceipt(priorRepairs, attempts, relation.criterionIds)) throw new Error("task_graph_repair_criteria_resolved")
-      await assertTaskGraphRepairRetryHasProgress({ client, input, rootTarget, proposal, graphNodes: snapshot.nodes,
+      const assessment = await collectTaskGraphRepairRetryExhaustedCriteria({ client, input, rootTarget, proposal, graphNodes: snapshot.nodes,
         priorAttempts: attempts, currentInputCheckpoint: provenance?.currentInputCheckpoint,
         sourceInputCheckpointByNodeKey: provenance?.sourceInputCheckpointByNodeKey })
+      if (assessment.exhaustedCriterionIds.length) {
+        canReportPositions &&= assessment.canReportPositions
+        if (assessment.canReportPositions) {
+          retryBlocks.push({ nodeIndex, criterionIndexes: relation.criterionIds.flatMap((id, index) =>
+            assessment.exhaustedCriterionIds.includes(id) ? [index] : []) })
+          if (input.proposal.nodes.length === 1 && nodeIndex === 0) {
+            repetitionFacts = { proposal: input.proposal, scope, graphRevision: current.revision, expectedRevision: input.proposal.expectedRevision,
+              currentInputCheckpoint: provenance?.currentInputCheckpoint, target, rootTarget, proposalNode: proposal,
+              template: input.templates[proposal.templateId]!, exhaustedCriterionIds: assessment.exhaustedCriterionIds }
+          }
+        }
+      }
     }
+  }
+  if (retryBlocks.length || !canReportPositions) {
+    const onlySingleRepair = canReportPositions && input.proposal.nodes.length === 1 && retryBlocks.length === 1
+      && retryBlocks[0]?.nodeIndex === 0 && input.proposal.nodes[0]?.repairOf
+      && input.rootSuccessCriteria === undefined && input.replaceUnstarted === undefined
+      && input.replaceBranch === undefined && input.replaceOperationalFailure === undefined
+    const repetitionEvidence = onlySingleRepair && repetitionFacts ? createRepairRepetitionEvidence(repetitionFacts) : undefined
+    throw createTaskGraphRepairRetryError(input.proposal, canReportPositions ? retryBlocks : [], repetitionEvidence)
   }
 }
 

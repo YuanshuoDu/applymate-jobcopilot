@@ -4,6 +4,8 @@ import { loadCanonicalTurnSnapshot } from "./context/canonical-turn-snapshot-loa
 import type { SelectedJobMemoryRecord } from "./context/selected-job-memory.js"
 import type { StepContextSnapshot } from "./context/step-context-builder.js"
 import type { TurnLease } from "./turns/lease.js"
+import { bindRepairRepetitionPrior } from "./turns/task-graph-repair-repetition-resume.js"
+import { readTaskGraphRepairRepetitionPrior } from "./turns/task-graph-repair-repetition-items.js"
 import { executionOwnerFence } from "./execution-owner.js"
 import type { TurnResumeState, PersistedToolCallRecovery } from "./turns/turn-engine-types.js"
 import { restoreToolCallState } from "./turns/persisted-tool-call-state.js"
@@ -46,7 +48,6 @@ export type CanonicalTurnState = {
   readonly resume?: TurnResumeState
   readonly recoveredWaitControl?: import("./turns/turn-execution-wait.js").RecoveredArchivedWaitControl
 }
-
 export type CanonicalTurnIntent = TurnIntent
 export const INTERACTIVE_DISCOVERY_INTENT: Extract<TurnIntent, { kind: "interactive_discovery_shortlist" }> = Object.freeze({ kind: "interactive_discovery_shortlist", version: 1 })
 type Row = Record<string, unknown>
@@ -61,19 +62,13 @@ function json(value: unknown): RepositoryJsonValue {
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).filter(([, child]) => child !== undefined).map(([key, child]) => [key, json(child)]))
   return null
 }
-
 function turnGoal(value: unknown): string {
-  const root = object(value)
-  const input = object(root.input)
-  const source = Object.keys(input).length > 0 ? input : root
-  const goal = source.goal ?? source.content
+  const root = object(value), input = object(root.input), source = Object.keys(input).length > 0 ? input : root, goal = source.goal ?? source.content
   if (typeof goal !== "string" || !goal.trim()) throw new Error("turn_goal_missing")
   return goal.trim()
 }
 function turnIntent(value: unknown): CanonicalTurnIntent | undefined {
-  const root = object(value)
-  const input = object(root.input)
-  const source = Object.keys(input).length > 0 ? input : root
+  const root = object(value), input = object(root.input), source = Object.keys(input).length > 0 ? input : root
   if (!Object.hasOwn(source, "intent")) return undefined
   const intent = source.intent
   if (!validate(TurnIntentSchema, intent)) throw new Error("turn_intent_invalid")
@@ -83,7 +78,7 @@ function turnIntent(value: unknown): CanonicalTurnIntent | undefined {
   if (parsed.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind) return SELECTED_JOB_BATCH_PREPARATION_INTENT
   throw new Error("turn_intent_invalid")
 }
-export type CanonicalTurnStateLoadOptions = { readonly consumeWaitOutcomes?: boolean; readonly durableWaitControlReader?: import("./tools/coordination-types.js").DurableWaitControlReader }
+export type CanonicalTurnStateLoadOptions = { readonly consumeWaitOutcomes?: boolean; readonly durableWaitControlReader?: import("./tools/coordination-types.js").DurableWaitControlReader; readonly onAgendaResumeRejected?: (reason: import("./turns/turn-committed-agenda-resume.js").CommittedAgendaResumeRejection) => void }
 export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lease: TurnLease, now = new Date(), options: CanonicalTurnStateLoadOptions = {}): Promise<CanonicalTurnState> {
   const client = await pool.connect()
   let committed = false, discard = false
@@ -175,7 +170,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
         return left.sequence < right.sequence ? -1 : left.sequence > right.sequence ? 1 : left.id.localeCompare(right.id)
       })
     snapshot = await recoverCanonicalTurnQuestionContext({ client, lease, rootTaskId, steps: stepsResult.rows,
-      toolItems: itemsResult.rows, snapshot, priorHistory: history })
+      toolItems: itemsResult.rows, snapshot, snapshotThroughSequence, priorHistory: history, locationRenewalLease: lease, renewalScope: scope })
     snapshot = {
       ...snapshot,
       goal: { id: `turn-goal:${lease.turnId}`, content: goal },
@@ -216,7 +211,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       throw new Error("committed_agenda_resume_fence_invalid")
     const needsProof = !!(!retiredSuccessor && ordinaryObjective && last?.status === "streaming" && agendaScope === "current")
     const staged = needsProof && restoredAgenda?.resumeFence && last?.id === restoredAgenda.stepId && proofHint && baseResume ? await prepareCommittedAgendaStep(client,
-      { ...ordinaryObjective!, ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, clientMessageId: persistedInput.clientMessageId as string }, stepsResult.rows, restoredAgenda!) : null
+      { ...ordinaryObjective!, ownerId: lease.ownerId, leaseVersion: lease.leaseVersion, clientMessageId: persistedInput.clientMessageId as string }, stepsResult.rows, restoredAgenda!, options.onAgendaResumeRejected) : null
     if (needsProof && !staged) throw new Error("committed_agenda_resume_fence_invalid")
     const retirementNomination = last?.errorCode === "agenda_superseded_by_steer" || !!(ordinaryObjective && typeof last?.id === "string"
       && await hasRetiredAgendaNomination(client, ordinaryObjective, last.id))
@@ -242,6 +237,11 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     staged?.afterCommit()
     retired?.afterCommit()
     retiredSuccessor?.afterCommit()
+    if (commitResult.command === "COMMIT" && ordinaryObjective && resume && restored.pending.length === 0) {
+      const prior = readTaskGraphRepairRepetitionPrior({ scope: ordinaryObjective, steps: stepsResult.rows, items: itemsResult.rows,
+        events: eventsResult.rows, nextOrdinal: resume.nextOrdinal, resumeInputThroughSequence: resume.inputThroughSequence })
+      bindRepairRepetitionPrior(result, ordinaryObjective, prior)
+    }
     return result
   } catch (error: unknown) {
     if (!committed) await client.query("ROLLBACK").catch(() => undefined)

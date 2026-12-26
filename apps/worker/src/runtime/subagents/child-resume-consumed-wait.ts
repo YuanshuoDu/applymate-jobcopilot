@@ -130,7 +130,7 @@ export async function loadChildConsumedWaitResume(client: QueryClient, lease: Su
     || row.sourceItemId !== null && row.sourceItemId !== undefined && (row.callStatus !== "completed" || row.resultStatus !== "completed")) throw new Error("child_resume_wait_tool_call_conflict")
   const ids = strictIds(row.targetTaskIds)
   if (!ids || ids.includes(lease.id)) throw new Error("child_resume_wait_lineage")
-  const targets = (await client.query<Row>(`SELECT task."id", task."parentTaskId", task."rootTaskId", task."sessionId", task."turnId", session."userId"
+  const targets = (await client.query<Row>(`SELECT task."id", task."parentTaskId", task."rootTaskId", task."sessionId", task."turnId", task."status", task."role", task."taskType", session."userId"
     FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
     WHERE task."id" = ANY($1::text[]) AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4
       AND task."parentTaskId" = $5 AND session."userId" = $6 AND session."status" NOT IN ('aborted', 'archived')`,
@@ -138,6 +138,8 @@ export async function loadChildConsumedWaitResume(client: QueryClient, lease: Su
   const targetRows = strictIds(targets.map(target => target.id))
   if (!targetRows || targets.length !== ids.length || !sameIds(targetRows, ids) || targets.some(target => target.parentTaskId !== lease.id
     || target.rootTaskId !== lease.rootTaskId || target.sessionId !== lease.sessionId || target.turnId !== lease.turnId || target.userId !== lease.userId)) throw new Error("child_resume_wait_lineage")
+  const eligibleSponsorshipTaskIds = targets.filter(target => target.status === "completed" && target.role === "scout"
+    && target.taskType === "job_discovery").map(target => String(target.id))
   const waitRow: Row = { id: row.waitId, userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId,
     parentTaskId: lease.id, stepId: row.stepId, idempotencyKey: row.idempotencyKey, targetTaskIds: row.targetTaskIds,
     mode: row.mode, status: row.status, deadlineAt: row.deadlineAt, resolvedAt: row.resolvedAt, matchedTaskIds: row.matchedTaskIds, result: row.waitResult }
@@ -160,7 +162,7 @@ export async function loadChildConsumedWaitResume(client: QueryClient, lease: Su
   const continuationOrdinal = Number(row.continuationOrdinal)
   if (!stepId.trim() || !sourceItemId.trim() || !Number.isSafeInteger(attempt) || attempt < 1 || attempt > lease.attemptCount
     || !Number.isSafeInteger(ordinal) || ordinal < 0 || !continuationStepId.trim() || !Number.isSafeInteger(continuationOrdinal) || continuationOrdinal <= ordinal) throw new Error("child_resume_wait_lineage")
-  const output = waitResult(waitRow), outputIds = strictIds(output.taskIds)
+  const output = waitResult(waitRow, eligibleSponsorshipTaskIds), outputIds = strictIds(output.taskIds)
   if (output.waitId !== row.waitId || !["ready", "timed_out"].includes(output.status) || !outputIds || !sameIds(outputIds, ids)
     || !markCanonicalSubagentWaitTargetIds({ targetTaskIds: outputIds }, output, outputIds) || !markInputIds(input, ids)) throw new Error("child_resume_invalid_wait_result")
   const recoveredMarker = Object.hasOwn(waitObject(row.waitResult), "sourceLifecycleRecovery")

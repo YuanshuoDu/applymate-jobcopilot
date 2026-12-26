@@ -8,7 +8,7 @@ import { materializeTaskGraphDependencyContext } from "./task-graph-dependency-c
 import type { ScopedDependencyResult } from "./task-graph-dependency-context.js"
 import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 import type { TaskGraphScheduleInput } from "./task-graph-command-port.js"
-import { assertTaskGraphRepairRetryHasProgress, findTaskGraphRepairRootTarget } from "./task-graph-repair-retry-witness.js"
+import { collectTaskGraphRepairRetryExhaustedCriteria, findTaskGraphRepairRootTarget } from "./task-graph-repair-retry-witness.js"
 import type { TaskGraphSnapshot } from "./task-graph-snapshot.js"
 
 type Node = TaskGraphSnapshot["nodes"][number]
@@ -133,8 +133,8 @@ describe("TaskGraph repair retry witness", () => {
   it("allows a third equivalent repair only when a current typed Scout proof changed", async () => {
     const current = scoutDependency("scout-source", "scout-task", "job-new", "b".repeat(64))
     const options = retryOptions({ dependencies: [current] })
-    await expect(assertTaskGraphRepairRetryHasProgress({ ...options, input: scheduleInput(), rootTarget: options.target,
-      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).resolves.toBeUndefined()
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ ...options, input: scheduleInput(), rootTarget: options.target,
+      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).resolves.toEqual({ exhaustedCriterionIds: [], canReportPositions: true })
     expect(options.query).toHaveBeenCalledTimes(1)
     expect(options.query.mock.calls[0]?.[0]).toContain('task."id" = ANY($1::text[])')
   })
@@ -142,8 +142,8 @@ describe("TaskGraph repair retry witness", () => {
   it("rejects unchanged verified evidence after cosmetic repair key and wording changes", async () => {
     const options = retryOptions({ proposalDependencies: ["scout-source"] })
     const proposal = { ...options.proposal, key: "repair-renamed", goal: "Use a revised explanation", successCriteria: ["Another wording"] }
-    await expect(assertTaskGraphRepairRetryHasProgress({ ...options, proposal, input: scheduleInput(), rootTarget: options.target,
-      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ ...options, proposal, input: scheduleInput(), rootTarget: options.target,
+      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).resolves.toMatchObject({ exhaustedCriterionIds: ["membership"] })
   })
 
   it("rejects progress that exists only in an unrelated dependency", async () => {
@@ -153,8 +153,8 @@ describe("TaskGraph repair retry witness", () => {
     const options = retryOptions({ dependencies: [source, unrelated], proposalDependencies: ["scout-source", "unrelated-scout"],
       attempts: [attempt({ key: "repair-1", taskId: "repair-task-1", context: history }),
         attempt({ key: "repair-2", taskId: "repair-task-2", context: history })] })
-    await expect(assertTaskGraphRepairRetryHasProgress({ ...options, input: scheduleInput(["scout-source", "unrelated-scout"]), rootTarget: options.target,
-      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ ...options, input: scheduleInput(["scout-source", "unrelated-scout"]), rootTarget: options.target,
+      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).resolves.toMatchObject({ exhaustedCriterionIds: ["membership"] })
   })
 
   it("rejects a relevant dependency that was missing from either failed repair context", async () => {
@@ -163,8 +163,8 @@ describe("TaskGraph repair retry witness", () => {
       attempt({ key: "repair-1", taskId: "repair-task-1", dependsOn: [], context: {} }),
       attempt({ key: "repair-2", taskId: "repair-task-2", context: projectHistory([source]) }),
     ] })
-    await expect(assertTaskGraphRepairRetryHasProgress({ ...options, input: scheduleInput(), rootTarget: options.target,
-      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ ...options, input: scheduleInput(), rootTarget: options.target,
+      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).resolves.toMatchObject({ exhaustedCriterionIds: ["membership"] })
   })
 
   it("rejects a forged historical result digest", async () => {
@@ -176,8 +176,8 @@ describe("TaskGraph repair retry witness", () => {
       attempt({ key: "repair-1", taskId: "repair-task-1", context: forged }),
       attempt({ key: "repair-2", taskId: "repair-task-2", context: projectHistory([source]) }),
     ] })
-    await expect(assertTaskGraphRepairRetryHasProgress({ ...options, input: scheduleInput(), rootTarget: options.target,
-      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ ...options, input: scheduleInput(), rootTarget: options.target,
+      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).resolves.toMatchObject({ exhaustedCriterionIds: ["membership"] })
   })
 
   it("rejects malformed historical Scout projections even when current verified evidence changed", async () => {
@@ -199,9 +199,9 @@ describe("TaskGraph repair retry witness", () => {
         attempt({ key: "repair-1", taskId: "repair-task-1", context: history }),
         attempt({ key: "repair-2", taskId: "repair-task-2", context: history }),
       ] })
-      await expect(assertTaskGraphRepairRetryHasProgress({ ...options, input: scheduleInput(), rootTarget: options.target,
+      await expect(collectTaskGraphRepairRetryExhaustedCriteria({ ...options, input: scheduleInput(), rootTarget: options.target,
         currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined }))
-        .rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+        .resolves.toMatchObject({ exhaustedCriterionIds: ["membership"] })
     }
   })
 
@@ -217,9 +217,9 @@ describe("TaskGraph repair retry witness", () => {
       attempt({ key: "repair-1", taskId: "repair-task-1", context: projectHistory([old]) }),
       attempt({ key: "repair-2", taskId: "repair-task-2", context: projectHistory([old]) }),
     ] })
-    await expect(assertTaskGraphRepairRetryHasProgress({ ...options, input: scheduleInput(), rootTarget: options.target,
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ ...options, input: scheduleInput(), rootTarget: options.target,
       currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined }))
-      .rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+      .resolves.toMatchObject({ exhaustedCriterionIds: ["membership"] })
   })
 
   it("treats a reordered projection as the same per-key evidence", async () => {
@@ -236,8 +236,8 @@ describe("TaskGraph repair retry witness", () => {
       attempt({ key: "repair-2", taskId: "repair-task-2", context: history, dependsOn: ["scout-b", "scout-a"] })]
     const { client } = queryClient({ dependencies: [scoutA, scoutB] })
     const proposal = { ...scheduleInput().proposal.nodes[0]!, dependsOn: ["scout-a", "scout-b"] }
-    await expect(assertTaskGraphRepairRetryHasProgress({ client, input: scheduleInput(), rootTarget: target, proposal, graphNodes, priorAttempts: attempts,
-      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ client, input: scheduleInput(), rootTarget: target, proposal, graphNodes, priorAttempts: attempts,
+      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).resolves.toMatchObject({ exhaustedCriterionIds: ["membership"] })
   })
 
   it("requires fresh proof for every criterion in a grouped repair", async () => {
@@ -254,14 +254,50 @@ describe("TaskGraph repair retry witness", () => {
     const graphNodes = [node({ key: "scout-a", taskId: "scout-task-a", templateId: "scout" }),
       node({ key: "scout-b", taskId: "scout-task-b", templateId: "scout" }), target]
     const history = projectHistory([sourceA, sourceB])
-    const attempts = [attempt({ key: "repair-1", taskId: "repair-task-1", repairOf: relation, context: history }),
-      attempt({ key: "repair-2", taskId: "repair-task-2", repairOf: relation, context: history })]
+    const attempts = [attempt({ key: "repair-1", taskId: "repair-task-1", repairOf: relation, dependsOn: ["scout-a", "scout-b"], context: history }),
+      attempt({ key: "repair-2", taskId: "repair-task-2", repairOf: relation, dependsOn: ["scout-a", "scout-b"], context: history })]
     const currentA = scoutDependency("scout-a", "scout-task-a", "job-a-new", "c".repeat(64))
     const { client } = queryClient({ dependencies: [currentA, sourceB] })
     const input = scheduleInput(["scout-a", "scout-b"])
     const proposal = { ...input.proposal.nodes[0]!, repairOf: relation }
-    await expect(assertTaskGraphRepairRetryHasProgress({ client, input, rootTarget: target, proposal, graphNodes, priorAttempts: attempts,
-      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ client, input, rootTarget: target, proposal, graphNodes, priorAttempts: attempts,
+      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined }))
+      .resolves.toEqual({ exhaustedCriterionIds: ["membership-b"], canReportPositions: false })
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ client, input, rootTarget: target, proposal, graphNodes, priorAttempts: attempts,
+      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined }))
+      .resolves.toEqual({ exhaustedCriterionIds: ["membership-b"], canReportPositions: false })
+  })
+
+  it("reuses one exact consumed-input proof for grouped criteria at the same checkpoint", async () => {
+    const relation = { ...repairRelation, criterionIds: ["membership-a", "membership-b"] }
+    const verification = { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst" as const,
+      criteria: ["membership-a", "membership-b"].map(id => ({ id,
+        check: { kind: "findings_from_scout_dependency" as const, dependencyNodeKey: "scout-source" } })) }
+    const source = node({ key: "scout-source", taskId: "scout-task", templateId: "scout" })
+    const target = node({ key: "target", taskId: "target-task", templateId: "analyst", verification })
+    const graphNodes = [source, target], input = scheduleInput()
+    const proposal = { ...input.proposal.nodes[0]!, repairOf: relation }
+    const old = scoutDependency("scout-source", "scout-task", "job-old")
+    const attempts = [attempt({ key: "repair-1", taskId: "repair-task-1", repairOf: relation, context: projectHistory([old]), checkpoint: { inputThroughSequence: 3n } }),
+      attempt({ key: "repair-2", taskId: "repair-task-2", repairOf: relation, context: projectHistory([old]), checkpoint: { inputThroughSequence: 5n } })]
+    const { client, query } = queryClient({ dependencies: [old], consumedInput: true })
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ client, input, rootTarget: target, proposal, graphNodes, priorAttempts: attempts,
+      currentInputCheckpoint: { inputThroughSequence: 9n }, sourceInputCheckpointByNodeKey: new Map([
+        ["repair-1", { inputThroughSequence: 3n }], ["repair-2", { inputThroughSequence: 5n }],
+      ]) })).resolves.toEqual({ exhaustedCriterionIds: [], canReportPositions: true })
+    expect(query.mock.calls.filter(([sql]) => sql.includes("WITH current_step AS MATERIALIZED"))).toHaveLength(1)
+    expect(query).toHaveBeenCalledTimes(1)
+  })
+
+  it("withholds positional feedback when provenance is future-dated or mismatched", async () => {
+    const options = retryOptions({ currentInputCheckpoint: { inputThroughSequence: 9n }, checkpointByNode: new Map([
+      ["repair-1", { inputThroughSequence: 3n }], ["repair-2", { inputThroughSequence: 10n }],
+    ]) })
+    const input = scheduleInput()
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ ...options, input, rootTarget: options.target,
+      currentInputCheckpoint: { inputThroughSequence: 9n },
+      sourceInputCheckpointByNodeKey: new Map([["repair-1", { inputThroughSequence: 3n }], ["repair-2", { inputThroughSequence: 10n }]]) }))
+      .resolves.toEqual({ exhaustedCriterionIds: ["membership"], canReportPositions: false })
   })
 
   it("counts nested repair attempts against their original target and criterion", async () => {
@@ -277,18 +313,18 @@ describe("TaskGraph repair retry witness", () => {
     const input = scheduleInput()
     const proposal = { ...input.proposal.nodes[0]!, repairOf: { ...repairRelation, nodeKey: second.key, taskId: second.taskId! } }
     const { client } = queryClient({ dependencies: [source] })
-    await expect(assertTaskGraphRepairRetryHasProgress({ client, input, rootTarget: target, proposal, graphNodes, priorAttempts: attempts,
-      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ client, input, rootTarget: target, proposal, graphNodes, priorAttempts: attempts,
+      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).resolves.toMatchObject({ exhaustedCriterionIds: ["membership"] })
   })
 
   it("rejects current dependency rows outside the exact owner and task identity", async () => {
     const current = scoutDependency("scout-source", "scout-task", "job-new", "b".repeat(64))
     const options = retryOptions({ dependencies: [current], rowScope: { userId: "foreign-user" } })
-    await expect(assertTaskGraphRepairRetryHasProgress({ ...options, input: scheduleInput(), rootTarget: options.target,
-      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ ...options, input: scheduleInput(), rootTarget: options.target,
+      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).resolves.toMatchObject({ exhaustedCriterionIds: ["membership"] })
     const wrongTask = retryOptions({ dependencies: [current], rowIdByKey: { "scout-source": "different-task" } })
-    await expect(assertTaskGraphRepairRetryHasProgress({ ...wrongTask, input: scheduleInput(), rootTarget: wrongTask.target,
-      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ ...wrongTask, input: scheduleInput(), rootTarget: wrongTask.target,
+      currentInputCheckpoint: undefined, sourceInputCheckpointByNodeKey: undefined })).resolves.toMatchObject({ exhaustedCriterionIds: ["membership"] })
   })
 
   it("does not treat a newer cursor with no consumed Root input receipt as progress", async () => {
@@ -297,10 +333,10 @@ describe("TaskGraph repair retry witness", () => {
       attempts: [attempt({ key: "repair-1", taskId: "repair-task-1", context: projectHistory([source]), checkpoint: { inputThroughSequence: 3n } }),
         attempt({ key: "repair-2", taskId: "repair-task-2", context: projectHistory([source]), checkpoint: { inputThroughSequence: 5n } })] })
     const input = scheduleInput()
-    await expect(assertTaskGraphRepairRetryHasProgress({ ...options, input, rootTarget: options.target,
+    await expect(collectTaskGraphRepairRetryExhaustedCriteria({ ...options, input, rootTarget: options.target,
       currentInputCheckpoint: { inputThroughSequence: 9n },
       sourceInputCheckpointByNodeKey: new Map([["repair-1", { inputThroughSequence: 3n }], ["repair-2", { inputThroughSequence: 5n }]]) }))
-      .rejects.toMatchObject({ code: "task_graph_repair_retry_exhausted" })
+      .resolves.toMatchObject({ exhaustedCriterionIds: ["membership"] })
     const query = options.query.mock.calls.find(([sql]) => sql.includes("WITH current_step AS MATERIALIZED"))
     expect(query?.[0]).toContain('input."status" = \'consumed\'')
     expect(query?.[0]).toContain('input."cancelledAt" IS NULL')

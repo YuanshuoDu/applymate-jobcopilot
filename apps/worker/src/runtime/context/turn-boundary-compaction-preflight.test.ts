@@ -5,9 +5,11 @@ import type { CompactionItemRecord, CompactionSource } from "./context-compactio
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import type { TurnLease } from "../turns/lease.js"
 import type { CanonicalTurnState } from "../canonical-turn-state.js"
+import type { ObjectivePlanningPersonaSnapshotEstimate } from "./objective-planning-persona-memory-pg.js"
 import { projectSelectedJobMemory } from "./selected-job-memory.js"
 import { collectCompactionState } from "./context-compaction-collector.js"
 import { estimateDiscoveryPersonaContextTokens, estimateMaximumDiscoveryPersonaContextTokens } from "./discovery-persona-context-blocks.js"
+import { estimateMaximumObjectivePlanningPersonaContextTokens } from "./objective-planning-persona-memory.js"
 
 const source: CompactionSource = {
   state: {
@@ -135,6 +137,43 @@ describe("turn-boundary context compaction preflight", () => {
     expect(runner).toHaveBeenCalledWith(expect.objectContaining({
       additionalInputTokens: estimateMaximumDiscoveryPersonaContextTokens(),
     }))
+  })
+
+  it("reserves the persisted or maximum objective-planning snapshot tokens before compaction", async () => {
+    const readObjectiveMemory = vi.fn(async (): Promise<ObjectivePlanningPersonaSnapshotEstimate> => ({ kind: "accepted", estimatedTokens: 61 }))
+    const runner = vi.fn(async () => ({ status: "compacted" }))
+    const preflight = createTurnBoundaryMemoryPreflight({
+      enabled: true, signal: new AbortController().signal, pool: { connect: vi.fn() } as unknown as Pick<pg.Pool, "connect">,
+      scope: { userId: "user-1" }, owner, lease, rootTaskId: "root-1", rootAttemptCount: 1,
+      discoveryPersonaMemoryEnabled: false, objectivePlanningPersonaMemoryEnabled: true, model: model(), runner,
+      readObjectiveMemory, reload: async () => state(),
+    })
+    await preflight.compact()
+    expect(readObjectiveMemory).toHaveBeenCalledOnce()
+    expect(readObjectiveMemory).toHaveBeenCalledWith(expect.anything(), { scope: { userId: "user-1" }, lease, rootTaskId: "root-1", rootAttemptCount: 1 })
+    expect(runner).toHaveBeenCalledWith(expect.objectContaining({ additionalInputTokens: 61 }))
+
+    readObjectiveMemory.mockResolvedValueOnce({ kind: "absent" })
+    runner.mockClear()
+    await preflight.compact()
+    expect(runner).toHaveBeenCalledWith(expect.objectContaining({ additionalInputTokens: estimateMaximumObjectivePlanningPersonaContextTokens() }))
+  })
+
+  it("skips compaction on objective-memory overflow and does not read it when disabled", async () => {
+    const readObjectiveMemory = vi.fn(async () => ({ kind: "overflow" as const }))
+    const runner = vi.fn(async () => ({ status: "compacted" }))
+    const create = (enabled: boolean) => createTurnBoundaryMemoryPreflight({
+      enabled: true, signal: new AbortController().signal, pool: { connect: vi.fn() } as unknown as Pick<pg.Pool, "connect">,
+      scope: { userId: "user-1" }, owner, lease, rootTaskId: "root-1", rootAttemptCount: 1,
+      discoveryPersonaMemoryEnabled: false, objectivePlanningPersonaMemoryEnabled: enabled, model: model(), runner,
+      readObjectiveMemory, reload: async () => state(),
+    })
+    await expect(create(true).compact()).resolves.toEqual({ status: "skipped" })
+    expect(runner).not.toHaveBeenCalled()
+    readObjectiveMemory.mockClear()
+    await create(false).compact()
+    expect(readObjectiveMemory).not.toHaveBeenCalled()
+    expect(runner).toHaveBeenCalledWith(expect.not.objectContaining({ additionalInputTokens: expect.anything() }))
   })
 
   it("keeps overflow fail-closed and avoids memory reads when ineligible", async () => {

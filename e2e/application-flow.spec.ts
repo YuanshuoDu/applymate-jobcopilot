@@ -253,6 +253,12 @@ async function install(page: Page, options: { stale?: boolean; taskCheckpoint?: 
       if (pathname === '/api/agent/automations') return json(route, { automations: [] })
       if (pathname === '/api/agent/health') return json(route, { successRate: 100, captchaRate: 0, avgDurationMs: 1000, patternCacheRate: 100, last24hRuns: 1 })
       if (pathname === '/api/agent/sessions') return json(route, options.twoJobQuestions ? { sessions: ['session-a', 'session-b'].map(id => ({ id, goal: 'Fixture application task', status: 'waiting_for_user', updatedAt: time })), lastOpenedSessionId: 'session-a' } : { sessions: [{ id: 'original-session', goal: 'Fixture application task', status: 'waiting_for_approval', updatedAt: time }], lastOpenedSessionId: 'original-session' })
+      const expectedRootWaitStatusPath = options.twoJobQuestions
+        ? /^\/api\/agent\/sessions\/session-[ab]\/root-budget-wait$/.test(pathname)
+        : pathname === '/api/agent/sessions/original-session/root-budget-wait'
+      if (request.method() === 'GET' && expectedRootWaitStatusPath) {
+        return json(route, { rootBudgetWaitStatus: null })
+      }
       if (options.twoJobQuestions && /^\/api\/agent\/sessions\/session-[ab](?:\/|$)/.test(pathname)) {
         const id = pathname.split('/')[4], prefix = `/api/agent/sessions/${id}`
         const questionId = id === 'session-a' ? 'question-a' : 'question-b'
@@ -6506,6 +6512,9 @@ test('opening the related Agent session does not read a stale session from the U
   await expect(page.locator('[data-agent-approval-ledger="true"]')).toBeVisible()
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
   expect(state.requestOwners).toContainEqual({ path: '/api/me/agent-search-footprint-memory', method: 'GET', userId: 'fixture-user' })
+  const rootWaitReads = state.agentRequests.filter(item => item.path.endsWith('/root-budget-wait'))
+  expect(rootWaitReads.length).toBeGreaterThan(0)
+  expect(rootWaitReads.every(item => item.path === '/api/agent/sessions/original-session/root-budget-wait' && item.method === 'GET')).toBe(true)
   expect(state.agentRequests.some(item => item.path.startsWith('/api/agent/sessions/stale-session'))).toBe(false)
   expect(state.agentRequests.filter(item => item.method === 'POST')).toEqual([])
   expect(state.writes).toEqual([])

@@ -27,9 +27,25 @@ const discoveryPersonaMemory = vi.hoisted(() => {
       ? { kind: "accepted" as const, estimatedTokens: compaction.estimatedTokens }
       : compaction.kind === "absent" ? { kind: "absent" as const } : { kind: "overflow" as const }) }
 })
+const objectivePersonaMemory = vi.hoisted(() => {
+  const state: { kind: "accepted" | "overflow" } = { kind: "accepted" }
+  const compaction: { kind: "accepted" | "absent" | "overflow"; estimatedTokens: number } = { kind: "accepted", estimatedTokens: 83 }
+  const projection = { schemaVersion: "applymate.objective-planning-persona-projection.v1" as const, purpose: "objective_planning" as const,
+    facts: [{ factId: "objective-fact-1", key: "target_location", label: "Target location", category: "preferences", source: "manual",
+      value: "PRIVATE_OBJECTIVE_REQUEST_SENTINEL", normalizedValue: "private_objective_request_sentinel", updatedAt: "2026-10-24T12:00:00.000Z" }] }
+  return { state, compaction, projection,
+    load: vi.fn(async () => state.kind === "accepted" ? { kind: "accepted" as const, projection }
+      : { kind: "overflow" as const, reason: "byte_limit" as const, observedFactCount: 1, canonicalUtf8Bytes: 9000 }),
+    read: vi.fn(async () => compaction.kind === "accepted" ? { kind: "accepted" as const, estimatedTokens: compaction.estimatedTokens }
+      : compaction.kind === "absent" ? { kind: "absent" as const } : { kind: "overflow" as const }) }
+})
 vi.mock("./context/discovery-persona-facts-pg.js", () => ({
   loadOrCreateDiscoveryPersonaSnapshot: discoveryPersonaMemory.load,
   readDiscoveryPersonaSnapshotForCompaction: discoveryPersonaMemory.read,
+}))
+vi.mock("./context/objective-planning-persona-memory-pg.js", () => ({
+  loadOrCreateObjectivePlanningPersonaSnapshot: objectivePersonaMemory.load,
+  readObjectivePlanningPersonaSnapshotForCompaction: objectivePersonaMemory.read,
 }))
 vi.mock("./context/root-task-history-direct-store.js", () => ({ createPgDirectRootTaskHistoryStore: () => rootTaskHistory }))
 beforeEach(() => {
@@ -42,6 +58,13 @@ beforeEach(() => {
   discoveryPersonaMemory.compaction.estimatedTokens = 137
   discoveryPersonaMemory.load.mockClear()
   discoveryPersonaMemory.read.mockClear()
+  objectivePersonaMemory.state.kind = "accepted"
+  objectivePersonaMemory.compaction.kind = "accepted"
+  objectivePersonaMemory.compaction.estimatedTokens = 83
+  objectivePersonaMemory.projection.facts[0]!.value = "PRIVATE_OBJECTIVE_REQUEST_SENTINEL"
+  objectivePersonaMemory.projection.facts[0]!.normalizedValue = "private_objective_request_sentinel"
+  objectivePersonaMemory.load.mockClear()
+  objectivePersonaMemory.read.mockClear()
 })
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks() })
 
@@ -66,6 +89,12 @@ import { SCHEDULED_TASKGRAPH_CONTINUATION_RECEIPT_SCHEMA, scheduledTaskGraphStab
 import type { ScheduledPipelineCandidateStore } from "./subagents/scheduled-pipeline-candidate-store.js"
 import type { TurnEngineEvent, TurnEngineStore } from "./turns/turn-engine-types.js"
 import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
+import { TASK_GRAPH_RECOVERY_REVISION } from "./turns/completion-recovery-context.js"
+import { isObjectiveLastSlotRepairContext, withObjectiveLastSlotRepairContext } from "./turns/task-graph-last-slot-repair-guidance.js"
+import { mergeTaskGraphCurrentObservation } from "./canonical-turn-task-graph-context.js"
+import { TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON } from "./subagents/task-graph-child-deadline.js"
+import { buildModelRequest } from "./turns/turn-engine-messages.js"
+import * as turnExecutionModelStepModule from "./turns/turn-execution-model-step.js"
 import { createCanonicalTurnRuntime as createCanonicalTurnRuntimeImpl, type CanonicalTurnRuntimeOptions } from "./canonical-turn-runtime.js"
 import { assertSessionTerminalAdmission } from "./session-gate.js"
 import * as objectiveTailorRuntimeModule from "./objective-tailor-runtime.js"
@@ -79,6 +108,7 @@ import { loadCanonicalTurnState } from "./canonical-turn-state.js"
 import { priorConversation } from "./canonical-steering-markers.js"
 import { projectSelectedJobMemory, type SelectedJobMemoryNode } from "./context/selected-job-memory.js"
 import { discoveryPersonaContextBlocks, estimateMaximumDiscoveryPersonaContextTokens } from "./context/discovery-persona-context-blocks.js"
+import { objectivePlanningPersonaContextBlocks, estimateMaximumObjectivePlanningPersonaContextTokens } from "./context/objective-planning-persona-memory.js"
 import type { ValidatedSelectedJobHistoryOutcome } from "./context/selected-job-history.js"
 import { TurnEngine } from "./turns/turn-engine.js"
 import { createCoordinationTools, createWorkerToolRuntime, InMemoryToolLifecycleSink, ToolLifecycle, ToolRegistry, ToolRouter, type CoordinationStore, type CoordinationTaskView, type DurableWaitPort } from "./tools/index.js"
@@ -86,10 +116,12 @@ import { executeAgentList } from "./tools/task-graph-result-page-executor.js"
 import type { CoordinationExecutorOptions } from "./tools/coordination-executors.js"
 import type { RuntimeToolDefinition, ToolExecutionContext } from "./tools/types.js"
 import { ROOT_TASK_VERIFICATION_REQUIREMENTS_OBSERVATION_ID } from "./context/root-task-goal-criteria-context.js"
+import { rootTaskHistoryObjectiveDigest } from "./context/root-task-history-fence.js"
 import { createPgRootTaskStore } from "./subagents/root-task-store.js"
 import { reclaimExpiredTurns } from "./turns/recovery-scanner.js"
 import { runTurnJob } from "./turns/turn-queue.js"
-import type { TurnLease } from "./turns/lease.js"
+import { TurnLeaseError, type TurnLease } from "./turns/lease.js"
+import { createPgTurnEngineStore } from "./turns/turn-engine-store.js"
 import { InterruptRequestedError } from "./interrupt/registry.js"
 import { resolveProductionAgentFlags, type ProductionAgentFlags } from "./production-agent-flags.js"
 import { nativeCoordinationReceipts } from "./canonical-turn-native-graph-context.js"
@@ -313,11 +345,13 @@ function rootStore() {
 }
 
 /** Gives planning-enabled runtime fakes a valid, empty reconciliation ledger instead of bypassing its SQL guard. */
-function emptyPlanningLedgerPool(base?: Pick<pg.Pool, "connect"> & Partial<Pick<pg.Pool, "query">>): pg.Pool {
+function emptyPlanningLedgerPool(base?: Pick<pg.Pool, "connect"> & Partial<Pick<pg.Pool, "query">>,
+  forwardToBase?: (sql: string) => boolean): pg.Pool {
   const connect = vi.fn(async () => {
     const downstream = base ? await base.connect() : undefined
     let scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", attempt: 1 }
     const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+      if (downstream && forwardToBase?.(sql)) return downstream.query(sql, values as never)
       if (sql.includes('SELECT "id" FROM "agent_sessions"')) return { rows: [{ id: values[0] }], rowCount: 1 }
       if (sql.includes('SELECT session."id" FROM "agent_sessions"')) return { rows: [{ id: values[0] }], rowCount: 1 }
       if (sql.includes('SELECT "id" FROM "agent_turns"') && !sql.includes('SELECT turn."input"')) return { rows: [{ id: values[0] }], rowCount: 1 }
@@ -695,9 +729,8 @@ async function taskGraphRootSurface(
   emitToolCall = true,
   scheduledAutomation = false,
   objectiveProgressOrBoundaryOptions?: Readonly<{
-    graph: TaskGraphCurrentState
-    templates: Readonly<Record<string, TaskGraphTaskTemplate>>
-  }> | Readonly<{
+    graph?: TaskGraphCurrentState
+    templates?: Readonly<Record<string, TaskGraphTaskTemplate>>
     enabled?: boolean
     runner?: NonNullable<CanonicalTurnRuntimeOptions["turnBoundaryCompactionRunner"]>
     stateLoader?: NonNullable<CanonicalTurnRuntimeOptions["stateLoader"]>
@@ -705,15 +738,15 @@ async function taskGraphRootSurface(
     authorizeUsage?: NonNullable<CanonicalTurnRuntimeOptions["authorizeUsage"]>
     providerToolSchemas?: true
     pool?: pg.Pool
+    turnEngineStoreFactory?: NonNullable<CanonicalTurnRuntimeOptions["turnEngineStoreFactory"]>
   }>,
   requestCapture?: HarnessModelRequest[],
   objectiveTaskGraphMode = false,
   objectiveTaskGraphUnavailable?: "coordination" | "child" | "wait",
 ) {
-  const objectiveProgressFixture = objectiveProgressOrBoundaryOptions && "graph" in objectiveProgressOrBoundaryOptions
-    ? objectiveProgressOrBoundaryOptions : undefined
-  const boundaryOptions = objectiveProgressOrBoundaryOptions && "graph" in objectiveProgressOrBoundaryOptions
-    ? {} : objectiveProgressOrBoundaryOptions ?? {}
+  const objectiveProgressFixture = objectiveProgressOrBoundaryOptions?.graph && objectiveProgressOrBoundaryOptions.templates
+    ? { graph: objectiveProgressOrBoundaryOptions.graph, templates: objectiveProgressOrBoundaryOptions.templates } : undefined
+  const boundaryOptions = objectiveProgressOrBoundaryOptions ?? {}
   const requests: HarnessModelRequest[] = []
   const events: RuntimeEvent[] = []
   const contexts: StepContext[] = []
@@ -783,7 +816,7 @@ async function taskGraphRootSurface(
         resume: { nextOrdinal: 1, stepCount: 1, toolCallCount: 1, inputThroughSequence: 0n, consumedInputIds: [], usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 } },
       } : {}),
     })),
-    rootTaskStore: roots as never, turnEngineStoreFactory: (_pool, guard) => { terminalGuard = guard; return store(events) },
+    rootTaskStore: roots as never, turnEngineStoreFactory: boundaryOptions.turnEngineStoreFactory ?? ((_pool, guard) => { terminalGuard = guard; return store(events) }),
     contextBuilderFactory: ({ scope }) => {
       const builder = objectiveProgressFixture ? new StepContextBuilder({
         scope,
@@ -3173,6 +3206,7 @@ describe("createCanonicalTurnRuntime", () => {
     const steerText = "Prioritize the newly accepted Dublin direction"
     const fingerprint = { toolCallId: "already-completed-list", toolName: "agent.list", toolVersion: "1", status: "completed", errorCode: null }
     const toolOutput = { tasks: [{ taskId: "already-listed-task", status: "completed" }] }
+    const adapter = model(() => [])
     const original: StoredAgentInput = {
       id: "original-input", sessionId: lease.sessionId, targetTurnId: lease.turnId, userId: lease.userId,
       clientMessageId: "objective-start", content: [{ type: "text", text: goal }], delivery: "follow_up", status: "consumed",
@@ -3183,7 +3217,7 @@ describe("createCanonicalTurnRuntime", () => {
       acceptedSequence: 13n, consumedByStepId: "unadmitted-step", content: [{ type: "text", text: steerText }] }
     const previous = { id: original.consumedByStepId!, taskId: rootTaskId, ordinal: 0, attempt: 1, status: "completed",
       errorCode: null, finishReason: "tool_calls", inputThroughSequence: "6", consumedInputIds: [original.id],
-      inputTokens: 7, outputTokens: 3, estimatedCostUsd: "0" }
+      inputTokens: 7, outputTokens: 3, estimatedCostUsd: "0", modelProfileSnapshot: adapter.profile }
     const eventScope = { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, taskId: rootTaskId, actor: "orchestrator", itemId: null }
     const fixtureAgendaContext = { schemaVersion: "agent-harness.v2" as const, sessionId: lease.sessionId, turnId: lease.turnId,
       stepId: previous.id, consumedInputIds: previous.consumedInputIds, inputThroughSequence: 6n, blocks: [], canonicalJson: "{}", taskGraphRevision: 1 }
@@ -3207,103 +3241,258 @@ describe("createCanonicalTurnRuntime", () => {
       effect?: "model" | "item" | "wait"
       missingSteer?: boolean
       childAt?: "between" | "later"
+      firstCut?: boolean | "after-agenda"
+      firstStep?: boolean
     } = {}) {
-      const latest = { ...previous, id: accepted.consumedByStepId!, ordinal: options.childAt === "between" ? 2 : 1,
-        status: "streaming", finishReason: null, inputThroughSequence: "13", consumedInputIds: [accepted.id], inputTokens: 0, outputTokens: 0 }
+      const inputToConsume = options.firstStep ? original : accepted
+      const turnInput = { goal, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, content: original.content, clientMessageId: original.clientMessageId, ...options.domainBinding }
+      let latest = { ...previous, id: accepted.consumedByStepId!, ordinal: options.firstStep ? 0 : options.childAt === "between" ? 2 : 1,
+        status: "streaming", finishReason: null, inputThroughSequence: String(inputToConsume.acceptedSequence),
+        consumedInputIds: [inputToConsume.id], inputTokens: 0, outputTokens: 0 }
       const childStep = { ...latest, id: "independent-child-step", taskId: "scout-child",
         ordinal: options.childAt === "between" ? 1 : 7, consumedInputIds: [] }
+      const durableSteps = [...(options.firstStep ? [] : [previous]), ...(options.firstCut ? [] : [latest]), ...(options.childAt ? [childStep] : [])]
+      const expectedOrdinal = Math.max(-1, ...durableSteps.map(step => step.ordinal)) + 1
+      const turnStarted = { ...eventScope, id: "turn-start", type: "turn.started", sequence: "2", correlationId: lease.turnId,
+        idempotencyKey: prefix + "turn-started", payload: { goal, taskId: rootTaskId, rootTaskId }, causationId: null }
       const start = { ...eventScope, id: "successor-start", type: "step.started", sequence: "12", correlationId: latest.id,
         idempotencyKey: prefix + "step-started:" + latest.id, payload: { stepId: latest.id, ordinal: latest.ordinal, taskId: rootTaskId } }
+      const durableEvents: Record<string, unknown>[] = options.firstStep ? [turnStarted] : [...previousEvents]
+      const durableOutbox: Record<string, unknown>[] = []
+      if (!options.firstCut) durableEvents.push(start)
+      let durableSteer: StoredAgentInput = options.firstCut
+        ? { ...inputToConsume, status: "accepted", consumedByStepId: null, consumedAt: null }
+        : { ...inputToConsume, consumedByStepId: latest.id }
+      let activeLease: TurnLease | null = restartLease
+      let sequence = options.firstCut ? options.firstStep ? 6n : 11n : 13n
+      let cutAfterAgenda: (() => void) | undefined
+      const allocated: string[] = []
       const turn = { id: lease.turnId, userId: lease.userId, sessionId: lease.sessionId, rootTaskId,
         source: "user", executionMode: "canonical_task_graph", status: "in_progress", leaseOwnerId: restartLease.ownerId,
         leaseVersion: restartLease.leaseVersion, leaseExpiresAt: restartLease.leaseExpiresAt, createdAt: restartLease.leaseStartedAt,
-        input: { goal, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, content: original.content, clientMessageId: original.clientMessageId, ...options.domainBinding },
-        contextSnapshotId: null, budgetSnapshot: { limits: { maxSteps: 4 } }, modelProfileSnapshot: {}, toolPolicySnapshot: {},
+        input: turnInput, contextSnapshotId: null, budgetSnapshot: { limits: { maxSteps: options.firstStep ? 1 : options.firstCut ? 3 : 4 } },
+        modelProfileSnapshot: {}, toolPolicySnapshot: {},
       }
-      const allSteps = options.childAt ? [previous, latest, childStep] : [previous, latest]
-      const expectedOrdinal = Math.max(...allSteps.map(step => step.ordinal)) + 1
       const storedItems = [
         { id: "completed-tool", stepId: previous.id, taskId: rootTaskId, type: "tool_call", status: "completed", revision: 1,
           content: { ...fingerprint, input: { includeTerminal: true } } },
         { id: "completed-output", stepId: previous.id, taskId: rootTaskId, type: "tool_result", status: "completed", revision: 1,
           content: { ...fingerprint, output: toolOutput } },
       ]
+      const stageQueries: string[] = []
       const outcome = (rows: readonly unknown[] = []) => ({ rows, rowCount: rows.length })
       const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+        if (sql === "COMMIT") return { rows: [], rowCount: 0, command: "COMMIT" }
+        if (sql.includes('FROM "agent_wait_conditions"') && sql.includes('"status" IN (\'ready\', \'timed_out\', \'interrupted\')')) {
+          expect(values).toEqual([lease.userId, lease.sessionId, lease.turnId, rootTaskId])
+          return outcome()
+        }
+        if (sql.includes('AS "pendingApproval"')) return outcome([{ pendingApproval: false, pendingWait: false }])
+        if (sql.includes('SELECT wait."id" FROM "agent_wait_conditions"')) return outcome()
+        if (sql.includes('SELECT turn."id" FROM "agent_turns" AS turn')
+          && sql.includes('turn."executionMode" = \'canonical_task_graph\'') && sql.includes('event."type" = \'cognitive.agenda\'')) {
+          expect(values).toEqual([lease.turnId, lease.sessionId, lease.userId, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind])
+          const currentAgenda = durableEvents.some(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE)
+          const streamingRoot = durableSteps.some(step => step.taskId === rootTaskId
+            && (step.status === "streaming" || step.status === "interrupted" && step.errorCode === "agenda_superseded_by_steer"))
+          stageQueries.push(`agenda-hint:${currentAgenda && streamingRoot}`)
+          return outcome(currentAgenda && streamingRoot ? [{ id: lease.turnId }] : [])
+        }
+        if (sql.includes('input."delivery" = \'steer\'') && sql.includes('input."acceptedSequence" > $4')) return outcome()
+        if (sql.includes('AND "acceptedSequence" > $4') && sql.includes('"delivery" = \'steer\'')) return outcome()
         if (sql.includes('AS started')) {
-          expect(values.slice(0, 9)).toEqual([lease.sessionId, lease.turnId, rootTaskId, latest.id, latest.ordinal, "13", '["latest-steer"]', "11", start.idempotencyKey])
+          stageQueries.push("pre-agenda-start")
+          const currentStart = durableEvents.find(event => event.idempotencyKey === prefix + "step-started:" + latest.id)
+          expect(values.slice(0, 9)).toEqual([lease.sessionId, lease.turnId, rootTaskId, latest.id, latest.ordinal, latest.inputThroughSequence,
+            JSON.stringify(latest.consumedInputIds), options.firstStep ? "0" : "11", currentStart?.idempotencyKey])
           expect(sql).toContain('(other."taskId" IS NULL OR other."taskId" = $3)')
           expect(sql).toContain('later."correlationId" = $4')
           expect(sql).toContain('item."stepId" = $4')
           expect(sql).toContain('wait."stepId" = $4')
-          return outcome(options.effect ? [] : [start])
+          return outcome(options.effect ? [] : currentStart ? [{ ...currentStart, modelProfileSnapshot: latest.modelProfileSnapshot }] : [])
         }
         if (sql.includes('AS "acceptedUserMessage"')) {
-          expect(values).toEqual([lease.sessionId, lease.turnId, lease.userId, latest.id, [accepted.id], 2])
-          return outcome(options.missingSteer ? [] : [{ ...accepted, liveConsumption: true, acceptedUserMessage: true,
-            acceptedPayload: { inputId: accepted.id, clientMessageId: accepted.clientMessageId, source: "user", disposition: "steered", delivery: "steer" } }])
+          expect(values).toEqual([lease.sessionId, lease.turnId, lease.userId, latest.id, latest.consumedInputIds, latest.consumedInputIds.length + 1])
+          return outcome(options.missingSteer ? [] : [{ ...durableSteer, liveConsumption: true, acceptedUserMessage: true,
+            originalContentMatches: durableSteer.delivery === "follow_up",
+            acceptedPayload: { inputId: durableSteer.id, clientMessageId: durableSteer.clientMessageId, source: "user",
+              disposition: durableSteer.delivery === "follow_up" ? "started" : "steered", delivery: durableSteer.delivery } }])
         }
         if (sql.includes('FROM "agent_turns" WHERE "id" = $1') && sql.includes('"leaseOwnerId"')) {
-          expect(values.slice(0, 5)).toEqual([lease.turnId, lease.sessionId, lease.userId, restartLease.ownerId, restartLease.leaseVersion])
-          return outcome([turn])
+          expect(values.slice(0, 5)).toEqual([lease.turnId, lease.sessionId, lease.userId, activeLease?.ownerId, activeLease?.leaseVersion])
+          return activeLease ? outcome([{ ...turn, leaseOwnerId: activeLease.ownerId, leaseVersion: activeLease.leaseVersion,
+            leaseExpiresAt: activeLease.leaseExpiresAt }]) : outcome()
         }
         if (sql.includes('SELECT active_turn."createdAt" FROM "agent_turns"')) {
           expect(values).toEqual([lease.turnId, lease.userId, lease.sessionId])
           return outcome([{ createdAt: turn.createdAt }])
         }
-        if (sql.includes('MAX("ordinal")')) return outcome([{ maxOrdinal: expectedOrdinal - 1 }])
-        if (sql.includes('FROM "agent_steps" WHERE "turnId"')) return outcome(allSteps.filter(step => step.taskId === rootTaskId))
-        if (sql.includes('FROM "agent_items" WHERE "turnId"') && sql.includes("'tool_result'")) return outcome(storedItems)
+        if (sql.includes('MAX("ordinal")')) {
+          const maxOrdinal = durableSteps.length ? Math.max(...durableSteps.map(step => step.ordinal)) : null
+          return outcome([{ maxOrdinal, ordinal: (maxOrdinal ?? -1) + 1 }])
+        }
+        if (sql.includes('FROM "agent_steps" WHERE "turnId"')) return outcome(durableSteps.filter(step => step.taskId === rootTaskId))
+        if (sql.includes('FROM "agent_items" WHERE "turnId"') && sql.includes("'tool_result'")) return outcome(options.firstStep ? [] : storedItems)
         if (sql.includes('event_session."userId" AS "userId"')) return outcome(options.effect === "model"
-          ? [...previousEvents, { ...eventScope, id: "admitted-model", type: "model.started", sequence: "14", correlationId: latest.id,
+          ? [...durableEvents, { ...eventScope, id: "admitted-model", type: "model.started", sequence: "14", correlationId: latest.id,
             idempotencyKey: prefix + "model-started:" + latest.id, payload: { taskId: rootTaskId, provider: "fixture", model: "fixture" } }]
-          : previousEvents)
+          : durableEvents)
         if (sql.includes('SELECT "id" FROM "agent_inputs" WHERE "targetTurnId"')) return outcome([{ id: original.id }])
+        if (sql.includes('ORDER BY event."sequence" LIMIT 3')) {
+          stageQueries.push("agenda-predecessor")
+          const stepId = String(values[2])
+          return outcome(durableEvents.filter(event => (event.type === COGNITIVE_AGENDA_EVENT_TYPE || event.type === "step.completed")
+            && (event.correlationId === stepId || event.idempotencyKey === prefix + cognitiveAgendaReceiptIdempotencyKey(stepId)
+              || event.idempotencyKey === prefix + "step-completed:" + stepId))
+            .sort((left, right) => Number(left.sequence) - Number(right.sequence)))
+        }
+        if (sql.includes('ORDER BY event."sequence" LIMIT 2')) {
+          stageQueries.push("stored-agenda")
+          const stepId = String(values[3]), idempotencyKey = String(values[4])
+          return outcome(durableEvents.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE
+            && (event.correlationId === stepId || event.idempotencyKey === idempotencyKey)))
+        }
+        if (sql.includes('FROM "agent_outbox" AS binding') && sql.includes('agenda."type" = \'cognitive.agenda\'')) {
+          const receipts = durableOutbox.filter(row => row.id === values[6] || row.idempotencyKey === values[7])
+          const agendaEvent = durableEvents.find(event => event.id === values[5] && event.sessionId === values[1]
+            && event.turnId === values[2] && event.taskId === values[3] && event.correlationId === values[4]
+            && event.type === COGNITIVE_AGENDA_EVENT_TYPE)
+          return outcome(receipts.length === 1 && agendaEvent ? [{ ...receipts[0], agendaPayload: agendaEvent.payload }] : [])
+        }
+        if (sql.includes('FROM "agent_steps" WHERE "sessionId" = $1') && values[3] === previous.id) return outcome(options.firstStep ? [] : [previous])
+        if (sql.includes("WITH wall_clock AS MATERIALIZED")) {
+          stageQueries.push("root-lock-wall-clock")
+          expect(values.slice(4, 6)).toEqual([activeLease?.ownerId, activeLease?.leaseVersion])
+          return outcome([{ turnLeaseValid: activeLease !== null, parentLeaseValid: true }])
+        }
+        if (sql.includes('FROM "sub_agent_tasks" AS task') && sql.includes('session."userId" AS "userId"') && sql.includes('FOR UPDATE OF task')) {
+          stageQueries.push("root-task-lock")
+          expect(values.slice(0, 7)).toEqual([rootTaskId, lease.sessionId, lease.turnId, rootTaskId, lease.userId, activeLease?.ownerId, 1])
+          return outcome([{ id: rootTaskId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, userId: lease.userId,
+            status: "running", leaseOwner: activeLease?.ownerId, leaseExpiresAt: activeLease?.leaseExpiresAt,
+            attemptCount: 1, interruptRequestedAt: null, goal, successCriteria: [] }])
+        }
+        if (sql.includes('SELECT "id", "ordinal", "taskId"')) return outcome(durableSteps.filter(step => step.id === values[0]))
+        if (sql.includes('SELECT "id" FROM "agent_steps"') && sql.includes("FOR UPDATE")) return outcome(durableSteps.filter(step => step.id === values[0] && step.status === "streaming"))
+        if (sql.includes("session.pause_requested") && sql.includes('SELECT session."id"')) return outcome([{ id: lease.sessionId }])
+        if (sql.includes('FROM "agent_sessions"') && sql.includes("FOR UPDATE")) return outcome([{ id: lease.sessionId }])
+        if (sql.includes('FROM "agent_turns"') && sql.includes("FOR UPDATE")) return outcome(activeLease ? [{ id: lease.turnId }] : [])
+        if (sql.includes('SELECT root_task."budgetSnapshot"')) return outcome([{ budgetSnapshot: turn.budgetSnapshot }])
+        if (sql.includes('COUNT(*)::bigint AS "used"')) return outcome([{ used: durableSteps.filter(step => step.taskId === rootTaskId).length }])
+        if (sql.includes('INSERT INTO "agent_steps"')) {
+          latest = { ...latest, id: String(values[0]), ordinal: Number(values[4]), inputThroughSequence: String(values[6]),
+            consumedInputIds: [], modelProfileSnapshot: values[8] === undefined ? adapter.profile : JSON.parse(String(values[8])) as ModelAdapter["profile"] }
+          durableSteps.push(latest)
+          allocated.push(latest.id)
+          return outcome([latest])
+        }
+        if (sql.includes('UPDATE "agent_sessions" SET "eventSequence"')) return outcome([{ eventSequence: String(++sequence) }])
+        if (sql.includes('INSERT INTO "agent_events"')) durableEvents.push({ userId: lease.userId, id: values[0], sessionId: values[1], turnId: values[2],
+          itemId: values[3], taskId: values[4], sequence: values[5], type: values[6], actor: values[7], correlationId: values[8],
+          causationId: values[9], idempotencyKey: values[10], payload: JSON.parse(String(values[11])) })
+        if (sql.includes('INSERT INTO "agent_outbox"') && values[1] === 'agent.private.step-context-binding.v1') {
+          durableOutbox.push({ id: values[0], topic: values[1], aggregateId: values[2], idempotencyKey: values[3],
+            payload: JSON.parse(String(values[4])), publishedAt: null, attemptCount: 0, lastError: null })
+        }
         return outcome()
       })
-      const pool = emptyPlanningLedgerPool({ connect: async () => ({ query, release: () => undefined }) as unknown as pg.PoolClient } as Pick<pg.Pool, "connect">)
+      const rawPool = { connect: async () => ({ query, release: () => undefined }) as unknown as pg.PoolClient } as Pick<pg.Pool, "connect">
+      const pool = emptyPlanningLedgerPool(rawPool, sql => sql.includes('SELECT turn."id" FROM "agent_turns" AS turn')
+        || sql.includes('ORDER BY event."sequence" LIMIT 2') || sql.includes('ORDER BY event."sequence" LIMIT 3'))
+      const pgStore = createPgTurnEngineStore(rawPool)
 
-      // The claimed input stays on B. The next Step reads it as unresolved under the replacement lease.
-      const hydrateSteering = vi.fn(async () => [accepted])
+      // The original input and completed tool pair remain attached to the same Root across process cuts.
+      const hydrateSteering = vi.fn(async () => durableSteer.delivery === "steer" ? [durableSteer] : [])
+      const claimModes: Array<{ stepId: string; mode: unknown }> = []
       const claimStore: InputClaimStore = { scope: tenant, withTransaction: work => work({
-        getCheckpoint: async () => ({ inputThroughSequence: accepted.acceptedSequence, consumedInputIds: [] }),
-        claimInputs: async () => ({ inputs: [], newlyClaimedInputIds: [] }),
-        loadRootInputContext: async () => original,
+        getCheckpoint: async ({ stepId }) => {
+          const row = durableSteps.find(step => step.id === stepId)
+          if (!row) throw new Error("Fixture checkpoint missing")
+          return { inputThroughSequence: BigInt(row.inputThroughSequence), consumedInputIds: row.consumedInputIds }
+        },
+        claimInputs: async ({ stepId, mode }) => {
+          claimModes.push({ stepId, mode })
+          if (mode === "new" && durableSteer.status === "accepted") {
+            durableSteer = { ...durableSteer, status: "consumed", consumedByStepId: stepId, consumedAt: restartNow }
+            return { inputs: [durableSteer], newlyClaimedInputIds: [durableSteer.id] }
+          }
+          return { inputs: durableSteer.consumedByStepId === stepId ? [durableSteer] : [], newlyClaimedInputIds: [] }
+        },
+        loadRootInputContext: async () => options.firstStep ? durableSteer : original,
         loadUnresolvedSteeringInputs: hydrateSteering,
-        persistCheckpoint: async () => undefined,
+        persistCheckpoint: async ({ stepId, checkpoint }) => {
+          const row = durableSteps.find(step => step.id === stepId)
+          if (!row) throw new Error("Fixture checkpoint missing")
+          row.inputThroughSequence = String(checkpoint.inputThroughSequence)
+          row.consumedInputIds = [...checkpoint.consumedInputIds]
+        },
       }) }
-      const builder = new StepContextBuilder(claimStore, undefined, () => restartNow, {
-        ...tenant, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, parentTaskId: rootTaskId,
-        turnLeaseOwner: restartLease.ownerId, turnLeaseVersion: restartLease.leaseVersion, parentLeaseOwner: restartLease.ownerId,
-        parentAttemptCount: 1, rootInputId: original.id,
+      const lifecycle: RuntimeEvent[] = [], fakeStore = store(lifecycle), started = vi.fn(pgStore.startStep)
+      const appended = vi.fn(async (input: Parameters<TurnEngineStore["appendEvent"]>[0], proof?: Parameters<TurnEngineStore["appendEvent"]>[1]) => {
+        if (input.owner.kind !== "turn" || input.owner.ownerId !== activeLease?.ownerId) throw new TurnLeaseError("lease_lost", "Fixture lost its lease")
+        if (proof || options.firstCut === "after-agenda" && input.type === COGNITIVE_AGENDA_EVENT_TYPE) {
+          const event = await pgStore.appendEvent(input, proof)
+          if (input.type === COGNITIVE_AGENDA_EVENT_TYPE) cutAfterAgenda?.()
+          return event
+        }
+        const existing = durableEvents.find(event => event.idempotencyKey === input.idempotencyKey)
+        if (existing) { expect(input.causationId).toBe(existing.causationId ?? null); return { id: String(existing.id) } }
+        durableEvents.push({ ...eventScope, id: input.id, itemId: input.itemId, type: input.type, correlationId: input.correlationId,
+          causationId: input.causationId, sequence: String(++sequence), idempotencyKey: input.idempotencyKey, payload: input.payload })
+        if (input.type === COGNITIVE_AGENDA_EVENT_TYPE) cutAfterAgenda?.()
+        return fakeStore.appendEvent(input)
       })
-      const lifecycle: RuntimeEvent[] = [], turnStore = store(lifecycle), started = vi.spyOn(turnStore, "startStep")
+      const updateStep = vi.fn(async (input: Parameters<TurnEngineStore["updateStep"]>[0]) => {
+        if (input.owner.ownerId !== activeLease?.ownerId) throw new TurnLeaseError("lease_lost", "Fixture lost its lease")
+        const step = durableSteps.find(row => row.id === input.stepId)
+        if (step) step.status = input.status
+      })
+      const readPendingQuestion = vi.fn(async () => ({ status: "none" as const }))
       const requestSamples: HarnessModelRequest[] = [], runtimeTool = tools(true)
       const modelRuntimeFactory = vi.fn(async (_input: Parameters<NonNullable<CanonicalTurnRuntimeOptions["modelRuntimeFactory"]>>[0]) => ({ registry: {} as never, candidates: [], adapter: {
-        ...model(() => []),
+        ...adapter,
         async *stream(request: HarnessModelRequest): AsyncIterable<ModelStreamEvent> {
           requestSamples.push(request)
           throw new Error("Stop the fixture after the first canonical model request")
         },
       } }))
-      const runtime = await createCanonicalTurnRuntime(pool, {
-        workerId: restartLease.ownerId, now: () => restartNow,
-        productionFlags: resolveProductionAgentFlags({
-          ENABLE_AGENT_TASK_GRAPH_PLANNING: "1", ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1",
-        }),
-        rootTaskStore: { ...rootStore(), ensure: vi.fn(async () => ({ id: rootTaskId, attemptCount: 1, goal, successCriteria: [] } as never)) },
-        taskGraphCommandPort: {
-          appendAndSchedule: vi.fn(async () => ({ status: "accepted" as const, revision: 1, nodes: [], readyTaskIds: [] })),
-          readCurrent: vi.fn(async () => ({ revision: 1, nodes: [] })),
-        },
-        taskGraphTemplates: TASK_GRAPH_TEMPLATES,
-        toolRuntimeFactory: () => ({ ...runtimeTool, registry: { ...runtimeTool.registry, register: () => undefined } }) as never,
-        turnEngineStoreFactory: () => turnStore, contextBuilderFactory: () => ({ build: request => builder.build(request) }),
-        nativeVerificationFactory: () => nativeVerificationRuntime(),
-        modelRuntimeFactory, authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
-          settleUnknown: async () => undefined, settle: async () => undefined }),
+      const compaction = vi.fn(async () => ({ status: "skipped" as const }))
+      const authorizeUsage = vi.fn(async (input: { stepId: string; leaseOwnerId?: string; leaseVersion?: number }) => {
+        expect(durableEvents.some(event => event.type === "model.started" && event.correlationId === input.stepId)).toBe(true)
+        return { outputReservationRequired: false, maxOutputTokens: null, settleUnknown: async () => undefined, settle: async () => undefined }
       })
-      return { runtime, query, lifecycle, requestSamples, runtimeTool, modelRuntimeFactory, started, expectedOrdinal, hydrateSteering }
+      async function startProcess(processLease: TurnLease, cut: boolean | "after-agenda") {
+        activeLease = processLease
+        const failure = new AbortController()
+        const interrupt = () => { activeLease = null; failure.abort(new TurnLeaseError("lease_lost", "Fixture process stopped before model admission")) }
+        cutAfterAgenda = cut === "after-agenda" ? interrupt : undefined
+        const builder = new StepContextBuilder(claimStore, undefined, () => restartNow, {
+          ...tenant, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId, parentTaskId: rootTaskId,
+          turnLeaseOwner: processLease.ownerId, turnLeaseVersion: processLease.leaseVersion, parentLeaseOwner: processLease.ownerId,
+          parentAttemptCount: 1, rootInputId: original.id,
+        })
+        const runtime = await createCanonicalTurnRuntime(pool, {
+          workerId: processLease.ownerId, now: () => restartNow,
+          productionFlags: resolveProductionAgentFlags({ ENABLE_AGENT_TASK_GRAPH_PLANNING: "1", ENABLE_AGENT_CHILD_EXECUTION: "1",
+            ENABLE_AGENT_WAIT_RESOLVER: "1", ENABLE_AGENT_TURN_BOUNDARY_COMPACTION: "1" }),
+          turnBoundaryCompactionRunner: compaction,
+          rootTaskStore: { ...rootStore(), ensure: vi.fn(async () => ({ id: rootTaskId, attemptCount: 1, goal, successCriteria: [] } as never)) },
+          taskGraphCommandPort: { appendAndSchedule: vi.fn(async () => ({ status: "accepted" as const, revision: 1, nodes: [], readyTaskIds: [] })),
+            readCurrent: vi.fn(async () => ({ revision: 1, nodes: [] })) }, taskGraphTemplates: TASK_GRAPH_TEMPLATES,
+          toolRuntimeFactory: () => ({ ...runtimeTool, registry: { ...runtimeTool.registry, register: () => undefined } }) as never,
+          turnEngineStoreFactory: () => ({ ...fakeStore, startStep: started, appendEvent: appended, updateStep, readPendingQuestion }),
+          contextBuilderFactory: () => ({ async build(request) {
+            const context = await builder.build(request)
+            if (cut === true) { interrupt(); throw failure.signal.reason }
+            return context
+          }, objectiveProgressGoalRevision: () => rootTaskHistoryObjectiveDigest(turnInput, { goal, successCriteria: [] }) }),
+          nativeVerificationFactory: () => nativeVerificationRuntime(), modelRuntimeFactory, authorizeUsage,
+        })
+        return { runtime, execute: () => runtime.execute({ lease: processLease, signal: failure.signal }) }
+      }
+      return { ...(await startProcess(restartLease, options.firstCut ?? false)), startProcess, query, lifecycle, requestSamples, runtimeTool,
+        modelRuntimeFactory, started, expectedOrdinal, allocated, claimModes, compaction, authorizeUsage, turn,
+        hydrateSteering, durableSteps, durableEvents, durableOutbox, stageQueries }
     }
 
     it.each([
@@ -3337,6 +3526,80 @@ describe("createCanonicalTurnRuntime", () => {
         expect(agendas[0]?.payload).toMatchObject({ stepId: request.metadata.stepId, resumeFence: { inputThroughSequence: "13", consumedInputIds: [] } })
         expect(query.mock.calls.some(([sql]) => sql === "COMMIT")).toBe(true)
       } finally { await runtime.close() }
+    })
+
+    it.each([{ firstStep: true }, { firstStep: false }])("reuses one committed agenda across two process cuts with firstStep=$firstStep", async ({ firstStep }) => {
+      const fixture = await recoveryFixture({ firstCut: "after-agenda", firstStep, ...(firstStep ? {} : { childAt: "between" }) })
+      const leaseAfter = (version: number) => ({ ...restartLease, ownerId: "agenda-worker-" + version, leaseVersion: restartLease.leaseVersion + version })
+      try { await expect(fixture.runtime.execute({ lease: restartLease, signal: new AbortController().signal }))
+        .rejects.toMatchObject({ code: "lease_lost" }) }
+      finally { await fixture.runtime.close() }
+
+      const [stepId] = fixture.allocated
+      expect(stepId).toBeTruthy()
+      expect(fixture.turn.budgetSnapshot.limits.maxSteps).toBe(firstStep ? 1 : 3)
+      expect(fixture.durableSteps.filter(step => step.taskId === rootTaskId)).toHaveLength(firstStep ? 1 : 2)
+      const input = firstStep ? original : accepted
+      expect(fixture.durableSteps.find(step => step.id === stepId)).toMatchObject({ taskId: rootTaskId,
+        ordinal: firstStep ? 0 : 2, status: "streaming", inputThroughSequence: String(input.acceptedSequence),
+        consumedInputIds: [input.id], inputTokens: 0, outputTokens: 0 })
+      const start = fixture.durableEvents.find(event => event.type === "step.started" && event.correlationId === stepId)
+      const agenda = fixture.durableEvents.find(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE && event.correlationId === stepId)
+      expect(start).toBeDefined()
+      expect(agenda).toBeDefined()
+      const durableAgenda = structuredClone(agenda)
+      expect(durableAgenda).toMatchObject({ causationId: start?.id,
+        payload: { resumeFence: { inputThroughSequence: String(input.acceptedSequence), consumedInputIds: [input.id] } } })
+      expect(fixture.durableOutbox).toHaveLength(1)
+      expect(fixture.durableOutbox[0]).toMatchObject({ id: `agent-outbox-step-context:${agenda?.id}`,
+        topic: "agent.private.step-context-binding.v1", aggregateId: lease.sessionId, publishedAt: null, attemptCount: 0, lastError: null,
+        payload: { schemaVersion: "agent-harness.step-context-binding.v1", sessionId: lease.sessionId, turnId: lease.turnId,
+          rootTaskId, stepId, agendaEventId: agenda?.id, ownerId: restartLease.ownerId, leaseVersion: restartLease.leaseVersion } })
+      expect(fixture.requestSamples).toHaveLength(0)
+      expect(fixture.authorizeUsage).not.toHaveBeenCalled()
+
+      const second = await fixture.startProcess(leaseAfter(1), true)
+      fixture.stageQueries.length = 0
+      try {
+        const secondError = await second.execute().then(() => undefined, error => error)
+        expect(secondError).toMatchObject({ code: "lease_lost" })
+      }
+      finally { await second.runtime.close() }
+      expect(fixture.durableSteps.filter(step => step.taskId === rootTaskId)).toHaveLength(firstStep ? 1 : 2)
+      expect(fixture.durableEvents.some(event => event.type === "model.started")).toBe(false)
+      expect(fixture.durableOutbox).toHaveLength(1)
+      expect(fixture.stageQueries).toContain("agenda-hint:true")
+      expect(fixture.stageQueries).toContain("stored-agenda")
+      if (!firstStep) expect(fixture.stageQueries).toContain("agenda-predecessor")
+      expect(fixture.requestSamples).toHaveLength(0)
+      expect(fixture.authorizeUsage).not.toHaveBeenCalled()
+
+      const third = await fixture.startProcess(leaseAfter(2), false)
+      try { await expect(third.execute()).rejects.toMatchObject({ name: "ProviderResultUnknownTerminalError", commit: null }) }
+      finally { await third.runtime.close() }
+      expect(fixture.allocated).toEqual([stepId])
+      expect(fixture.claimModes).toEqual([{ stepId, mode: "new" }, { stepId, mode: "retry" }, { stepId, mode: "retry" }])
+      expect(fixture.started.mock.calls.map(([value]) => [value.stepId, value.owner.ownerId])).toEqual([
+        [stepId, restartLease.ownerId], [stepId, leaseAfter(1).ownerId], [stepId, leaseAfter(2).ownerId],
+      ])
+      expect(fixture.durableEvents.filter(event => event.type === "step.started" && event.correlationId === stepId)).toEqual([start])
+      expect(fixture.durableEvents.filter(event => event.type === COGNITIVE_AGENDA_EVENT_TYPE && event.correlationId === stepId)).toEqual([durableAgenda])
+      expect(fixture.durableOutbox).toHaveLength(1)
+      const modelStarts = fixture.durableEvents.filter(event => event.type === "model.started")
+      expect(modelStarts).toHaveLength(1)
+      expect(modelStarts[0]).toMatchObject({ correlationId: stepId, causationId: agenda?.id })
+      expect(fixture.authorizeUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        stepId, leaseOwnerId: leaseAfter(2).ownerId, leaseVersion: leaseAfter(2).leaseVersion,
+      }))
+      expect(fixture.compaction).toHaveBeenCalledTimes(3)
+      expect(fixture.requestSamples).toHaveLength(1)
+      const parts = fixture.requestSamples[0]!.messages.flatMap(message => message.content)
+      expect(parts.some(part => part.type === "text" && part.text.includes(firstStep ? goal : steerText))).toBe(true)
+      if (!firstStep) {
+        expect(parts.filter(part => part.type === "tool_use")).toMatchObject([{ id: fingerprint.toolCallId, name: "agent.list" }])
+        expect(parts.filter(part => part.type === "tool_result")).toMatchObject([{ toolUseId: fingerprint.toolCallId, content: canonicalJson(toolOutput) }])
+      }
+      expect(fixture.runtimeTool.execute).not.toHaveBeenCalled()
     })
 
     it.each([
@@ -3733,6 +3996,81 @@ describe("createCanonicalTurnRuntime", () => {
       expect(missing.requests).toEqual([])
       expect(missing.route).not.toHaveBeenCalled()
     }
+  })
+
+  it("loads separately authorized Persona facts into the first ordinary Objective request and reserves their budget", async () => {
+    const intent = { kind: "objective_task_graph_execution" as const, version: 1 as const }
+    const stateLoader = vi.fn(async () => state({ source: "user", ordinaryObjectiveContextBinding: true,
+      contextSnapshotPinned: false, intent, turnInput: { goal: "Find roles", intent } }))
+    const runner = vi.fn(async () => ({ status: "skipped" as const }))
+    const captured: HarnessModelRequest[] = []
+    const result = await taskGraphRootSurface(false, false, "agent.spawn", "agent.interrupt", false, undefined, true, false, false,
+      { graph: { revision: 1, nodes: [] }, templates: TASK_GRAPH_TEMPLATES, enabled: true, runner, stateLoader }, captured, true)
+    const request = captured[0]
+    expect(request).toBeDefined()
+    expect(objectivePersonaMemory.load).toHaveBeenCalledOnce()
+    expect(objectivePersonaMemory.load).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      scope: { userId: "user-1" }, lease, rootTaskId: "root-1", rootAttemptCount: 1, stepId: expect.any(String),
+    }))
+    expect(objectivePersonaMemory.read).toHaveBeenCalledOnce()
+    expect(objectivePersonaMemory.read).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      scope: { userId: "user-1" }, lease, rootTaskId: "root-1", rootAttemptCount: 1,
+    }))
+    expect(runner).toHaveBeenCalledWith(expect.objectContaining({ additionalInputTokens: 83 }))
+    const requestText = JSON.stringify(request?.messages)
+    const [policyBlock, factsBlock] = objectivePlanningPersonaContextBlocks(objectivePersonaMemory.projection)
+    expect(requestText).toContain(policyBlock.content)
+    expect(requestText).toContain("objective_planning_persona_facts")
+    expect(requestText).toContain("PRIVATE_OBJECTIVE_REQUEST_SENTINEL")
+    expect(requestText.indexOf("PRIVATE_OBJECTIVE_REQUEST_SENTINEL")).toBeGreaterThan(requestText.indexOf("Current goal and accepted user steering take priority"))
+    expect(requestText.indexOf("PRIVATE_OBJECTIVE_REQUEST_SENTINEL")).toBeLessThan(requestText.indexOf("[harness context layer=pending_input"))
+    expect(result.route).not.toHaveBeenCalled()
+  })
+
+  it("counts full objective memory at per-request admission when compaction is pinned off", async () => {
+    const intent = { kind: "objective_task_graph_execution" as const, version: 1 as const }
+    let providerCalls = 0
+    const providerFetch: HarnessFetch = async () => { providerCalls += 1; return new Response("unexpected_provider_call", { status: 500 }) }
+    const admissions: Array<{ estimatedInputTokens: number; contextWindowTokens: number; withinWindow: boolean }> = []
+    const modelRuntimeFactory: NonNullable<CanonicalTurnRuntimeOptions["modelRuntimeFactory"]> = async () => {
+      const runtime = createHarnessModelRuntime({ primary: { provider: "minimax", model: "MiniMax-M3", apiKey: "fixture-only-key" },
+        allowEnvironmentFallbacks: false, fetch: providerFetch, onRequestAdmission: diagnostic => {
+          if (diagnostic.status === "known" && typeof diagnostic.estimatedInputTokens === "number"
+            && typeof diagnostic.contextWindowTokens === "number" && typeof diagnostic.withinWindow === "boolean") {
+            admissions.push({ estimatedInputTokens: diagnostic.estimatedInputTokens, contextWindowTokens: diagnostic.contextWindowTokens, withinWindow: diagnostic.withinWindow })
+          }
+        } })
+      const route = runtime.registry.list()[0]
+      if (!route) throw new Error("fixture_harness_route_missing")
+      runtime.registry.unregister(route.id)
+      runtime.registry.register({ ...route, profile: { ...route.profile, maxContextTokens: 64, maxOutputTokens: 32, defaultMaxOutputTokens: 16 } })
+      return runtime
+    }
+    const stateLoader = async () => state({ source: "user", ordinaryObjectiveContextBinding: true,
+      contextSnapshotPinned: true, intent, turnInput: { goal: "Find roles", intent } })
+    const turnEngineStoreFactory: NonNullable<CanonicalTurnRuntimeOptions["turnEngineStoreFactory"]> = () => ({
+      ...store(), recordProviderResultUnknown: async (input: Parameters<NonNullable<TurnEngineStore["recordProviderResultUnknown"]>>[0]) => ({ status: "provider_result_unknown", errorCode: "provider_result_unknown",
+        receiptEventId: "provider-result-unknown", contextDigest: input.contextDigest, events: [] as never }),
+    } as never)
+    const run = async (value: string) => {
+      objectivePersonaMemory.projection.facts[0]!.value = value
+      objectivePersonaMemory.projection.facts[0]!.normalizedValue = value.toLowerCase()
+      return taskGraphRootSurface(false, false, "agent.spawn", "agent.interrupt", false, undefined, true, false, false,
+        { graph: { revision: 1, nodes: [] }, templates: TASK_GRAPH_TEMPLATES, enabled: true,
+          runner: vi.fn(async () => ({ status: "compacted" as const })), stateLoader, modelRuntimeFactory, turnEngineStoreFactory }, undefined, true)
+    }
+    const short = await run("Dublin")
+    const long = await run("x".repeat(3000))
+
+    expect(objectivePersonaMemory.read).not.toHaveBeenCalled()
+    expect(admissions).toHaveLength(2)
+    expect(admissions[0]).toMatchObject({ contextWindowTokens: 64, withinWindow: false })
+    expect(admissions[1]).toMatchObject({ contextWindowTokens: 64, withinWindow: false })
+    expect(admissions[1]!.estimatedInputTokens).toBeGreaterThan(admissions[0]!.estimatedInputTokens)
+    expect(providerCalls).toBe(0)
+    expect(short.result).toMatchObject({ status: "failed" })
+    expect(long.result).toMatchObject({ status: "failed" })
+    expect(long.events.some(event => JSON.stringify(event.payload).includes("x".repeat(80)))).toBe(false)
   })
 
   it("injects the complete frozen Persona projection into the first native discovery request only in the eligible mode", async () => {
@@ -5405,6 +5743,163 @@ describe("createCanonicalTurnRuntime", () => {
       .resolves.toMatchObject({ status: "completed" })
     expect(fixture.roots.checkCompletion).toHaveBeenCalledWith(expect.objectContaining({ rootTaskId: "root-1", lease }))
   })
+
+
+  it("preserves closed graph guidance and the verification agenda on a privately bound Objective request", async () => {
+    const rootTaskId = "root-1", scope = { userId: lease.userId }, stepId = "bound-root-step"
+    const claimStore: InputClaimStore = { scope, withTransaction: work => work({
+      getCheckpoint: async () => ({ inputThroughSequence: 0n, consumedInputIds: [] }),
+      claimInputs: async () => ({ inputs: [], newlyClaimedInputIds: [] }),
+      persistCheckpoint: async () => undefined,
+    }) }
+    const criterionId = "candidate-count"
+    const snapshot = mergeTaskGraphCurrentObservation(state().snapshot, { revision: 4, nodes: [{
+      key: "scout-deadline", taskId: "scout-deadline-task", templateId: "scout", goal: "Gather evidence",
+      successCriteria: ["Return source-backed results"], dependsOn: [], status: "failed", readiness: "terminal",
+      resultSummary: null, failureReason: TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON,
+      resultProjection: { schemaVersion: TASK_GRAPH_RESULT_PROJECTION_SCHEMA, trust: "untrusted", availability: "unavailable" },
+      verificationCriterionIds: [criterionId],
+      verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "scout",
+        criteria: [{ id: criterionId, check: { kind: "candidate_count_gte", minimum: 2 } }] },
+      verificationReport: { verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: "unverified", reasonCode: "result_invalid",
+        criteria: [{ criterionId, status: "unverified", reasonCode: "result_invalid" }], evidenceDigest: null, resultDigest: null },
+    }] })
+    const base = canonicalTurnContextBuilderModule.createCanonicalTurnContextBuilder({
+      pool: emptyPlanningLedgerPool(), store: claimStore, baseBuilder: new StepContextBuilder(claimStore), scope, lease,
+      rootTaskId, rootAttemptCount: 1, planningEnabled: true, selectedJobMode: false, objectiveTaskGraphMode: true,
+      taskGraphTemplateRoles: { scout: "scout", analyst: "analyst" },
+      turnInput: { goal: "Review current findings", intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+        verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v1",
+          requirements: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 2 } }] } },
+    })
+    const request = { scope, sessionId: lease.sessionId, turnId: lease.turnId, stepId, taskId: rootTaskId, snapshot, now: lease.leaseStartedAt }
+    const ordinary = await base.build(request)
+    const bound = await withObjectiveLastSlotRepairContext(base, rootTaskId).build(request)
+    expect(isObjectiveLastSlotRepairContext(ordinary, rootTaskId)).toBe(false)
+    expect(isObjectiveLastSlotRepairContext(bound, rootTaskId)).toBe(true)
+    expect(Reflect.ownKeys(bound)).toEqual(Reflect.ownKeys(ordinary))
+    expect(bound.canonicalJson).toBe(ordinary.canonicalJson)
+    expect(bound.blocks).toEqual(ordinary.blocks)
+
+    const agenda = buildCognitiveActionAgenda(ordinary)
+    expect(agenda.signals.completionVerification.count).toBe(1)
+    expect(buildCognitiveActionAgenda(bound)).toEqual(agenda)
+    const compile = (context: StepContext) => buildModelRequest({ context, model: model(() => []), tools: [{ name: "agent.plan" }],
+      sessionId: request.sessionId, turnId: request.turnId, stepId, userId: scope.userId, taskId: rootTaskId, rootTaskId,
+      signal: new AbortController().signal }).messages
+    const ordinaryMessages = compile(ordinary)
+    expect(JSON.stringify(ordinaryMessages)).toContain("For deadline cues, inspect the current blocker and evidence.")
+    expect(JSON.stringify(ordinaryMessages)).toContain("Current structured objective progress reports at least one missing requirement.")
+    expect(compile(bound)).toEqual(ordinaryMessages)
+  })
+
+  it.each(["objective", "ordinary", "manual automation", "scheduled automation", "selected job"] as const)(
+    "keeps last-slot advice private to the ordinary Objective Root after a graph refresh (%s)", async mode => {
+      const intent = { kind: "objective_task_graph_execution", version: 1 } as const
+      const rootTaskId = "root-1"
+      const checks = [
+        { id: "previous-score", check: { kind: "reported_score_gte", minimumScore: 8, minimumFindings: 1, aggregation: "all" } },
+        { id: "evidence-depth", check: { kind: "evidence_count_gte", minimum: 2 } },
+        { id: "complete-findings", check: { kind: "all_findings_have_evidence", minimumItems: 2 } },
+      ] as const
+      function analyst(key: string, criteria: typeof checks[number][], failed = false): TaskGraphCurrentState["nodes"][number] {
+        return { key, taskId: key + "-task", templateId: "analyst", goal: "Review evidence", successCriteria: ["Verify current findings"],
+          dependsOn: [], status: failed ? "failed" : "completed", readiness: "terminal", resultSummary: null, failureReason: null,
+          resultProjection: { schemaVersion: TASK_GRAPH_RESULT_PROJECTION_SCHEMA, trust: "untrusted", availability: "unavailable" },
+          verificationCriterionIds: criteria.map(criterion => criterion.id),
+          verification: { schemaVersion: TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, role: "analyst", criteria },
+          verificationReport: { verifierVersion: TASK_GRAPH_VERIFIER_VERSION, status: failed ? "failed" : "passed",
+            reasonCode: failed ? "criterion_not_met" : "criteria_met", evidenceDigest: "a".repeat(64), resultDigest: "b".repeat(64),
+            criteria: criteria.map(({ id }) => ({ criterionId: id, status: failed ? "failed" : "passed",
+              reasonCode: failed ? "criterion_not_met" : "criteria_met" })) },
+        }
+      }
+      const target = analyst("analyst-target", [...checks], true), prior = analyst("previous-repair", [checks[0]])
+      const graph: TaskGraphCurrentState = { revision: 4, nodes: [target, { ...prior,
+        repairOf: { graphRootTaskId: rootTaskId, nodeKey: target.key, taskId: target.taskId, criterionIds: [checks[0].id] },
+        repairReceipt: { schemaVersion: "agent-harness.v2.task-graph-repair-receipt.v1", graphRootTaskId: rootTaskId,
+          targetNodeKey: target.key, targetTaskId: target.taskId, criterionIds: [checks[0].id], repairNodeKey: prior.key,
+          repairTaskId: prior.taskId, verifierVersion: TASK_GRAPH_VERIFIER_VERSION, evidenceDigest: "a".repeat(64) },
+      }, ...Array.from({ length: 5 }, (_, index) => analyst(`done-${index}`, [checks[0]]))] }
+      const feedback = "TaskGraph required evidence is missing, invalid, failed, or unresolved; node and criterion fields are 1-based ordinals in the current TaskGraph. Replan or repair affected criteria before completing."
+        + " issue=repair_receipt nodeOrdinal=1 criterionOrdinal=2 status=failed reasonCode=criterion_not_met repair=missing"
+        + " nodeOrdinal=1 criterionOrdinal=3 status=failed reasonCode=criterion_not_met repair=missing"
+      const checkCompletion = vi.fn(async () => ({
+        ok: false as const, blocker: "task_graph_verification_unverified", feedback, [TASK_GRAPH_RECOVERY_REVISION]: graph.revision,
+      }))
+      const readCurrent = vi.fn(async () => graph)
+      const schedule = vi.fn(async () => ({ status: "accepted" as const, revision: 5, nodes: [], readyTaskIds: [] }))
+      const base = tools(true)
+      const definitions: unknown[] = [...base.registry.list()]
+      const requests: HarnessModelRequest[] = [], events: RuntimeEvent[] = []
+      const compile = vi.spyOn(turnExecutionModelStepModule, "prepareTurnExecutionModelRequest")
+      const scope = { userId: lease.userId }
+      const claimStore: InputClaimStore = { scope, withTransaction: work => work({
+        getCheckpoint: async () => ({ inputThroughSequence: 0n, consumedInputIds: [] }),
+        claimInputs: async () => ({ inputs: [], newlyClaimedInputIds: [] }),
+        persistCheckpoint: async () => undefined,
+      }) }
+      const runMode = mode === "scheduled automation" ? "scheduled" : mode === "manual automation" ? "manual" : undefined
+      const turnInput = { goal: "Find jobs", ...(mode === "ordinary" ? {} : { intent }),
+        ...(runMode ? { automationRunMode: runMode } : {}),
+        ...(runMode === "scheduled" ? { scheduledAutomationSnapshot: {
+          schemaVersion: SCHEDULED_AUTOMATION_SNAPSHOT_SCHEMA_VERSION, targetRoles: ["Software Engineer"], targetLocations: ["Dublin"],
+          minScore: 70, dailyCap: 10, requireApproval: false, autoApply: false,
+        } } : {}) }
+      const runtime = await createCanonicalTurnRuntime(emptyPlanningLedgerPool(), {
+        workerId: lease.ownerId,
+        productionFlags: resolveProductionAgentFlags({ ENABLE_AGENT_TASK_GRAPH_PLANNING: "1",
+          ENABLE_AGENT_CHILD_EXECUTION: "1", ENABLE_AGENT_WAIT_RESOLVER: "1" }),
+        stateLoader: async () => state({ source: runMode ? "automation" : "user", automationRunMode: runMode,
+          ...(mode === "ordinary" ? {} : { intent }), turnInput,
+          snapshot: { ...state().snapshot, businessRefs: [{ id: "job-1", kind: "job", ownerId: lease.userId }] } }),
+        ...(mode === "selected job" ? { selectedJobPreparationLoader: async () => ({ jobId: "job-1" }) } : {}),
+        ...(runMode === "scheduled" ? {
+          scheduledPipelineCandidateStoreFactory: () => ({ stage: async () => undefined, read: async () => undefined }),
+        } : {}),
+        taskGraphCommandPort: { readCurrent, appendAndSchedule: schedule },
+        taskGraphTemplates: TASK_GRAPH_TEMPLATES,
+        rootTaskStore: { ...rootStore(), checkCompletion },
+        contextBuilderFactory: () => new StepContextBuilder(claimStore, {
+          assertReferenceOwned: async (reference, owner) => {
+            expect(reference).toMatchObject({ id: "job-1", ownerId: owner.userId })
+          },
+          assertAttachmentOwned: async () => { throw new Error("this fixture has no attachments") },
+        }), turnEngineStoreFactory: () => store(events),
+        toolRuntimeFactory: () => ({
+          registry: { ...base.registry, list: () => definitions,
+            register: ({ execute: _execute, ...definition }: RuntimeToolDefinition) => { definitions.push(definition) } },
+          router: base.router,
+        }) as never,
+        modelRuntimeFactory: async () => ({ adapter: { ...model(() => []), async *stream(request) {
+          requests.push(request)
+          yield { type: "text_delta", text: "The repairs remain open." }
+          yield { type: "completed", finishReason: "stop" }
+        } }, registry: {} as never, candidates: [] }),
+        authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
+          settleUnknown: async () => undefined, settle: async () => undefined }),
+      })
+      try {
+        const result = await runtime.execute({ lease, signal: new AbortController().signal })
+        expect(readCurrent).toHaveBeenCalledWith(expect.objectContaining({ rootTaskId, sessionId: lease.sessionId, userId: lease.userId }))
+        expect(requests.length, result.summary).toBeGreaterThanOrEqual(2)
+        const prepared = compile.mock.calls[1]?.[0].context
+        if (!prepared) throw new Error("expected the request compiled after the denied Root answer")
+        expect(prepared.blocks).toContainEqual(expect.objectContaining({ id: "observation:task-graph-current",
+          content: expect.objectContaining({ revision: 4, nodeCapacity: expect.objectContaining({ remaining: 1 }) }) }))
+        expect(isObjectiveLastSlotRepairContext(prepared, rootTaskId)).toBe(mode === "objective")
+        expect(prepared.canonicalJson).not.toContain("ordinaryObjectiveLastSlotRepair")
+        const messages = JSON.stringify(requests[1]?.messages)
+        expect(messages.includes("one grouped typed repair")).toBe(mode === "objective")
+        expect(messages).not.toContain("ordinaryObjectiveLastSlotRepair")
+        expect(JSON.stringify(events)).not.toContain("ordinaryObjectiveLastSlotRepair")
+        expect(JSON.stringify(events)).not.toContain("one grouped typed repair")
+        expect(schedule).not.toHaveBeenCalled()
+      } finally {
+        await runtime.close()
+      }
+    },
+  )
 
   it("uses a fresh root TaskGraph check before stopping unchanged terminal denials", async () => {
     const checkpoint = { schemaVersion: "agent-harness.v2.task-graph-denial-checkpoint.v1", taskId: "root-1", graphRevision: 4, verificationDigest: "a".repeat(64) }

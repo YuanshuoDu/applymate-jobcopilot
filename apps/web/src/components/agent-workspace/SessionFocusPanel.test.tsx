@@ -17,6 +17,7 @@ type ApplicationTask = {
   error: string | null
   question: unknown
   submissionEvidence?: unknown
+  accountingStatus?: unknown
   job: { company: string; role: string }
 }
 
@@ -146,6 +147,17 @@ describe('SessionFocusPanel application fill retry', () => {
     expect(html).toContain('Confirm and start fresh fill for review')
     expect(html.indexOf('System recorded a submission')).toBeLessThan(html.indexOf('Other'))
     expect(html).not.toContain('submission_verified')
+  })
+
+  it('displays accounting pending only alongside its own verified submission', () => {
+    const submitted = { visible: true, availability: 'available', workerReport: 'submitted', localRecord: 'recorded', employerReceipt: 'unverified' }
+    installSession([{ ...task('submitted', 'submission_verified'), submissionEvidence: submitted, accountingStatus: 'pending' },
+      { ...task('submitted', 'submission_verified'), id: 'other', job: { company: 'Other', role: 'Designer' }, submissionEvidence: submitted }])
+    const html = renderToStaticMarkup(<SessionFocusPanel sessionId="session_1" />)
+    const pending = 'The model step was interrupted. Model usage is awaiting reconciliation.'
+    expect(html.split(pending)).toHaveLength(2)
+    expect(html.indexOf(pending)).toBeLessThan(html.indexOf('Other'))
+    expect(html.match(/Not verified/g)).toHaveLength(2)
   })
 
   it.each([

@@ -1,7 +1,16 @@
+import { createHash } from "node:crypto"
 import { describe, expect, it } from "vitest"
-import { TASK_GRAPH_SCHEMA_VERSION } from "@jobcopilot/agent-protocol"
+import {
+  AGENT_STREAM_SCHEMA_VERSION,
+  OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_SCHEMA,
+  OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA,
+  TASK_GRAPH_SCHEMA_VERSION,
+} from "@jobcopilot/agent-protocol"
+import { buildTaskGraphTaskLookupUrl, selectedTaskGraphIdentity } from "@/components/agent-workspace/v2/task-graph-plan-query"
+import { createTimelineState, selectTimelineItems, timelineReducer } from "@/components/agent-workspace/v2/timeline-reducer"
 import { projectFinalAnswerContent } from "./final-answer-evidence-projection"
 import { canonicalTaskGraphSourceKey } from "./final-task-graph-source-detail"
+import { projectPublicEventEnvelope } from "./public-tool-identity"
 import { TASK_GRAPH_SOURCES_SCHEMA_VERSION, TASK_GRAPH_SOURCES_SCHEMA_VERSION_V4 } from "./final-task-graph-source-manifest"
 
 import { isPrivateNativeVerificationEventType, redactStreamEventPayload, redactStreamString, redactStreamValue } from "./stream-redaction"
@@ -34,6 +43,48 @@ function node(key: string, taskId: string, dependsOn: string[] = [], overrides: 
 
 function content(nodes: unknown[], schemaVersion = graphVersion, extra: Record<string, unknown> = {}) {
   return { schemaVersion, nodes, ...extra }
+}
+
+function replacementProposal(itemOverrides: Record<string, unknown> = {}) {
+  const revision = 6
+  const snapshot = content([node("replacement", secondChildTaskId, [], { goal: "Inspect the new scope 123-456-7890" })])
+  return {
+    kind: "proposal", fingerprint: "a".repeat(64),
+    receipt: { status: "accepted", revision, nodes: [{ key: "replacement", taskId: secondChildTaskId }], readyTaskIds: [secondChildTaskId] },
+    revision, item: item(snapshot, { revision, stepId: "step-replacement", ...itemOverrides }), content: snapshot,
+    operationKey: `agent.plan.reconciliation:sha256:${"b".repeat(64)}`, observedRevision: 4,
+  }
+}
+
+function objectiveTailorSnapshot() {
+  const source = (role: 'scout' | 'analyst', key: string, taskId: string, dependsOn: string[]) => ({ key, taskId, templateId: role,
+    goal: 'PRIVATE_SOURCE_GOAL', successCriteria: ['PRIVATE_SOURCE_CRITERION'], dependsOn, depth: role === 'scout' ? 1 : 2,
+    verificationDisposition: 'typed', verification: { schemaVersion: 'agent-harness.v2.task-graph-verification.v1', role,
+      criteria: [{ id: role === 'scout' ? 'candidate-count' : 'finding-count',
+        check: { kind: role === 'scout' ? 'candidate_count_gte' : 'finding_count_gte', minimum: 1 } }] } })
+  return { schemaVersion: 'agent-harness.v2.task-graph', nodes: [
+    source('scout', 'scout-key', secondChildTaskId, []), source('analyst', 'analyst-key', childTaskId, ['scout-key']),
+    { key: 'writer-key', taskId: 'subagent-12345678-1234-4234-8234-abcdefabcdef', templateId: 'cover_letter_writer',
+      goal: 'PRIVATE_DRAFT', successCriteria: ['PRIVATE'], dependsOn: ['analyst-key'], depth: 3, verificationDisposition: 'specialized' },
+    { key: 'reviewer-key', taskId: 'subagent-abcdefab-cdef-4234-8234-123456789012', templateId: 'cover_letter_reviewer',
+      goal: 'PRIVATE_REVIEW', successCriteria: ['PRIVATE'], dependsOn: ['writer-key'], depth: 4, verificationDisposition: 'specialized' },
+  ], objectiveTailor: { schemaVersion: 'agent-harness.v2.objective-tailor-graph.v1', sourceNodeCount: 2, slots: [
+    { slotId: 'tailor-1', sourceAnalystNodeKey: 'analyst-key', writerNodeKey: 'writer-key', reviewerNodeKey: 'reviewer-key' },
+  ] } }
+}
+
+function objectiveTailorSnapshotWithRepairs() {
+  const snapshot = objectiveTailorSnapshot(), [scout, analyst, ...tail] = snapshot.nodes
+  const repairedScout = { ...scout, key: 'scout-repair-key', taskId: 'task-scout-repair', goal: ' PRIVATE_REPAIRED_SCOUT ',
+    successCriteria: [' PRIVATE_REPAIRED_SCOUT_CRITERION '], repairOf: { graphRootTaskId: rootTaskId, nodeKey: 'scout-key',
+      taskId: secondChildTaskId, criterionIds: ['candidate-count'] } }
+  const repairedAnalyst = { ...analyst, key: 'analyst-repair-key', taskId: 'task-analyst-repair', goal: ' PRIVATE_REPAIRED_ANALYST ',
+    successCriteria: [' PRIVATE_REPAIRED_ANALYST_CRITERION '], repairOf: { graphRootTaskId: rootTaskId, nodeKey: 'analyst-key',
+      taskId: childTaskId, criterionIds: ['finding-count'] } }
+  return { ...snapshot, rootSuccessCriteria: ['  PRIVATE_ROOT_CRITERION  '],
+    nodes: [{ ...scout, goal: ` ${scout.goal} `, successCriteria: [` ${scout.successCriteria[0]} `] }, analyst,
+      repairedScout, repairedAnalyst, ...tail],
+    objectiveTailor: { ...snapshot.objectiveTailor, sourceNodeCount: 4 } }
 }
 
 describe("agent stream redaction", () => {
@@ -351,21 +402,51 @@ describe("agent stream redaction", () => {
   })
 
   it("streams only a canonical TaskGraph source manifest beside the ordinary final answer", () => {
+    const objectiveTailorFinalOutcomes = {
+      schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA,
+      graphRevision: 19,
+      slots: [{ ordinal: 1, status: 'ready' }, { ordinal: 2, status: 'rejected' }],
+      sourceCounts: {
+        discoveredJobs: { knownCount: 0, coverage: 'complete' },
+        analyzedJobs: { knownCount: 3, coverage: 'partial' },
+      },
+    }
     const source = { sourceKey: canonicalTaskGraphSourceKey("final-item", 3, 0), nodeIndex: 0,
       role: "scout", taskStatus: "completed", resultState: "missing" }
     const manifest = { schemaVersion: TASK_GRAPH_SOURCES_SCHEMA_VERSION, graphRevision: 3, sources: [source] }
     const payload = { itemId: "final-item", status: "completed", content: {
       text: "Safe answer", final: { response: "Safe answer" }, taskGraphSources: manifest,
+      objectiveTailorFinalOutcomes,
       taskId: "PRIVATE_TASK_ID", rawResult: "PRIVATE_RAW_RESULT",
     } }
     const projected = redactStreamEventPayload("item.completed", payload, { ...identity, itemId: "final-item" })
-    expect(projected).toEqual({ itemId: "final-item", status: "completed", content: { text: "Safe answer", taskGraphSources: manifest } })
+    expect(projected).toEqual({ itemId: "final-item", status: "completed", content: { text: "Safe answer", taskGraphSources: manifest, objectiveTailorFinalOutcomes } })
     expect(JSON.stringify(projected)).not.toMatch(/PRIVATE_TASK_ID|PRIVATE_RAW_RESULT|sessionId|graphItemId/)
 
     const malformed = redactStreamEventPayload("item.completed", { ...payload, content: {
       ...payload.content, taskGraphSources: { ...manifest, sources: [{ ...source, sourceKey: `src_${"A".repeat(43)}` }] },
     } }, { ...identity, itemId: "final-item" })
-    expect(malformed).toEqual({ itemId: "final-item", status: "completed", content: { text: "Safe answer" } })
+    expect(malformed).toEqual({ itemId: "final-item", status: "completed", content: { text: "Safe answer", objectiveTailorFinalOutcomes } })
+
+    const invalidSidecar = redactStreamEventPayload('item.completed', { ...payload, content: {
+      ...payload.content, objectiveTailorFinalOutcomes: { ...objectiveTailorFinalOutcomes, privateProof: 'PRIVATE' },
+    } }, { ...identity, itemId: 'final-item' })
+    expect(invalidSidecar).toEqual({ itemId: 'final-item', status: 'completed', content: { text: 'Safe answer', taskGraphSources: manifest } })
+    const nonFinal = redactStreamEventPayload('item.delta', { content: { objectiveTailorFinalOutcomes: objectiveTailorFinalOutcomes } }, identity)
+    expect(JSON.stringify(nonFinal)).not.toContain('objectiveTailorFinalOutcomes')
+  })
+
+  it('keeps historical V1 final outcomes slot-only', () => {
+    const legacy = { schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_SCHEMA, slots: [
+      { ordinal: 1, status: 'ready' }, { ordinal: 2, status: 'needs_revision' },
+    ] }
+    const projected = redactStreamEventPayload('item.completed', { itemId: 'final-item', status: 'completed', content: {
+      text: 'Safe answer', final: { response: 'Safe answer' }, objectiveTailorFinalOutcomes: legacy,
+    } }, { ...identity, itemId: 'final-item' }) as { content: Record<string, unknown> }
+
+    expect(projected.content.objectiveTailorFinalOutcomes).toEqual(legacy)
+    expect(projected.content.objectiveTailorFinalOutcomes).not.toHaveProperty('graphRevision')
+    expect(projected.content.objectiveTailorFinalOutcomes).not.toHaveProperty('sourceCounts')
   })
 
   it("preserves a V3 opaque artifact-version proof without exposing artifact identity", () => {
@@ -418,6 +499,87 @@ describe("agent stream redaction", () => {
       item: { content: unknown }
     }
     expect(malformedEvent.item.content).toBe("[REDACTED]")
+  })
+
+  it('streams only a marked wave hint on proposal and matching lifecycle events', () => {
+    const snapshot = objectiveTailorSnapshot()
+    const proposal = redactStreamEventPayload('item.started', {
+      kind: 'proposal', fingerprint: 'PRIVATE_FINGERPRINT', receipt: { privateProof: 'PRIVATE_PROOF' }, revision: 23, item: item(snapshot, { revision: 23 }),
+    }, identity) as { item: { content: unknown; taskId: string } }
+    const hint = { objectiveTailorProgressHint: {
+      schemaVersion: 'agent-harness.v2.objective-tailor-progress-hint.v1', sourceNodeCount: 2, slotCount: 1,
+    } }
+    expect(proposal.item.content).toEqual(hint)
+    expect(proposal.item.taskId).toBe(rootTaskId)
+    expect(JSON.stringify(proposal)).not.toMatch(/PRIVATE_|writer-key|reviewer-key|analyst-key|jobId|digest|receipt|fingerprint/)
+
+    const lifecycle = redactStreamEventPayload('item.delta', {
+      kind: 'lifecycle', event: { type: 'task.completed', nodeKey: 'analyst-key', privateProof: 'PRIVATE_EVENT_PROOF' }, revision: 24,
+      item: item(snapshot, { revision: 24 }),
+    }, childIdentity) as { item: { content: unknown } }
+    expect(lifecycle.item.content).toEqual(hint)
+    expect(JSON.stringify(lifecycle)).not.toMatch(/analyst-key|PRIVATE_EVENT_PROOF|event/)
+
+    const wrongTask = redactStreamEventPayload('item.delta', {
+      kind: 'lifecycle', event: { type: 'task.completed', nodeKey: 'analyst-key' }, revision: 24,
+      item: item(snapshot, { revision: 24 }),
+    }, { ...childIdentity, taskId: secondChildTaskId }) as { item: { content: unknown } }
+    expect(wrongTask.item.content).toEqual({})
+  })
+
+  it('keeps a finite hint for typed Scout and Analyst repairs with Worker-preserved whitespace', () => {
+    const snapshot = objectiveTailorSnapshotWithRepairs()
+    const projected = redactStreamEventPayload('item.started', {
+      kind: 'proposal', fingerprint: 'PRIVATE_FINGERPRINT', receipt: { privateProof: 'PRIVATE_RECEIPT' }, revision: 25,
+      item: item(snapshot, { revision: 25 }),
+    }, identity) as { item: { content: unknown } }
+    expect(projected.item.content).toEqual({ objectiveTailorProgressHint: {
+      schemaVersion: 'agent-harness.v2.objective-tailor-progress-hint.v1', sourceNodeCount: 4, slotCount: 1,
+    } })
+    expect(JSON.stringify(projected)).not.toMatch(/PRIVATE_|repairOf|rootTaskId|nodeKey|criterionIds/)
+  })
+
+  it('minimizes every rejected marked projection to safe envelope data', () => {
+    const snapshot = objectiveTailorSnapshot()
+    const invalidMarker = { ...snapshot, objectiveTailor: { ...snapshot.objectiveTailor, privateProof: 'PRIVATE_MARKER' } }
+    const rejected = redactStreamEventPayload('item.started', {
+      kind: 'proposal', fingerprint: 'PRIVATE_FINGERPRINT', receipt: { privateProof: 'PRIVATE_RECEIPT' }, revision: 31,
+      privateDiagnostic: 'PRIVATE_DIAGNOSTIC', item: item(invalidMarker, { revision: 31, privateItemField: 'PRIVATE_ITEM' }),
+    }, identity)
+    const safeEnvelope = { kind: 'proposal', revision: 31, item: {
+      schemaVersion: 'agent-harness.v2', id: itemId, sessionId, turnId, type: 'task_graph', revision: 31, content: {},
+    } }
+    expect(rejected).toEqual(safeEnvelope)
+    expect(JSON.stringify(rejected)).not.toMatch(/PRIVATE_|analyst-key|writer-key|reviewer-key|objectiveTailor/)
+    expect(redactStreamEventPayload('task_graph', {
+      kind: 'proposal', fingerprint: 'PRIVATE_FINGERPRINT', receipt: { privateProof: 'PRIVATE_RECEIPT' }, revision: 31,
+      item: item(invalidMarker, { revision: 31 }),
+    }, identity)).toEqual(safeEnvelope)
+
+    const validProposal = { kind: 'proposal', fingerprint: 'PRIVATE_FINGERPRINT', receipt: { privateProof: 'PRIVATE_RECEIPT' },
+      revision: 33, item: item(snapshot, { revision: 33 }) }
+    for (const mismatch of [
+      { ...identity, sessionId: 'other-session' }, { ...identity, turnId: 'other-turn' },
+      { ...identity, itemId: 'other-item' }, { ...identity, taskId: 'other-task' },
+    ]) {
+      const projection = redactStreamEventPayload('item.started', validProposal, mismatch) as { item: { content: unknown } }
+      expect(projection.item.content).toEqual({})
+      expect(JSON.stringify(projection)).not.toMatch(/PRIVATE_|analyst-key|writer-key|reviewer-key/)
+    }
+
+    const ordinary = { kind: 'ordinary', content: 'Keep its existing generic redaction' }
+    expect(redactStreamEventPayload('item.delta', ordinary, identity)).toEqual(redactStreamValue(ordinary))
+  })
+
+  it('uses the safe envelope when a recognized hint fails task identity validation', () => {
+    const unsafeRootTaskId = 'unsafe-12345678-1234-4234-8234-123456789012'
+    const result = redactStreamEventPayload('item.started', {
+      kind: 'proposal', fingerprint: 'PRIVATE_FINGERPRINT', receipt: { privateProof: 'PRIVATE_RECEIPT' }, revision: 32,
+      item: item(objectiveTailorSnapshot(), { taskId: unsafeRootTaskId, revision: 32 }),
+    }, { ...identity, taskId: unsafeRootTaskId }) as { item: { taskId?: string; content: unknown } }
+    expect(result.item).not.toHaveProperty('taskId')
+    expect(result.item.content).toEqual({})
+    expect(JSON.stringify(result)).not.toMatch(/PRIVATE_|analyst-key|writer-key|reviewer-key|unsafe-/)
   })
 
   it("preserves legacy TaskGraph identifiers with surrounding whitespace when generic redaction leaves them unchanged", () => {
@@ -476,6 +638,75 @@ describe("agent stream redaction", () => {
 
     const childResult = redactStreamEventPayload("item.delta", proposal, childIdentity) as { item: { content: unknown } }
     expect(childResult.item.content).toBe("[REDACTED]")
+  })
+
+  it("keeps the original plan visible through the live cancellation and replacement deltas", () => {
+    const liveSessionId = "session-live-steering"
+    const liveTurnId = "turn-live-steering"
+    const liveRootTaskId = `root-${liveTurnId}`
+    const digest = createHash("sha256").update(liveRootTaskId).digest("hex")
+    const liveItemId = `task-graph-${digest}`
+    const source = { id: liveItemId, sessionId: liveSessionId, turnId: liveTurnId, taskId: liveRootTaskId }
+    const original = item(content([node("original", childTaskId)]), { ...source, revision: 4, stepId: "step-original" })
+    const cancelled = { kind: "lifecycle", event: { type: "task.cancelled", nodeKey: "original" },
+      revision: 5, item: { ...original, revision: 5 } }
+    const replacement = replacementProposal(source)
+
+    const projectDelta = (sequence: string, taskId: string, payload: unknown) => {
+      const envelope = projectPublicEventEnvelope({
+        schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: `delta-${sequence}`, sessionId: liveSessionId, turnId: liveTurnId,
+        itemId: liveItemId, taskId, type: "item.delta", actor: "orchestrator",
+        correlationId: liveTurnId, causationId: null, idempotencyKey: null, sequence, payload,
+      })
+      return { ...envelope, payload: redactStreamEventPayload(envelope.type, envelope.payload, envelope) }
+    }
+    const hydrated = timelineReducer(createTimelineState(liveSessionId), { type: "hydrate", items: [original] })
+    const afterCancellation = timelineReducer(hydrated, { type: "event", event: projectDelta("51", childTaskId, cancelled) })
+    expect(selectedTaskGraphIdentity(selectTimelineItems(afterCancellation), liveSessionId, liveTurnId)?.revision).toBe(5)
+
+    const delta = projectDelta("52", liveRootTaskId, replacement)
+    expect(delta.payload).not.toHaveProperty("operationKey")
+    expect(delta.payload).not.toHaveProperty("observedRevision")
+    expect(delta.payload).toHaveProperty("item.content.nodes.0.goal", "Inspect the new scope [REDACTED_PHONE]")
+    const afterReplacement = timelineReducer(afterCancellation, { type: "event", event: delta })
+    const items = selectTimelineItems(afterReplacement)
+    expect(items).toHaveLength(1)
+    expect(items[0]).toMatchObject({ ...source, revision: 6, stepId: "step-replacement" })
+    expect(selectedTaskGraphIdentity(items, liveSessionId, liveTurnId)).toEqual({
+      sessionId: liveSessionId, turnId: liveTurnId, rootTaskId: liveRootTaskId, graphItemId: liveItemId, revision: 6,
+    })
+    const lookup = buildTaskGraphTaskLookupUrl(liveSessionId, items, liveTurnId)
+    expect(lookup).toBeTruthy()
+    const params = new URL(lookup!, "http://fixture.local").searchParams
+    expect(params.getAll("taskId")).toEqual([liveRootTaskId, secondChildTaskId])
+    expect(params.get("graphRevision")).toBe("6")
+  })
+
+  const replacement = replacementProposal()
+  const { operationKey, observedRevision, ...ordinaryProposal } = replacement
+  it.each([
+    ["missing operation key", "item.delta", { ...ordinaryProposal, observedRevision }, identity],
+    ["missing observed revision", "item.delta", { ...ordinaryProposal, operationKey }, identity],
+    ["extra payload key", "item.delta", { ...replacement, extra: true }, identity],
+    ["wrong event type", "item.started", replacement, identity],
+    ["wrong payload kind", "item.delta", { ...replacement, kind: "lifecycle" }, identity],
+    ["invalid operation key", "item.delta", { ...replacement, operationKey: "agent.plan.reconciliation:sha256:invalid" }, identity],
+    ["nonpositive observed revision", "item.delta", { ...replacement, observedRevision: 0,
+      revision: 2, item: { ...replacement.item, revision: 2 } }, identity],
+    ["wrong observed revision", "item.delta", { ...replacement, observedRevision: 5 }, identity],
+    ["unsafe resulting revision", "item.delta", { ...replacement, observedRevision: Number.MAX_SAFE_INTEGER - 1,
+      revision: Number.MAX_SAFE_INTEGER + 1, item: { ...replacement.item, revision: Number.MAX_SAFE_INTEGER + 1 } }, identity],
+    ["wrong item revision", "item.delta", { ...replacement, item: { ...replacement.item, revision: 5 } }, identity],
+    ["invalid graph snapshot", "item.delta", { ...replacement, item: { ...replacement.item, content: {} } }, identity],
+    ["foreign Session", "item.delta", replacement, { ...identity, sessionId: "foreign-session" }],
+    ["wrong Turn", "item.delta", replacement, { ...identity, turnId: "different-turn" }],
+    ["wrong graph item", "item.delta", replacement, { ...identity, itemId: "different-item" }],
+    ["wrong Root", "item.delta", replacement, childIdentity],
+  ] as const)("redacts a replacement with %s and omits the private fields", (_case, eventType, payload, eventIdentity) => {
+    const result = redactStreamEventPayload(eventType, payload, eventIdentity)
+    expect(result).toHaveProperty("item.content", "[REDACTED]")
+    expect(result).not.toHaveProperty("operationKey")
+    expect(result).not.toHaveProperty("observedRevision")
   })
 
   it("preserves a generated subagent root ID when the graph owner was created without a parent", () => {

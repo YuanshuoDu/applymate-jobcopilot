@@ -150,7 +150,7 @@ function SessionFocusPanelInner({ sessionId, onAttentionChange }: { sessionId: s
             <div style={{ minWidth: 0, flex: 1 }}>
               <div style={rowTitleStyle}>{task.job.company} · {task.job.role}</div>
               {displayStatus && <div style={rowMetaStyle}>{displayStatus}</div>}
-              <SessionApplicationSubmissionEvidence value={task.submissionEvidence} submissionClaim={task.status === 'submitted' || task.checkpoint === 'submission_verified'} />
+              <SessionApplicationSubmissionEvidence value={task.submissionEvidence} accountingStatus={task.accountingStatus} submissionClaim={task.status === 'submitted' || task.checkpoint === 'submission_verified'} />
               {task.error && <div style={{ ...rowMetaStyle, color: '#d97706' }}>{task.error}</div>}
               {task.status === 'waiting_for_user' && task.checkpoint === 'submission_uncertain' && <SubmissionRecoveryControl sessionId={sessionId} applicationTaskId={task.id} taskStatus={task.status} checkpoint={task.checkpoint} />}
               {fields.length > 0 && !waitId && <div style={{ ...rowMetaStyle, color: '#d97706' }}>This saved form wait is missing its wait ID and cannot be safely resumed.</div>}

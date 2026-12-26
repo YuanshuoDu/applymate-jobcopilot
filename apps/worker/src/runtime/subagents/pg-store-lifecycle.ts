@@ -20,6 +20,8 @@ import { prepareScheduledPostGateFinish } from "./pg-scheduled-post-gate-lifecyc
 import { plainObject, stripNonterminalDiscoveryRecovery, stripTaskGraphMetadata, taskGraphVerificationResult, unverifiedFailureReport } from "./pg-store-lifecycle-result.js"
 import { interruptMatchingInSession, type SubagentInterruptSelector } from "./pg-store-subtree-interrupt.js"
 import { isOrdinaryBudgetScoutNode, isSharedOutputBudgetDeniedScoutResult, SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "./durable-wait-historical-failure-proof.js"
+import { createTaskGraphTerminalFailureCue, isTaskGraphTerminalFailureCueCandidate,
+  taskGraphTerminalFailureCueReadbackMatches } from "./task-graph-terminal-failure-cue.js"
 export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { taskId: string; sessionId: string; attemptCount: number; status: string; retry: boolean; failureReason?: string; result: unknown; ownerId?: string; taskRole?: string; taskType?: string }): Promise<{ graph: GraphTransitionPreparation; status: string; failureReason?: string; result: unknown; reconcileDependents?: boolean }> {
   const safeInputResult = stripTaskGraphMetadata(input.result)
   const finalizedResult = (value: unknown, status: string): unknown => stripNonterminalDiscoveryRecovery(value, status, input.retry)
@@ -120,7 +122,33 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
       const failureReason = preserveResumeFailure ? resumeFailureReason
         : preserveScoutBudgetDenial ? SCOUT_SHARED_OUTPUT_BUDGET_DENIAL : "task_graph_verification_unverified"
       graph = await prepareGraphTransition(client, { taskId: input.taskId, sessionId: input.sessionId, type: "task.failed", attemptCount: input.attemptCount, failureReason })
-      return { graph, status: input.status, failureReason, result: finalizedResult(taskGraphVerificationResult(safeInputResult, report, undefined, null), input.status) }
+      let setupCue: ReturnType<typeof createTaskGraphTerminalFailureCue> = undefined
+      const setupFailure = input.status === "failed"
+        && isTaskGraphTerminalFailureCueCandidate(input.status, input.retry, input.failureReason)
+      if (setupFailure && graph && !("blocked" in graph) && !graph.duplicate && graph.event.type === "task.failed"
+        && graph.taskId === input.taskId && graph.scope.sessionId === input.sessionId && graph.scope.parentTaskId === graph.scope.rootTaskId
+        && node?.verificationDisposition === "typed" && node.verification?.role === node.templateId
+        && ((node.templateId === "scout" && input.taskRole === "scout" && input.taskType === "job_discovery")
+          || (node.templateId === "analyst" && input.taskRole === "analyst" && input.taskType === "job_analysis"))
+        && !node.nativeDelegation && !node.repairOf) {
+        const savepoint = "task_graph_setup_cue_read"
+        await client.query(`SAVEPOINT ${savepoint}`)
+        let current: Awaited<ReturnType<typeof loadTaskGraph>> | undefined
+        try { current = await loadTaskGraph(client, graph.scope, true) }
+        catch { await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`) }
+        await client.query(`RELEASE SAVEPOINT ${savepoint}`)
+        if (current && taskGraphTerminalFailureCueReadbackMatches(current, graph, input.taskId, input.attemptCount)) {
+          setupCue = createTaskGraphTerminalFailureCue({ userId: graph.scope.userId,
+          sessionId: graph.scope.sessionId, turnId: graph.scope.turnId, rootTaskId: graph.scope.rootTaskId,
+          nodeKey: node.key, taskId: input.taskId, attemptCount: input.attemptCount, status: input.status,
+          retry: input.retry, failureReason: input.failureReason, hasNative: false, hasRepair: false,
+          templateId: node.templateId, role: input.taskRole, taskType: input.taskType,
+          turnEligibility: current.discoveryTurnEligibility ?? "unknown" })
+        }
+      }
+      const result = taskGraphVerificationResult(safeInputResult, report, undefined, null)
+      const withSetupCue = setupCue ? { ...(plainObject(result) ?? {}), taskGraphTerminalFailureCue: setupCue } : result
+      return { graph, status: input.status, failureReason, result: finalizedResult(withSetupCue, input.status) }
     }
     return { graph, status: input.status, failureReason: input.failureReason, result: finalizedResult(safeInputResult, input.status) }
   }

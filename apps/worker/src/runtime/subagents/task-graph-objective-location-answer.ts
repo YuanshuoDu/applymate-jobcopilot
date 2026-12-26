@@ -94,14 +94,16 @@ async function readQuestion(client: Queryable, scope: PlanScope, askStepId: stri
 }
 
 type Wait = Readonly<{ waitId: string; questionItemId: string; toolCallId: string; stepId: string }>
-type ResumeChain = Pick<ConsumedObjectiveLocationAnswer, "questionStartedEventId" | "answerEventId" | "wakeupEventId" | "resumeEventId" | "planStepStartedEventId">
+type QuestionResumeChain = Pick<ConsumedObjectiveLocationAnswer, "questionStartedEventId" | "answerEventId" | "wakeupEventId" | "resumeEventId">
+type ResumeChain = QuestionResumeChain & Pick<ConsumedObjectiveLocationAnswer, "planStepStartedEventId">
+type QuestionScope = Pick<PlanScope, "sessionId" | "turnId" | "rootTaskId">
 
-function matchesEventFields(row: Row, scope: PlanScope, expected: Row): boolean {
+function matchesEventFields(row: Row, scope: QuestionScope, expected: Row): boolean {
   return row.sessionId === scope.sessionId && row.turnId === scope.turnId
     && Object.entries(expected).every(([key, value]) => Object.hasOwn(row, key) && canonicalTaskGraphJson(row[key]) === canonicalTaskGraphJson(value))
 }
 
-function matchesEvent(row: Row, scope: PlanScope, expected: Row): row is Row & { id: string; idempotencyKey: string } {
+function matchesEvent(row: Row, scope: QuestionScope, expected: Row): row is Row & { id: string; idempotencyKey: string } {
   return steeringReconciliationId(row.id) && steeringReconciliationId(row.idempotencyKey) && matchesEventFields(row, scope, expected)
 }
 
@@ -125,6 +127,21 @@ async function readResumeChain(client: Queryable, scope: PlanScope, wait: Wait, 
     if (sequence === null || sequence <= previous || sequence >= callSequence) return null
     previous = sequence
   }
+  const chain = verifyObjectiveLocationQuestionResumeEvents(scope, wait, [started, answer, wake, resume])
+  if (!chain || !matchesEvent(step, scope, { type: "step.started", actor: "orchestrator", taskId: scope.rootTaskId, itemId: null,
+    correlationId: scope.stepId, idempotencyKey: stepKey, payload: { stepId: scope.stepId, ordinal: planOrdinal, taskId: scope.rootTaskId } })) return null
+  return { ...chain, planStepStartedEventId: step.id }
+}
+
+export function verifyObjectiveLocationQuestionResumeEvents(scope: QuestionScope, wait: Wait, rows: readonly Row[]): QuestionResumeChain | null {
+  const [started, answer, wake, resume] = rows
+  if (rows.length !== 4 || !started || !answer || !wake || !resume) return null
+  let before = 0n
+  for (const row of rows) {
+    const sequence = steeringReconciliationSequence(row.sequence)
+    if (sequence === null || sequence <= before) return null
+    before = sequence
+  }
   const answerRevision = record(answer.payload)?.nextTurnRevision
   if (!steeringReconciliationRevision(answerRevision) || answerRevision === 0) return null
   const identity = { waitKind: "question", waitId: wait.waitId, itemId: wait.questionItemId, turnId: scope.turnId,
@@ -146,11 +163,8 @@ async function readResumeChain(client: Queryable, scope: PlanScope, wait: Wait, 
       correlationId: scope.turnId, causationId: answer.id, idempotencyKey: `${answer.idempotencyKey}:wakeup`, payload: wakeupPayload })
     || !matchesEvent(resume, scope, { type: "turn.resumed", actor: "system", taskId: null, itemId: wait.questionItemId,
       correlationId: scope.turnId, causationId: wake.id, idempotencyKey: `agent-wakeup:${wake.id}:resumed`,
-      payload: { ...identity, resumedFromEventId: wake.id } })
-    || !matchesEvent(step, scope, { type: "step.started", actor: "orchestrator", taskId: scope.rootTaskId, itemId: null,
-      correlationId: scope.stepId, idempotencyKey: stepKey, payload: { stepId: scope.stepId, ordinal: planOrdinal, taskId: scope.rootTaskId } })) return null
-  return { questionStartedEventId: started.id, answerEventId: answer.id, wakeupEventId: wake.id,
-    resumeEventId: resume.id, planStepStartedEventId: step.id }
+      payload: { ...identity, resumedFromEventId: wake.id } })) return null
+  return { questionStartedEventId: started.id, answerEventId: answer.id, wakeupEventId: wake.id, resumeEventId: resume.id }
 }
 
 /** The Root writer appends a UUID to the exact Turn and Call prefix when generating these IDs. */

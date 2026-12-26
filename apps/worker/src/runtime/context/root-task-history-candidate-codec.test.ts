@@ -14,6 +14,21 @@ const replacementEpisode = { schemaVersion: "agent-harness.v2.root-task-history-
   successorRoles: { scout: 1, analyst: 1, writer: 0, reviewer: 0, other: 0 } } as const
 
 describe("root task history candidate codec", () => {
+  it("still requires a matching raw result projection for direct supplied counts", () => {
+    const claim = { role: "scout", candidateCount: 0, resultStatus: "completed" }
+    const node = { templateId: "scout", status: "completed" }
+    const project = (resultProjection?: unknown, reportedOutput = claim) => parseRootTaskHistoryCandidate(outcome({
+      sourceSessionDiffers: true, terminalXid8: "10", terminalWitnessEventId: "witness",
+      taskGraph: { revision: 1, nodes: [{ ...node, ...(resultProjection ? { resultProjection } : {}) }] },
+      reportedOutputs: [reportedOutput],
+    }), true)?.safeNodes[0]?.reportedOutput
+    const exact = { schemaVersion: "agent-harness.v2.task-graph.result-projection", trust: "untrusted", availability: "available",
+      role: "scout", status: "completed", candidateCount: 0, evidenceCount: 0, candidates: [] }
+    expect(project(exact)).toEqual(claim)
+    expect(project()).toBeUndefined()
+    expect(project(exact, { ...claim, candidateCount: 1 })).toBeUndefined()
+  })
+
   it("requires canonical terminal witness identity for cross-session candidates", () => {
     const valid = outcome({ sourceSessionDiffers: true, terminalXid8: "10", terminalWitnessEventId: "marker-event" })
     expect(parseRootTaskHistoryCandidate(valid, true)).toMatchObject({

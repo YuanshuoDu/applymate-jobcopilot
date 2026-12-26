@@ -54,6 +54,36 @@ describe('timeline event normalizers', () => {
     expect(normalizeTimelineEvent({ ...transition, type: 'turn.started' })).not.toHaveProperty('causationId')
   })
 
+  it('preserves only public causal identity for an input cancellation receipt', () => {
+    const acceptedId = `evt_${'a'.repeat(64)}`
+    const cancellation = {
+      ...envelope, id: `evt_${'b'.repeat(64)}`, itemId: null, taskId: 'root-1', type: 'input.cancelled', actor: 'orchestrator',
+      correlationId: 'turn-1', causationId: acceptedId, payload: { delivery: 'follow_up', reasonCode: 'no_progress' },
+    }
+
+    const normalized = normalizeTimelineEvent(cancellation)
+    expect(normalized?.causationId).toBe(acceptedId)
+    expect(normalizeTimelineEvent(normalized)).toEqual(normalized)
+    expect(normalizeTimelineEvent({ ...cancellation, causationId: 'raw-internal-event-id' })).toBeNull()
+    expect(normalizeTimelineEvent({ ...cancellation, causationId: ['raw-internal-event-id'] })).toBeNull()
+    expect(normalizeTimelineEvent({ ...cancellation, type: 'future.input.cancelled' })).not.toHaveProperty('causationId')
+  })
+
+  it('rejects malformed cancellation receipts before reducing them', () => {
+    const acceptedId = `evt_${'a'.repeat(64)}`
+    const cancellation = {
+      ...envelope, id: `evt_${'b'.repeat(64)}`, itemId: null, taskId: 'root-1', type: 'input.cancelled', actor: 'orchestrator',
+      correlationId: 'turn-1', causationId: acceptedId, payload: { delivery: 'follow_up', reasonCode: 'no_progress' },
+    }
+    for (const invalid of [
+      { actor: 'user' }, { itemId: 'message-item' }, { correlationId: 'other-turn' },
+      { idempotencyKey: { private: 'value' } }, { payload: { delivery: 'follow_up', reasonCode: 'no_progress', text: 'private' } },
+      { sequence: 'not-a-sequence' }, { unexpected: true },
+    ]) {
+      expect(normalizeTimelineEvent({ ...cancellation, ...invalid })).toBeNull()
+    }
+  })
+
   it.each(facts)('preserves valid $type facts and their normalized undefined placeholders', raw => {
     const normalized = normalizeTimelineEvent(raw)
     expect(normalized).toMatchObject({ id: raw.id, type: raw.type, actor: raw.actor, taskId: null, payload: raw.payload })

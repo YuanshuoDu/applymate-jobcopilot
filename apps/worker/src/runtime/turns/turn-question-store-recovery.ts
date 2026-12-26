@@ -5,7 +5,7 @@ import { toRepositoryJson } from "./turn-engine-types.js"
 import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, parseTurnQuestionArguments, TurnQuestionStoreError,
   type TurnQuestionIntentEnvelope, type TurnQuestionRecovery, type TurnQuestionWaitInput } from "./turn-question-contract.js"
 import { assertQuestionOwner, admitQuestionWork, lockQuestionStep, persistedUsage, questionConflict, questionId, questionItemId, questionModelUsage, questionResultIntent, withQuestionTransaction, type TurnQuestionPool, type TurnQuestionQueryClient, type TurnQuestionStepRow } from "./turn-question-store-guards.js"
-import { readTurnQuestionPlanningWait } from "./turn-question-planning-history.js"
+import { readTurnQuestionPlanningRenewal, readTurnQuestionPlanningWait } from "./turn-question-planning-history.js"
 
 type Row = Record<string, unknown>
 function record(value: unknown): Row | null {
@@ -27,7 +27,8 @@ function hasInterruptedUsage(row: Row): boolean {
 }
 
 export async function readNativeQuestionItem(client: TurnQuestionQueryClient, input: TurnQuestionWaitInput & { toolCallId: string },
-  id: string, intent: TurnQuestionIntentEnvelope): Promise<{ status: "waiting" | "answered" | "closed"; itemId: string } | null> {
+  id: string, intent: TurnQuestionIntentEnvelope, allowRenewal = false,
+): Promise<{ status: "waiting" | "answered" | "closed" | "renewal_required"; itemId: string } | null> {
   const itemId = questionItemId(id)
   const found = await client.query<Row>(`SELECT "id", "stepId", "taskId", "type", "status", "content" FROM "agent_items"
     WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 FOR UPDATE`, [itemId, input.owner.sessionId, input.owner.turnId])
@@ -47,8 +48,13 @@ export async function readNativeQuestionItem(client: TurnQuestionQueryClient, in
   else if ((row.status === "failed" || row.status === "interrupted") && unanswered) status = "closed"
   else throw questionConflict(`question item state ${itemId}`)
   const { userId, sessionId, turnId, rootTaskId } = input.owner
-  const planning = await readTurnQuestionPlanningWait(client, { userId, sessionId, turnId, rootTaskId },
-    { stepId: input.stepId, toolCallId: input.toolCallId, waitId: id, questionItemId: itemId })
+  const owner = { userId, sessionId, turnId, rootTaskId }
+  const wait = { stepId: input.stepId, toolCallId: input.toolCallId, waitId: id, questionItemId: itemId }
+  const renewal = allowRenewal && objectiveLocation && status === "answered"
+    ? await readTurnQuestionPlanningRenewal(client, { ...owner, ownerId: input.owner.ownerId, leaseVersion: input.owner.leaseVersion }, wait)
+    : undefined
+  if (renewal?.source) return { status: "renewal_required", itemId }
+  const planning = renewal ? renewal.summary : await readTurnQuestionPlanningWait(client, owner, wait)
   if (objectiveLocation && !planning) throw questionConflict("planning clarification receipt")
   return { status, itemId }
 }
@@ -111,7 +117,8 @@ export async function readPendingQuestion(
     }
     const intent = questionResultIntent(owner, owner.userId, row.stepId, toolCallId, call.input, resultContent)
     const id = questionId(owner, row.stepId, toolCallId), itemId = questionItemId(id)
-    const item = await readNativeQuestionItem(client, { owner, stepId: row.stepId, toolCallId, now }, id, intent)
+    const item = await readNativeQuestionItem(client, { owner, stepId: row.stepId, toolCallId, now }, id, intent, turnStatus === "in_progress")
+    if (item?.status === "renewal_required") return { status: "renewal_required" }
     if (!item) {
       const { step } = await usageFromStep(client, owner, row.stepId)
       if (turnStatus !== "in_progress" || step.status !== "streaming") throw new TurnQuestionStoreError("question_usage_unavailable", "Prepared question has no active durable step")
