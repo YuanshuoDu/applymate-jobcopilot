@@ -568,12 +568,14 @@ describe("apply-queue Phase 5 pipeline", () => {
       expect(Object.keys(payload as Record<string, unknown>)).toEqual([
         "armed", "candidateSeen", "fenceEntered", "taskInactive", "fenceUnavailable", "stopped", "requestStarted", "requestForwarded",
         "routeInvocationSeen", "requestEventSeen", "requestEventTargetPostSeen", "requestEventArmedIntentSeen",
+        "sameRequestTargetPostEventSeen", "sameRequestTargetPostEventArmedIntentMatchedAtEvent",
         "mainFrameSeen", "normalizedTargetMatched", "postMethodMatched", "armedIntentMatched",
       ]);
       expect(payload).toEqual({ armed: false, candidateSeen: false, fenceEntered: false, taskInactive: false,
         fenceUnavailable: false, stopped: false, requestStarted: false, requestForwarded: false,
         routeInvocationSeen: false, requestEventSeen: false, requestEventTargetPostSeen: false,
-        requestEventArmedIntentSeen: false, mainFrameSeen: false, normalizedTargetMatched: false,
+        requestEventArmedIntentSeen: false, sameRequestTargetPostEventSeen: false,
+        sameRequestTargetPostEventArmedIntentMatchedAtEvent: false, mainFrameSeen: false, normalizedTargetMatched: false,
         postMethodMatched: false, armedIntentMatched: false });
     } finally {
       log.mockRestore();
@@ -581,10 +583,24 @@ describe("apply-queue Phase 5 pipeline", () => {
   }, 15_000);
 
   it.each([
-    { name: "exact approved POST whose route callback is missed", target: true, method: "POST",
-      routeInvoked: false, targetPostSeen: true, armedIntentSeen: true },
-    { name: "safe GET observed before route dispatch", target: false, method: "GET",
-      routeInvoked: true, targetPostSeen: false, armedIntentSeen: false },
+    { name: "same exact POST when the event callback runs first", target: true, method: "POST", routeInvoked: true,
+      requestIdentity: "same", callbackOrder: "event-first", unarmedAtEvent: false,
+      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: true, sameArmedMatchSeen: true },
+    { name: "same exact POST when the route callback runs first", target: true, method: "POST", routeInvoked: true,
+      requestIdentity: "same", callbackOrder: "route-first", unarmedAtEvent: false,
+      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: true, sameArmedMatchSeen: true },
+    { name: "same exact POST observed while intent is unarmed", target: true, method: "POST", routeInvoked: true,
+      requestIdentity: "same", callbackOrder: "event-first", unarmedAtEvent: true,
+      targetPostSeen: true, armedIntentSeen: false, sameTargetPostSeen: true, sameArmedMatchSeen: false },
+    { name: "different Request objects for event and route callbacks", target: true, method: "POST", routeInvoked: true,
+      requestIdentity: "different", callbackOrder: "event-first", unarmedAtEvent: false,
+      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: false, sameArmedMatchSeen: false },
+    { name: "exact approved POST whose route callback is missed", target: true, method: "POST", routeInvoked: false,
+      requestIdentity: "same", callbackOrder: "event-first", unarmedAtEvent: false,
+      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: false, sameArmedMatchSeen: false },
+    { name: "safe GET observed before route dispatch", target: false, method: "GET", routeInvoked: true,
+      requestIdentity: "same", callbackOrder: "event-first", unarmedAtEvent: false,
+      targetPostSeen: false, armedIntentSeen: false, sameTargetPostSeen: false, sameArmedMatchSeen: false },
   ])("captures a $name request event", async probe => {
     const approvedUrl = "https://boards.greenhouse.io/acme/jobs/123";
     mocks.readApplyQueueMaterialMode.mockResolvedValueOnce("objective");
@@ -599,25 +615,36 @@ describe("apply-queue Phase 5 pipeline", () => {
       task: { beforeSubmit?: (intent: { url: string; method: string }) => Promise<boolean> };
     }) => {
       const intent = { url: `${approvedUrl}/application`, method: "POST" };
-      await expect(input.task.beforeSubmit?.(intent)).resolves.toBe(true);
-      const requestListener = mocks.requestListener as ((request: unknown) => void) | undefined;
-      expect(requestListener).toEqual(expect.any(Function));
+      const frame = mocks.fakePage.mainFrame();
       const observedRequest = {
         url: () => probe.target ? intent.url : `${approvedUrl}/unrelated`,
         method: () => probe.method,
+        frame: () => frame,
+        isNavigationRequest: () => false,
       };
-      requestListener?.(observedRequest);
+      if (probe.unarmedAtEvent) {
+        mocks.fakeContext.on.mockImplementationOnce((_event: unknown, listener: unknown) => {
+          mocks.requestListener = listener;
+          (listener as (request: unknown) => void)(observedRequest);
+          return mocks.fakeContext;
+        });
+      }
+      await expect(input.task.beforeSubmit?.(intent)).resolves.toBe(true);
+      const requestListener = mocks.requestListener as ((request: unknown) => void) | undefined;
+      expect(requestListener).toEqual(expect.any(Function));
+      if (!probe.unarmedAtEvent && probe.callbackOrder === "event-first") requestListener?.(observedRequest);
       if (probe.routeInvoked) {
         const handler = mocks.routeHandler as ((route: unknown) => Promise<void>) | undefined;
         expect(handler).toEqual(expect.any(Function));
-        const frame = mocks.fakePage.mainFrame();
+        const routeRequest = probe.requestIdentity === "same" ? observedRequest : { ...observedRequest };
         await handler?.({
-          request: () => ({ ...observedRequest, frame: () => frame, isNavigationRequest: () => false }),
+          request: () => routeRequest,
           fallback: vi.fn().mockResolvedValue(undefined),
           abort: vi.fn().mockResolvedValue(undefined),
           continue: vi.fn().mockResolvedValue(undefined),
         });
       }
+      if (!probe.unarmedAtEvent && probe.callbackOrder === "route-first") requestListener?.(observedRequest);
       return { status: "manual", error: "Route callback not observed", durationMs: 7 };
     });
     const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
@@ -632,6 +659,8 @@ describe("apply-queue Phase 5 pipeline", () => {
         requestEventSeen: true,
         requestEventTargetPostSeen: probe.targetPostSeen,
         requestEventArmedIntentSeen: probe.armedIntentSeen,
+        sameRequestTargetPostEventSeen: probe.sameTargetPostSeen,
+        sameRequestTargetPostEventArmedIntentMatchedAtEvent: probe.sameArmedMatchSeen,
       });
       expect(mocks.fakeContext.off).toHaveBeenCalledWith("request", expect.any(Function));
     } finally {

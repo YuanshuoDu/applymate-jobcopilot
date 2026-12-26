@@ -135,10 +135,25 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
       requestEventSeen: false,
       requestEventTargetPostSeen: false,
       requestEventArmedIntentSeen: false,
+      sameRequestTargetPostEventSeen: false,
+      sameRequestTargetPostEventArmedIntentMatchedAtEvent: false,
       mainFrameSeen: false,
       normalizedTargetMatched: false,
       postMethodMatched: false,
       armedIntentMatched: false,
+    };
+    const objectiveRequestEvents = new WeakMap<import("playwright-core").Request, {
+      targetPost: boolean;
+      armedIntentMatchedAtEvent: boolean;
+    }>();
+    const objectiveRoutedRequests = new WeakSet<import("playwright-core").Request>();
+    const projectSameRequestObjectiveEvent = (request: import("playwright-core").Request): void => {
+      const event = objectiveRequestEvents.get(request);
+      if (!event?.targetPost) return;
+      objectiveSubmitRouteStage.sameRequestTargetPostEventSeen = true;
+      if (event.armedIntentMatchedAtEvent) {
+        objectiveSubmitRouteStage.sameRequestTargetPostEventArmedIntentMatchedAtEvent = true;
+      }
     };
     const submissionRouteState: {
       cleanup: (() => Promise<void>) | null;
@@ -491,6 +506,10 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
                     return;
                   }
                   const request = route.request();
+                  if (objectiveMode) {
+                    objectiveRoutedRequests.add(request);
+                    projectSameRequestObjectiveEvent(request);
+                  }
                   const armedIntent = armedSubmissionIntent;
                   let requestFrame: import("playwright-core").Frame;
                   let requestPage: import("playwright-core").Page;
@@ -731,10 +750,17 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
                       url: () => request.url(),
                       method: () => requestIntent.method,
                     });
-                    if (!requestTargetsArmedAction || requestMethod !== "POST") return;
-                    objectiveSubmitRouteStage.requestEventTargetPostSeen = true;
+                    const targetPost = requestTargetsArmedAction && requestMethod === "POST";
                     const armedIntent = armedSubmissionIntent;
-                    if (armedIntent && matchesSubmissionRequest(armedIntent, request)) {
+                    const observation = {
+                      targetPost,
+                      armedIntentMatchedAtEvent: Boolean(targetPost && armedIntent && matchesSubmissionRequest(armedIntent, request)),
+                    };
+                    objectiveRequestEvents.set(request, observation);
+                    if (objectiveRoutedRequests.has(request)) projectSameRequestObjectiveEvent(request);
+                    if (!targetPost) return;
+                    objectiveSubmitRouteStage.requestEventTargetPostSeen = true;
+                    if (observation.armedIntentMatchedAtEvent) {
                       objectiveSubmitRouteStage.requestEventArmedIntentSeen = true;
                     }
                   } catch {
@@ -1042,6 +1068,8 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
             requestEventSeen: objectiveSubmitRouteStage.requestEventSeen,
             requestEventTargetPostSeen: objectiveSubmitRouteStage.requestEventTargetPostSeen,
             requestEventArmedIntentSeen: objectiveSubmitRouteStage.requestEventArmedIntentSeen,
+            sameRequestTargetPostEventSeen: objectiveSubmitRouteStage.sameRequestTargetPostEventSeen,
+            sameRequestTargetPostEventArmedIntentMatchedAtEvent: objectiveSubmitRouteStage.sameRequestTargetPostEventArmedIntentMatchedAtEvent,
             mainFrameSeen: objectiveSubmitRouteStage.mainFrameSeen,
             normalizedTargetMatched: objectiveSubmitRouteStage.normalizedTargetMatched,
             postMethodMatched: objectiveSubmitRouteStage.postMethodMatched,
