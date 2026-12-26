@@ -193,6 +193,15 @@ const FRESH_WAIT_DIAGNOSTIC_STATUSES = new Set([
 const FRESH_WAIT_DIAGNOSTIC_ROLES = new Set(["scout", "analyst"])
 const FRESH_WAIT_DIAGNOSTIC_RECEIPT_STATUSES = new Set(["ready", "waiting", "timed_out", "failed", "error"])
 const FRESH_WAIT_DIAGNOSTIC_GRAPH_KINDS = new Set(["task_graph_current"])
+const FRESH_WAIT_VERIFICATION_STATUSES = new Set(["passed", "failed", "unverified"])
+const FRESH_WAIT_VERIFICATION_REASONS = new Set([
+  "criteria_met", "criterion_not_met", "reported_score_below_minimum", "contract_invalid", "projection_invalid",
+  "role_mismatch", "canonical_evidence_missing", "canonical_evidence_invalid", "canonical_evidence_ambiguous",
+  "result_invalid", "result_ambiguous", "result_evidence_unbound", "repair_target_unresolved",
+])
+const FRESH_WAIT_VERIFIER_VERSIONS = new Set([
+  "agent-harness.v2.task-graph-verifier.v1", "agent-harness.v2.task-graph-verifier.v2",
+])
 const FRESH_WAIT_FAILURE_REASONS = new Set([
   "task_graph_verification_failed", "task_graph_verification_unverified", "tool_execution_failed", "turn_execution_failed",
   "lease_lost", "attempt_limit_exhausted", "deadline_exceeded", "budget_exhausted", "invalid_structured_result",
@@ -203,6 +212,37 @@ function safeDiagnosticEnum(value: unknown, allowed: ReadonlySet<string>): strin
 }
 function safeDiagnosticInteger(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) ? value : null
+}
+function safeDiagnosticDigestClass(value: unknown): string {
+  if (value === null) return "null"
+  if (typeof value !== "string") return value === undefined ? "missing" : "invalid"
+  return /^[a-f0-9]{64}$/.test(value) ? "sha256" : "invalid"
+}
+function freshWaitVerificationDiagnostic(result: unknown): Readonly<Record<string, unknown>> {
+  const envelope = record(result), report = record(envelope?.taskGraphVerificationReport)
+  const structured = record(envelope?.structuredResult)
+  const criteria = Array.isArray(report?.criteria) ? report.criteria : []
+  return {
+    resultStatus: safeDiagnosticEnum(envelope?.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
+    structuredResultPresent: structured !== null,
+    structuredResultRole: safeDiagnosticEnum(structured?.role, FRESH_WAIT_DIAGNOSTIC_ROLES),
+    structuredResultStatus: safeDiagnosticEnum(structured?.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
+    reportPresent: report !== null,
+    verifierVersion: safeDiagnosticEnum(report?.verifierVersion, FRESH_WAIT_VERIFIER_VERSIONS),
+    verificationStatus: safeDiagnosticEnum(report?.status, FRESH_WAIT_VERIFICATION_STATUSES),
+    verificationReason: safeDiagnosticEnum(report?.reasonCode, FRESH_WAIT_VERIFICATION_REASONS),
+    criterionCount: Math.min(criteria.length, 8),
+    criteriaTruncated: criteria.length > 8,
+    criteria: criteria.slice(0, 8).map(value => {
+      const criterion = record(value)
+      return {
+        status: safeDiagnosticEnum(criterion?.status, FRESH_WAIT_VERIFICATION_STATUSES),
+        reason: safeDiagnosticEnum(criterion?.reasonCode, FRESH_WAIT_VERIFICATION_REASONS),
+      }
+    }),
+    evidenceDigestClass: safeDiagnosticDigestClass(report?.evidenceDigest),
+    resultDigestClass: safeDiagnosticDigestClass(report?.resultDigest),
+  }
 }
 function graphEventShapeDiagnostic(rows: readonly Readonly<{
   type: string; taskId: string | null; body: Row | null
@@ -513,6 +553,7 @@ async function freshWaitDurableChildDiagnostic(pool: Pool, request: HarnessModel
         status: safeDiagnosticEnum(task.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
         failureReason: task.failureReason === null ? "none" : safeDiagnosticEnum(task.failureReason, FRESH_WAIT_FAILURE_REASONS),
         resultPresent: task.result !== null,
+        verification: freshWaitVerificationDiagnostic(task.result),
         latestStepStatus: safeDiagnosticEnum(task.latestStepStatus, ROOT_DIAGNOSTIC_STATUSES),
         latestStepErrorCode: safeDiagnosticEnum(task.latestStepErrorCode, ROOT_DIAGNOSTIC_ERROR_CODES),
         latestStepFinishReason: safeDiagnosticEnum(task.latestStepFinishReason, ROOT_DIAGNOSTIC_FINISH_REASONS),
