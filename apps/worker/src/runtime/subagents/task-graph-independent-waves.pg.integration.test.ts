@@ -1003,7 +1003,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
                       : output?.page !== 1 ? "page_mismatch"
                         : typeof output?.hasMore !== "boolean" ? "has_more_invalid" : null
                 if (repairOneScout) repairScoutReceiptState = receiptIssue ?? "accepted"
-                if (receiptIssue) {
+                if (receiptIssue || !pair || !output) {
                   if (repairOneScout) repairScoutStage = "search_receipt_rejected"
                   throw new Error("Scout did not observe the actual jobs.search result")
                 }
