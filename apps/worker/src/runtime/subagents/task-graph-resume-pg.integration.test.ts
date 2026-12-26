@@ -49,7 +49,7 @@ import { resolveRootTaskVerificationRequirements } from "../context/root-task-ob
 import { loadTaskGraphCurrentObservation, mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
 import { createPgInputClaimStore, createPgInputClaimTransaction } from "../context/input-claim-store.js"
 import { createPgContextOwnerFence, StepContextBuilder, type StepContext } from "../context/step-context-builder.js"
-import { attachAnalystCoverageCandidate, readAnalystCoverageBasis, type AnalystCoverageCandidate } from "../context/task-graph-analyst-coverage-context.js"
+import { attachAnalystCoverageCandidate, projectAnalystCoverageShortfalls, readAnalystCoverageBasis, type AnalystCoverageCandidate } from "../context/task-graph-analyst-coverage-context.js"
 import { checkTaskGraphTerminalVerification, TASK_GRAPH_VERIFICATION_BLOCKER } from "../turns/turn-execution-completion-gate.js"
 import { executionOwnerFence } from "../execution-owner.js"
 import { PgCoordinationStore } from "../mailbox/store.js"
@@ -60,12 +60,17 @@ import { readNativeVerificationTerminalProofWithClient } from "./native-verifica
 import { TASK_GRAPH_TEMPLATES, taskGraphTemplatesForSelectedJob } from "./task-graph-templates.js"
 import { NESTED_SCOUT_PROFILE_MARKER, templatesForInteractiveScoutDelegation } from "./nested-scout-profile.js"
 import { TASK_GRAPH_LIMITS } from "../planning/task-graph.js"
+import { isValidTaskGraphRepairRelation } from "../planning/task-graph-repair-relation.js"
 import { ROLE_RESULT_SCHEMA, RoleResultValidationError, validateRoleResult, type StructuredRoleResult } from "./role-results.js"
 import { createObservedEvidenceIndex, parseAndBindStructuredResult, recordReadToolOutput } from "./child-evidence.js"
 import { parseTaskGraphVerificationReport, TASK_GRAPH_RESULT_PROJECTION_SCHEMA, type TaskGraphCommandPort, type TaskGraphExecutionScope, type TaskGraphScheduleReceipt } from "./task-graph-command-port.js"
-import { evaluateTaskGraphVerification, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2 } from "../planning/task-graph-verification.js"
-import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest, verifyCompletedTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
+import { evaluateTaskGraphVerification, TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_VERSION_V2 } from "../planning/task-graph-verification.js"
+import { TASK_GRAPH_VERIFIER_VERSION, reverifyFailedTaskGraphNodeEvidence, taskGraphResultDigest, verifyCompletedTaskGraphNodeEvidence, verifyTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
 import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
+import { canonicalResultEvidenceIds, mergeRepairedRoleResults } from "./task-graph-repair-evidence-projection.js"
+import { proveAnalystCoverageRepair } from "./task-graph-analyst-coverage-repair.js"
+import { proveInheritedCoverageRepairRootInput } from "./task-graph-analyst-coverage-root-input.js"
+import { loadTaskGraphSourceProvenance, parseTaskGraphSourceCheckpoint, taskGraphProposalCausationByNodeKey } from "./task-graph-pg-source-provenance.js"
 import {
   createRepairContinuationChildAdapter, deltaRepairContinuationNode, freshRepairContinuationNode, initialRepairContinuationNodes,
   obsoleteRepairContinuationNode, readRepairContinuationFinalFacts, rebuiltScoutContinuation, repairContinuationCandidateCountDenial,
@@ -82,7 +87,7 @@ import { PgSubagentTaskStore } from "./pg-store.js"
 import { defaultSubagentPolicy, parseSubagentJobPayload, type SubagentLease, type SubagentTaskRecord } from "./types.js"
 import { subagentDispatchJobId } from "./dispatch-identity.js"
 import { drainTaskGraphStopOutbox, TASK_GRAPH_STOP_OUTBOX_TOPIC } from "./task-graph-stop-outbox.js"
-import { TASK_GRAPH_SNAPSHOT_VERSION, parseTaskGraphSnapshot, taskGraphItemId, taskGraphLifecycleKey, taskGraphProposalKey } from "./task-graph-snapshot.js"
+import { TASK_GRAPH_SNAPSHOT_VERSION, canonicalTaskGraphJson, parseTaskGraphSnapshot, taskGraphItemId, taskGraphLifecycleKey, taskGraphProposalKey } from "./task-graph-snapshot.js"
 import { buildTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING } from "./task-graph-final-summary-binding.js"
 import { buildGroundedTaskGraphFinalResponse } from "./task-graph-final-response.js"
 import { currentTaskGraph, loadTaskGraph, lockTaskGraphScope } from "./task-graph-pg-state.js"
@@ -1605,6 +1610,178 @@ async function readFirstCoverageRepairFailure(pool: Pick<Pool, "query">,
       errorCode: item.errorCode === null ? "none" : diagnosticErrorCode(item.errorCode) ?? "other",
     })) }
   } catch { return { available: false } }
+}
+
+type CoverageRepairStage = "passed" | "failed" | "unavailable"
+type CoverageRepairStages = Readonly<{
+  available: boolean
+  nodeRelation: CoverageRepairStage
+  admissionStepBinding: CoverageRepairStage
+  originalProvenance: CoverageRepairStage
+  inheritedRootInput: "same_checkpoint" | "proved" | "failed" | "unavailable"
+  deltaGroupValidation: CoverageRepairStage
+  combinedEvaluation: CoverageRepairStage
+  productionFinishProof: CoverageRepairStage
+}>
+
+async function readCoverageRepairProofStages(pool: Pick<Pool, "connect">,
+  scope: Pick<Fixture, "userId" | "sessionId" | "turnId"> & { rootTaskId: string; taskId: string; targetTaskId: string },
+  childResult: unknown): Promise<CoverageRepairStages> {
+  const unavailable: CoverageRepairStages = { available: false, nodeRelation: "unavailable", admissionStepBinding: "unavailable",
+    originalProvenance: "unavailable", inheritedRootInput: "unavailable", deltaGroupValidation: "unavailable",
+    combinedEvaluation: "unavailable", productionFinishProof: "unavailable" }
+  const client = await pool.connect()
+  try {
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    await client.query("SELECT set_config('app.user_id', $1, true)", [scope.userId])
+    await client.query("SET LOCAL statement_timeout = '3000ms'")
+    const graphScope = { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId,
+      rootTaskId: scope.rootTaskId, parentTaskId: scope.rootTaskId }
+    const graph = await loadTaskGraph(client, graphScope, false)
+    const snapshot = graph.snapshot, item = graph.item
+    const repairNode = snapshot?.nodes.find(node => node.taskId === scope.taskId)
+    const targetNode = snapshot?.nodes.find(node => node.taskId === scope.targetTaskId)
+    const repairTask = graph.tasks.get(scope.taskId), targetTask = graph.tasks.get(scope.targetTaskId)
+    if (!snapshot || !item || !repairNode || !targetNode || !repairTask || !targetTask) return unavailable
+    const relation = repairNode.repairOf
+    const targetContract = targetNode.verification
+    const relationCriterion = relation?.criterionIds.length === 1
+      ? targetContract?.criteria.find(criterion => criterion.id === relation.criterionIds[0]) : undefined
+    const relationValid = Boolean(relation && relation.graphRootTaskId === scope.rootTaskId && relation.nodeKey === targetNode.key
+      && relation.taskId === targetNode.taskId && repairNode.templateId === "analyst" && targetNode.templateId === "analyst"
+      && repairNode.verificationDisposition === "typed" && targetNode.verificationDisposition === "typed"
+      && relationCriterion?.check.kind === "findings_cover_each_scout_candidates_gte"
+      && canonicalTaskGraphJson(repairNode.dependsOn) === canonicalTaskGraphJson(targetNode.dependsOn)
+      && isValidTaskGraphRepairRelation(repairNode, targetNode)
+      && isDeepStrictEqual(repairNode.verification?.criteria, [relationCriterion])
+      && snapshot.nodes.filter(node => node.repairOf?.nodeKey === targetNode.key && node.repairOf.taskId === targetNode.taskId
+        && node.repairOf.criterionIds.includes(relation.criterionIds[0]!)).length === 1)
+    const nodeRelation: CoverageRepairStage = relationValid ? "passed" : "failed"
+    const selected = [repairNode, targetNode, ...targetNode.dependsOn.map(key => snapshot.nodes.find(node => node.key === key)).filter(
+      (node): node is NonNullable<typeof node> => Boolean(node))]
+    const selectedKeysUnique = new Set(selected.map(node => node.key)).size === selected.length
+    const events = await client.query<RecordValue>(`SELECT event."id", event."type", event."itemId", event."taskId", event."actor",
+        event."correlationId", event."causationId", event."idempotencyKey", event."sequence"::text AS "eventSequence", event."payload",
+        encode(sha256(convert_to(turn."input"::text, 'UTF8')), 'hex') AS "turnInputDigest"
+      FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $1
+      JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId" AND turn."userId" = $1
+      WHERE event."sessionId" = $2 AND event."turnId" = $3 AND event."taskId" = $4 AND event."itemId" = $5
+        AND turn."rootTaskId" = $4 AND event."type" IN ('item.started', 'item.delta') AND event."payload"->>'kind' = 'proposal'
+      ORDER BY event."sequence"`, [scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, item.id])
+    const causes = taskGraphProposalCausationByNodeKey(events.rows, item, snapshot, graphScope)
+    const provenance = await loadTaskGraphSourceProvenance(client, graphScope, item, snapshot, events.rows)
+    const stepIds = [...new Set(selected.map(node => causes.get(node.key)).filter((id): id is string => typeof id === "string"))]
+    const steps = stepIds.length ? await client.query<RecordValue>(`SELECT step."id", step."ordinal", step."inputThroughSequence"::text AS "inputThroughSequence",
+        step."consumedInputIds", step."status" FROM "agent_steps" AS step
+      JOIN "agent_sessions" AS session ON session."id" = step."sessionId" AND session."userId" = $1
+      JOIN "agent_turns" AS turn ON turn."id" = step."turnId" AND turn."sessionId" = step."sessionId" AND turn."userId" = $1
+      WHERE step."id" = ANY($2::text[]) AND step."sessionId" = $3 AND step."turnId" = $4
+        AND step."taskId" = $5 AND turn."rootTaskId" = $5`, [scope.userId, stepIds, scope.sessionId, scope.turnId, scope.rootTaskId]) : { rows: [] }
+    const stepRows = steps.rows
+    const sourceBindings = selected.map(node => {
+      const stepId = causes.get(node.key), matching = events.rows.filter(row => row.causationId === stepId
+        && Array.isArray(record(record(row.payload)?.receipt)?.nodes)
+        && (record(record(row.payload)?.receipt)?.nodes as unknown[]).some(raw => {
+          const entry = record(raw)
+          return entry?.key === node.key && entry.taskId === node.taskId
+        }))
+      const event = matching[0], payload = record(event?.payload), step = stepRows.find(row => row.id === stepId)
+      const checkpoint = parseTaskGraphSourceCheckpoint(step?.inputThroughSequence, step?.consumedInputIds)
+      let admittedMatches = false
+      try {
+        const admitted = parseTaskGraphSnapshot(record(payload?.item)?.content).nodes.find(value => value.key === node.key)
+        admittedMatches = Boolean(admitted && canonicalTaskGraphJson(admitted) === canonicalTaskGraphJson(node))
+      } catch { admittedMatches = false }
+      const receipt = record(payload?.receipt)
+      return { step, checkpoint, consumedInputIds: Array.isArray(step?.consumedInputIds) ? step.consumedInputIds : null,
+        valid: matching.length === 1 && Boolean(stepId && step && checkpoint && admittedMatches && payload?.kind === "proposal"
+          && (event?.type === "item.started" || event?.type === "item.delta") && receipt?.status === "accepted"
+          && typeof payload?.fingerprint === "string" && /^[a-f0-9]{64}$/.test(payload.fingerprint)
+          && typeof event?.eventSequence === "string" && /^[1-9][0-9]{0,18}$/.test(event.eventSequence)
+          && BigInt(event.eventSequence) > checkpoint.inputThroughSequence
+          && typeof event.turnInputDigest === "string" && /^[a-f0-9]{64}$/.test(event.turnInputDigest)
+          && provenance.sourceInputCheckpointByNodeKey?.get(node.key)?.inputThroughSequence === checkpoint.inputThroughSequence) }
+    })
+    const cursors = sourceBindings.map(binding => binding.checkpoint?.inputThroughSequence)
+    const sameCursor = cursors.length === selected.length && cursors[0] !== undefined && cursors.every(cursor => cursor === cursors[0])
+    const sameInputs = sourceBindings.every(binding => binding.consumedInputIds !== null
+      && canonicalJson([...(binding.consumedInputIds as string[])].sort()) === canonicalJson([...(sourceBindings[0]?.consumedInputIds as string[] ?? [])].sort()))
+    const repairStepId = causes.get(repairNode.key), repairStep = sourceBindings[0]?.step
+    const newerInput = repairStep ? await client.query<{ newerInput: boolean }>(`SELECT EXISTS (
+        SELECT 1 FROM "agent_inputs" AS input WHERE input."userId" = $1 AND input."sessionId" = $2 AND input."targetTurnId" = $3
+          AND input."delivery" IN ('steer', 'follow_up')
+          AND (input."status" IN ('accepted', 'queued') OR input."acceptedSequence" > $4::bigint)
+      ) AS "newerInput"`, [scope.userId, scope.sessionId, scope.turnId, String(repairStep.inputThroughSequence)]).then(result => result.rows[0]?.newerInput) : undefined
+    const admissionStepBinding: CoverageRepairStage = selectedKeysUnique && sourceBindings.length === selected.length
+      && sourceBindings.every(binding => binding.valid) && sameCursor && repairStepId === sourceBindings[0]?.step?.id
+      && repairStep?.id === repairStepId && newerInput === false ? "passed" : "failed"
+    let inheritedRootInput: CoverageRepairStages["inheritedRootInput"] = "unavailable"
+    if (admissionStepBinding === "passed") {
+      inheritedRootInput = sameInputs ? "same_checkpoint" : await proveInheritedCoverageRepairRootInput(client, graphScope,
+        cursors[0]!, sourceBindings.map(binding => ({ stepId: String(binding.step?.id), ordinal: binding.step?.ordinal,
+          consumedInputIds: binding.consumedInputIds as string[] }))).then(proof => proof ? "proved" : "failed")
+    }
+    const scoutProof = await verifyCompletedScoutDependencies(client, graphScope, snapshot, repairNode)
+    const targetEnvelope = record(targetTask.result), deltaEnvelope = record(childResult)
+    const targetResult = record(targetEnvelope?.structuredResult), deltaResult = record(deltaEnvelope?.structuredResult)
+    const targetReport = targetContract ? parseStoredTaskGraphVerificationReport(targetEnvelope?.taskGraphVerificationReport,
+      targetContract.criteria.map(criterion => criterion.id)) : undefined
+    const targetAttempt = targetTask.attemptCount
+    const original = scoutProof && targetResult && targetAttempt
+      ? await reverifyFailedTaskGraphNodeEvidence(client, { scope: { ...graphScope, taskId: targetTask.id, attemptCount: targetAttempt },
+        snapshot, node: targetNode, structuredResult: targetEnvelope?.structuredResult, dependencies: scoutProof.projections,
+        scoutJobDescriptionWitnesses: scoutProof.jobDescriptionWitnesses }) : undefined
+    const originalProvenance: CoverageRepairStage = Boolean(targetTask.status === "failed" && targetTask.failureReason === "task_graph_verification_failed"
+      && targetEnvelope?.status === "completed" && targetResult?.role === "analyst" && Array.isArray(targetResult.findings)
+      && targetReport?.status === "failed" && targetReport.reasonCode === "criterion_not_met" && !targetReport.dependencyBindings
+      && targetReport.criteria.filter(criterion => criterion.status !== "passed").length === 1
+      && targetReport.criteria.find(criterion => criterion.status !== "passed")?.reasonCode === "criterion_not_met"
+      && original?.projection?.role === "analyst" && canonicalTaskGraphJson(original.report) === canonicalTaskGraphJson(targetReport))
+      ? "passed" : original ? "failed" : "unavailable"
+    const repairAttempt = repairTask.attemptCount
+    const delta = repairAttempt && deltaResult ? await verifyTaskGraphNodeEvidence(client, { scope: { ...graphScope, taskId: repairTask.id, attemptCount: repairAttempt },
+      snapshot, node: repairNode, structuredResult: deltaEnvelope?.structuredResult, dependencies: scoutProof?.projections,
+      ...(scoutProof ? { dependencyBindings: scoutProof.bindings, scoutJobDescriptionWitnesses: scoutProof.jobDescriptionWitnesses } : {}), graphRevision: item.revision }) : undefined
+    let deltaGroupValidation: CoverageRepairStage = "unavailable"
+    let combinedEvaluation: CoverageRepairStage = "unavailable"
+    if (delta && original?.projection?.role === "analyst" && delta.projection?.role === "analyst" && scoutProof && relationCriterion?.check.kind === "findings_cover_each_scout_candidates_gte") {
+      const deficits = projectAnalystCoverageShortfalls(snapshot, relationCriterion.check.dependencyNodeKeys, relationCriterion.check.minimumPercent,
+        original.projection, scoutProof.projections)
+      const visibleScouts = snapshot.nodes.filter(node => node.templateId === "scout" || node.nativeDelegation?.role === "scout")
+      const source = deficits?.length === 1 ? visibleScouts[deficits[0]!.scoutNodePosition - 1] : undefined
+      const group = source && scoutProof.projections.get(source.key)
+      const candidates = group?.role === "scout" ? new Set(group.candidates.map(candidate => candidate.jobId)) : undefined
+      const existing = new Set(original.projection.findings.map(finding => finding.jobId))
+      const deltaValues = delta.projection.findings
+      const witnessKeys = new Set([...(original.jobDescriptionWitnesses?.keys() ?? []), ...(delta.jobDescriptionWitnesses?.keys() ?? [])])
+      const descriptionConflict = [...witnessKeys].some(key => new Set([
+        ...(original.jobDescriptionWitnesses?.get(key) ?? []), ...(delta.jobDescriptionWitnesses?.get(key) ?? []),
+      ]).size > 1)
+      const validDelta = !delta.verified && delta.report.status === "failed" && delta.report.reasonCode === "criterion_not_met"
+        && delta.report.evidenceDigest !== null && delta.report.resultDigest !== null && candidates !== undefined && deltaValues.length > 0
+        && deltaValues.every(finding => candidates.has(finding.jobId)) && deltaValues.some(finding => !existing.has(finding.jobId))
+        && !descriptionConflict
+      deltaGroupValidation = validDelta ? "passed" : "failed"
+      if (validDelta && targetContract) {
+        try {
+          const combined = mergeRepairedRoleResults([
+            { result: validateRoleResult(original.structuredResult, "analyst"), criterionIds: [] },
+            { result: validateRoleResult(delta.structuredResult, "analyst"), criterionIds: relation?.criterionIds ?? [] },
+          ], targetNode)
+          const checked = evaluateTaskGraphVerification(targetContract, { schemaVersion: TASK_GRAPH_VERIFICATION_EVIDENCE_SCHEMA_VERSION,
+            role: "analyst", findings: combined.role === "analyst" ? combined.findings : [], evidenceIds: canonicalResultEvidenceIds(combined) }, scoutProof.projections)
+          combinedEvaluation = checked.status === "passed" && checked.criteria.find(criterion => criterion.criterionId === relationCriterion.id)?.status === "passed"
+            ? "passed" : "failed"
+        } catch { combinedEvaluation = "failed" }
+      }
+    }
+    const productionProof = relationValid && scoutProof && delta && repairAttempt
+      ? await proveAnalystCoverageRepair(client, { phase: "finish", scope: graphScope, graph, node: repairNode,
+        attemptCount: repairAttempt, delta, scouts: scoutProof }) : undefined
+    return { available: true, nodeRelation, admissionStepBinding, originalProvenance, inheritedRootInput, deltaGroupValidation,
+      combinedEvaluation, productionFinishProof: productionProof ? "passed" : "failed" }
+  } catch { return unavailable }
+  finally { await client.query("ROLLBACK").catch(() => undefined); client.release() }
 }
 
 async function readCoverageContinuationFinalProgress(pool: Pick<Pool, "query">,
@@ -26638,8 +26815,12 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           })
       },
     })
-    const diagnoseFirstRepair = scoutMode === "retain" || scoutMode === "rebuild-findings-only"
+    const diagnoseFirstRepair = scoutMode === "retain"
     let firstRepairExecution: RecordValue | null = null
+    const unavailableRepairStages: CoverageRepairStages = { available: false, nodeRelation: "unavailable", admissionStepBinding: "unavailable",
+      originalProvenance: "unavailable", inheritedRootInput: "unavailable", deltaGroupValidation: "unavailable",
+      combinedEvaluation: "unavailable", productionFinishProof: "unavailable" }
+    let firstRepairProofStages = unavailableRepairStages
     const finish = async (key: RepairContinuationChildKey) => {
       const taskId = requiredTaskId(key), ownerId = value.ownerId + "-" + key
       const leased = await store.claim({ taskId, sessionId: value.sessionId, ownerId, policy: defaultSubagentPolicy(), now: new Date() })
@@ -26648,6 +26829,9 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       if (diagnoseFirstRepair && key === "analysis-repair") {
         const { ordinal: _ordinal, ...diagnostic } = repairChildOutcomeDiagnostic("analyst", result, 0)
         firstRepairExecution = diagnostic
+        firstRepairProofStages = await withinIntegrationDeadline(readCoverageRepairProofStages(database, {
+          ...value, rootTaskId: rootId, taskId, targetTaskId: requiredTaskId("analysis"),
+        }, result), "coverage_repair_stage_diagnostic_unavailable", 4_000).catch(() => unavailableRepairStages)
       }
       return store.finish({ taskId, sessionId: value.sessionId, ownerId, attemptCount: leased.attemptCount,
         status: result.status, result: result.result, failureReason: result.failureReason, retryDisposition: result.retryDisposition,
@@ -26760,7 +26944,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           const durable = await withinIntegrationDeadline(readFirstCoverageRepairFailure(database, {
             ...value, rootTaskId: rootId, taskId: requiredTaskId("analysis-repair"), targetTaskId: requiredTaskId("analysis"),
           }), "coverage_repair_diagnostic_unavailable", 2_000).catch(() => ({ available: false }))
-          console.error("COVERAGE_FIRST_REPAIR_FAILURE " + JSON.stringify({ execution: firstRepairExecution, durable }))
+          console.error("COVERAGE_FIRST_REPAIR_FAILURE " + JSON.stringify({ execution: firstRepairExecution, durable,
+            proofStages: firstRepairProofStages }))
         } catch { /* The diagnostic must not change the original failure. */ }
       }
       expect(firstRepairStatus).toBe("completed")
