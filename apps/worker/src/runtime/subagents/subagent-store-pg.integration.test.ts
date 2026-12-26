@@ -1268,8 +1268,10 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
     usageRouteMocks.database = createPgUsageDatabase(executionPool)
     usageRouteMocks.resolveAiAccess.mockResolvedValue("allowed")
     usageRouteMocks.getEffectiveEntitlements.mockResolvedValue({ limits: { ai_credits: 10 } })
+    const fixtureSettingsVersion = "2461"
     usageRouteMocks.loadWorkerAgentAiRoute.mockResolvedValue({
-      source: "agent", config: { provider: "anthropic", model: "fixture-root-budget-model", credentialSource: "user" },
+      source: "agent", settingsVersion: fixtureSettingsVersion,
+      config: { provider: "anthropic", model: "fixture-root-budget-model", credentialSource: "user" },
     })
     const secret = "fixture-root-budget-worker-secret"
     vi.stubEnv("AGENT_WORKER_SECRET", secret)
@@ -1338,7 +1340,7 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
       turnStore: createPgTurnEngineStore(executionPool as never),
       treeBudget: createPgTreeBudgetReservationStore(executionPool as never),
       authorizeUsage: bridge,
-      modelRuntimeFactory: ({ task }) => ({
+      modelRuntimeFactory: ({ task }) => bindModelUsageSettingsVersion({
         id: `root-budget-fixture-${task.id}`, profile: modelProfile,
         async *stream(request: HarnessModelRequest) {
           const call = providerRequests.filter(item => item.taskId === task.id).length
@@ -1360,7 +1362,7 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
           yield { type: "usage", inputTokens: 20, outputTokens: 60, estimatedCostUsd: 0.009 }
           yield { type: "completed", finishReason: "stop" }
         },
-      }),
+      }, { settingsVersion: fixtureSettingsVersion }),
       toolRuntimeFactory: () => ({
         definitions: [discoverTool],
         router: { async execute(context, request) {
@@ -1483,6 +1485,7 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
       const startRequests = requests.filter(request => request.body.operation === "start")
       const settleRequests = requests.filter(request => request.body.operation === "settle")
       expect(authorizeRequests.map(request => request.status)).toEqual([200, 200])
+      expect(authorizeRequests.every(request => request.body.input?.modelSettingsVersion === fixtureSettingsVersion)).toBe(true)
       expect(authorizeRequests.every(request => request.body.input?.executionOwner !== null
         && typeof request.body.input?.executionOwner === "object"
         && (request.body.input.executionOwner as Record<string, unknown>).taskId === taskIds[0])).toBe(true)
@@ -1507,6 +1510,8 @@ describeWithPostgres("PostgreSQL subagent claim and attempt fencing (P1 acceptan
         && (request.body.input.executionOwner as Record<string, unknown>).taskId === taskIds[0])).toBe(true)
       expect(settleRequests).toHaveLength(2)
       expect(settleRequests.map(request => request.status)).toEqual([200, 200])
+      expect(requests.filter(request => request.body.operation !== "authorize")
+        .every(request => request.body.input?.modelSettingsVersion === undefined)).toBe(true)
       const authorizedOperationIds = new Set(authorizeRequests.flatMap(request => {
         const response = request.response
         if (!response || typeof response !== "object" || Array.isArray(response)) return []
