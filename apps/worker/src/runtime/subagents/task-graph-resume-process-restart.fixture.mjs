@@ -3644,7 +3644,7 @@ function startSuccessiveReplanRuntime(ownerId, resume, calls) {
   let dublinStartedObserved = false, dublinRefreshIssued = false, dublinGraphRefreshVerified = false
   let firstRetirementWaitIssued = false, berlinInspectionIssued = false, berlinPlanIssued = false
   let berlinRefreshIssued = false, dublinRetirementIssued = false, finalWaitIssued = false, finalListIssued = false
-  let dublinReclaimAttempt, rootBoundaryReached = false
+  let dublinReclaimAttempt, berlinTaskId, rootBoundaryReached = false
   return createCanonicalTurnRuntime(pool, {
     workerId: ownerId, productionFlags: flags(), taskGraphCommandPort: createPgTaskGraphCommandPort(pool),
     ...(ids.byokUsageRestart === true && !resume ? { turnEngineStoreFactory(runtimePool, terminalGuard) {
@@ -3814,6 +3814,125 @@ function startSuccessiveReplanRuntime(ownerId, resume, calls) {
               throw new Error("p3_successive_replan_crash_cut_not_killed")
             }
             throw new Error("p3_successive_replan_first_worker_state_invalid")
+          } else if (ids.byokUsageRestart === true) {
+            if (!berlinPlanIssued) {
+              const listing = record(latestToolResult(request, calls.berlinInspect))
+              const listed = Array.isArray(listing?.tasks) ? listing.tasks.map(record) : []
+              const prior = await readSuccessiveRetirement(rootTaskId, successiveSeattleKey, seattle?.taskId,
+                dublin?.taskId, calls.retireSeattle)
+              const planCount = await countSuccessiveBerlinPlans(rootTaskId)
+              const seattleInterrupted = listed.filter(task => task?.taskId === seattle?.taskId
+                && task.status === "interrupted").length === 1
+              const dublinRunning = listed.filter(task => task?.taskId === dublin?.taskId
+                && task.status === "running").length === 1
+              if (!listing || !seattleInterrupted || !dublinRunning || !prior || planCount !== 0 || berlin
+                || !facts.unresolvedSteeringCuePresent || !facts.berlinScopePresent
+                || !request.tools.some(tool => record(tool)?.name === "agent.plan")
+                || typeof graph?.revision !== "number") {
+                throw new Error("p3_successive_replan_byok_resume_context_invalid")
+              }
+              say("P3_SUCCESSIVE_REPLAN_CONTEXT " + JSON.stringify({
+                unresolvedSteeringCuePresent: true, berlinScopePresent: true, priorRetirementPresent: true,
+                planToolAvailable: true, rootLeaseMatchesProcess: await requireSuccessiveRootLeaseMatchesProcess(rootTaskId),
+              }))
+              berlinPlanIssued = true
+              yield toolCall(calls.berlinPlan, "agent.plan", { expectedRevision: graph.revision,
+                nodes: [successiveLocationNode(successiveBerlinKey, "Berlin")] })
+              yield { type: "completed", finishReason: "tool_calls" }; return
+            }
+            if (!berlinRefreshIssued) {
+              const plan = record(latestToolResult(request, calls.berlinPlan))
+              const acceptedTaskId = acceptedNodeTaskId(request, calls.berlinPlan, successiveBerlinKey)
+              const acceptedNodes = Array.isArray(plan?.nodes) ? plan.nodes.map(record) : []
+              const acceptedBerlin = acceptedNodes.filter(node => node?.key === successiveBerlinKey
+                && node.taskId === acceptedTaskId)
+              const planCount = await countSuccessiveBerlinPlans(rootTaskId)
+              if (plan?.status !== "accepted" || !Number.isSafeInteger(plan.revision) || !acceptedTaskId
+                || acceptedBerlin.length !== 1 || berlin?.taskId !== acceptedTaskId || planCount !== 1
+                || !dublin?.taskId || !request.tools.some(tool => record(tool)?.name === "agent.list")) {
+                throw new Error("p3_successive_replan_byok_berlin_plan_receipt_invalid")
+              }
+              berlinTaskId = acceptedTaskId
+              say("P3_SUCCESSIVE_REPLAN_PLAN_ACCEPTED " + JSON.stringify({ accepted: true, berlinNodePresent: true,
+                acceptedPlanCount: 1, rootLeaseMatchesProcess: await requireSuccessiveRootLeaseMatchesProcess(rootTaskId) }))
+              dublinReclaimAttempt = await waitForSuccessiveDublinReclaim(rootTaskId, dublin.taskId,
+                ids.dublinAttemptBeforeRestart)
+              if (dublinReclaimAttempt.attemptCount !== ids.dublinAttemptBeforeRestart + 1) {
+                throw new Error("p3_successive_replan_byok_dublin_attempt_invalid")
+              }
+              await waitForSuccessiveBerlinVerified(rootTaskId, berlinTaskId, ids.berlinJobId)
+              berlinRefreshIssued = true
+              yield toolCall(calls.berlinRefresh, "agent.list", { includeTerminal: true })
+              yield { type: "completed", finishReason: "tool_calls" }; return
+            }
+            if (!dublinRetirementIssued) {
+              const listing = record(latestToolResult(request, calls.berlinRefresh))
+              const listed = Array.isArray(listing?.tasks) ? listing.tasks.map(record) : []
+              const plan = record(latestToolResult(request, calls.berlinPlan))
+              const dublinListed = listed.filter(task => task?.taskId === dublin?.taskId && task.status === "running")
+              const berlinListed = listed.filter(task => task?.taskId === berlinTaskId && task.status === "completed")
+              const prior = await readSuccessiveRetirement(rootTaskId, successiveSeattleKey, seattle?.taskId,
+                dublin?.taskId, calls.retireSeattle)
+              const dublinRow = await successiveTaskRow(rootTaskId, dublin?.taskId)
+              const berlinRow = await successiveTaskRow(rootTaskId, berlinTaskId)
+              const persistedRevision = await successiveGraphRevision(rootTaskId)
+              const dublinSearchHeld = typeof dublin?.taskId === "string" && successiveHeldChildren.has(dublin.taskId)
+              const berlinVerified = successiveBerlinResultVerified(berlinRow, ids.berlinJobId)
+              const graphRevisionMatches = typeof graph?.revision === "number" && graph.revision === persistedRevision
+              const graphRevisionAdvanced = Number.isSafeInteger(plan?.revision) && graphRevisionMatches
+                && graph.revision > plan.revision
+              if (!listing || !prior || !dublinSearchHeld || dublinListed.length !== 1 || berlinListed.length !== 1
+                || dublinRow?.status !== "running" || !berlinVerified || !graphRevisionAdvanced
+                || !request.tools.some(tool => record(tool)?.name === "agent.retire_superseded_scout")) {
+                throw new Error("p3_successive_replan_byok_berlin_refresh_invalid")
+              }
+              say("P3_SUCCESSIVE_REPLAN_BERLIN_REFRESHED " + JSON.stringify({ listResultPresent: true,
+                dublinSearchHeld: true, dublinRunning: true, berlinVerified: true,
+                graphRevisionMatches: true, graphRevisionAdvanced: true }))
+              dublinRetirementIssued = true
+              yield toolCall(calls.retireDublin, "agent.retire_superseded_scout", {
+                expectedRevision: graph.revision, taskId: dublin.taskId,
+              })
+              yield { type: "completed", finishReason: "tool_calls" }; return
+            }
+            if (!finalWaitIssued) {
+              const result = record(latestToolResult(request, calls.retireDublin))
+              const dublinRow = await successiveTaskRow(rootTaskId, dublin?.taskId)
+              const retirement = await readSuccessiveRetirement(rootTaskId, successiveDublinKey, dublin?.taskId,
+                berlinTaskId, calls.retireDublin)
+              const workerAcknowledged = retirement !== null
+              const liveLeaseBound = dublinRow?.status === "running" && dublinRow.interruptRequestedAt instanceof Date
+                && typeof dublinRow.leaseOwner === "string" && dublinRow.leaseOwner.length > 0
+                && dublinRow.leaseExpiresAt instanceof Date && dublinRow.leaseExpiresAt.getTime() > Date.now()
+                && observedSuccessiveLeaseMatches(rootTaskId, dublinRow)
+              if (result?.status !== "interrupt_requested" || result.taskId !== dublin?.taskId
+                || !berlinTaskId || liveLeaseBound === workerAcknowledged
+                || !await requireSuccessiveRootLeaseMatchesProcess(rootTaskId)
+                || !request.tools.some(tool => record(tool)?.name === "agent.wait")) {
+                throw new Error("p3_successive_replan_byok_dublin_retirement_invalid")
+              }
+              say("P3_SUCCESSIVE_REPLAN_DUBLIN_INTERRUPT_REQUESTED " + JSON.stringify({
+                interruptRequestAccepted: true, liveLeaseBound, workerAcknowledged, rootLeaseMatchesProcess: true,
+              }))
+              finalWaitIssued = true
+              yield toolCall(calls.finalWait, "agent.wait", successiveWaitArgs(calls.finalWaitKey,
+                [dublin.taskId, berlinTaskId]))
+              yield { type: "completed", finishReason: "tool_calls" }; return
+            }
+            if (!finalListIssued) {
+              const outcome = record(latestToolResult(request, calls.finalWait))
+              const waited = Array.isArray(outcome?.tasks) ? outcome.tasks.map(record) : []
+              const dublinInterrupted = waited.filter(task => task?.taskId === dublin?.taskId
+                && task.status === "interrupted").length === 1
+              const berlinCompleted = waited.filter(task => task?.taskId === berlinTaskId
+                && task.status === "completed").length === 1
+              if (outcome?.status !== "ready" || waited.length !== 2 || !dublinInterrupted || !berlinCompleted) {
+                throw new Error("p3_successive_replan_byok_final_wait_invalid")
+              }
+              finalListIssued = true
+              yield { type: "text_delta", text: "Completed the verified Berlin replan." }
+              yield { type: "completed", finishReason: "stop" }; return
+            }
           }
           throw new Error("p3_successive_replan_resume_state_invalid")
         },
@@ -3898,6 +4017,32 @@ async function waitForSuccessiveUnknownTerminal(rootTaskId, timeoutMs = 90_000) 
   }
   throw new Error("p3_successive_replan_unknown_terminal_not_committed")
 }
+async function waitForSuccessiveByokCompletion(rootTaskId, timeoutMs = 90_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const { rows } = await pool.query(`
+      SELECT turn."status" AS "turnStatus", turn."leaseOwnerId" AS "turnOwner",
+        turn."leaseExpiresAt" AS "turnLeaseExpiresAt", root."status" AS "rootStatus",
+        root."leaseOwner" AS "rootOwner", root."leaseExpiresAt" AS "rootLeaseExpiresAt"
+      FROM "agent_turns" AS turn
+      JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = $3
+      JOIN "sub_agent_tasks" AS root ON root."id" = turn."rootTaskId" AND root."sessionId" = turn."sessionId"
+        AND root."turnId" = turn."id" AND root."rootTaskId" = root."id" AND root."parentTaskId" IS NULL
+      WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = root."id"
+      LIMIT 2`, [ids.turnId, ids.sessionId, ids.userId])
+    if (rows.length !== 1) throw new Error("p3_successive_replan_byok_terminal_scope_invalid")
+    const row = rows[0]
+    if (row.turnStatus === "completed" && row.rootStatus === "completed"
+      && row.turnOwner === null && row.turnLeaseExpiresAt === null
+      && row.rootOwner === null && row.rootLeaseExpiresAt === null) return
+    if (["failed", "cancelled", "interrupted"].includes(row.turnStatus)
+      || ["failed", "cancelled", "interrupted"].includes(row.rootStatus)) {
+      throw new Error("p3_successive_replan_byok_terminal_failed")
+    }
+    await sleep(25)
+  }
+  throw new Error("p3_successive_replan_byok_terminal_not_committed")
+}
 async function runSuccessiveReplanWorker(resume) {
   if (resume) armSubagentRecoveryTrace()
   const ownerId = "p3-process-restart-successive-worker-" + process.pid
@@ -3946,7 +4091,10 @@ async function runSuccessiveReplanWorker(resume) {
     subagents: { intervalMs: 10, async execute({ lease }) { return executeSuccessiveChild({ lease }, childExecutor) } },
   })
   const rootTaskId = await waitForSuccessiveRootId()
-  if (resume) {
+  if (resume && ids.byokUsageRestart === true) {
+    await waitForSuccessiveByokCompletion(rootTaskId)
+    say("P3_SUCCESSIVE_REPLAN_FINAL " + JSON.stringify({ turnCompleted: true }))
+  } else if (resume) {
     const marker = await waitForSuccessiveUnknownTerminal(rootTaskId)
     say("P3_SUCCESSIVE_REPLAN_UNKNOWN_TERMINAL " + JSON.stringify({ ...marker,
       providerRequests: successiveRootProviderRequests }))
