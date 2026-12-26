@@ -33,6 +33,8 @@ const mocks = vi.hoisted(() => {
     pages: vi.fn(() => [fakePage]),
     route: vi.fn(async (_matcher: unknown, handler: unknown) => { mocks.routeHandler = handler }),
     unroute: vi.fn().mockResolvedValue(undefined),
+    on: vi.fn(),
+    off: vi.fn(),
   };
   const fakePage = {
     goto: vi.fn().mockResolvedValue(undefined),
@@ -74,6 +76,8 @@ const mocks = vi.hoisted(() => {
     objectiveMaterial: undefined as unknown,
     acquireStartFence: vi.fn(),
     routeHandler: undefined as unknown,
+    requestListener: undefined as unknown,
+    submissionEvents: [] as string[],
     gotoCountAtToolExecution: null as number | null,
     detectCaptcha: vi.fn().mockResolvedValue(false),
     detectFlow: vi.fn().mockReturnValue(null),
@@ -236,6 +240,7 @@ vi.mock("../runtime/tools/application-submit-tool.js", () => ({
           ...(mocks.objectiveMaterial ? { objectiveMaterial: mocks.objectiveMaterial } : {}) });
         return { status: "submitted", confirmationId: "application:application-task-1", postSubmitUrl: null, errorCode: null, output: null };
       } catch (error) {
+        mocks.submissionEvents.push("tool-settled");
         const errorCode = error && typeof error === "object" && "code" in error && typeof error.code === "string"
           ? error.code
           : "browser_failed";
@@ -299,6 +304,7 @@ describe("apply-queue Phase 5 pipeline", () => {
     mocks.objectiveMaterial = undefined;
     mocks.acquireStartFence.mockReset().mockResolvedValue({ state: "ready", release: vi.fn().mockResolvedValue(undefined) });
     mocks.routeHandler = undefined;
+    mocks.submissionEvents.length = 0;
     mocks.gotoCountAtToolExecution = null;
     mocks.outcomeQuery.mockClear();
     mocks.outcomeClient.release.mockClear();
@@ -328,6 +334,14 @@ describe("apply-queue Phase 5 pipeline", () => {
     mocks.fakeContext.close.mockReset().mockResolvedValue(undefined);
     mocks.fakeContext.route.mockReset().mockImplementation(async (_matcher: unknown, handler: unknown) => { mocks.routeHandler = handler });
     mocks.fakeContext.unroute.mockReset().mockResolvedValue(undefined);
+    mocks.fakeContext.on.mockReset().mockImplementation((_event: unknown, listener: unknown) => {
+      mocks.requestListener = listener;
+      return mocks.fakeContext;
+    });
+    mocks.fakeContext.off.mockReset().mockImplementation((_event: unknown, listener: unknown) => {
+      if (mocks.requestListener === listener) mocks.requestListener = undefined;
+      return mocks.fakeContext;
+    });
     mocks.withCloakContext.mockImplementation(async (_userId: string, fn: (page: typeof mocks.fakePage) => Promise<void>) => {
       await fn(mocks.fakePage);
     });
@@ -480,9 +494,54 @@ describe("apply-queue Phase 5 pipeline", () => {
 
     await expect(runApplyJob()).resolves.toBeUndefined();
 
-    expect(mocks.recordObjectiveSubmitResult).toHaveBeenCalledWith(expect.objectContaining({ requestStarted: true,
-      requestContinued: false, fenceUnavailable: true }));
-    expect(mocks.insertApplyResult).not.toHaveBeenCalled();
+    expect(mocks.recordObjectiveSubmitResult).not.toHaveBeenCalled();
+    expect(mocks.insertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
+      status: "manual", error: expect.stringContaining("previous background attempt was interrupted"),
+    }));
+    expect(mocks.finishApplicationTask).toHaveBeenCalledWith(expect.anything(), "application-task-1", "waiting_for_user",
+      "submission_uncertain", expect.any(String), "submit", expect.anything());
+    expect(mocks.updateJobForSubmission).not.toHaveBeenCalledWith(expect.anything(), expect.anything(),
+      expect.objectContaining({ workflowState: "submitted" }), expect.anything());
+  }, 15_000);
+
+  it("keeps a stopped Objective request uncertain when its marker already committed", async () => {
+    const approvedUrl = "https://boards.greenhouse.io/acme/jobs/123";
+    mocks.readApplyQueueMaterialMode.mockResolvedValueOnce("objective");
+    mocks.loadTaskContext.mockResolvedValueOnce({ applyUrl: approvedUrl, persona: { fullName: "Ada Lovelace" },
+      coverLetterText: null, jobTitle: "Engineer", jobCompany: "Example", jobKeywords: "typescript",
+      confirmedAnswers: {}, resumeTempPath: undefined });
+    mocks.detectFlow.mockReturnValue("greenhouse");
+    mocks.fakePage.url.mockReturnValue(approvedUrl);
+    mocks.objectiveMaterial = { approvedApplyUrl: approvedUrl, reviewedResumeContent: {},
+      reviewedCoverLetter: "Reviewed letter", confirmedAnswers: {} };
+    mocks.acquireStartFence.mockResolvedValueOnce({ state: "stopped", markerCommitted: true,
+      release: vi.fn().mockResolvedValue(undefined) });
+    const frame = mocks.fakePage.mainFrame();
+    mocks.fakePage.mainFrame.mockReturnValue(frame);
+    const routeAbort = vi.fn().mockResolvedValue(undefined);
+    const routeContinue = vi.fn();
+    mocks.objectiveSubmit.mockImplementationOnce(async (input: {
+      task: { beforeSubmit?: (intent: { url: string; method: string }) => Promise<boolean> };
+    }) => {
+      const intent = { url: `${approvedUrl}/application`, method: "POST" };
+      await input.task.beforeSubmit?.(intent);
+      const handler = mocks.routeHandler as ((route: unknown) => Promise<void>) | undefined;
+      await handler?.({ request: () => ({ url: () => intent.url, method: () => intent.method,
+        frame: () => frame, isNavigationRequest: () => true }), continue: routeContinue,
+        abort: routeAbort, fallback: vi.fn().mockResolvedValue(undefined) });
+      return { status: "manual", error: "Stopped after start marker", durationMs: 7 };
+    });
+
+    await expect(runApplyJob()).resolves.toBeUndefined();
+
+    expect(routeAbort).toHaveBeenCalledWith("failed");
+    expect(routeContinue).not.toHaveBeenCalled();
+    expect(mocks.recordObjectiveSubmitResult).not.toHaveBeenCalled();
+    expect(mocks.insertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
+      status: "manual", error: expect.stringContaining("previous background attempt was interrupted"),
+    }));
+    expect(mocks.finishApplicationTask).toHaveBeenCalledWith(expect.anything(), "application-task-1", "waiting_for_user",
+      "submission_uncertain", expect.any(String), "submit", expect.anything());
     expect(mocks.updateJobForSubmission).not.toHaveBeenCalledWith(expect.anything(), expect.anything(),
       expect.objectContaining({ workflowState: "submitted" }), expect.anything());
   }, 15_000);
@@ -508,12 +567,120 @@ describe("apply-queue Phase 5 pipeline", () => {
       const payload = JSON.parse(records[0]!.slice(prefix.length)) as unknown;
       expect(Object.keys(payload as Record<string, unknown>)).toEqual([
         "armed", "candidateSeen", "fenceEntered", "taskInactive", "fenceUnavailable", "stopped", "requestStarted", "requestForwarded",
+        "routeInvocationSeen", "requestEventSeen", "requestEventTargetPostSeen", "requestEventArmedIntentSeen",
+        "mainFrameSeen", "normalizedTargetMatched", "postMethodMatched", "armedIntentMatched",
       ]);
       expect(payload).toEqual({ armed: false, candidateSeen: false, fenceEntered: false, taskInactive: false,
-        fenceUnavailable: false, stopped: false, requestStarted: false, requestForwarded: false });
+        fenceUnavailable: false, stopped: false, requestStarted: false, requestForwarded: false,
+        routeInvocationSeen: false, requestEventSeen: false, requestEventTargetPostSeen: false,
+        requestEventArmedIntentSeen: false, mainFrameSeen: false, normalizedTargetMatched: false,
+        postMethodMatched: false, armedIntentMatched: false });
     } finally {
       log.mockRestore();
     }
+  }, 15_000);
+
+  it.each([
+    { name: "exact approved POST whose route callback is missed", target: true, method: "POST",
+      routeInvoked: false, targetPostSeen: true, armedIntentSeen: true },
+    { name: "safe GET observed before route dispatch", target: false, method: "GET",
+      routeInvoked: true, targetPostSeen: false, armedIntentSeen: false },
+  ])("captures a $name request event", async probe => {
+    const approvedUrl = "https://boards.greenhouse.io/acme/jobs/123";
+    mocks.readApplyQueueMaterialMode.mockResolvedValueOnce("objective");
+    mocks.loadTaskContext.mockResolvedValueOnce({ applyUrl: approvedUrl, persona: { fullName: "Ada Lovelace" },
+      coverLetterText: null, jobTitle: "Engineer", jobCompany: "Example", jobKeywords: "typescript",
+      confirmedAnswers: {}, resumeTempPath: undefined });
+    mocks.detectFlow.mockReturnValue("greenhouse");
+    mocks.fakePage.url.mockReturnValue(approvedUrl);
+    mocks.objectiveMaterial = { approvedApplyUrl: approvedUrl, reviewedResumeContent: {},
+      reviewedCoverLetter: "Reviewed letter", confirmedAnswers: {} };
+    mocks.objectiveSubmit.mockImplementationOnce(async (input: {
+      task: { beforeSubmit?: (intent: { url: string; method: string }) => Promise<boolean> };
+    }) => {
+      const intent = { url: `${approvedUrl}/application`, method: "POST" };
+      await expect(input.task.beforeSubmit?.(intent)).resolves.toBe(true);
+      const requestListener = mocks.requestListener as ((request: unknown) => void) | undefined;
+      expect(requestListener).toEqual(expect.any(Function));
+      const observedRequest = {
+        url: () => probe.target ? intent.url : `${approvedUrl}/unrelated`,
+        method: () => probe.method,
+      };
+      requestListener?.(observedRequest);
+      if (probe.routeInvoked) {
+        const handler = mocks.routeHandler as ((route: unknown) => Promise<void>) | undefined;
+        expect(handler).toEqual(expect.any(Function));
+        const frame = mocks.fakePage.mainFrame();
+        await handler?.({
+          request: () => ({ ...observedRequest, frame: () => frame, isNavigationRequest: () => false }),
+          fallback: vi.fn().mockResolvedValue(undefined),
+          abort: vi.fn().mockResolvedValue(undefined),
+          continue: vi.fn().mockResolvedValue(undefined),
+        });
+      }
+      return { status: "manual", error: "Route callback not observed", durationMs: 7 };
+    });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      await expect(runApplyJob()).resolves.toBeUndefined();
+      const prefix = "OBJECTIVE_SUBMIT_BOUNDARY ";
+      const records = log.mock.calls.flatMap(([value]) => typeof value === "string" && value.startsWith(prefix) ? [value] : []);
+      expect(records).toHaveLength(1);
+      const payload = JSON.parse(records[0]!.slice(prefix.length)) as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        routeInvocationSeen: probe.routeInvoked,
+        requestEventSeen: true,
+        requestEventTargetPostSeen: probe.targetPostSeen,
+        requestEventArmedIntentSeen: probe.armedIntentSeen,
+      });
+      expect(mocks.fakeContext.off).toHaveBeenCalledWith("request", expect.any(Function));
+    } finally {
+      log.mockRestore();
+    }
+  }, 15_000);
+
+  it.each(["manual", "throw"] as const)("quiesces the paused Objective request before a %s provider outcome settles", async outcome => {
+    const approvedUrl = "https://boards.greenhouse.io/acme/jobs/123";
+    mocks.readApplyQueueMaterialMode.mockResolvedValueOnce("objective");
+    mocks.loadTaskContext.mockResolvedValueOnce({ applyUrl: approvedUrl, persona: { fullName: "Ada Lovelace" },
+      coverLetterText: null, jobTitle: "Engineer", jobCompany: "Example", jobKeywords: "typescript",
+      confirmedAnswers: {}, resumeTempPath: undefined });
+    mocks.detectFlow.mockReturnValue("greenhouse");
+    mocks.fakePage.url.mockReturnValue(approvedUrl);
+    mocks.objectiveMaterial = { approvedApplyUrl: approvedUrl, reviewedResumeContent: {},
+      reviewedCoverLetter: "Reviewed letter", confirmedAnswers: {} };
+    const frame = mocks.fakePage.mainFrame();
+    mocks.fakePage.mainFrame.mockReturnValue(frame);
+    const routeAbort = vi.fn(async () => { mocks.submissionEvents.push("route-aborted"); });
+    const routeContinue = vi.fn();
+    mocks.acquireStartFence.mockImplementationOnce((_pool: unknown, _scope: unknown, options: { signal: AbortSignal }) =>
+      new Promise(resolve => {
+        const cancelled = (): void => resolve({ state: "cancelled", release: vi.fn().mockResolvedValue(undefined) });
+        if (options.signal.aborted) cancelled();
+        else options.signal.addEventListener("abort", cancelled, { once: true });
+      }));
+    mocks.objectiveSubmit.mockImplementationOnce(async (input: {
+      task: { beforeSubmit?: (intent: { url: string; method: string }) => Promise<boolean> };
+    }) => {
+      const intent = { url: `${approvedUrl}/application`, method: "POST" };
+      await input.task.beforeSubmit?.(intent);
+      const handler = mocks.routeHandler as ((route: unknown) => Promise<void>) | undefined;
+      const routeWork = handler?.({ request: () => ({ url: () => intent.url, method: () => intent.method,
+        frame: () => frame, isNavigationRequest: () => true }), continue: routeContinue,
+        abort: routeAbort, fallback: vi.fn().mockResolvedValue(undefined) });
+      void routeWork?.catch(() => undefined);
+      if (outcome === "throw") throw new Error("provider failed");
+      return { status: "manual", error: "No submit button found", durationMs: 7 };
+    });
+
+    await expect(runApplyJob()).resolves.toBeUndefined();
+
+    expect(mocks.acquireStartFence).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({
+      signal: expect.objectContaining({ aborted: true }), timeoutMs: expect.any(Number),
+    }));
+    expect(routeAbort).toHaveBeenCalledOnce();
+    expect(routeContinue).not.toHaveBeenCalled();
+    expect(mocks.submissionEvents).toEqual(["route-aborted", "tool-settled"]);
   }, 15_000);
 
   it("keeps a forwarded Objective success unknown if its durable result link fails", async () => {

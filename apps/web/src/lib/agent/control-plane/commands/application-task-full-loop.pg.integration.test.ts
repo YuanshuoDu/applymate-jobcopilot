@@ -447,11 +447,16 @@ type Child = ChildProcess & { readonly lines: string[]; readonly errors: string[
 type ObjectiveSubmitBoundary = Readonly<{
   armed: boolean; candidateSeen: boolean; fenceEntered: boolean; taskInactive: boolean
   fenceUnavailable: boolean; stopped: boolean; requestStarted: boolean; requestForwarded: boolean
+  routeInvocationSeen: boolean; requestEventSeen: boolean; requestEventTargetPostSeen: boolean
+  requestEventArmedIntentSeen: boolean; mainFrameSeen: boolean; normalizedTargetMatched: boolean
+  postMethodMatched: boolean; armedIntentMatched: boolean
 }>
 type ObjectiveSubmitBoundaryTrace = Readonly<{ child: Child; lineOffset: number }>
 const OBJECTIVE_SUBMIT_BOUNDARY_PREFIX = "OBJECTIVE_SUBMIT_BOUNDARY "
 const OBJECTIVE_SUBMIT_BOUNDARY_KEYS = ["armed", "candidateSeen", "fenceEntered", "taskInactive",
-  "fenceUnavailable", "stopped", "requestStarted", "requestForwarded"] as const
+  "fenceUnavailable", "stopped", "requestStarted", "requestForwarded", "routeInvocationSeen",
+  "requestEventSeen", "requestEventTargetPostSeen", "requestEventArmedIntentSeen", "mainFrameSeen",
+  "normalizedTargetMatched", "postMethodMatched", "armedIntentMatched"] as const
 type FixtureStats = {
   submitCount: number
   reviewedSubmitCount: number
@@ -975,11 +980,19 @@ describe("Objective browser event diagnostic window", () => {
 
 describe("Objective submit boundary diagnostic window", () => {
   const boundary: ObjectiveSubmitBoundary = { armed: true, candidateSeen: true, fenceEntered: true,
-    taskInactive: false, fenceUnavailable: false, stopped: false, requestStarted: true, requestForwarded: false }
+    taskInactive: false, fenceUnavailable: false, stopped: false, requestStarted: true, requestForwarded: false,
+    routeInvocationSeen: true, requestEventSeen: true, requestEventTargetPostSeen: true,
+    requestEventArmedIntentSeen: true, mainFrameSeen: true, normalizedTargetMatched: true, postMethodMatched: true,
+    armedIntentMatched: true }
   const marker = OBJECTIVE_SUBMIT_BOUNDARY_PREFIX + JSON.stringify(boundary)
 
   it("reads one exact fixed boolean record from the captured Worker window", () => {
     expect(objectiveSubmitBoundaryFromLines([marker, "unrelated", marker], 1)).toEqual(boundary)
+  })
+
+  it("projects only the closed boundary record or a fixed unavailable value", () => {
+    expect(objectiveSubmitBoundaryDiagnosticLine(boundary)).toBe(marker)
+    expect(objectiveSubmitBoundaryDiagnosticLine(undefined)).toBe(`${OBJECTIVE_SUBMIT_BOUNDARY_PREFIX}unavailable`)
   })
 
   it("fails closed on absent, repeated, malformed, extra, or non-boolean records", () => {
@@ -990,7 +1003,7 @@ describe("Objective submit boundary diagnostic window", () => {
     expect(objectiveSubmitBoundaryFromLines([OBJECTIVE_SUBMIT_BOUNDARY_PREFIX
       + JSON.stringify({ ...boundary, privateValue: "hidden" })], 0)).toBeUndefined()
     expect(objectiveSubmitBoundaryFromLines([OBJECTIVE_SUBMIT_BOUNDARY_PREFIX
-      + JSON.stringify({ ...boundary, stopped: 0 })], 0)).toBeUndefined()
+      + JSON.stringify({ ...boundary, postMethodMatched: 0 })], 0)).toBeUndefined()
   })
 
   it("rejects duplicate keys and invalid line offsets", () => {
@@ -1485,10 +1498,20 @@ function objectiveSubmitBoundaryFromLines(lines: readonly string[] | undefined,
     return { armed: row.armed as boolean, candidateSeen: row.candidateSeen as boolean,
       fenceEntered: row.fenceEntered as boolean, taskInactive: row.taskInactive as boolean,
       fenceUnavailable: row.fenceUnavailable as boolean, stopped: row.stopped as boolean,
-      requestStarted: row.requestStarted as boolean, requestForwarded: row.requestForwarded as boolean }
+      requestStarted: row.requestStarted as boolean, requestForwarded: row.requestForwarded as boolean,
+      routeInvocationSeen: row.routeInvocationSeen as boolean, requestEventSeen: row.requestEventSeen as boolean,
+      requestEventTargetPostSeen: row.requestEventTargetPostSeen as boolean,
+      requestEventArmedIntentSeen: row.requestEventArmedIntentSeen as boolean,
+      mainFrameSeen: row.mainFrameSeen as boolean,
+      normalizedTargetMatched: row.normalizedTargetMatched as boolean, postMethodMatched: row.postMethodMatched as boolean,
+      armedIntentMatched: row.armedIntentMatched as boolean }
   } catch {
     return undefined
   }
+}
+
+function objectiveSubmitBoundaryDiagnosticLine(value: ObjectiveSubmitBoundary | undefined): string {
+  return OBJECTIVE_SUBMIT_BOUNDARY_PREFIX + (value ? JSON.stringify(value) : "unavailable")
 }
 
 async function reviewedSourceStructuredResult(taskStatus: string, value: unknown, role: "writer" | "reviewer") {
@@ -1734,6 +1757,7 @@ type SelectedJobFullLoopPhase = "cleanup_started" | "cleanup_completed" | "setup
   | "objective_single_source_completed" | "objective_single_worker_ready" | "objective_single_review_started"
   | "objective_single_approval_pending" | "objective_single_approval_accepted" | "objective_single_handoff_published"
   | "objective_single_fill_ready" | "objective_single_submit_approved" | "objective_single_completed"
+  | "submit_dispatch_rows_validated" | "submit_outbox_published" | "submit_timeout_snapshot_started"
   | "objective_restore_review_started" | "objective_restore_approval_accepted" | "objective_restore_rejected"
   | "objective_wave_source_ready" | "objective_wave_set_issued" | "objective_wave_stale_retired"
   | "objective_wave_five_decided" | "objective_wave_first_handoff" | "objective_wave_completed"
@@ -3921,13 +3945,19 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       expect(jsonString(submitDispatch.payload, "constraintHash")).toBe(submitConstraintHash)
       const submitWorkerTaskId = jsonString(submitDispatch.payload, "workerTaskId")
       if (!submitWorkerTaskId) throw new Error("Submit outbox Worker task identity is missing")
+      selectedJobFullLoopPhase("submit_dispatch_rows_validated")
       await waitForOutboxPublished(submitDispatch.id)
+      selectedJobFullLoopPhase("submit_outbox_published")
 
       let submittedTask: ApplicationTaskRow
       try {
         submittedTask = await waitForReviewedApplicationTask(selectedJobId,
           task => task.status === "submitted" && task.checkpoint === "submission_verified", 120_000)
       } catch {
+        const objectiveSubmitBoundary = objectiveSubmitBoundaryFromLines(
+          objectiveSubmitBoundaryTrace?.child.lines, objectiveSubmitBoundaryTrace?.lineOffset)
+        selectedJobFullLoopPhase("submit_timeout_snapshot_started")
+        process.stdout.write(`${objectiveSubmitBoundaryDiagnosticLine(objectiveSubmitBoundary)}\n`)
         const diagnostic = await objectiveSubmitTimeoutSnapshot({ sessionId, jobId: selectedJobId,
           applicationTaskId: applicationTaskId!, fillTurnId, approvalId: submitApproval.id,
           constraintHash: submitConstraintHash, workerTaskId: submitWorkerTaskId, slotOrdinal: selectedFixtureOrdinal,
