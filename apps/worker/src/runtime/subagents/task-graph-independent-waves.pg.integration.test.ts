@@ -199,6 +199,9 @@ const REPAIR_SCOUT_STREAM_STAGES = new Set([
   "search_requested", "search_receipt_check", "search_receipt_rejected", "empty_result_validated",
   "result_payload_emitted", "completion_emitted", "unexpected_round",
 ])
+const REPAIR_SCOUT_RECEIPT_STATES = new Set([
+  "not_checked", "accepted", "missing_pair", "wrong_tool", "tool_error", "page_mismatch", "has_more_invalid",
+])
 const FRESH_WAIT_DIAGNOSTIC_STATUSES = new Set([
   "queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed",
 ])
@@ -607,6 +610,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
     let repair2WaitFailure: Readonly<Record<string, unknown>> | undefined
     let repairScoutStage = "not_started"
     let repairScoutRound = 0
+    let repairScoutReceiptState = "not_checked"
     let childToolsSeen = new Set<string>()
     let rootStage: RootStage = "initial_plan"
     let phase: AcceptancePhase = "service_probe"
@@ -636,7 +640,8 @@ describeWithServices("independent TaskGraph waves through production child Worke
         ...(kind === "failure" && repair1WaitFailure ? { repair1Wait: repair1WaitFailure } : {}),
         ...(kind === "failure" && repair2WaitFailure ? { repair2Wait: repair2WaitFailure } : {}),
         ...(kind === "failure" ? { repairScout: { stage: safeDiagnosticEnum(repairScoutStage, REPAIR_SCOUT_STREAM_STAGES),
-          round: Math.min(3, Math.max(0, repairScoutRound)) } } : {}) }))
+          round: Math.min(3, Math.max(0, repairScoutRound)),
+          receipt: safeDiagnosticEnum(repairScoutReceiptState, REPAIR_SCOUT_RECEIPT_STATES) } } : {}) }))
     }
     const diagnosticTimer = setTimeout(() => emitDiagnostic("watchdog"), 150_000)
     let testFailureObserved = false
@@ -992,7 +997,13 @@ describeWithServices("independent TaskGraph waves through production child Worke
                 if (repairOneScout) repairScoutStage = "search_receipt_check"
                 const pair = latestPair(request, callId), output = record(pair?.result)
                 const jobs = Array.isArray(output?.jobs) ? output.jobs.map(record) : []
-                if (pair?.name !== "jobs.search" || pair.isError || output?.page !== 1 || typeof output.hasMore !== "boolean") {
+                const receiptIssue = !pair ? "missing_pair"
+                  : pair.name !== "jobs.search" ? "wrong_tool"
+                    : pair.isError ? "tool_error"
+                      : output?.page !== 1 ? "page_mismatch"
+                        : typeof output?.hasMore !== "boolean" ? "has_more_invalid" : null
+                if (repairOneScout) repairScoutReceiptState = receiptIssue ?? "accepted"
+                if (receiptIssue) {
                   if (repairOneScout) repairScoutStage = "search_receipt_rejected"
                   throw new Error("Scout did not observe the actual jobs.search result")
                 }
