@@ -30,18 +30,23 @@ import { redactSensitiveText } from "@jobcopilot/shared"
 
 const [, , mode, rawIds] = process.argv, ids = JSON.parse(rawIds)
 const SCOUT_POOL_NONCE_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_NONCE"
+const SCOUT_POOL_INSTANCE_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_INSTANCE"
 const SCOUT_POOL_NONCE_PATTERN = /^[a-f0-9]{12}$/
-const SCOUT_POOL_ROLES = Object.freeze({ parent: "fixture_parent", worker: "fixture_worker", diagnostic: "fixture_diagnostic" })
-function scoutPoolApplicationName(role) {
+const SCOUT_POOL_ROLES = Object.freeze({ parent: "fixture_parent", worker: "fixture_worker",
+  worker_one: "fixture_worker_one", worker_two: "fixture_worker_two", worker_three: "fixture_worker_three",
+  diagnostic: "fixture_diagnostic" })
+function scoutPoolApplicationName(role, instance) {
   const nonce = process.env[SCOUT_POOL_NONCE_ENV]
   if (!Object.hasOwn(SCOUT_POOL_ROLES, role) || typeof nonce !== "string" || !SCOUT_POOL_NONCE_PATTERN.test(nonce)) return null
-  return `applymate-p3-${role}-${nonce}`
+  const scopedRole = role === "worker" && instance !== undefined ? instance : role
+  if (!Object.hasOwn(SCOUT_POOL_ROLES, scopedRole)) return null
+  return `applymate-p3-${scopedRole.replaceAll("_", "-")}-${nonce}`
 }
 function scoutBlockerPoolOrigin(applicationName, nonce = process.env[SCOUT_POOL_NONCE_ENV]) {
   if (typeof applicationName !== "string" || applicationName.length > 63
     || typeof nonce !== "string" || !SCOUT_POOL_NONCE_PATTERN.test(nonce)) return "unattributed"
   for (const [role, origin] of Object.entries(SCOUT_POOL_ROLES)) {
-    if (applicationName === `applymate-p3-${role}-${nonce}`) return origin
+    if (applicationName === `applymate-p3-${role.replaceAll("_", "-")}-${nonce}`) return origin
   }
   return "unattributed"
 }
@@ -51,6 +56,9 @@ function scoutClaimPoolOriginSelfTest() {
   const foreignNonce = nonce === "aaaaaaaaaaaa" ? "bbbbbbbbbbbb" : "aaaaaaaaaaaa"
   return scoutBlockerPoolOrigin(scoutPoolApplicationName("parent"), nonce) === "fixture_parent"
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker"), nonce) === "fixture_worker"
+    && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker", "worker_one"), nonce) === "fixture_worker_one"
+    && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker", "worker_two"), nonce) === "fixture_worker_two"
+    && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker", "worker_three"), nonce) === "fixture_worker_three"
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("diagnostic"), nonce) === "fixture_diagnostic"
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker"), foreignNonce) === "unattributed"
     && scoutBlockerPoolOrigin("unrecognized-application", nonce) === "unattributed"
@@ -119,7 +127,8 @@ const SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS = Object.freeze({
   round2Entered: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_ROUND_2_ENTERED",
   readyEmissionReached: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_READY_EMISSION_REACHED",
 })
-const workerPoolApplicationName = scoutPoolApplicationName("worker")
+const workerPoolInstance = process.env[SCOUT_POOL_INSTANCE_ENV]
+const workerPoolApplicationName = scoutPoolApplicationName("worker", workerPoolInstance)
 const pool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 5,
   ...(workerPoolApplicationName ? { application_name: workerPoolApplicationName } : {}) })
 const scoutClaimObservationContext = new AsyncLocalStorage()

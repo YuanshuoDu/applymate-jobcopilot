@@ -6424,10 +6424,12 @@ const processRestartWorkerCwd = fileURLToPath(new URL("../../../", import.meta.u
 const DISCOVERY_TURN_WORKER_MARKER = "P3_DISCOVERY_TURN_WORKER "
 const SCOUT_HISTORY_RESUME_FAILURE_PREFIX = "P3_DISCOVERY_SCOUT_RESUME_FAILURE "
 const SCOUT_POOL_NONCE_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_NONCE"
+const SCOUT_POOL_INSTANCE_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_INSTANCE"
 const SCOUT_POOL_NONCE_PATTERN = /^[a-f0-9]{12}$/
-const SCOUT_BLOCKER_POOL_ORIGINS = new Set(["fixture_parent", "fixture_worker", "fixture_diagnostic", "unattributed"])
-function scoutPoolApplicationName(role: "parent" | "worker" | "diagnostic", nonce: string): string {
-  return `applymate-p3-${role}-${nonce}`
+const SCOUT_BLOCKER_POOL_ORIGINS = new Set(["fixture_parent", "fixture_worker", "fixture_worker_one", "fixture_worker_two",
+  "fixture_worker_three", "fixture_diagnostic", "unattributed"])
+function scoutPoolApplicationName(role: "parent" | "worker" | "worker_one" | "worker_two" | "worker_three" | "diagnostic", nonce: string): string {
+  return `applymate-p3-${role.replaceAll("_", "-")}-${nonce}`
 }
 const SCOUT_HISTORY_RESUME_STAGES = new Set([
   "repair_consumed_wait_sources", "read_durable_wait", "load_attempt_history",
@@ -10204,7 +10206,8 @@ describe("compact TaskGraph wait failure diagnostics", () => {
     expect(JSON.stringify(projected)).not.toContain("agent_sessions")
     expect(JSON.stringify(projected)).not.toContain("applymate-p3-")
     expect(JSON.stringify(projected)).not.toContain("12345")
-    for (const poolOrigin of ["fixture_parent", "fixture_worker", "fixture_diagnostic", "unattributed"] as const) {
+    for (const poolOrigin of ["fixture_parent", "fixture_worker", "fixture_worker_one", "fixture_worker_two",
+      "fixture_worker_three", "fixture_diagnostic", "unattributed"] as const) {
       expect(scoutClaimBlockerDiagnostic({ ...raw, blockers: [{ ...raw.blockers[0], poolOrigin }] }))
         .toMatchObject({ available: true, blockers: [{ poolOrigin }] })
     }
@@ -19415,7 +19418,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         jobId, value.userId,
       ])
       checkpoints.fixture("waiting_for_root_suspension")
-      workerOne = startTaskGraphRestartWorker("park-discovery", { ...value, jobId }, restartWorkerEnv)
+      workerOne = startTaskGraphRestartWorker("park-discovery", { ...value, jobId },
+        { ...restartWorkerEnv, [SCOUT_POOL_INSTANCE_ENV]: "worker_one" })
       checkpoint("waiting_for_parent_suspend")
       await waitForProcessLine(workerOne, "P3_DISCOVERY_PARENT_SUSPENDED ", 45_000)
       const turn = await pool!.query<{ status: string; rootTaskId: string | null }>(
@@ -19449,7 +19453,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       workerTwo = startTaskGraphRestartWorker("resume-discovery", {
         ...value, jobId, paddingJobId, scoutHistoryWitness: true, pauseScoutHistoryBeforeNextStep: true,
         rootTaskId, scoutTaskId: scoutTaskIdForCleanup,
-      }, restartWorkerEnv, line => checkpoints.worker("before_scout_kill", line))
+      }, { ...restartWorkerEnv, [SCOUT_POOL_INSTANCE_ENV]: "worker_two" },
+      line => checkpoints.worker("before_scout_kill", line))
       await waitForProcessLine(workerTwo, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
       checkpoint("waiting_for_scout_history")
       let committedLine: string
@@ -19499,7 +19504,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         rootTaskId, scoutTaskId: scoutTaskIdForCleanup,
         observeScoutQueue: true, scoutRootTaskId: rootTaskIdForCleanup,
         scoutOriginalDispatchGeneration: originalDispatchGeneration, scoutRetryDispatchGeneration: retryDispatchGeneration,
-      }, { ...restartWorkerEnv, NODE_ENV: "test", AGENT_RUNTIME_PG_TEST_RECOVERY_TRACE_TASK_ID: scoutTaskIdForCleanup! },
+      }, { ...restartWorkerEnv, [SCOUT_POOL_INSTANCE_ENV]: "worker_three", NODE_ENV: "test",
+        AGENT_RUNTIME_PG_TEST_RECOVERY_TRACE_TASK_ID: scoutTaskIdForCleanup! },
       line => checkpoints.worker("after_scout_kill", line))
       checkpoint("waiting_for_recovery_worker")
       await waitForProcessLine(workerThree, "P3_DISCOVERY_SECOND_WORKER_READY ", 45_000)
