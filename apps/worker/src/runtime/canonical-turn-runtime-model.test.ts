@@ -13,7 +13,9 @@ import { bindModelUsageSettingsVersion } from "./model-usage-settings-version.js
 import type { HarnessModelRuntime } from "./harness-model.js"
 import { defaultAuthorization, modelWithUsage as createModelWithUsage, type UsageAuthorization, type UsageAuthorizer } from "./canonical-turn-runtime-model.js"
 import { createHarnessModelRuntime, type HarnessFetch } from "./harness-model.js"
+import { armRefreshedRootOutputFit } from "./harness-model-admission.js"
 import type { TurnLease } from "./turns/lease.js"
+import { estimateModelRequestAdmission } from "./turns/model-request-admission.js"
 
 const lease: TurnLease = {
   turnId: "turn-1",
@@ -118,6 +120,20 @@ function harnessRuntime(fetcher: HarnessFetch, contexts: readonly [number, numbe
 
 function oversizedRequest(): HarnessModelRequest {
   return { ...request(), maxOutputTokens: 64, messages: [{ role: "user", content: [{ type: "text", text: "x".repeat(9000) }] }] }
+}
+
+function fittedOutputScenario(fetcher: HarnessFetch, authorize: UsageAuthorizer) {
+  const taskId = "root-task"
+  const request = { ...oversizedRequest(), maxOutputTokens: undefined,
+    metadata: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, taskId, stepId: "refreshed-step" } }
+  const runtime = harnessRuntime(fetcher, [5000])
+  const candidate = runtime.registry.resolve(runtime.candidates[0]!.target)
+  const estimate = estimateModelRequestAdmission(request, candidate.profile)
+  if (estimate.status !== "known") throw new Error("fixture estimate must be known")
+  setRouteContextWindow(runtime, "minimax", estimate.estimatedInputTokens + 10)
+  const model = createModelWithUsage(runtime, lease, authorize)
+  armRefreshedRootOutputFit(model, { ...request.metadata, rejectedStepId: "denied-step" })
+  return { model, request }
 }
 
 function fittingFallbackResponse(): Response {
@@ -369,6 +385,61 @@ describe("canonical turn runtime usage model", () => {
     expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ requestedOutputTokens: 64 }))
     const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { max_completion_tokens?: number }
     expect(body.max_completion_tokens).toBe(23)
+  })
+
+  it("releases an unreserved HTTP authorization before start for a locally fitted request", async () => {
+    const fetcher = vi.fn<HarnessFetch>(async () => new Response("unavailable", { status: 503 }))
+    const operations: Array<{ operation: string; input: Record<string, unknown> }> = []
+    const unreserved = { outputReservationRequired: false, maxOutputTokens: null, startProtocolVersion: 1 }
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://fixture.invalid/usage", secret: "fixture", fetch: async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as typeof operations[number]
+      operations.push(body)
+      if (body.operation === "authorize") return Response.json({ operationId: "fixture-unreserved:" + body.input.stepId, ...unreserved })
+      if (body.operation === "start") return Response.json({ status: "started", ...unreserved })
+      return Response.json({ status: body.operation === "release" ? "released" : "settled" })
+    } })
+    const { model, request } = fittedOutputScenario(fetcher, authorize)
+
+    await expect(collect(model.stream(request))).rejects.toMatchObject({ message: "output_reservation_unknown" })
+    await expect(collect(model.stream(request))).rejects.toMatchObject({ code: "context_estimate_exceeded" })
+    expect(operations.map(({ operation }) => operation)).toEqual(["authorize", "release"])
+    expect(operations[0]?.input).toMatchObject({ requestedOutputTokens: 10, stepId: request.metadata.stepId })
+    expect(operations[1]?.input).toEqual(operations[0]?.input)
+    expect(fetcher).not.toHaveBeenCalled()
+
+    const ordinary = createModelWithUsage(harnessRuntime(fetcher, [5000]), lease, authorize)
+    await expect(collect(ordinary.stream({ ...request, metadata: { ...request.metadata, stepId: "ordinary-step" } })))
+      .rejects.toMatchObject({ code: "provider_error" })
+    expect(operations.slice(2).map(({ operation }) => operation)).toEqual(["authorize", "start", "settle"])
+    expect(fetcher).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    { cap: 11, started: 11, mustStart: false, error: "usage_start_conflict" },
+    { cap: null, started: null, mustStart: false, error: "output_reservation_unknown" },
+    { cap: 5, started: null, mustStart: true, error: "output_reservation_unknown" },
+    { cap: 5, started: 4, mustStart: true, error: "usage_start_conflict" },
+    { cap: 5, started: 6, mustStart: true, error: "usage_start_conflict" },
+  ])("rejects cap $cap and start echo $started on a locally fitted route", async ({ cap, started, mustStart, error }) => {
+    const fetcher = vi.fn<HarnessFetch>(), start = vi.fn(async () => started), release = vi.fn(), settle = vi.fn()
+    const authorize = vi.fn(async () => ({ outputReservationRequired: true, maxOutputTokens: cap, start, release, settle }))
+    const { model, request } = fittedOutputScenario(fetcher, authorize)
+
+    await expect(collect(model.stream(request))).rejects.toMatchObject({ message: error })
+    expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ requestedOutputTokens: 10 }))
+    expect(start).toHaveBeenCalledTimes(mustStart ? 1 : 0)
+    expect(release).toHaveBeenCalledTimes(mustStart ? 0 : 1)
+    expect(fetcher).not.toHaveBeenCalled()
+    expect(settle).not.toHaveBeenCalled()
+  })
+
+  it("releases an authorization with no start operation for a locally fitted request", async () => {
+    const fetcher = vi.fn<HarnessFetch>(), release = vi.fn()
+    const authorize = vi.fn(async () => ({ outputReservationRequired: true, maxOutputTokens: 5, settle: vi.fn(), release }))
+    const { model, request } = fittedOutputScenario(fetcher, authorize)
+    await expect(collect(model.stream(request))).rejects.toMatchObject({ message: "usage_start_unavailable" })
+    expect(release).toHaveBeenCalledOnce()
+    expect(fetcher).not.toHaveBeenCalled()
   })
 
   it("rejects invalid strict output admission before stream or complete provider calls", async () => {

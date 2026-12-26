@@ -1,6 +1,7 @@
 import type { HarnessModelRequest, ModelAdapter, ModelUsage } from "@jobcopilot/agent-model"
 import { hasSharedAiPrice } from "@jobcopilot/shared"
-import { resolveStartedOutput, settleWorkerUsage, type WorkerUsageAuthorization, type WorkerUsageAuthorizationInput, type WorkerUsageSettlementInput } from "../queue/ai-usage-bridge.js"
+import { resolveStartedOutput, settleWorkerUsage, UsageBridgeError, type WorkerUsageAuthorization, type WorkerUsageAuthorizationInput, type WorkerUsageSettlementInput } from "../queue/ai-usage-bridge.js"
+import { bindRefreshedRootOutputFit } from "./harness-model-admission.js"
 import type { HarnessModelRuntime } from "./harness-model.js"
 import type { TurnLease } from "./turns/lease.js"
 import { modelUsageSettingsVersionInput, recordUnstartedRootSettingsDenial, recoverModelSettingsVersionDenial } from "./model-usage-settings-version.js"
@@ -11,7 +12,7 @@ export type UsageAuthorizer = (input: UsageAuthorizationInput) => Promise<UsageA
 
 export type HarnessPreProviderRoute = Pick<ModelAdapter["profile"], "provider" | "model" | "defaultMaxOutputTokens">
 export type HarnessPreProviderHooks = {
-  beforeProviderInvocation(route: HarnessPreProviderRoute): Promise<number | null> | number | null
+  beforeProviderInvocation(route: HarnessPreProviderRoute, fittedOutputTokens?: number): Promise<number | null> | number | null
   providerInvocationStarted(): void
   providerUsageObserved(route: HarnessPreProviderRoute, usage: ModelUsage): void
 }
@@ -38,11 +39,12 @@ export async function runHarnessPreProviderHooks(
   request: HarnessModelRequest,
   route: HarnessPreProviderRoute,
   onFailure: () => void,
+  fittedOutputTokens?: number,
 ): Promise<(usage: ModelUsage) => void> {
   const hooks = (request as HarnessHookedRequest)[HARNESS_PRE_PROVIDER_HOOKS]
   if (!hooks) return () => undefined
   try {
-    const admittedOutputTokens = await hooks.beforeProviderInvocation(route)
+    const admittedOutputTokens = await hooks.beforeProviderInvocation(route, fittedOutputTokens)
     if (admittedOutputTokens !== null) request.maxOutputTokens = admittedOutputTokens
     if (request.signal.aborted) throw request.signal.reason ?? Object.assign(new Error("model_cancelled"), { code: "model_cancelled" })
     hooks.providerInvocationStarted()
@@ -79,7 +81,8 @@ export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, a
         route: HarnessPreProviderRoute
         authorization?: UsageAuthorization
         authorizationPromise?: Promise<UsageAuthorization>
-        admittedOutputTokens: number | null
+        requestedOutputTokens: number | null | undefined
+        locallyFittedOutput: boolean
         providerStarted: boolean
         startClaimed: boolean
         inputTokens: number | null
@@ -111,52 +114,51 @@ export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, a
           } else if (!attempt.providerStarted) await release(attempt)
         }
       }
-      const authorizeRoute = async (route: HarnessPreProviderRoute): Promise<UsageAuthorization> => {
+      const authorizeRoute = async (route: HarnessPreProviderRoute, fittedOutputTokens?: number): Promise<Attempt> => {
         if (request.signal.aborted) throw interrupted()
         const key = routeKey(route)
         let attempt = attempts.get(key)
         if (!attempt) {
-          attempt = { route, admittedOutputTokens: null, providerStarted: false, startClaimed: false, inputTokens: null, outputTokens: null, estimatedCostUsd: null, settlementStarted: false, releaseStarted: false, settlementUnknown: false }
+          attempt = { route, requestedOutputTokens: fittedOutputTokens ?? request.maxOutputTokens ?? route.defaultMaxOutputTokens,
+            locallyFittedOutput: fittedOutputTokens !== undefined,
+            providerStarted: false, startClaimed: false, inputTokens: null, outputTokens: null, estimatedCostUsd: null, settlementStarted: false, releaseStarted: false, settlementUnknown: false }
           attempts.set(key, attempt)
         }
         if (active && active !== attempt && active.providerStarted && !active.settlementStarted) {
           await settle(active, { status: "error", inputTokens: active.inputTokens, outputTokens: active.outputTokens, estimatedCostUsd: active.estimatedCostUsd, errorCode: "provider_rerouted" })
         }
         active = attempt
-        const requestedOutputTokens = request.maxOutputTokens ?? route.defaultMaxOutputTokens
+        const { requestedOutputTokens } = attempt
         attempt.authorizationPromise ??= Promise.resolve().then(() => authorize({
           userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, stepId: requestStepId(request),
           leaseOwnerId: lease.ownerId, leaseVersion: lease.leaseVersion, featureKey: "autoApply",
           provider: route.provider, model: route.model, attemptId: "route-1", ...modelUsageSettingsVersionInput(adapter),
           ...(requestedOutputTokens == null ? {} : { requestedOutputTokens }),
         })).then(value => { attempt!.authorization = value; return value })
-        const value = await attempt.authorizationPromise
+        await attempt.authorizationPromise
         if (request.signal.aborted) throw interrupted()
-        return value
+        return attempt
       }
       const startRoute = async (attempt: Attempt): Promise<number | null> => {
         if (!attempt.authorization || attempt.startClaimed) throw Object.assign(new Error("usage_start_replayed"), { code: "usage_start_replayed" })
-        const authorization = attempt.authorization
-        const requested = request.maxOutputTokens ?? attempt.route.defaultMaxOutputTokens
-        if (!authorization.start) {
-          attempt.admittedOutputTokens = resolveStartedOutput(authorization, undefined, requested)
-          attempt.startClaimed = true
-          return attempt.admittedOutputTokens
+        const { authorization, requestedOutputTokens } = attempt
+        if (attempt.locallyFittedOutput) {
+          if (!authorization.start) throw new UsageBridgeError("usage_start_unavailable")
+          if (resolveStartedOutput(authorization, authorization.maxOutputTokens, requestedOutputTokens) === null) throw new UsageBridgeError("output_reservation_unknown")
         }
+        let started: number | null | undefined
+        if (authorization.start) {
+          attempt.startClaimed = true
+          started = await authorization.start()
+        }
+        const admitted = resolveStartedOutput(authorization, started, requestedOutputTokens)
         attempt.startClaimed = true
-        attempt.admittedOutputTokens = resolveStartedOutput(authorization, await authorization.start(), requested)
-        return attempt.admittedOutputTokens
+        return admitted
       }
       const deferAuthorization = isHarnessRoutedAdapter(adapter)
       const streamRequest = deferAuthorization
         ? withHarnessPreProviderHooks(request, {
-          beforeProviderInvocation: async route => {
-            await authorizeRoute(route)
-            const attempt = attempts.get(routeKey(route))
-            if (!attempt) throw new Error("usage_authorization_unavailable")
-            const admitted = await startRoute(attempt)
-            return admitted
-          },
+          beforeProviderInvocation: async (route, fittedOutputTokens) => startRoute(await authorizeRoute(route, fittedOutputTokens)),
           providerInvocationStarted: () => { if (active) active.providerStarted = true },
           providerUsageObserved: (route, usage) => {
             const attempt = attempts.get(routeKey(route))
@@ -169,6 +171,7 @@ export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, a
         : request
       try {
         if (!deferAuthorization) await authorizeRoute(adapter.profile)
+        else bindRefreshedRootOutputFit(model, streamRequest)
         if (request.signal.aborted) throw interrupted()
         let directRequest = streamRequest
         if (!deferAuthorization && active) {
@@ -208,14 +211,13 @@ export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, a
         let startClaimed = false
         const start = async (): Promise<number | null> => {
           if (startClaimed) throw Object.assign(new Error("usage_start_replayed"), { code: "usage_start_replayed" })
-          const requested = request.maxOutputTokens ?? adapter.profile.defaultMaxOutputTokens
           if (!reservation.start) {
-            const admitted = resolveStartedOutput(reservation, undefined, requested)
+            const admitted = resolveStartedOutput(reservation, undefined, requestedOutputTokens)
             startClaimed = true
             return admitted
           }
           startClaimed = true
-          return resolveStartedOutput(reservation, await reservation.start(), requested)
+          return resolveStartedOutput(reservation, await reservation.start(), requestedOutputTokens)
         }
         let settled = false
         const settle = async (input: WorkerUsageSettlementInput): Promise<void> => {
