@@ -457,6 +457,12 @@ async function gateQueueReadback(queue: InstanceType<typeof Queue>, initialPendi
   }
 }
 
+function gateTurnJobId(turnId: string, generation: number): string {
+  if (!Number.isSafeInteger(generation) || generation < 0) throw new RangeError("Turn dispatch generation must be a non-negative integer")
+  const safeJobPart = Buffer.from(turnId, "utf8").toString("base64url")
+  return `agent-turn-${safeJobPart}-${generation}`
+}
+
 async function gateTurnJobIdentityReadback(
   queue: InstanceType<typeof Queue>, identity: Readonly<{ sessionId: string; turnId: string; ownerId: string; generation: number }> | null,
 ): Promise<GateTurnJobIdentityReadback> {
@@ -464,8 +470,7 @@ async function gateTurnJobIdentityReadback(
   if (!identity || !Number.isSafeInteger(identity.generation) || identity.generation < 0) return unavailable
   try {
     return await beforeDeadline<GateTurnJobIdentityReadback>(async () => {
-      const { turnJobId } = await import("../../../../../../worker/src/runtime/turns/recovery-scanner-common")
-      const expectedJobId = turnJobId(identity.turnId, identity.generation)
+      const expectedJobId = gateTurnJobId(identity.turnId, identity.generation)
       const job = await queue.getJob(expectedJobId)
       if (!job) return { identity: "missing", state: "unknown", lock: "unknown" }
       const observedState = await job.getState()
