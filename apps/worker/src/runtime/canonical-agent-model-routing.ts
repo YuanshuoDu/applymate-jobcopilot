@@ -1,5 +1,8 @@
 import type { ModelAdapter } from "@jobcopilot/agent-model"
-import { loadWorkerAgentAiRoute, loadWorkerAiConfig, type AiConfig, type WorkerAgentAiRoute } from "@jobcopilot/shared/llm"
+import {
+  bindModelProfileSnapshot, bindRootModelProfileSnapshot, loadWorkerAgentAiRoute, loadWorkerAiConfig,
+  usesScheduledPrepareModel, type AiConfig, type WorkerAgentAiRoute,
+} from "@jobcopilot/shared/llm"
 import { createHarnessModelRuntime, type HarnessModelRuntime, type HarnessModelRuntimeOptions } from "./harness-model.js"
 import type { SubagentTaskRecord } from "./subagents/types.js"
 
@@ -15,32 +18,6 @@ type CanonicalRuntimeOptions = Parameters<CanonicalRuntimeModule["createCanonica
 
 type SnapshotOwner = Pick<SubagentTaskRecord, "userId" | "role" | "taskType" | "modelProfileSnapshot">
 
-const SCHEDULED_PREPARE_ROLE = "prepare"
-const SCHEDULED_PREPARE_TASK_TYPE = "scheduled_application_prepare"
-
-/** Bind a persisted model choice to the loaded route without carrying credentials across providers. */
-export function bindModelProfileSnapshot(config: AiConfig, snapshot: unknown): AiConfig {
-  if (snapshot === undefined || snapshot === null) return config
-  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
-    throw new Error("worker_model_profile_snapshot_invalid")
-  }
-  const value = snapshot as Record<string, unknown>
-  if (Object.prototype.hasOwnProperty.call(value, "apiKey") || Object.prototype.hasOwnProperty.call(value, "apiBase")) {
-    throw new Error("worker_model_profile_snapshot_invalid")
-  }
-  const hasProvider = Object.prototype.hasOwnProperty.call(value, "provider")
-  const hasModel = Object.prototype.hasOwnProperty.call(value, "model")
-  if (!hasProvider && !hasModel) return config
-  if (hasProvider && typeof value.provider !== "string") {
-    throw new Error("worker_model_profile_snapshot_invalid")
-  }
-  if (hasModel && (typeof value.model !== "string" || !value.model.trim())) {
-    throw new Error("worker_model_profile_snapshot_invalid")
-  }
-  if (hasProvider && value.provider !== config.provider) throw new Error("worker_model_profile_provider_mismatch")
-  return hasModel ? { ...config, model: value.model as string } : config
-}
-
 export function createCanonicalAgentModelRouting(dependencies: Dependencies = {
   loadAgentRoute: loadWorkerAgentAiRoute,
   loadAutoApplyRoute: loadWorkerAiConfig,
@@ -53,15 +30,12 @@ export function createCanonicalAgentModelRouting(dependencies: Dependencies = {
   return {
     async createRootRuntime(input: { userId: string; state: { modelProfileSnapshot: unknown } }): Promise<HarnessModelRuntime> {
       const route = await dependencies.loadAgentRoute(input.userId)
-      const config = route.source === "agent"
-        ? bindModelProfileSnapshot(route.config, input.state.modelProfileSnapshot)
-        : route.config
-      return runtime(config)
+      return runtime(bindRootModelProfileSnapshot(route, input.state.modelProfileSnapshot))
     },
 
     async createChildAdapter(input: { task: SnapshotOwner }): Promise<ModelAdapter> {
       const { task } = input
-      const isScheduledPrepare = task.role === SCHEDULED_PREPARE_ROLE && task.taskType === SCHEDULED_PREPARE_TASK_TYPE
+      const isScheduledPrepare = usesScheduledPrepareModel(task.role, task.taskType)
       const config = isScheduledPrepare
         ? await dependencies.loadAutoApplyRoute(task.userId)
         : (await dependencies.loadAgentRoute(task.userId)).config
