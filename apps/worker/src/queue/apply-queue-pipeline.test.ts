@@ -556,9 +556,12 @@ describe("apply-queue Phase 5 pipeline", () => {
       const payload = JSON.parse(records[0]!.slice(prefix.length)) as unknown;
       expect(Object.keys(payload as Record<string, unknown>)).toEqual([
         "armed", "candidateSeen", "fenceEntered", "taskInactive", "fenceUnavailable", "stopped", "requestStarted", "requestForwarded",
+        "routeInvocationSeen", "mainFrameSeen", "normalizedTargetMatched", "postMethodMatched", "armedIntentMatched",
       ]);
       expect(payload).toEqual({ armed: false, candidateSeen: false, fenceEntered: false, taskInactive: false,
-        fenceUnavailable: false, stopped: false, requestStarted: false, requestForwarded: false });
+        fenceUnavailable: false, stopped: false, requestStarted: false, requestForwarded: false,
+        routeInvocationSeen: false, mainFrameSeen: false, normalizedTargetMatched: false,
+        postMethodMatched: false, armedIntentMatched: false });
     } finally {
       log.mockRestore();
     }
