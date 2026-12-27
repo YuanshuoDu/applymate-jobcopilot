@@ -739,6 +739,18 @@ function multipartSubmissionTerminalWaitProjection(input: {
     value == null ? "missing" : typeof value === "string" && allowed.includes(value) ? value : "other"
   const countCategory = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0
     ? value === 0 ? "none" : value === 1 ? "one" : "multiple" : "unavailable"
+  const proofAttemptsMade = proofData?.attemptsMade, proofAttempts = proofData?.attempts
+  const proofTerminalState = category(proofData?.terminalState, ["completed", "failed"])
+  const proofIdentityMatches = !!proofData && proof?.taskId === expected.taskId
+    && proof?.type === "submission_terminal_observed" && proof?.actor === "worker"
+    && proofData.applicationTaskId === expected.taskId && proofData.userId === expected.userId
+    && proofData.jobId === expected.jobId && proofData.sessionId === expected.sessionId && proofData.fillTurnId === expected.fillTurnId
+    && proofData.workerTaskId === expected.workerTaskId && proofData.approvalId === expected.approvalId
+    && proofData.receiptId === expected.approvalId && proofData.constraintHash === expected.constraintHash
+  const proofAttemptsValid = typeof proofAttemptsMade === "number" && Number.isSafeInteger(proofAttemptsMade) && proofAttemptsMade >= 0
+    && typeof proofAttempts === "number" && Number.isSafeInteger(proofAttempts) && proofAttempts >= 1
+    && (proofTerminalState === "completed" || proofTerminalState === "failed")
+    && (proofTerminalState !== "failed" || proofAttemptsMade >= proofAttempts)
   return {
     task: { rows: boundedCount(input.taskRows.length), status: category(task?.status,
       ["pending", "filling", "waiting_for_authorization", "waiting_for_user", "submitted", "failed", "cancelled"]),
@@ -746,16 +758,11 @@ function multipartSubmissionTerminalWaitProjection(input: {
         "submission_uncertain", "submission_verified", "execution_failed"]), workerTaskMatches: task?.workerTaskId === expected.workerTaskId },
     attempt: { rows: boundedCount(input.attemptRows.length), state: category(attempt?.state,
       ["reserved", "submitted", "uncertain", "failed", "cancelled"]), errorCode: diagnosticSubmissionAttemptErrorCode(attempt?.errorCode) },
-    proof: { rows: boundedCount(input.proofRows.length), identityExact: !!proofData
-      && proof?.taskId === expected.taskId && proof?.type === "submission_terminal_observed" && proof?.actor === "worker"
-      && proofData.applicationTaskId === expected.taskId && proofData.userId === expected.userId
-      && proofData.jobId === expected.jobId && proofData.sessionId === expected.sessionId && proofData.fillTurnId === expected.fillTurnId
-      && proofData.workerTaskId === expected.workerTaskId && proofData.approvalId === expected.approvalId
-      && proofData.receiptId === expected.approvalId && proofData.constraintHash === expected.constraintHash,
-      terminalState: category(proofData?.terminalState, ["completed", "failed"]) },
+    proof: { rows: boundedCount(input.proofRows.length), identityMatches: proofIdentityMatches, terminalState: proofTerminalState,
+      attemptsMade: countCategory(proofAttemptsMade), attempts: countCategory(proofAttempts), valid: proofIdentityMatches && proofAttemptsValid },
     queue: { rows: boundedCount(input.queueRows.length), state: category(job?.state,
       ["waiting", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized"]),
-      identityExact: job?.id === expected.workerTaskId && job?.name === "apply" && matchesApplyTaskSubmitPayload(jobData, {
+      identityMatches: job?.id === expected.workerTaskId && job?.name === "apply" && matchesApplyTaskSubmitPayload(jobData, {
         applicationTaskId: expected.taskId, userId: expected.userId, jobId: expected.jobId, sessionId: expected.sessionId,
         fillTurnId: expected.fillTurnId, receiptId: expected.approvalId, constraintHash: expected.constraintHash,
       }), attemptsMade: countCategory(job?.attemptsMade), attemptsStarted: countCategory(job?.attemptsStarted) },
@@ -779,15 +786,15 @@ describe("multipart submission terminal wait projection", () => {
       proofRows: [{ taskId: expected.taskId, type: "submission_terminal_observed", actor: "worker", data: {
         applicationTaskId: expected.taskId, userId: expected.userId, jobId: expected.jobId, sessionId: expected.sessionId,
         fillTurnId: expected.fillTurnId, workerTaskId: expected.workerTaskId, approvalId: expected.approvalId,
-        receiptId: expected.approvalId, constraintHash: expected.constraintHash, terminalState: "completed",
+        receiptId: expected.approvalId, constraintHash: expected.constraintHash, terminalState: "completed", attemptsMade: 1, attempts: 1,
       } }],
       queueRows: [{ id: expected.workerTaskId, name: "apply", state: "completed", attemptsMade: 1, attemptsStarted: 1, data: submitPayload }],
       timeline: [], worker: { exited: false, lineCount: 8, errorCount: 0, startAcknowledged: true, receiptVerified: true } })
     expect(projected).toEqual({
       task: { rows: "one", status: "submitted", checkpoint: "submission_verified", workerTaskMatches: true },
       attempt: { rows: "one", state: "submitted", errorCode: null },
-      proof: { rows: "one", identityExact: true, terminalState: "completed" },
-      queue: { rows: "one", state: "completed", identityExact: true, attemptsMade: "one", attemptsStarted: "one" },
+      proof: { rows: "one", identityMatches: true, terminalState: "completed", attemptsMade: "one", attempts: "one", valid: true },
+      queue: { rows: "one", state: "completed", identityMatches: true, attemptsMade: "one", attemptsStarted: "one" },
       timeline: { state: "observed", samples: [] },
       worker: { exited: false, lineCount: "multiple", errorCount: "none", startAcknowledged: true, receiptVerified: true },
     })
@@ -804,10 +811,22 @@ describe("multipart submission terminal wait projection", () => {
       timeline: [{ stage: "private_stage", state: "private_state", errorCode: "private_error", applyAttemptsMade: "1", applyAttemptsStarted: "1" }],
       worker: { exited: true, lineCount: 1, errorCount: 1, startAcknowledged: false, receiptVerified: false } })
     expect(projected).toMatchObject({ task: { rows: "multiple", status: "missing", workerTaskMatches: false },
-      attempt: { rows: "one", state: "other", errorCode: "other" }, proof: { rows: "none", identityExact: false, terminalState: "missing" },
-      queue: { rows: "multiple", state: "missing", identityExact: false, attemptsMade: "unavailable" }, timeline: { state: "invalid" } })
+      attempt: { rows: "one", state: "other", errorCode: "other" },
+      proof: { rows: "none", identityMatches: false, terminalState: "missing", valid: false },
+      queue: { rows: "multiple", state: "missing", identityMatches: false, attemptsMade: "unavailable" }, timeline: { state: "invalid" } })
     expect(JSON.stringify(projected)).not.toContain("private_error")
     expect(JSON.stringify(projected)).not.toContain("foreign-job")
+  })
+
+  it("rejects a matching receipt with a nonterminal proof state", () => {
+    const projected = multipartSubmissionTerminalWaitProjection({ expected, taskRows: [], attemptRows: [],
+      proofRows: [{ taskId: expected.taskId, type: "submission_terminal_observed", actor: "worker", data: {
+        applicationTaskId: expected.taskId, userId: expected.userId, jobId: expected.jobId, sessionId: expected.sessionId,
+        fillTurnId: expected.fillTurnId, workerTaskId: expected.workerTaskId, approvalId: expected.approvalId,
+        receiptId: expected.approvalId, constraintHash: expected.constraintHash, terminalState: "pending", attemptsMade: 1, attempts: 1,
+      } }], queueRows: [], timeline: [],
+      worker: { exited: false, lineCount: 0, errorCount: 0, startAcknowledged: true, receiptVerified: true } })
+    expect(projected.proof).toMatchObject({ identityMatches: true, terminalState: "other", valid: false })
   })
 })
 
