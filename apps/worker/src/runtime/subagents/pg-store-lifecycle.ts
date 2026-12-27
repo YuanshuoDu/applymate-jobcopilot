@@ -3,11 +3,11 @@ import { isTrustedWorkerBudgetDenial } from "../../queue/ai-usage-bridge.js"
 import { verifyTaskGraphNodeEvidence } from "./task-graph-pg-verification.js"
 import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, taskGraphVerificationReportMatchesStatus } from "./task-graph-command-port.js"
 import type { TaskGraphVerificationReport } from "./task-graph-verification-report.js"
-import { currentTaskGraph, loadTaskGraph } from "./task-graph-pg-state.js"
+import { currentTaskGraph, loadTaskGraph, type LoadedGraph } from "./task-graph-pg-state.js"
+import { proveAnalystCoverageRepair } from "./task-graph-analyst-coverage-repair.js"
 import { verifyScheduledPrepareTaskGraphEvidence } from "./scheduled-prepare-task-graph-verification.js"
 import { taskGraphVerificationDependencyNodeKeys } from "../planning/task-graph-verification.js"
-import { readTaskGraphAnalystLocationAuthority, refineTaskGraphAnalystLocationFinish, verifyTaskGraphAnalystLocationDependencies,
-  type TaskGraphAnalystLocationAuthority } from "./task-graph-pg-analyst-location-verification.js"
+import { readTaskGraphAnalystLocationAuthority, refineTaskGraphAnalystLocationFinish, verifyTaskGraphAnalystLocationDependencies, type TaskGraphAnalystLocationAuthority } from "./task-graph-pg-analyst-location-verification.js"
 import { canonicalTaskGraphJson, taskGraphLifecycleKey, type StoredTaskGraphNode } from "./task-graph-snapshot.js"
 import { dateValue, transaction } from "./pg-store-persistence.js"
 import type { PgSubagentPool, SubagentTaskRecord } from "./types.js"
@@ -20,8 +20,7 @@ import { prepareScheduledPostGateFinish } from "./pg-scheduled-post-gate-lifecyc
 import { plainObject, stripNonterminalDiscoveryRecovery, stripTaskGraphMetadata, taskGraphVerificationResult, unverifiedFailureReport } from "./pg-store-lifecycle-result.js"
 import { interruptMatchingInSession, type SubagentInterruptSelector } from "./pg-store-subtree-interrupt.js"
 import { isOrdinaryBudgetScoutNode, isSharedOutputBudgetDeniedScoutResult, SCOUT_SHARED_OUTPUT_BUDGET_DENIAL } from "./durable-wait-historical-failure-proof.js"
-import { createTaskGraphTerminalFailureCue, isTaskGraphTerminalFailureCueCandidate,
-  taskGraphTerminalFailureCueReadbackMatches } from "./task-graph-terminal-failure-cue.js"
+import { createTaskGraphTerminalFailureCue, isTaskGraphTerminalFailureCueCandidate, taskGraphTerminalFailureCueReadbackMatches } from "./task-graph-terminal-failure-cue.js"
 export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { taskId: string; sessionId: string; attemptCount: number; status: string; retry: boolean; failureReason?: string; result: unknown; ownerId?: string; taskRole?: string; taskType?: string }): Promise<{ graph: GraphTransitionPreparation; status: string; failureReason?: string; result: unknown; reconcileDependents?: boolean }> {
   const safeInputResult = stripTaskGraphMetadata(input.result)
   const finalizedResult = (value: unknown, status: string): unknown => stripNonterminalDiscoveryRecovery(value, status, input.retry)
@@ -30,8 +29,7 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
   const node = graph && !("blocked" in graph) ? graph.snapshot.nodes.find(candidate => candidate.taskId === input.taskId) : undefined
   const gateCandidate = input.taskType === SCHEDULED_GATE_TASK_TYPE || node?.templateId === "gate"
   const rejectGate = async () => {
-    const failureReason = "scheduled_gate_result_invalid"
-    const failedGraph = await prepareGraphTransition(client, { taskId: input.taskId, sessionId: input.sessionId,
+    const failureReason = "scheduled_gate_result_invalid", failedGraph = await prepareGraphTransition(client, { taskId: input.taskId, sessionId: input.sessionId,
       type: "task.failed", attemptCount: input.attemptCount, failureReason })
     return { graph: failedGraph, status: "failed", failureReason, result: finalizedResult(safeInputResult, "failed") }
   }
@@ -41,15 +39,13 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
     if (gateCandidate && (input.status === "completed" || input.status === "waiting_for_user" || input.status === "waiting")) return rejectGate()
     return { graph, status: input.status, failureReason: input.failureReason, result: finalizedResult(safeInputResult, input.status) }
   }
-  if (gateCandidate) {
-    if (input.status === "waiting" || input.status === "completed" || input.status === "waiting_for_user") {
-      const envelope = node?.templateId === "gate" && input.taskRole === SCHEDULED_GATE_ROLE
-        && input.taskType === SCHEDULED_GATE_TASK_TYPE && input.ownerId && input.status !== "waiting"
-        ? await validateScheduledGateTaskGraphFinish(client, { graph, taskId: input.taskId, ownerId: input.ownerId,
-          attemptCount: input.attemptCount, status: input.status, result: input.result }) : null
-      if (envelope) return { graph, status: envelope.status, result: envelope, reconcileDependents: envelope.status === "completed" }
-      return rejectGate()
-    }
+  if (gateCandidate && (input.status === "waiting" || input.status === "completed" || input.status === "waiting_for_user")) {
+    const envelope = node?.templateId === "gate" && input.taskRole === SCHEDULED_GATE_ROLE
+      && input.taskType === SCHEDULED_GATE_TASK_TYPE && input.ownerId && input.status !== "waiting"
+      ? await validateScheduledGateTaskGraphFinish(client, { graph, taskId: input.taskId, ownerId: input.ownerId,
+        attemptCount: input.attemptCount, status: input.status, result: input.result }) : null
+    if (envelope) return { graph, status: envelope.status, result: envelope, reconcileDependents: envelope.status === "completed" }
+    return rejectGate()
   }
   if (input.status === "completed" && node?.key === SCHEDULED_AUDIT_TEMPLATE_ID
     && node.templateId === SCHEDULED_AUDIT_TEMPLATE_ID && node.verificationDisposition === "specialized"
@@ -123,8 +119,7 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
         : preserveScoutBudgetDenial ? SCOUT_SHARED_OUTPUT_BUDGET_DENIAL : "task_graph_verification_unverified"
       graph = await prepareGraphTransition(client, { taskId: input.taskId, sessionId: input.sessionId, type: "task.failed", attemptCount: input.attemptCount, failureReason })
       let setupCue: ReturnType<typeof createTaskGraphTerminalFailureCue> = undefined
-      const setupFailure = input.status === "failed"
-        && isTaskGraphTerminalFailureCueCandidate(input.status, input.retry, input.failureReason)
+      const setupFailure = input.status === "failed" && isTaskGraphTerminalFailureCueCandidate(input.status, input.retry, input.failureReason)
       if (setupFailure && graph && !("blocked" in graph) && !graph.duplicate && graph.event.type === "task.failed"
         && graph.taskId === input.taskId && graph.scope.sessionId === input.sessionId && graph.scope.parentTaskId === graph.scope.rootTaskId
         && node?.verificationDisposition === "typed" && node.verification?.role === node.templateId
@@ -158,6 +153,7 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
   const typedAnalyst = node.templateId === "analyst" && node.verificationDisposition === "typed"
   let authority: TaskGraphAnalystLocationAuthority = { status: typedAnalyst ? "invalid_required" : "not_required" }
   let dependencyProof: Awaited<ReturnType<typeof verifyTaskGraphAnalystLocationDependencies>> = null
+  let repairGraph: LoadedGraph | undefined
   if (typedAnalyst || dependencyKeys.length) {
     const loaded = await loadTaskGraph(client, graph.scope, true)
     if (loaded.item?.id === graph.itemId && loaded.item.revision === graph.expectedRevision
@@ -165,6 +161,7 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
       && canonicalTaskGraphJson(loaded.snapshot) === canonicalTaskGraphJson(graph.snapshot)) {
       if (typedAnalyst) authority = await readTaskGraphAnalystLocationAuthority(client, graph.scope, loaded, node)
       if (dependencyKeys.length) dependencyProof = await verifyTaskGraphAnalystLocationDependencies(client, graph.scope, loaded.snapshot, node, authority)
+      if (typedAnalyst && node.repairOf) repairGraph = loaded
     }
   }
   const ordinary = node.verificationDisposition === "typed" && node.verification
@@ -173,7 +170,11 @@ export async function prepareTaskGraphFinish(client: pg.PoolClient, input: { tas
       ...(dependencyKeys.length && dependencyProof ? { scoutJobDescriptionWitnesses: dependencyProof.jobDescriptionWitnesses } : {}),
       graphRevision: graph.expectedRevision })
     : { verified: false, report: unverifiedFailureReport(node) }
-  const evidence = "evaluation" in ordinary ? refineTaskGraphAnalystLocationFinish(ordinary, { node, authority, dependencies: dependencyProof }) : ordinary
+  const baseline = "evaluation" in ordinary ? refineTaskGraphAnalystLocationFinish(ordinary, { node, authority, dependencies: dependencyProof }) : ordinary
+  const combined = repairGraph && dependencyProof && authority.status === "not_required" && "evaluation" in baseline
+    ? await proveAnalystCoverageRepair(client, { phase: "finish", scope: graph.scope, graph: repairGraph, node, attemptCount: input.attemptCount,
+      delta: baseline, scouts: dependencyProof }) : undefined
+  const evidence = combined?.current ? combined.evidence : baseline
   const typedPass = node.verificationDisposition === "typed" && evidence.verified && evidence.report.status === "passed"
   const repairReceipt = typedPass && node.repairOf ? await validateRepairTarget(client, graph, node, input.taskId, evidence.report) : null
   const repairRejected = typedPass && Boolean(node.repairOf) && !repairReceipt
