@@ -158,7 +158,7 @@ type PostIntentEventBaselineDiagnostic = Readonly<{
   approvalBinding: "exact_pending" | "other_state" | "missing" | "ambiguous" | "mismatch" | "unavailable"
   waitBinding: "exact" | "missing" | "ambiguous" | "mismatch" | "unavailable"
   waitState: "waiting_unconsumed" | "ready_consumed" | "other" | "missing" | "ambiguous" | "unavailable"
-  settlementReceipt: "exact" | "missing" | "multiple" | "mismatch" | "unavailable"
+  settlementReceipt: "row_shape_matches" | "missing" | "multiple" | "mismatch" | "unavailable"
   ownerMatches: "yes" | "no" | "unknown"
   attemptMatches: "yes" | "no" | "unknown"
 }>
@@ -172,7 +172,7 @@ const POST_INTENT_EVENT_BASELINE_DIAGNOSTIC_VALUES = {
   approvalBinding: new Set(["exact_pending", "other_state", "missing", "ambiguous", "mismatch", "unavailable"]),
   waitBinding: new Set(["exact", "missing", "ambiguous", "mismatch", "unavailable"]),
   waitState: new Set(["waiting_unconsumed", "ready_consumed", "other", "missing", "ambiguous", "unavailable"]),
-  settlementReceipt: new Set(["exact", "missing", "multiple", "mismatch", "unavailable"]),
+  settlementReceipt: new Set(["row_shape_matches", "missing", "multiple", "mismatch", "unavailable"]),
 } as const
 
 function projectPostIntentEventBaselineDiagnostic(value: unknown): PostIntentEventBaselineDiagnostic {
@@ -290,13 +290,13 @@ describe("post-intent baseline diagnostic projection", () => {
     const projected = projectPostIntentEventBaselineDiagnostic({
       parkRecognition: "recognized", completedFillerBinding: "exact_completed", applicationBinding: "exact_form_filled",
       formBinding: "exact", approvalBinding: "exact_pending", waitBinding: "exact", waitState: "waiting_unconsumed",
-      settlementReceipt: "missing", ownerMatches: true, attemptMatches: false,
+      settlementReceipt: "row_shape_matches", ownerMatches: true, attemptMatches: false,
       userId: "private-user", waitId: "private-wait", payload: { prose: "private material" },
     })
     expect(projected).toEqual({
       parkRecognition: "recognized", completedFillerBinding: "exact_completed", applicationBinding: "exact_form_filled",
       formBinding: "exact", approvalBinding: "exact_pending", waitBinding: "exact", waitState: "waiting_unconsumed",
-      settlementReceipt: "missing", ownerMatches: "yes", attemptMatches: "no",
+      settlementReceipt: "row_shape_matches", ownerMatches: "yes", attemptMatches: "no",
     })
     expect(JSON.stringify(projected)).not.toContain("private-")
     expect(JSON.stringify(projectPostIntentEventBaselineDiagnostic({ parkRecognition: "private detail", ownerMatches: "yes" })))
@@ -8513,7 +8513,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         : wait.status === "waiting" && wait.resolvedAt === null && wait.consumedAt === null ? "waiting_unconsumed"
           : wait.status === "ready" && wait.resolvedAt instanceof Date && wait.consumedAt instanceof Date
             && wait.resolvedAt.getTime() === wait.consumedAt.getTime() ? "ready_consumed" : "other"
-      const settlementReceipt = receipts.length === 0 ? "missing" : receipts.length > 1 ? "multiple" : exactReceipt ? "exact" : "mismatch"
+      const settlementReceipt = receipts.length === 0 ? "missing" : receipts.length > 1 ? "multiple"
+        : exactReceipt ? "row_shape_matches" : "mismatch"
       return projectPostIntentEventBaselineDiagnostic({ parkRecognition, completedFillerBinding, applicationBinding,
         formBinding, approvalBinding, waitBinding, waitState, settlementReceipt, ownerMatches, attemptMatches })
     } catch {
