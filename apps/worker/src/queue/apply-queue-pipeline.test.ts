@@ -230,8 +230,8 @@ vi.mock("../runtime/interrupt/application-submission-probe.js", () => ({
   isApplicationSubmissionStopped: vi.fn().mockResolvedValue(false),
   startApplicationSubmissionStopProbe: vi.fn((options: { controller: AbortController; onStopped: () => void }) => {
     mocks.abortStopController = () => {
+      options.controller.abort(new Error("Agent turn was stopped."));
       options.onStopped();
-      options.controller.abort(new Error("synthetic route lifecycle cancellation"));
     };
     return { stop: vi.fn() };
   }),
@@ -297,6 +297,9 @@ describe("apply-queue Phase 5 pipeline", () => {
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
+    mocks.query.mockReset().mockImplementation(async (sql: string) => sql.includes('SELECT "status" FROM application_tasks')
+      ? { rows: [{ status: "active" }], rowCount: 1 }
+      : { rowCount: 1 });
     mocks.claimApplicationTask.mockReset().mockResolvedValue(true);
     mocks.finishApplicationTask.mockReset().mockResolvedValue(undefined);
     mocks.claimUnattendedSubmission.mockReset().mockResolvedValue("claimed");

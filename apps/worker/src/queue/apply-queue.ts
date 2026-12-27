@@ -69,6 +69,7 @@ export const connection = redisConnection;
 
 const APPLY_TIMEOUT_MS = Number(process.env.APPLY_TIMEOUT_MS ?? '300000');
 const TURN_STOPPED_MESSAGE = "Agent turn was stopped before the application submission request started.";
+const SUBMISSION_STOP_PROBE_ABORT_MESSAGE = "Agent turn was stopped.";
 const SUBMISSION_START_OBSERVATION_TIMEOUT_MS = 8_000;
 const BEST_EFFORT_PAGE_CLOSE_TIMEOUT_MS = 1_000;
 type ObjectiveSubmissionRouteCancellationSource =
@@ -521,7 +522,11 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
                     }
                   }, { once: true });
                   stopController.signal.addEventListener("abort", () => {
-                    cancelObjectiveSubmissionRoute(turnStopped ? "stop"
+                    const reason = stopController.signal.reason;
+                    const stopWasObserved = turnStopped || (reason instanceof Error
+                      && (reason.message === SUBMISSION_STOP_PROBE_ABORT_MESSAGE
+                        || reason.message === TURN_STOPPED_MESSAGE));
+                    cancelObjectiveSubmissionRoute(stopWasObserved ? "stop"
                       : submissionFenceUnavailable ? "submission_observation_timeout" : "cancel_and_cleanup");
                   }, { once: true });
                 }
