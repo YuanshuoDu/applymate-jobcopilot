@@ -70,6 +70,23 @@ function record(value: unknown): Row | null {
   try { const prototype = Object.getPrototypeOf(value); return prototype === Object.prototype || prototype === null ? value as Row : null }
   catch { return null }
 }
+function waitVerificationReport(value: unknown): Row | null {
+  const task = record(value), result = record(task?.result)
+  return record(task?.taskGraphVerificationReport ?? task?.verificationReport ?? result?.taskGraphVerificationReport)
+}
+describe("durable Wait verification report projections", () => {
+  const report = { status: "failed", reasonCode: "criterion_not_met", criteria: [
+    { criterionId: "candidate-count", status: "failed", reasonCode: "criterion_not_met" },
+  ], evidenceDigest: "a".repeat(64), resultDigest: "b".repeat(64) }
+
+  it("reads the immediate-ready report nested in the task result", () => {
+    expect(waitVerificationReport({ status: "failed", result: { taskGraphVerificationReport: report } })).toEqual(report)
+  })
+
+  it("reads the resolver-ready report projected at the task level", () => {
+    expect(waitVerificationReport({ status: "failed", verificationReport: report })).toEqual(report)
+  })
+})
 function latestPair(request: HarnessModelRequest, callId: string): Readonly<{ name: string; input: unknown; result: unknown; isError: boolean }> | null {
   let use: { name: string; input: unknown } | undefined
   let result: { content: string; isError: boolean } | undefined
@@ -330,7 +347,7 @@ async function rootTerminalFailureDiagnostic(pool: Pool, input: Readonly<{
 }
 function expectFailedVerification(value: unknown, criterionId: string): void {
   const task = record(value)
-  const report = record(task?.taskGraphVerificationReport ?? task?.verificationReport)
+  const report = waitVerificationReport(task)
   expect(report).toMatchObject({ status: "failed", reasonCode: "criterion_not_met", criteria: [
     { criterionId, status: "failed", reasonCode: "criterion_not_met" },
   ] })
@@ -339,7 +356,7 @@ function expectFailedVerification(value: unknown, criterionId: string): void {
 }
 function expectPassedVerification(value: unknown, criteria: readonly string[]): void {
   const task = record(value)
-  const report = record(task?.taskGraphVerificationReport ?? task?.verificationReport)
+  const report = waitVerificationReport(task)
   expect(report).toMatchObject({ status: "passed", reasonCode: "criteria_met", criteria: criteria.map(criterionId => ({
     criterionId, status: "passed", reasonCode: "criteria_met",
   })) })
@@ -348,7 +365,7 @@ function expectPassedVerification(value: unknown, criteria: readonly string[]): 
 }
 function passedVerificationIsValid(value: unknown, criteria: readonly string[]): boolean {
   const task = record(value)
-  const report = record(task?.taskGraphVerificationReport ?? task?.verificationReport)
+  const report = waitVerificationReport(task)
   const rows = Array.isArray(report?.criteria) ? report.criteria.map(record) : []
   return report?.status === "passed" && report.reasonCode === "criteria_met"
     && rows.length === criteria.length
@@ -375,7 +392,7 @@ function freshWaitFailureProjection(request: HarnessModelRequest, callId: string
     const graphNode = expectedNodeKey ? nodeFor(expectedNodeKey) : undefined
     const expectedCriteria = role === "scout" ? ["independent-candidate-count"]
       : role === "analyst" ? ["finding-count", "findings-from-scout"] : null
-    const report = record(task?.taskGraphVerificationReport ?? task?.verificationReport)
+    const report = waitVerificationReport(task)
     return {
       role,
       status: safeDiagnosticEnum(task?.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
