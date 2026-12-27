@@ -1,33 +1,28 @@
+import { Buffer } from "node:buffer"
 import type { SubagentLease } from "./types.js"
 import { assertLease, dateValue, DurableSubagentWaitError, object, safeSubagentWaitJson, type DurableSubagentWaitResult } from "./durable-subagent-wait-store.js"
-import { markCanonicalSubagentWaitTargetIds } from "./subagent-wait-structural-ids.js"
+import { markCanonicalSubagentWaitId, markCanonicalSubagentWaitTargetIds } from "./subagent-wait-structural-ids.js"
 import { resolveDurableWaitOutcome } from "./child-resume-observations.js"
+import { stripSponsorshipWaitObservations } from "./sponsorship-durable-wait.js"
+import { redactDurableWaitOutput } from "../tools/durable-wait-output-redaction.js"
 import { reconcileChildWaitSourceLifecycle } from "./child-resume-source-wait-lifecycle.js"
 import type { TurnEngineQueryClient, TurnEnginePool } from "../turns/turn-engine-owner-sql.js"
-
 type Queryable = TurnEngineQueryClient
 type Pool = TurnEnginePool
 type Row = Record<string, unknown>
 type ResumeLease = Pick<SubagentLease, "id" | "userId" | "sessionId" | "turnId" | "rootTaskId" | "ownerId" | "attemptCount" | "leaseExpiresAt">
 type ResumeValidationStage = "lease_fence" | "source_ordinal" | "wait_state" | "wait_result_shape" | "target_scope" | "resolved_outcome" | "tool_call" | "call_binding" | "receipt_pair" | "receipt_identity" | "receipt_ids" | "receipt_deadline" | "input_target_ids" | "output_target_ids"
-class DurableWaitResumeScopeError extends DurableSubagentWaitError {
-  constructor(readonly resumeValidationStage: ResumeValidationStage, message: string) { super("wait_scope_error", message) }
-}
+class DurableWaitResumeScopeError extends DurableSubagentWaitError { constructor(readonly resumeValidationStage: ResumeValidationStage, message: string) { super("wait_scope_error", message) } }
 function resumeScopeError(stage: ResumeValidationStage, message: string): never { throw new DurableWaitResumeScopeError(stage, message) }
-function atResumeStage<T>(stage: ResumeValidationStage, work: () => T): T {
-  try { return work() } catch (error) {
-    if (error instanceof DurableSubagentWaitError && error.code === "wait_scope_error") throw new DurableWaitResumeScopeError(stage, error.message)
-    throw error
-  }
-}
+function atResumeStage<T>(stage: ResumeValidationStage, work: () => T): T { try { return work() } catch (error) {
+  if (error instanceof DurableSubagentWaitError && error.code === "wait_scope_error") throw new DurableWaitResumeScopeError(stage, error.message); throw error
+} }
 const OPEN_SESSION = `session."status" NOT IN ('aborted', 'archived')`
 const TERMINAL = new Set(["completed", "failed", "interrupted", "cancelled", "closed", "passed", "skipped"])
-
 export type DurableSubagentWaitResume = Readonly<{
   waitId: string; stepId: string; attempt: number; ordinal: number; toolCallId: string; sourceItemId: string; input: unknown; output: DurableSubagentWaitResult
   continuationStepId?: string; continuationOrdinal?: number }>
 export type DurableSubagentWaitResumeCommitInput = Readonly<{ waitId: string; stepId: string; nextStepOrdinal: number; now?: Date }>
-
 async function transaction<T>(pool: Pool, userId: string, work: (client: Queryable) => Promise<T>): Promise<T> {
   const client = await pool.connect(); let committed = false
   try {
@@ -41,11 +36,22 @@ async function transaction<T>(pool: Pool, userId: string, work: (client: Queryab
     throw error
   } finally { client.release() }
 }
-
+function safePersistedWaitOutcome(outcome: DurableSubagentWaitResult): DurableSubagentWaitResult {
+  const hasFrames = outcome.tasks.some(task => Object.hasOwn(object(task.result), "sponsorshipObservations"))
+  const fallback = { ...outcome, tasks: outcome.tasks.map(task => ({ ...task, result: stripSponsorshipWaitObservations(task.result) })) }
+  markCanonicalSubagentWaitId(fallback, fallback.waitId)
+  markCanonicalSubagentWaitTargetIds({ targetTaskIds: fallback.taskIds }, fallback, fallback.taskIds)
+  const legacy = safeSubagentWaitJson(fallback, 16_384) as DurableSubagentWaitResult
+  if (!hasFrames) return legacy
+  try {
+    const safe = redactDurableWaitOutput(outcome, "wait_subagents", "task")
+    // The redactor validates the closed wait and task projection before returning this shape.
+    return Buffer.byteLength(JSON.stringify(safe), "utf8") <= 16_384 ? safe as unknown as DurableSubagentWaitResult : legacy
+  } catch { return legacy }
+}
 function exactTargets(ids: readonly string[], rows: readonly Row[], lease: ResumeLease): boolean {
   return ids.length > 0 && ids.length <= 8 && new Set(ids).size === ids.length && !ids.includes(lease.id)
-    && rows.length === ids.length && rows.every(row => ids.includes(String(row.id)) && String(row.parentTaskId) === lease.id
-      && String(row.rootTaskId) === lease.rootTaskId && String(row.turnId) === lease.turnId && String(row.sessionId) === lease.sessionId)
+    && rows.length === ids.length && rows.every(row => ids.includes(String(row.id)) && String(row.parentTaskId) === lease.id && String(row.rootTaskId) === lease.rootTaskId && String(row.turnId) === lease.turnId && String(row.sessionId) === lease.sessionId)
 }
 function sameIds(left: readonly string[], right: readonly string[]): boolean { return [...left].sort().join("\u0000") === [...right].sort().join("\u0000") }
 function strictIds(value: unknown, min = 1): string[] | undefined { return Array.isArray(value) && value.length >= min && value.length <= 8
@@ -69,7 +75,6 @@ function receiptFailureStage(content: unknown, wait: Row, ids: readonly string[]
   try { return dateValue(receipt.deadlineAt, "receipt.deadlineAt").getTime() === dateValue(wait.deadlineAt, "deadlineAt").getTime() ? undefined : "receipt_deadline" }
   catch { return "receipt_deadline" }
 }
-
 function matchingWaitCall(value: unknown, wait: Row, ids: readonly string[]): string | undefined {
   const call = object(value), input = object(call.input), request = object(object(wait.result).request), inputIds = strictIds(input.taskIds), requestIds = strictIds(request.targetTaskIds)
   const toolCallId = typeof call.toolCallId === "string" ? call.toolCallId : ""
@@ -78,7 +83,6 @@ function matchingWaitCall(value: unknown, wait: Row, ids: readonly string[]): st
     || !inputIds || !requestIds || !sameIds(inputIds, ids) || !sameIds(requestIds, ids)) return undefined
   return toolCallId
 }
-
 /** Loads the persisted wait outcome only while the exact child lease and waiting step remain current. */
 export async function loadDurableSubagentWaitResume(pool: Pool, lease: ResumeLease, now = new Date()): Promise<DurableSubagentWaitResume | undefined> {
   if (!(now instanceof Date) || !Number.isFinite(now.getTime())) throw new DurableSubagentWaitError("wait_invalid", "Resume clock is invalid")
@@ -95,7 +99,6 @@ export async function loadDurableSubagentWaitResume(pool: Pool, lease: ResumeLea
     if (task.parentTaskId === null || task.parentTaskId === undefined
       || ["completed", "failed", "interrupted", "cancelled", "closed"].includes(String(task.turnStatus))
       || ["completed", "failed", "interrupted", "cancelled", "closed"].includes(String(task.rootStatus))) return undefined
-
     const candidates = (await client.query<Row>(`SELECT step."id", step."taskId", step."attempt", step."ordinal", step."status" FROM "agent_steps" AS step
       JOIN "agent_wait_conditions" AS wait ON wait."stepId" = step."id" AND wait."sessionId" = step."sessionId" AND wait."turnId" = step."turnId" AND wait."parentTaskId" = step."taskId"
       WHERE wait."userId" = $1 AND wait."sessionId" = $2 AND wait."turnId" = $3 AND wait."parentTaskId" = $4 AND wait."status" IN ('ready', 'timed_out')
@@ -115,7 +118,6 @@ export async function loadDurableSubagentWaitResume(pool: Pool, lease: ResumeLea
     const next = laterSteps[0], continuationOrdinal = Number(next?.ordinal)
     if (laterSteps.length > 1 || next && (next.status !== "streaming" || typeof next.id !== "string" || !next.id.trim()
       || !Number.isSafeInteger(continuationOrdinal) || continuationOrdinal <= sourceOrdinal)) throw new DurableSubagentWaitError("wait_conflict", "Child wait has an ambiguous continuation")
-
     const waits = (await client.query<Row>(`SELECT "id", "userId", "sessionId", "turnId", "parentTaskId", "stepId", "idempotencyKey", "targetTaskIds", "mode", "status", "deadlineAt", "resolvedAt", "matchedTaskIds", "result", "suspendedAt", "consumedAt"
       FROM "agent_wait_conditions" WHERE "id" IN (
         SELECT wait."id" FROM "agent_wait_conditions" AS wait
@@ -136,14 +138,15 @@ export async function loadDurableSubagentWaitResume(pool: Pool, lease: ResumeLea
     }
     const ids = strictIds(wait.targetTaskIds)
     if (!ids || !validOutcomeTargets(object(object(wait.result).outcome), ids)) resumeScopeError("wait_result_shape", "Child wait result target IDs changed scope")
-    const targets = (await client.query<Row>(`SELECT task."id", task."parentTaskId", task."rootTaskId", task."turnId", task."sessionId", task."status", task."role", task."result", task."failureReason"
+    const targets = (await client.query<Row>(`SELECT task."id", task."parentTaskId", task."rootTaskId", task."turnId", task."sessionId", task."status", task."role", task."taskType", task."result", task."failureReason"
       FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
       WHERE task."id" = ANY($1::text[]) AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4
         AND session."userId" = $5 AND task."parentTaskId" = $6 AND ${OPEN_SESSION} FOR SHARE OF task`,
     [ids, lease.sessionId, lease.turnId, lease.rootTaskId, lease.userId, lease.id])).rows
     if (!exactTargets(ids, targets, lease)) resumeScopeError("target_scope", "Child wait targets changed scope")
     const currentMatched = targets.filter(target => TERMINAL.has(String(target.status))).map(target => String(target.id))
-    const outcome = atResumeStage("resolved_outcome", () => resolveDurableWaitOutcome(wait, ids, currentMatched, now))
+    const eligibleSponsorshipTaskIds = targets.filter(target => target.status === "completed" && target.role === "scout" && target.taskType === "job_discovery").map(target => String(target.id))
+    const outcome = atResumeStage("resolved_outcome", () => resolveDurableWaitOutcome(wait, ids, currentMatched, now, eligibleSponsorshipTaskIds))
     const callRows = (await client.query<Row>(`SELECT "id" AS "callItemId", "content" AS "callContent", "status" AS "callStatus" FROM "agent_items"
       WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "stepId" = $4
         AND "type" = 'tool_call' AND "content"->>'toolName' = 'wait_subagents'
@@ -172,11 +175,10 @@ export async function loadDurableSubagentWaitResume(pool: Pool, lease: ResumeLea
     if (!Number.isSafeInteger(ordinal) || ordinal < 0) resumeScopeError("source_ordinal", "Child wait step ordinal is invalid")
     return { waitId: String(wait.id), stepId: String(step.id), attempt: lease.attemptCount, ordinal, toolCallId,
       sourceItemId: String(resultRows[0]?.id ?? `recovered-wait-result:${String(wait.id)}`),
-      input: safeSubagentWaitJson(input, 16_384), output: safeSubagentWaitJson(outcome, 16_384) as DurableSubagentWaitResult,
+      input: safeSubagentWaitJson(input, 16_384), output: safePersistedWaitOutcome(outcome),
       ...(next ? { continuationStepId: next.id as string, continuationOrdinal } : {}) }
   })
 }
-
 /** Acknowledges only after the resumed step and its exact durable tool result can be read back. */
 export async function commitDurableSubagentWaitResume(pool: Pool, lease: ResumeLease, input: DurableSubagentWaitResumeCommitInput): Promise<boolean> {
   const now = input.now ?? new Date()
@@ -196,7 +198,6 @@ export async function commitDurableSubagentWaitResume(pool: Pool, lease: ResumeL
     assertLease(task, lease, now)
     if (!task.parentTaskId || ["completed", "failed", "interrupted", "cancelled", "closed"].includes(String(task.turnStatus))
       || ["completed", "failed", "interrupted", "cancelled", "closed"].includes(String(task.rootStatus))) throw new DurableSubagentWaitError("wait_scope_error", "Child task tree is closed")
-
     const source = (await client.query<Row>(`SELECT "id", "ordinal", "attempt", "status" FROM "agent_steps"
       WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "taskId" = $4 AND "attempt" = $5 FOR SHARE`,
     [input.stepId, lease.sessionId, lease.turnId, lease.id, lease.attemptCount])).rows[0]

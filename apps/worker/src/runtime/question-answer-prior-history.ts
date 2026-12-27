@@ -3,6 +3,11 @@ import type pg from "pg"
 
 import type { ContextHistoryEntry } from "./context/step-context-builder.js"
 import { recoverAnsweredQuestionLineage, type QuestionAnswerLineage, type RecoveryInput } from "./question-answer-recovery-lineage.js"
+import { OBJECTIVE_ANALYST_LOCATION_PURPOSE, TurnQuestionStoreError } from "./turns/turn-question-contract.js"
+import { readAnsweredObjectiveLocationRenewal, readTurnQuestionPlanningHistory } from "./turns/turn-question-planning-history.js"
+import { readObjectiveLocationRenewalLink, type ReadLocationRenewalLink } from "./turns/turn-question-objective-location-renewal.js"
+import { questionId, questionItemId } from "./turns/turn-question-store-guards.js"
+import type { TurnQuestionPlanningReadOwner, TurnQuestionPlanningWaitRef } from "./turns/turn-question-planning-contract.js"
 
 type Row = Record<string, unknown>
 type Client = Pick<pg.PoolClient, "query">
@@ -43,13 +48,43 @@ function lineageFailure(error: unknown): boolean {
   return error instanceof Error && LINEAGE_FAILURES.has(error.message)
     && !("code" in error) && !("severity" in error) && !("detail" in error)
 }
-function isRootAskUser(lineage: QuestionAnswerLineage, calls: readonly Row[], rootTaskId: string): boolean {
+function rootAskUserCall(lineage: QuestionAnswerLineage, calls: readonly Row[], rootTaskId: string): Row | undefined {
   const matches = calls.filter(call => call.type === "tool_call" && call.taskId === rootTaskId
     && call.stepId === lineage.stepId && object(call.content).toolCallId === lineage.toolCallId)
-  if (matches.length !== 1) return false
-  const content = object(matches[0]?.content)
+  if (matches.length !== 1) return undefined
+  const call = matches[0]!, content = object(call.content)
   return content.toolName === "agent.ask_user" && content.toolVersion === "1"
-    && content.status === "completed" && content.errorCode === null
+    && content.status === "completed" && content.errorCode === null ? call : undefined
+}
+function isObjectiveLocationCall(call: Row): boolean {
+  return object(object(call.content).input).purpose === OBJECTIVE_ANALYST_LOCATION_PURPOSE
+}
+function questionWait(lineage: QuestionAnswerLineage, owner: TurnQuestionPlanningReadOwner): TurnQuestionPlanningWaitRef | null {
+  const itemId = nonempty(lineage.item.id), waitId = questionId(owner, lineage.stepId, lineage.toolCallId)
+  return itemId === questionItemId(waitId) && lineage.questionId === waitId
+    ? { stepId: lineage.stepId, toolCallId: lineage.toolCallId, waitId, questionItemId: itemId } : null
+}
+function retiredQuestion(link: ReadLocationRenewalLink, wait: TurnQuestionPlanningWaitRef): boolean {
+  const source = link.source
+  return source.sourceQuestionItemId === wait.questionItemId && source.sourceStepId === wait.stepId
+    && source.sourceCallId === wait.toolCallId && source.sourceWaitId === wait.waitId
+}
+function questionProofConflict(error: unknown): boolean {
+  return error instanceof TurnQuestionStoreError && error.code === "question_conflict"
+}
+async function includeObjectiveLocationQuestion(client: Client, owner: TurnQuestionPlanningReadOwner,
+  lineage: QuestionAnswerLineage, link: ReadLocationRenewalLink | null | undefined): Promise<boolean> {
+  const wait = questionWait(lineage, owner)
+  if (!wait || link === null) return false
+  try {
+    if (link === undefined) return (await readTurnQuestionPlanningHistory(client, owner, [wait])).length === 1
+    if (retiredQuestion(link, wait) || link.stepId !== wait.stepId || link.toolCallId !== wait.toolCallId) return false
+    await readAnsweredObjectiveLocationRenewal(client, owner, link)
+    return true
+  } catch (error) {
+    if (questionProofConflict(error)) return false
+    throw error
+  }
 }
 
 async function sourceTurns(client: Client, input: RecoveryInput): Promise<SourceTurn[]> {
@@ -140,9 +175,14 @@ async function sourceCandidates(client: Client, source: SourceTurn, input: Recov
   let lineages: QuestionAnswerLineage[]
   try { lineages = await recoverAnsweredQuestionLineage(client, recoveryInput) }
   catch (error) { if (lineageFailure(error)) return []; throw error }
+  const owner = { userId: input.lease.userId, sessionId: input.lease.sessionId, turnId: source.id, rootTaskId: source.rootTaskId }
+  const renewal = await readObjectiveLocationRenewalLink(client, owner)
   const result: Candidate[] = []
   for (const lineage of lineages) {
-    if (!isRootAskUser(lineage, linked.calls, source.rootTaskId)) continue
+    const wait = questionWait(lineage, owner)
+    if (renewal && wait && retiredQuestion(renewal, wait)) continue
+    const call = rootAskUserCall(lineage, linked.calls, source.rootTaskId)
+    if (!call || isObjectiveLocationCall(call) && !await includeObjectiveLocationQuestion(client, owner, lineage, renewal)) continue
     const itemId = nonempty(lineage.item.id)
     if (!itemId) continue
     const entries = questionPair(lineage, itemId)

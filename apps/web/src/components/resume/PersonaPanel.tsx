@@ -7,6 +7,7 @@ import { useI18n } from '@/lib/i18n'
 import type { ResumeContent } from '@/lib/types'
 import { personaFieldsFromResumeContent } from '@/lib/persona-paste'
 import { PersonaDiscoveryControls } from './persona-discovery-controls'
+import { PersonaObjectivePlanningControls } from './persona-objective-planning-controls'
 
 const categories = ['personal', 'contact', 'work', 'education', 'preferences'] as const
 
@@ -108,6 +109,7 @@ export function PersonaPanel({ isDefault, onEditResume, onUseAsProfile }: { isDe
 
     <div style={privacyStyle}><ShieldCheck size={16} /><span><strong>{t('persona.controlled')}</strong> {t('persona.privacy')}</span></div>
     <PersonaDiscoveryControls refreshKey={discoveryRefreshKey} />
+    <PersonaObjectivePlanningControls refreshKey={discoveryRefreshKey} />
     <button onClick={() => void buildKnowledgeIndex()} disabled={indexing} style={indexButton}>{indexing ? t('persona.indexing') : t('persona.buildIndex')}</button>
     <div style={{ fontSize: 10, color: 'var(--text-muted)', lineHeight: 1.4, margin: '-7px 0 12px' }}>{t('persona.indexDescription')}</div>
     <div style={pasteCardStyle}>

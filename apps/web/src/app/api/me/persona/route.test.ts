@@ -27,9 +27,9 @@ describe('GET /api/me/persona', () => {
     expect(response.headers.get('Cache-Control')).toBe('private, no-store')
   })
 
-  it('rejects an unsupported retrieval purpose', async () => {
+  it.each(['analytics', 'objective_planning'])('rejects unsupported retrieval purpose %s', async purpose => {
     const { GET } = await import('./route')
-    const response = await GET(new Request('http://localhost/api/me/persona?use=analytics') as never)
+    const response = await GET(new Request(`http://localhost/api/me/persona?use=${purpose}`) as never)
 
     expect(response.status).toBe(400)
     expect(mocks.getProfile).not.toHaveBeenCalled()

@@ -4,6 +4,8 @@ import type { Queryable } from "./pg-store-persistence.js"
 import { steeringReconciliationId, steeringReconciliationRevision, steeringReconciliationSequence } from "./steering-reconciliation-contract.js"
 import type { TaskGraphScheduleInput } from "./task-graph-command-port.js"
 import { readObjectiveLocationOptInStep, revalidateConsumedObjectiveLocationAnswer, type ConsumedObjectiveLocationAnswer } from "./task-graph-objective-location-answer.js"
+import { readObjectiveLocationRenewalLink, readObjectiveLocationRenewalPredecessor } from "../turns/turn-question-objective-location-renewal.js"
+import { readTurnQuestionPlanningHistory } from "../turns/turn-question-planning-history.js"
 import { parsePersistedTaskGraphReceipt } from "./task-graph-pg-event-validation.js"
 import { verifyCompletedScoutDependencies } from "./task-graph-pg-completed-dependency-verification.js"
 import { appendTaskGraphReceipt } from "./task-graph-pg-events.js"
@@ -87,12 +89,29 @@ export async function writeObjectiveAnalystLocationBinding(client: Queryable, sc
   answer: ConsumedObjectiveLocationAnswer, plan: BoundPlan, scout: TaskGraphVerificationDependencyBinding): Promise<void> {
   const { userId, sessionId, turnId, rootTaskId } = scope
   const binding = parseBinding({ schemaVersion: SCHEMA_VERSION, userId, sessionId, turnId, rootTaskId, answer, plan, scout })
-  if (!binding || scope.parentTaskId !== rootTaskId) throw new Error("task_graph_analyst_location_binding_invalid")
+  if (!binding || scope.parentTaskId !== rootTaskId || !await matchesRenewedLocationBinding(client, scope, binding)) {
+    throw new Error("task_graph_analyst_location_binding_invalid")
+  }
   await appendTaskGraphReceipt(client, {
     scope, itemId: null, type: OBJECTIVE_ANALYST_LOCATION_BINDING_EVENT, taskId: plan.analystTaskId,
     idempotencyKey: bindingKey(scope, answer.issuanceEventId), actor: "orchestrator", causationId: plan.receiptId,
     payload: binding, outbox: false,
   })
+}
+
+async function matchesRenewedLocationBinding(client: Queryable, scope: GraphIdentityScope,
+  binding: { answer: ConsumedObjectiveLocationAnswer; plan: { expectedRevision: number }; scout: TaskGraphVerificationDependencyBinding }): Promise<boolean> {
+  const { answer, plan, scout } = binding
+  const link = await readObjectiveLocationRenewalLink(client, scope)
+  if (link === null) return false
+  if (link) {
+    return link.issuanceEventId === answer.issuanceEventId && link.stepId === answer.askStepId && link.toolCallId === answer.askCallId
+      && link.source.rootAttemptCount === answer.rootAttemptCount && link.source.criterionId === answer.criterionId
+      && link.source.objectiveScopeDigest === answer.objectiveScopeDigest && link.source.graphRevision === plan.expectedRevision
+      && canonicalTaskGraphJson(link.source.scout) === canonicalTaskGraphJson(scout)
+  }
+  const predecessor = await readObjectiveLocationRenewalPredecessor(client, scope, answer.askStepId)
+  return !predecessor || (await readTurnQuestionPlanningHistory(client, scope, [predecessor])).length === 1
 }
 
 /** Read the closed private envelope. Callers independently establish if the binding is required and rebind its sources. */
@@ -175,7 +194,8 @@ export async function readObjectiveAnalystLocationPlanBinding(client: Queryable,
   const answer = await revalidateConsumedObjectiveLocationAnswer(client,
     { ...scope, stepId: step, parentAttemptCount: stored.binding.answer.rootAttemptCount },
     askStep, plan.callId, plan.expectedRevision, plan.fingerprint)
-  return answer && canonicalTaskGraphJson(answer) === canonicalTaskGraphJson(stored.binding.answer) ? stored : { kind: "invalid" }
+  return answer && canonicalTaskGraphJson(answer) === canonicalTaskGraphJson(stored.binding.answer)
+    && await matchesRenewedLocationBinding(client, scope, stored.binding) ? stored : { kind: "invalid" }
 }
 
 export function objectiveAnalystScoutKey(input: TaskGraphScheduleInput, loaded: LoadedGraph): string | null {

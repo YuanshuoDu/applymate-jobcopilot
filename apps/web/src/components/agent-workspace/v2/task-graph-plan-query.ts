@@ -1,4 +1,4 @@
-import { PLAN_LEDGER_MAX_PERSISTED_NODES } from '@jobcopilot/agent-protocol'
+import { AGENT_STREAM_SCHEMA_VERSION, PLAN_LEDGER_MAX_PERSISTED_NODES } from '@jobcopilot/agent-protocol'
 import type { TimelineItem } from './timeline-reducer'
 import { parseTaskGraphSnapshot, TASK_GRAPH_MAX_IDENTIFIER_LENGTH } from './task-graph-plan-snapshot'
 import { SELECTED_JOB_PREPARATION_MESSAGE_TEXT } from './selected-job-preparation-action'
@@ -172,45 +172,50 @@ export function latestTaskGraphItem(items: readonly TimelineItem[], sessionId: s
 }
 
 export function selectedTaskGraphIdentity(items: readonly TimelineItem[], sessionId: string, requiredTurnId?: string | null): TaskGraphIdentity | null {
-  if (!sessionId.trim()) return null
-  const item = latestTaskGraphItem(items, sessionId, requiredTurnId)
-  const snapshot = item ? parseTaskGraphSnapshot(item.content) : null
-  if (!item || !snapshot || snapshot.nodes.length === 0 || !Number.isSafeInteger(item.revision) || item.revision < 1
-    || !boundedIdentifier(item.id) || !boundedIdentifier(item.turnId) || !boundedIdentifier(item.taskId)) return null
-  return { sessionId, graphItemId: item.id, turnId: item.turnId, rootTaskId: item.taskId, revision: item.revision }
+  return readTaskGraphLookup(latestTaskGraphItem(items, sessionId, requiredTurnId))?.identity ?? null
 }
 
 export function selectCurrentTaskGraphTaskIds(items: readonly TimelineItem[], sessionId: string, requiredTurnId?: string | null): string[] {
-  const identity = selectedTaskGraphIdentity(items, sessionId, requiredTurnId)
-  if (!identity) return []
-  const item = latestTaskGraphItem(items, sessionId, requiredTurnId)
-  const snapshot = item ? parseTaskGraphSnapshot(item.content) : null
-  if (!snapshot) return []
-
-  const ids = new Set<string>()
-  ids.add(identity.rootTaskId)
-  for (const node of snapshot.nodes) ids.add(node.taskId)
-  return ids.size <= MAX_REFERENCED_TASK_IDS ? [...ids] : []
+  return readTaskGraphLookup(latestTaskGraphItem(items, sessionId, requiredTurnId))?.taskIds ?? []
 }
 
 export function buildTaskGraphTaskLookupUrl(sessionId: string | null, items: readonly TimelineItem[], requiredTurnId?: string | null): string | null {
-  if (!sessionId) return null
-  const identity = selectedTaskGraphIdentity(items, sessionId, requiredTurnId)
-  if (!identity) return null
-  const ids = selectCurrentTaskGraphTaskIds(items, sessionId, requiredTurnId)
-  if (ids.length === 0) return null
+  return sessionId ? readTaskGraphLookup(latestTaskGraphItem(items, sessionId, requiredTurnId))?.url ?? null : null
+}
+
+export interface TaskGraphLookup {
+  readonly identity: TaskGraphIdentity
+  readonly item: TimelineItem
+  readonly taskIds: string[]
+  readonly url: string
+}
+
+export function readTaskGraphLookup(item: TimelineItem | null): TaskGraphLookup | null {
+  const snapshot = item ? parseTaskGraphSnapshot(item.content) : null
+  if (!item || item.schemaVersion !== AGENT_STREAM_SCHEMA_VERSION || item.type !== 'task_graph' || !snapshot?.nodes.length || !Number.isSafeInteger(item.revision) || item.revision < 1
+    || !boundedIdentifier(item.sessionId) || !boundedIdentifier(item.id) || !boundedIdentifier(item.turnId) || !boundedIdentifier(item.taskId)) return null
+  const identity = { sessionId: item.sessionId, graphItemId: item.id, turnId: item.turnId, rootTaskId: item.taskId, revision: item.revision }
+  const taskIds = [...new Set([identity.rootTaskId, ...snapshot.nodes.map(node => node.taskId)])]
+  if (taskIds.length > MAX_REFERENCED_TASK_IDS) return null
   const query = new URLSearchParams()
-  for (const taskId of ids) query.append('taskId', taskId)
+  for (const taskId of taskIds) query.append('taskId', taskId)
   query.set('graphItemId', identity.graphItemId)
   query.set('graphTurnId', identity.turnId)
   query.set('rootTaskId', identity.rootTaskId)
   query.set('graphRevision', String(identity.revision))
   query.set('verificationSummaryVersion', '2')
-  return `/api/agent/sessions/${encodeURIComponent(sessionId)}/tasks?${query.toString()}`
+  return { identity, item, taskIds, url: '/api/agent/sessions/' + encodeURIComponent(identity.sessionId) + '/tasks?' + query.toString() }
+}
+
+export function planLedgerMatchesIdentity(value: unknown, expected: TaskGraphIdentity): boolean {
+  const identity = record(record(value).identity)
+  return Object.keys(identity).sort().join(',') === 'graphItemId,revision,rootTaskId,sessionId,turnId'
+    && identity.sessionId === expected.sessionId && identity.graphItemId === expected.graphItemId
+    && identity.turnId === expected.turnId && identity.rootTaskId === expected.rootTaskId && identity.revision === expected.revision
 }
 
 function boundedIdentifier(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0 && value.length <= TASK_GRAPH_MAX_IDENTIFIER_LENGTH && value.trim() === value
+  return typeof value === 'string' && value.length > 0 && value.length <= TASK_GRAPH_MAX_IDENTIFIER_LENGTH && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value)
 }
 
 function hasSelectedPreparationText(value: unknown): boolean {

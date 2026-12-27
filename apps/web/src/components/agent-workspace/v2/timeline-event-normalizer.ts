@@ -34,19 +34,30 @@ export function normalizeTimelineEvent(value: unknown): TimelineEvent | null {
   if (isApprovalLedgerEventType(value.type) && !parseApprovalLedgerEvent(value, value.sessionId)) return null
   if (value.type === STEERING_MARKER_EVENT_TYPE && (value.actor !== 'system' || value.itemId !== null)) return null
   if (value.type === STEERING_MARKER_EVENT_TYPE && Object.keys(value).some(key => !['schemaVersion', 'id', 'sessionId', 'turnId', 'itemId', 'taskId', 'type', 'actor', 'correlationId', 'causationId', 'idempotencyKey', 'sequence', 'payload', 'createdAt', 'kind', 'baseRevision', 'revision'].includes(key))) return null
+  if (value.type === 'input.cancelled') {
+    const payload = isRecord(value.payload) ? value.payload : null
+    if (Object.keys(value).some(key => !['schemaVersion', 'id', 'sessionId', 'turnId', 'itemId', 'taskId', 'type', 'actor', 'correlationId', 'causationId', 'idempotencyKey', 'sequence', 'payload', 'createdAt', 'kind', 'baseRevision', 'revision'].includes(key))
+      || !PUBLIC_EVENT_ID.test(value.id) || value.itemId !== null || typeof value.taskId !== 'string' || value.actor !== 'orchestrator'
+      || value.correlationId !== value.turnId || typeof value.causationId !== 'string' || !PUBLIC_EVENT_ID.test(value.causationId)
+      || (value.idempotencyKey !== undefined && typeof value.idempotencyKey !== 'string')
+      || !payload || Object.keys(payload).sort().join(',') !== 'delivery,reasonCode'
+      || payload.delivery !== 'follow_up' || payload.reasonCode !== 'no_progress') return null
+  }
   const rawKind = value.kind
   if (rawKind !== undefined && rawKind !== 'delta' && rawKind !== 'snapshot') return null
   const kind = rawKind === 'delta' || rawKind === 'snapshot' ? rawKind : undefined
   const rawSequence = value.sequence
   if (rawSequence !== null && rawSequence !== undefined && sequence(rawSequence) === null) return null
-  const pauseTransition = value.type === 'session.pause_blocked' || value.type === 'session.paused'
+  const causalEvent = value.type === 'session.pause_blocked' || value.type === 'session.paused' || value.type === 'input.cancelled'
+  const correlatedEvent = causalEvent || value.type === 'input.accepted' || value.type === 'turn.failed'
   return {
     schemaVersion: typeof value.schemaVersion === 'string' ? value.schemaVersion : AGENT_STREAM_SCHEMA_VERSION,
     id: value.id, sessionId: value.sessionId, turnId: value.turnId,
     itemId: stringOrNull(value.itemId), taskId: stringOrNull(value.taskId), type: value.type,
     actor: typeof value.actor === 'string' ? value.actor : 'system', sequence: sequence(rawSequence),
     payload: value.payload ?? null, createdAt: timestamp(value.createdAt) ?? undefined, kind,
-    ...(pauseTransition ? { causationId: typeof value.causationId === 'string' && PUBLIC_EVENT_ID.test(value.causationId) ? value.causationId : null } : {}),
+    ...(correlatedEvent ? { correlationId: stringOrNull(value.correlationId) } : {}),
+    ...(causalEvent ? { causationId: typeof value.causationId === 'string' && PUBLIC_EVENT_ID.test(value.causationId) ? value.causationId : null } : {}),
     baseRevision: numberOrUndefined(value.baseRevision), revision: numberOrUndefined(value.revision),
   }
 }
