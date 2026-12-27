@@ -5,12 +5,14 @@ import { getPool } from "../db/apply-results.js";
 import { readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js";
 import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow } from "../flows/greenhouse-flow.js";
 import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/application-submission-probe.js";
-import { runApplySubmitStrategy } from "./apply-browser-strategy.js";
+import { runApplySubmitStrategy, type ReviewedBrowserSubmission } from "./apply-browser-strategy.js";
+import { persistApplyJobOutcome } from "./apply-job-outcomes.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import type { ReviewedSubmissionRelease } from "./application-submission-route-gate.js";
 import type { ReviewedSubmissionReceipt } from "./apply-browser-strategy.js";
+import { isAllowedAtsDestination, prepareReviewedRequestProtection } from "./application-submission-route-protocol.js";
 import {
-  isAllowedAtsDestination, prepareReviewedRequestProtection, runApplyBrowserSession, type ProtectReviewedSubmitTransport,
+  runApplyBrowserSession, type ProtectReviewedSubmitTransport,
 } from "./apply-browser-session.js";
 
 vi.mock("../cloak/pool.js", () => ({ withCloakContext: vi.fn() }));
@@ -143,6 +145,7 @@ describe("reviewed private transport handoff", () => {
       expect(approve).toHaveBeenCalledExactlyOnceWith(form.intent);
       expect(context.state.armedSubmissionIntent).toEqual(form.intent);
       expect(release).not.toHaveBeenCalled();
+      context.state.stopController.abort(new Error("No route started in this test."));
       return manual;
     });
     vi.mocked(runApplySubmitStrategy).mockImplementation(async (_context, _page, _ordinary, reviewed) => {
@@ -150,7 +153,7 @@ describe("reviewed private transport handoff", () => {
       if (!reviewed) throw new Error("Missing reviewed provider");
       expect(reviewed.release.observeRoutePhase).toBe(observeRoutePhase);
       return (await reviewed.run({
-        approvedApplyUrl: applyUrl, reviewedCoverLetter: text, beforeSubmit: approve, signal: new AbortController().signal,
+        approvedApplyUrl: applyUrl, reviewedCoverLetter: text, beforeSubmit: approve, signal: context.state.stopController.signal,
       }, reviewed.release)).result;
     });
     try { await runApplyBrowserSession(context, protect); } finally {
@@ -160,6 +163,52 @@ describe("reviewed private transport handoff", () => {
     expect(client.query).toHaveBeenCalledWith("SELECT set_config($1, $2, true)", ["app.user_id", "owner"]);
     expect(client.query).toHaveBeenLastCalledWith("ROLLBACK");
     expect(client.release).toHaveBeenCalledOnce();
+  });
+
+  it("does not wait for route work when the reviewed runner returns before the attempt is armed", async () => {
+    vi.mocked(persistApplyJobOutcome).mockClear();
+    const { context, browser } = fixture();
+    let attemptToken = "";
+    const release = fakeRelease("unarmed-attempt");
+    const protect = vi.fn<ProtectReviewedSubmitTransport>().mockImplementation(async (_page, _intent, token) => {
+      attemptToken = token;
+      return { release, observeReceipt: async () => ({ status: "uncertain", attemptToken }) };
+    });
+    vi.mocked(runGreenhouseFlow).mockResolvedValue(manual);
+    vi.mocked(runApplySubmitStrategy).mockImplementation(async (_context, _page, _ordinary, reviewed) => {
+      if (!reviewed) throw new Error("Missing reviewed provider");
+      return (await reviewed.run({
+        approvedApplyUrl: applyUrl, reviewedCoverLetter: text, beforeSubmit: vi.fn(), signal: context.state.stopController.signal,
+      }, reviewed.release)).result;
+    });
+
+    await runApplyBrowserSession(context, protect);
+
+    expect(browser.route).not.toHaveBeenCalled();
+    expect(context.state.submissionFenceTimer).toBeUndefined();
+    expect(persistApplyJobOutcome).toHaveBeenCalledOnce();
+  });
+
+  it("preserves a pre-arm reviewed runner error without waiting for route work", async () => {
+    vi.mocked(persistApplyJobOutcome).mockClear();
+    const { context, browser } = fixture();
+    const failure = new Error("reviewed flow stopped before submission arm");
+    const protect = vi.fn<ProtectReviewedSubmitTransport>().mockImplementation(async (_page, _intent, token) => ({
+      release: fakeRelease(token), observeReceipt: async () => ({ status: "uncertain", attemptToken: token }),
+    }));
+    vi.mocked(runGreenhouseFlow).mockRejectedValue(failure);
+    vi.mocked(runApplySubmitStrategy).mockImplementation(async (_context, _page, _ordinary, reviewed) => {
+      if (!reviewed) throw new Error("Missing reviewed provider");
+      return (await reviewed.run({
+        approvedApplyUrl: applyUrl, reviewedCoverLetter: text, beforeSubmit: vi.fn(), signal: context.state.stopController.signal,
+      }, reviewed.release)).result;
+    });
+
+    await expect(runApplyBrowserSession(context, protect)).rejects.toBe(failure);
+
+    expect(browser.route).not.toHaveBeenCalled();
+    expect(context.state.submissionFenceTimer).toBeUndefined();
+    expect(persistApplyJobOutcome).not.toHaveBeenCalled();
   });
 
   it("starts one linked receipt read only after the committed fence and waits for its delayed result", async () => {
@@ -220,6 +269,134 @@ describe("reviewed private transport handoff", () => {
     await running;
     expect(completed).toBe(true);
     expect(observeReceipt).toHaveBeenCalledOnce();
+  });
+
+  it("waits for a late exact route callback and its receipt before persisting the reviewed outcome", async () => {
+    vi.mocked(persistApplyJobOutcome).mockClear();
+    const { context, page, browser, frame } = fixture();
+    const lifecycle = context.lifecycle!;
+    const releaseFence = vi.spyOn(lifecycle, "releaseSubmissionFence").mockImplementation(async (_commit: boolean) => {
+      context.state.pendingSubmissionFence = null;
+      if (context.state.submissionFenceTimer) clearTimeout(context.state.submissionFenceTimer);
+    });
+    let attemptToken = "";
+    let resolveStart!: (ack: { status: "started"; attemptToken: string }) => void;
+    const startAck = new Promise<{ status: "started"; attemptToken: string }>(resolve => { resolveStart = resolve; });
+    let resolveReceipt!: (receipt: ReviewedSubmissionReceipt) => void;
+    const delayedReceipt = new Promise<ReviewedSubmissionReceipt>(resolve => { resolveReceipt = resolve; });
+    const release = vi.fn<ReviewedSubmissionRelease>(() => startAck);
+    const observeReceipt = vi.fn((_signal: AbortSignal) => delayedReceipt);
+    const protect = vi.fn<ProtectReviewedSubmitTransport>().mockImplementation(async (_page, _intent, token) => {
+      attemptToken = token;
+      return { release, observeReceipt };
+    });
+    const approve = vi.fn().mockResolvedValue(true);
+    vi.mocked(runGreenhouseFlow).mockImplementation(async (_page, task, reviewed) => {
+      if (!reviewed || !("form" in reviewed)) throw new Error("Missing dedicated reviewed path");
+      expect(task.persona.coverLetter).not.toBe(text);
+      expect(await reviewed.beforeWrite(form.intent)).toBe(true);
+      expect(await reviewed.beforeSubmit(form.intent, field)).toBe(true);
+      expect(approve).toHaveBeenCalledOnce();
+      return manual;
+    });
+    let reviewedRun: ReturnType<ReviewedBrowserSubmission["run"]> | undefined;
+    vi.mocked(runApplySubmitStrategy).mockImplementation(async (_context, _page, _ordinary, reviewed) => {
+      if (!reviewed) throw new Error("Missing reviewed provider");
+      reviewedRun = reviewed.run({
+        approvedApplyUrl: applyUrl, reviewedCoverLetter: text, beforeSubmit: approve, signal: context.state.stopController.signal,
+      }, reviewed.release);
+      return (await reviewedRun).result;
+    });
+
+    let sessionFinished = false;
+    const running = runApplyBrowserSession(context, protect).then(() => { sessionFinished = true; });
+    await vi.waitFor(() => expect(reviewedRun).toBeDefined());
+    let reviewedRunSettled = false;
+    void reviewedRun!.then(() => { reviewedRunSettled = true; }, () => { reviewedRunSettled = true; });
+    await Promise.resolve();
+    expect(reviewedRunSettled).toBe(false);
+    expect(persistApplyJobOutcome).not.toHaveBeenCalled();
+
+    const requestBody = Buffer.from(new URLSearchParams({ [field.fieldName]: text.replace(/\n/g, "\r\n") }).toString());
+    const request = {
+      frame: () => frame, method: () => "POST", url: () => form.intent.url, isNavigationRequest: () => true,
+      redirectedFrom: () => null, headersArray: async () => [
+        { name: "Content-Type", value: field.encoding }, { name: "Content-Length", value: String(requestBody.length) },
+      ], postDataBuffer: () => requestBody,
+    } as unknown as Request;
+    const route = { request: () => request, abort: vi.fn().mockResolvedValue(undefined), continue: vi.fn(), fallback: vi.fn() } as unknown as Route;
+    const routeHandler = browser.route.mock.calls[0]?.[1] as (candidate: Route) => Promise<void>;
+    if (!routeHandler) throw new Error("Exact reviewed route handler was not installed");
+    let routeFinished = false;
+    const routing = routeHandler(route).then(() => { routeFinished = true; });
+    await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+    expect(routeFinished).toBe(false);
+    expect(persistApplyJobOutcome).not.toHaveBeenCalled();
+
+    resolveStart({ status: "started", attemptToken });
+    await vi.waitFor(() => expect(observeReceipt).toHaveBeenCalledOnce());
+    await routing;
+    expect(releaseFence).toHaveBeenCalledWith(true);
+    expect(routeFinished).toBe(true);
+    expect(sessionFinished).toBe(false);
+    expect(persistApplyJobOutcome).not.toHaveBeenCalled();
+
+    resolveReceipt({ status: "received", attemptToken });
+    await running;
+    expect(sessionFinished).toBe(true);
+    expect(persistApplyJobOutcome).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a no-route cancellation fail closed and rejects a later route callback", async () => {
+    vi.mocked(persistApplyJobOutcome).mockClear();
+    const { context, page, browser, frame } = fixture();
+    let attemptToken = "";
+    const release = vi.fn<ReviewedSubmissionRelease>().mockResolvedValue({ status: "started", get attemptToken() { return attemptToken; } });
+    const observeReceipt = vi.fn(async () => ({ status: "received" as const, attemptToken }));
+    const protect = vi.fn<ProtectReviewedSubmitTransport>().mockImplementation(async (_page, _intent, token) => {
+      attemptToken = token;
+      return { release, observeReceipt };
+    });
+    const approve = vi.fn().mockResolvedValue(true);
+    vi.mocked(runGreenhouseFlow).mockImplementation(async (_page, _task, reviewed) => {
+      if (!reviewed || !("form" in reviewed)) throw new Error("Missing dedicated reviewed path");
+      expect(await reviewed.beforeWrite(form.intent)).toBe(true);
+      expect(await reviewed.beforeSubmit(form.intent, field)).toBe(true);
+      return manual;
+    });
+    vi.mocked(runApplySubmitStrategy).mockImplementation(async (_context, _page, _ordinary, reviewed) => {
+      if (!reviewed) throw new Error("Missing reviewed provider");
+      return (await reviewed.run({
+        approvedApplyUrl: applyUrl, reviewedCoverLetter: text, beforeSubmit: approve, signal: context.state.stopController.signal,
+      }, reviewed.release)).result;
+    });
+
+    const running = runApplyBrowserSession(context, protect);
+    await vi.waitFor(() => expect(context.state.armedSubmissionIntent).toEqual(form.intent));
+    context.state.stopController.abort(new Error("cancel before route start"));
+    await running;
+    expect(persistApplyJobOutcome).toHaveBeenCalledOnce();
+    expect(release).not.toHaveBeenCalled();
+    expect(observeReceipt).not.toHaveBeenCalled();
+
+    const requestBody = Buffer.from(new URLSearchParams({ [field.fieldName]: text.replace(/\n/g, "\r\n") }).toString());
+    const request = {
+      frame: () => frame, method: () => "POST", url: () => form.intent.url, isNavigationRequest: () => true,
+      redirectedFrom: () => null, headersArray: async () => [
+        { name: "Content-Type", value: field.encoding }, { name: "Content-Length", value: String(requestBody.length) },
+      ], postDataBuffer: () => requestBody,
+    } as unknown as Request;
+    const route = { request: () => request, abort: vi.fn().mockResolvedValue(undefined), continue: vi.fn(), fallback: vi.fn() } as unknown as Route;
+    const routeHandler = browser.route.mock.calls[0]?.[1] as (candidate: Route) => Promise<void>;
+    if (!routeHandler) throw new Error("Exact reviewed route handler was not installed");
+    await routeHandler(route);
+
+    expect(acquireApplicationSubmissionStartFence).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
+    expect(observeReceipt).not.toHaveBeenCalled();
+    expect((route as unknown as { abort: ReturnType<typeof vi.fn> }).abort).toHaveBeenCalledOnce();
+    expect((route as unknown as { continue: ReturnType<typeof vi.fn> }).continue).not.toHaveBeenCalled();
+    expect(persistApplyJobOutcome).toHaveBeenCalledOnce();
   });
 
   it("checks actual paused bytes only after a single private field binding", async () => {

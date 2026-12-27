@@ -6,17 +6,17 @@ import { applicationTaskStillActive } from "../db/application-task-state.js";
 import { evaluateUnattendedApplyControl } from "./unattended-apply-control.js";
 import { isApplicationSubmissionStopped } from "../runtime/interrupt/application-submission-probe.js";
 import { isValidSubmissionIntent, matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
-import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow, type ReviewedGreenhouseSubmitField } from "../flows/greenhouse-flow.js";
+import { prepareReviewedGreenhouseSubmitForm, runGreenhouseFlow } from "../flows/greenhouse-flow.js";
 import { readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js";
-import type { FlowType } from "../flows/index.js";
 import type { ApplyTask, HarnessResult } from "../harness/agent-harness.js";
-import type { Page } from "playwright-core";
+import type { Page, Route } from "playwright-core";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
 import { SUBMISSION_START_OBSERVATION_TIMEOUT_MS } from "./apply-job-finalization.js";
 import { createApplicationSubmissionRouteHandler, waitForSubmissionAcknowledgement, type ReviewedSubmissionRelease, type ReviewedSubmissionRoutePhaseObserver, type SubmissionRequestProtection } from "./application-submission-route-gate.js";
 import { isReviewedSubmissionReceipt, runApplyBrowserStrategy, runApplySubmitStrategy, type ReviewedBrowserSubmission, type ReviewedSubmissionReceipt } from "./apply-browser-strategy.js";
 import { persistApplyJobOutcome } from "./apply-job-outcomes.js";
-import { matchesReviewedGreenhouseSubmitRequest } from "./reviewed-greenhouse-submit-request.js";
+import { isAllowedAtsDestination, prepareReviewedRequestProtection } from "./application-submission-route-protocol.js";
+import { createApplicationSubmissionRouteHandoff, type ApplicationSubmissionRouteHandoff } from "./application-submission-route-handoff.js";
 export type ProtectReviewedSubmitTransport = (page: Page, intent: SubmissionRequestIntent, attemptToken: string) =>
   Promise<Readonly<{ release: ReviewedSubmissionRelease; observeReceipt(signal: AbortSignal): Promise<ReviewedSubmissionReceipt>; observeRoutePhase?: ReviewedSubmissionRoutePhaseObserver }> | null>;
 
@@ -70,6 +70,7 @@ export async function runApplyBrowserSession(
     };
     const submissionInterrupted = () =>
       state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable;
+    let activeReviewedRouteHandoff: ApplicationSubmissionRouteHandoff | null = null;
     const canSubmit = async (): Promise<boolean> => {
       if (submissionInterrupted() || !await challengeAllowsAction() || await context.isQueuePaused()) return false;
       if (!await applicationTaskStillActive(getPool(), applicationTaskId, userId, jobId, "submit", context.submissionIdentity ?? undefined)) {
@@ -97,8 +98,17 @@ export async function runApplyBrowserSession(
         const routeHandler = createApplicationSubmissionRouteHandler(
           context, page, intent, page.mainFrame(), new Set(submissionContext.pages()), protection,
         );
-        await submissionContext.route(routeMatcher, routeHandler);
-        state.submissionRouteState.cleanup = async () => { await submissionContext.unroute(routeMatcher, routeHandler); };
+        const trackedRouteHandler = async (route: Route): Promise<void> => {
+          const previousWork = state.submissionRouteState.work;
+          const handling = routeHandler(route);
+          const currentWork = state.submissionRouteState.work;
+          if (protection.kind === "reviewed-required" && activeReviewedRouteHandoff && currentWork && currentWork !== previousWork) {
+            activeReviewedRouteHandoff.observe(currentWork);
+          }
+          await handling;
+        };
+        await submissionContext.route(routeMatcher, trackedRouteHandler);
+        state.submissionRouteState.cleanup = async () => { await submissionContext.unroute(routeMatcher, trackedRouteHandler); };
         return !submissionInterrupted();
       } catch {
         state.submissionFenceUnavailable = true;
@@ -152,8 +162,11 @@ export async function runApplyBrowserSession(
         const { form } = prepared;
         reviewedBrowser = { attemptToken: prepared.attemptToken, release: prepared.release,
           async run({ reviewedCoverLetter, approvedApplyUrl, signal, beforeSubmit }, release) {
-            const unavailable: HarnessResult = { status: "manual", durationMs: 0, error: "Reviewed submission is unavailable.", log: [] }; const uncertain = { status: "uncertain", attemptToken: prepared.attemptToken } as const;
+            const unavailable: HarnessResult = { status: "manual", durationMs: 0, error: "Reviewed submission is unavailable.", log: [] }; const uncertain: ReviewedSubmissionReceipt = { status: "uncertain", attemptToken: prepared.attemptToken };
             if (approvedApplyUrl.trim() !== taskContext.applyUrl || signal.aborted || !await canSubmit()) return { result: unavailable, receipt: uncertain };
+            const routeHandoff = createApplicationSubmissionRouteHandoff();
+            activeReviewedRouteHandoff = routeHandoff;
+            let reviewedAttemptArmed = false;
             let receiptPromise: Promise<ReviewedSubmissionReceipt> | null = null;
             const startReceiptObservation = () => {
               if (receiptPromise) return;
@@ -164,14 +177,31 @@ export async function runApplyBrowserSession(
             const stillOriginal = (intent: SubmissionRequestIntent) => matchesSubmissionRequest(form.intent, {
               url: () => intent.url, method: () => intent.method,
             });
-            const result = await runGreenhouseFlow(page, applyTask, {
-              form, content: reviewedCoverLetter, signal,
-              beforeWrite: async intent => stillOriginal(intent) && await canSubmit()
-                && await installRoute(intent, guards.protection),
-              beforeSubmit: async (intent, field) => stillOriginal(intent) && await beforeSubmit(intent) && await canSubmit()
-                && guards.bind(field) && arm(intent),
-            });
-            return { result, receipt: receiptPromise ? await receiptPromise : uncertain };
+            let result: HarnessResult | null = null;
+            let flowFailed = false;
+            let flowError: unknown;
+            try {
+              result = await runGreenhouseFlow(page, applyTask, {
+                form, content: reviewedCoverLetter, signal,
+                beforeWrite: async intent => stillOriginal(intent) && await canSubmit()
+                  && await installRoute(intent, guards.protection),
+                beforeSubmit: async (intent, field) => {
+                  if (!stillOriginal(intent) || !await beforeSubmit(intent) || !await canSubmit() || !guards.bind(field)) return false;
+                  const armed = arm(intent);
+                  if (armed) reviewedAttemptArmed = true;
+                  return armed;
+                },
+              });
+            } catch (error: unknown) {
+              flowFailed = true;
+              flowError = error;
+            }
+            let routeOutcome: Awaited<ReturnType<ApplicationSubmissionRouteHandoff["wait"]>> = "aborted_before_route_work";
+            try { if (reviewedAttemptArmed) routeOutcome = await routeHandoff.wait(signal); }
+            finally { if (activeReviewedRouteHandoff === routeHandoff) activeReviewedRouteHandoff = null; }
+            const receipt: ReviewedSubmissionReceipt = routeOutcome === "route_work_settled" && receiptPromise ? await receiptPromise : uncertain;
+            if (flowFailed && receipt.status !== "received") throw flowError;
+            return { result: flowFailed ? unavailable : result ?? unavailable, receipt };
           },
         };
       }
@@ -208,43 +238,4 @@ async function prepareProtectedReviewedForm(page: Page, protect: ProtectReviewed
     }, { observeRoutePhase: transport.observeRoutePhase });
     return { form, attemptToken, release, observeReceipt: transport.observeReceipt.bind(transport) };
   } catch { return null; }
-}
-
-export function prepareReviewedRequestProtection(text: string, release: ReviewedSubmissionRelease, attemptToken: string, afterFenceCommitted: () => void): {
-  protection: SubmissionRequestProtection; bind(field: ReviewedGreenhouseSubmitField): boolean;
-} {
-  let bound: ReviewedGreenhouseSubmitField | null = null;
-  return {
-    bind(field) { if (bound) return false; bound = { ...field }; return true; },
-    protection: { kind: "reviewed-required", release, attemptToken, afterFenceCommitted, verify: async request => {
-      if (!bound) return false;
-      const headers = new Map<string, string>();
-      for (const { name, value } of await request.headersArray()) {
-        const key = name.toLowerCase();
-        if (key !== "content-type" && key !== "content-encoding" && key !== "content-length") continue;
-        if (headers.has(key)) return false;
-        headers.set(key, value);
-      }
-      const contentType = headers.get("content-type");
-      if (contentType?.split(";", 1)[0]?.trim().toLowerCase() !== bound.encoding) return false;
-      return matchesReviewedGreenhouseSubmitRequest({ method: request.method(), contentType, contentEncoding: headers.get("content-encoding"), contentLength: headers.get("content-length"), body: request.postDataBuffer() }, { fieldName: bound.fieldName, text });
-    } },
-  };
-}
-
-export function isAllowedAtsDestination(rawUrl: string, flow: FlowType | null, approvedUrl: string): boolean {
-  try {
-    const url = new URL(rawUrl);
-    if (url.protocol !== "https:") return false;
-    const host = url.hostname.toLowerCase();
-    if (flow === "greenhouse") return host === "boards.greenhouse.io" || host.endsWith(".greenhouse.io");
-    if (flow === "lever") return host === "jobs.lever.co" || host === "jobs.eu.lever.co" || host === "app.lever.co";
-    if (flow === "workday") return host.endsWith(".myworkdayjobs.com");
-    if (flow === "smartrecruiters") return host === "jobs.smartrecruiters.com" || host === "careers.smartrecruiters.com";
-    if (flow === "personio") return host.endsWith(".jobs.personio.com");
-    if (flow !== null) return false;
-    return url.origin === new URL(approvedUrl).origin;
-  } catch {
-    return false;
-  }
 }

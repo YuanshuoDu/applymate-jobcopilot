@@ -1,5 +1,8 @@
 import type { Request } from "playwright-core"
 import type { ReviewedSubmitFenceDiagnostic } from "../db/reviewed-application-submit-request-fence.js"
+import type { ReviewedGreenhouseSubmitField } from "../flows/greenhouse-flow.js"
+import type { FlowType } from "../flows/index.js"
+import { matchesReviewedGreenhouseSubmitRequest } from "./reviewed-greenhouse-submit-request.js"
 
 const BASE_ROUTE_PHASES = [
   "candidate_request", "foreign_page", "foreign_frame", "already_started", "unmatched_request",
@@ -38,9 +41,66 @@ export function reviewedSubmissionFenceRoutePhase(diagnostic: ReviewedSubmitFenc
 }
 export type ReviewedSubmissionRoutePhaseObserver = (phase: ReviewedSubmissionRoutePhase) => void
 export type ReviewedSubmissionStartAck = Readonly<{ status: "started" | "not_started" | "uncertain"; attemptToken: string }>
+export function isAllowedAtsDestination(rawUrl: string, flow: FlowType | null, approvedUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl)
+    if (url.protocol !== "https:") return false
+    const host = url.hostname.toLowerCase()
+    if (flow === "greenhouse") return host === "boards.greenhouse.io" || host.endsWith(".greenhouse.io")
+    if (flow === "lever") return host === "jobs.lever.co" || host === "jobs.eu.lever.co" || host === "app.lever.co"
+    if (flow === "workday") return host.endsWith(".myworkdayjobs.com")
+    if (flow === "smartrecruiters") return host === "jobs.smartrecruiters.com" || host === "careers.smartrecruiters.com"
+    if (flow === "personio") return host.endsWith(".jobs.personio.com")
+    if (flow !== null) return false
+    return url.origin === new URL(approvedUrl).origin
+  } catch {
+    return false
+  }
+}
+
 export type ReviewedSubmissionRelease = ((request: Request, signal: AbortSignal) => Promise<ReviewedSubmissionStartAck>) & Readonly<{
   observeRoutePhase?: ReviewedSubmissionRoutePhaseObserver | undefined
 }>
+
+export function prepareReviewedRequestProtection(
+  text: string,
+  release: ReviewedSubmissionRelease,
+  attemptToken: string,
+  afterFenceCommitted: () => void,
+): Readonly<{
+  protection: Readonly<{
+    kind: "reviewed-required"
+    release: ReviewedSubmissionRelease
+    attemptToken: string
+    afterFenceCommitted: () => void
+    verify: (request: Request) => Promise<boolean>
+  }>
+  bind(field: ReviewedGreenhouseSubmitField): boolean
+}> {
+  let bound: ReviewedGreenhouseSubmitField | null = null
+  return {
+    bind(field) { if (bound) return false; bound = { ...field }; return true },
+    protection: {
+      kind: "reviewed-required", release, attemptToken, afterFenceCommitted,
+      verify: async request => {
+        if (!bound) return false
+        const headers = new Map<string, string>()
+        for (const { name, value } of await request.headersArray()) {
+          const key = name.toLowerCase()
+          if (key !== "content-type" && key !== "content-encoding" && key !== "content-length") continue
+          if (headers.has(key)) return false
+          headers.set(key, value)
+        }
+        const contentType = headers.get("content-type")
+        if (contentType?.split(";", 1)[0]?.trim().toLowerCase() !== bound.encoding) return false
+        return matchesReviewedGreenhouseSubmitRequest({
+          method: request.method(), contentType, contentEncoding: headers.get("content-encoding"),
+          contentLength: headers.get("content-length"), body: request.postDataBuffer(),
+        }, { fieldName: bound.fieldName, text })
+      },
+    },
+  }
+}
 
 const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000
 
