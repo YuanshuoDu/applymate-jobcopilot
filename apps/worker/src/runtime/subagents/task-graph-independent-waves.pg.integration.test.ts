@@ -74,19 +74,14 @@ function waitVerificationReport(value: unknown): Row | null {
   const task = record(value), result = record(task?.result)
   return record(task?.taskGraphVerificationReport ?? task?.verificationReport ?? result?.taskGraphVerificationReport)
 }
-describe("durable Wait verification report projections", () => {
+function assertWaitVerificationReportProjections(): void {
   const report = { status: "failed", reasonCode: "criterion_not_met", criteria: [
     { criterionId: "candidate-count", status: "failed", reasonCode: "criterion_not_met" },
   ], evidenceDigest: "a".repeat(64), resultDigest: "b".repeat(64) }
 
-  it("reads the immediate-ready report nested in the task result", () => {
-    expect(waitVerificationReport({ status: "failed", result: { taskGraphVerificationReport: report } })).toEqual(report)
-  })
-
-  it("reads the resolver-ready report projected at the task level", () => {
-    expect(waitVerificationReport({ status: "failed", verificationReport: report })).toEqual(report)
-  })
-})
+  expect(waitVerificationReport({ status: "failed", result: { taskGraphVerificationReport: report } })).toEqual(report)
+  expect(waitVerificationReport({ status: "failed", verificationReport: report })).toEqual(report)
+}
 function latestPair(request: HarnessModelRequest, callId: string): Readonly<{ name: string; input: unknown; result: unknown; isError: boolean }> | null {
   let use: { name: string; input: unknown } | undefined
   let result: { content: string; isError: boolean } | undefined
@@ -432,6 +427,7 @@ function freshWaitFailureProjection(request: HarnessModelRequest, callId: string
 
 describeWithServices("independent TaskGraph waves through production child Workers", () => {
   it("executes only the fresh Scout-to-Analyst branch after durable repair exhaustion", async () => {
+    assertWaitVerificationReportProjections()
     expect(independentScoutVerification.criteria[0]?.id).not.toBe(scoutVerification.criteria[0]?.id)
     expect(independentScoutVerification.criteria[0]?.check).toEqual(scoutVerification.criteria[0]?.check)
     const suffix = randomUUID()
