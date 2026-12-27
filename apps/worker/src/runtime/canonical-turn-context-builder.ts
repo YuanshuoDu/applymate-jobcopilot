@@ -5,13 +5,16 @@ import type { TurnLease } from "./turns/lease.js"
 import { executionOwnerFence, type ExecutionOwnerFence } from "./execution-owner.js"
 import { readCurrentRootBudget, type CurrentRootBudgetObservation } from "./turns/turn-engine-root-budget.js"
 import type { InputClaimStore } from "./context/input-claim-store.js"
-import { createPgContextOwnerFence, StepContextBuilder, type StepContextRequest } from "./context/step-context-builder.js"
+import { createPgContextOwnerFence, StepContextBuilder, type ContextBlock, type StepContextRequest } from "./context/step-context-builder.js"
 import type { HydrationScope } from "./context/steering-reconciliation-context.js"
 import { injectSelectedJobMemory, type SelectedJobMemoryRecord } from "./context/selected-job-memory.js"
 import { createPgDirectSelectedJobHistoryStore } from "./context/selected-job-history-direct-store.js"
 import { createPgDirectRootTaskHistoryStore } from "./context/root-task-history-direct-store.js"
 import { appendObjectiveTailorCandidateCatalog, selectedJobSnapshot } from "./canonical-turn-task-graph-context.js"
 import type { ObjectiveTailorCandidateCatalog } from "./subagents/objective-tailor-candidate.js"
+import type { ObjectiveTailorToolVersion } from "./canonical-turn-objective-tailor-mode.js"
+import { appendObjectiveTailorWaveCandidateCatalog } from "./canonical-turn-objective-tailor-wave-context.js"
+import type { ObjectiveTailorWaveCandidateCatalog } from "./subagents/objective-tailor-candidate-v2.js"
 import type { TaskGraphReadScope } from "./subagents/task-graph-command-port.js"
 import type { StepContextSnapshot } from "./context/step-context-builder.js"
 import {
@@ -32,6 +35,8 @@ import { discoveryPersonaContextBlocks } from "./context/discovery-persona-conte
 import { appendCanonicalPersonaContextBlocks, objectivePlanningPersonaBlocksForStep, preflightObjectivePlanningPersonaReplay } from "./canonical-turn-objective-persona-memory.js"
 import { TurnEngineError } from "./turns/turn-engine-output.js"
 import { TurnLeaseError } from "./turns/lease.js"
+import { readPrivateSponsorshipContext } from "./subagents/sponsorship-private-context-reader.js"
+import { canonicalizeStepContextWithPrivateFallback, hasSponsorshipWaitHint, withPrivateSponsorshipContext } from "./subagents/sponsorship-private-context-projection.js"
 import { TurnStateRefreshRetryError } from "./turns/turn-execution-question.js"
 
 type ContextBuilder = TurnEngineOptions["contextBuilder"]
@@ -54,7 +59,9 @@ type Input = Readonly<{
   planningEnabled: boolean
   selectedJobMode: boolean
   objectiveTaskGraphMode?: boolean
+  objectiveTailorToolVersion?: ObjectiveTailorToolVersion
   readObjectiveTailorCatalog?: (scope: TaskGraphReadScope) => Promise<ObjectiveTailorCandidateCatalog | undefined>
+  readObjectiveTailorWaveCatalog?: (scope: TaskGraphReadScope) => Promise<ObjectiveTailorWaveCandidateCatalog | undefined>
   discoveryPersonaMemoryEnabled?: boolean
   objectivePlanningPersonaMemoryEnabled?: boolean
   selectedJobMemories?: readonly SelectedJobMemoryRecord[]
@@ -70,7 +77,6 @@ type Input = Readonly<{
 }>
 
 const CURRENT_BUDGET_OBSERVATION_ID = "turn-budget-current"
-
 function isCurrentBudgetObservation(value: unknown): boolean {
   return !!value && typeof value === "object" && !Array.isArray(value)
     && (value as { kind?: unknown }).kind === "turn_budget_current"
@@ -88,8 +94,10 @@ export function canonicalSteeringHydrationScope(input: Pick<Input, "planningEnab
 }
 
 export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder {
-  const objectiveTailorCatalogReader = input.objectiveTaskGraphMode === true && input.planningEnabled && !input.selectedJobMode
+  const objectiveTailorCatalogReader = input.objectiveTailorToolVersion === "1" && input.objectiveTaskGraphMode === true && input.planningEnabled && !input.selectedJobMode
     && hasObjectiveTaskGraphIntent(input.turnInput) ? input.readObjectiveTailorCatalog : undefined
+  const objectiveTailorWaveCatalogReader = input.objectiveTailorToolVersion === "2" && input.objectiveTaskGraphMode === true && input.planningEnabled && !input.selectedJobMode
+    && hasObjectiveTaskGraphIntent(input.turnInput) ? input.readObjectiveTailorWaveCatalog : undefined
   const reconciliationScope = canonicalSteeringHydrationScope(input)
   const discoveryMemoryEnabled = input.discoveryPersonaMemoryEnabled === true && input.planningEnabled && !input.selectedJobMode
   const objectiveMemoryEnabled = input.objectivePlanningPersonaMemoryEnabled === true && input.planningEnabled
@@ -130,7 +138,8 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
     objectiveProgressGoalRevision: () => input.rootTaskObjective
       ? rootTaskHistoryObjectiveDigest(input.turnInput, { goal: input.rootTaskObjective.goal, successCriteria: input.rootTaskObjective.successCriteria }) : undefined,
     build: async request => {
-      let snapshot: StepContextSnapshot = appendObjectiveTailorCandidateCatalog(withoutCallerSearchFootprints(request.snapshot), undefined, undefined)
+      let snapshot: StepContextSnapshot = appendObjectiveTailorWaveCandidateCatalog(
+        appendObjectiveTailorCandidateCatalog(withoutCallerSearchFootprints(request.snapshot), undefined, undefined), undefined, undefined)
       if (input.selectedJobMode) {
         snapshot = injectSelectedJobMemory({ snapshot: selectedJobSnapshot(snapshot), records: input.selectedJobMemories ?? [], jobId: input.selectedJobId, turnId: input.lease.turnId, rootTaskId: input.rootTaskId })
         if (directHistoryReader) snapshot = await appendCanonicalSelectedJobHistoryOutcomes({
@@ -183,13 +192,18 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
       })
       if (objectiveProgress) toolObservations.push(objectiveProgress)
       snapshot = { ...snapshot, rootTaskGoalCriteria, toolObservations }
-      if (objectiveTailorCatalogReader && snapshot.taskGraphRevision !== undefined) {
+      if ((objectiveTailorCatalogReader || objectiveTailorWaveCatalogReader) && snapshot.taskGraphRevision !== undefined) {
         const readScope: TaskGraphReadScope = { userId: input.scope.userId, sessionId: input.lease.sessionId, turnId: input.lease.turnId,
           rootTaskId: input.rootTaskId, parentTaskId: input.rootTaskId, turnLeaseOwner: input.lease.ownerId,
           turnLeaseVersion: input.lease.leaseVersion, parentLeaseOwner: input.lease.ownerId, parentAttemptCount: input.rootAttemptCount }
         try {
-          const catalog = await objectiveTailorCatalogReader(readScope)
-          snapshot = appendObjectiveTailorCandidateCatalog(snapshot, catalog, snapshot.taskGraphRevision)
+          if (objectiveTailorCatalogReader) {
+            const catalog = await objectiveTailorCatalogReader(readScope)
+            snapshot = appendObjectiveTailorCandidateCatalog(snapshot, catalog, snapshot.taskGraphRevision)
+          } else if (objectiveTailorWaveCatalogReader) {
+            const catalog = await objectiveTailorWaveCatalogReader(readScope)
+            snapshot = appendObjectiveTailorWaveCandidateCatalog(snapshot, catalog, snapshot.taskGraphRevision)
+          }
         } catch (error: unknown) {
           if (error instanceof TurnLeaseError || error instanceof TurnEngineError) throw error
           throw new TurnStateRefreshRetryError()
@@ -209,13 +223,27 @@ export function createCanonicalTurnContextBuilder(input: Input): ContextBuilder 
             now: request.now ?? new Date(), crossSessionRootTaskHistoryEnabled: false } })
         built = await base.build({ ...request, snapshot, taskId: input.rootTaskId })
       }
-      if (objectiveMemoryEnabled) return appendCanonicalPersonaContextBlocks(built,
+      let composed = built
+      if (objectiveMemoryEnabled) composed = appendCanonicalPersonaContextBlocks(composed,
         await objectivePlanningPersonaBlocksForStep({ ...input, stepId: request.stepId }),
-        "Objective-planning memory could not be verified; start a new Turn.", "before_pending_input")
-      if (!discoveryMemoryEnabled) return built
-      const memory = await loadDiscoveryPersonaMemory(request.stepId)
-      return appendCanonicalPersonaContextBlocks(built, discoveryPersonaContextBlocks(memory.projection),
-        "Discovery memory could not be verified; start a new Turn.")
+        "Objective-planning Persona memory could not be verified; start a new Turn.", "before_pending_input")
+      const extraBlocks: ContextBlock[] = []
+      if (discoveryMemoryEnabled) extraBlocks.push(...discoveryPersonaContextBlocks(
+        (await loadDiscoveryPersonaMemory(request.stepId)).projection))
+      if (input.planningEnabled && !input.selectedJobMode && hasSponsorshipWaitHint(snapshot)) {
+        try {
+          const entries = await readPrivateSponsorshipContext(input.pool, {
+            userId: request.scope.userId, sessionId: request.sessionId, turnId: request.turnId,
+            taskId: request.taskId ?? "", rootTaskId: input.rootTaskId, rootAttemptCount: input.rootAttemptCount,
+            turnLeaseOwner: input.lease.ownerId, turnLeaseVersion: input.lease.leaseVersion, stepId: request.stepId,
+          }, snapshot.toolObservations.filter(observation => observation.id.startsWith("wait-result:")))
+          extraBlocks.push(...withPrivateSponsorshipContext([], entries))
+        } catch { /* Optional source enrichment must never stop the Root's ordinary planning step. */ }
+      }
+      if (extraBlocks.length === 0) return composed
+      const layerOrder = ["system", "profile", "goal", "steer_history", "business", "tool_observation", "pending_input"]
+      const blocks = [...composed.blocks, ...extraBlocks].sort((left, right) => layerOrder.indexOf(left.layer) - layerOrder.indexOf(right.layer))
+      return canonicalizeStepContextWithPrivateFallback(composed, blocks)
     },
     ...(discoveryMemoryEnabled || objectiveMemoryEnabled ? {
       preflightDiscoveryPersonaMemory: async (stepIds: readonly string[]) => {

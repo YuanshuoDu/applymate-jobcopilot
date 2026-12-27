@@ -10,6 +10,7 @@ import type { ConsumedObjectiveLocationAnswer } from "./task-graph-objective-loc
 import type { GraphIdentityScope, LoadedGraph } from "./task-graph-pg-state.js"
 import { taskGraphItemId, taskGraphProposalKey, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import type { TaskGraphVerificationDependencyBinding } from "./task-graph-verification-report.js"
+import { questionId, questionItemId } from "../turns/turn-question-store-guards.js"
 
 const mocks = vi.hoisted(() => ({ append: vi.fn(), verify: vi.fn(), optIn: vi.fn(), revalidate: vi.fn() }))
 vi.mock("./task-graph-pg-events.js", () => ({ appendTaskGraphReceipt: mocks.append }))
@@ -141,8 +142,12 @@ function originalProposal() {
         taskId: owner.rootTaskId, type: "task_graph", revision: plan.resultingRevision, stepId: plan.stepId, content: after } } }
 }
 
-function readBackClient(rows: unknown[], origin: readonly unknown[] = [originalProposal()]) {
-  const query = vi.fn().mockResolvedValueOnce({ rows: origin }).mockResolvedValueOnce({ rows })
+function readBackClient(rows: unknown[], origin: readonly unknown[] = [originalProposal()], renewalRows: readonly unknown[] = []) {
+  const query = vi.fn(async (sql: string): Promise<{ rows: readonly unknown[] }> => {
+    if (sql.includes('AS "issuedAt"')) return { rows: renewalRows }
+    if (sql.includes('JOIN "agent_steps" AS old')) return { rows: [] }
+    throw new Error("Unmapped binding read")
+  }).mockResolvedValueOnce({ rows: origin }).mockResolvedValueOnce({ rows })
   return { query, client: { query } as unknown as Queryable }
 }
 
@@ -221,6 +226,29 @@ describe("readObjectiveAnalystLocationPlanBinding", () => {
       JSON.stringify([{ key: analystNode.key, taskId: analystNode.taskId }]),
     ])
     expect(mocks.optIn).toHaveBeenCalledWith(client, { ...owner, stepId: plan.stepId })
+  })
+
+  it("keeps the original Scout binding when reading the plan adopted from the exact replacement Answer", async () => {
+    const row = await persistedRow(), { parentTaskId: _parent, ...identity } = owner
+    const oldStep = "old-ask", oldCall = "old-call", oldWait = questionId(identity, oldStep, oldCall)
+    const renewal = { ...identity, type: "agent.plan.objective_location_question", actor: "orchestrator", taskId: owner.rootTaskId,
+      itemId: null, causationId: answer.issuanceEventId, correlationId: owner.turnId, sequence: "16", issuedAt: "12", published: false,
+      idempotencyKey: "turn:turn:event:objective-location-question-renewal:root",
+      payload: { ...identity, schemaVersion: "agent-harness.v2.objective-location-question-renewal.v1",
+        stepId: answer.askStepId, toolCallId: answer.askCallId, issuanceEventId: answer.issuanceEventId,
+        source: { sourceStepId: oldStep, sourceStepOrdinal: 1, sourceCallId: oldCall, sourceWaitId: oldWait,
+          sourceQuestionItemId: questionItemId(oldWait), rootAttemptCount: 1, graphRevision: plan.expectedRevision,
+          criterionId: answer.criterionId, objectiveScopeDigest: answer.objectiveScopeDigest,
+          answerEventId: "old-answer", sourceAnswerSequence: "10", wakeupEventId: "old-wake", resumeEventId: "old-resume", scout } } }
+    mocks.optIn.mockResolvedValue(answer.askStepId)
+    mocks.revalidate.mockResolvedValue(answer)
+    const read = (renewalRows: readonly unknown[]) =>
+      readObjectiveAnalystLocationPlanBinding(readBackClient([row], undefined, renewalRows).client, owner, currentGraph, analystNode)
+    await expect(read([renewal])).resolves.toEqual({ kind: "bound", binding: row.payload })
+    await expect(read([{ ...renewal, payload: { ...renewal.payload,
+      source: { ...renewal.payload.source, scout: { ...scout, attemptCount: scout.attemptCount + 1 } } } }])).resolves.toEqual({ kind: "invalid" })
+    await expect(read([renewal, renewal])).resolves.toEqual({ kind: "invalid" })
+    await expect(read([{ ...renewal, issuedAt: null }])).resolves.toEqual({ kind: "invalid" })
   })
 
   it("distinguishes an ordinary proposal from an exact, durably bound proposal after the graph advances", async () => {

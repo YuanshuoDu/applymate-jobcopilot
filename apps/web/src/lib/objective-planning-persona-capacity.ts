@@ -175,8 +175,12 @@ type ConfirmField = Readonly<{ key: string; category: string; label: string; val
 const MAX_CONFIRM_ROWS = 256
 
 export async function checkObjectivePlanningPersonaFactConfirmCapacity(
-  tx: Client, userId: string, fields: readonly ConfirmField[],
+  tx: Client, userId: string, fields: readonly ConfirmField[], plannedWriteTimes?: readonly Date[],
 ): Promise<ObjectivePlanningPersonaFactConfirmCapacityResult> {
+  if (plannedWriteTimes && (plannedWriteTimes.length !== fields.length
+    || plannedWriteTimes.some(writeTime => !(writeTime instanceof Date) || !Number.isFinite(writeTime.getTime())))) {
+    return { kind: "unavailable", now: null }
+  }
   const keys = [...new Set(fields.map(field => field.key))]
   if (!keys.length) return { kind: "within_limit", now: null }
   let possible: ObjectivePlanningCapacityFact[]
@@ -192,19 +196,23 @@ export async function checkObjectivePlanningPersonaFactConfirmCapacity(
   if (state.kind !== "ready") return { kind: "unavailable", now: null }
   const selected = possible.filter(fact => eligible(fact, userId, state.now))
   if (!selected.length) return { kind: "within_limit", now: state.now }
-  const grouped = new Map<string, ConfirmField[]>()
-  for (const field of fields) grouped.set(field.key, [...(grouped.get(field.key) ?? []), field])
+  const grouped = new Map<string, { field: ConfirmField; index: number }[]>()
+  for (const [index, field] of fields.entries()) grouped.set(field.key, [...(grouped.get(field.key) ?? []), { field, index }])
   const changes: ObjectivePlanningPersonaCapacityChange[] = []
-  for (const [key, values] of grouped) {
+  for (const [key, indexedValues] of grouped) {
+    const values = indexedValues.map(({ field }) => field)
     const sameValue = values.every(field => field.value.trim() === values[0]?.value.trim())
     const desired = values[values.length - 1]
     const preserve = sameValue ? selected.find(fact => fact.key === key && fact.value === desired?.value.trim()
       && fact.normalizedValue === normalizeDiscoveryPersonaValue(desired?.value ?? "")) : undefined
-    let updatedAt = preserve?.updatedAt instanceof Date ? preserve.updatedAt : state.now
-    if (preserve) for (const _field of values) updatedAt = updatedAt.getTime() >= state.now.getTime()
-      ? new Date(updatedAt.getTime() + 1) : state.now
+    let updatedAt: Date | null = preserve?.updatedAt instanceof Date ? preserve.updatedAt : null
+    if (preserve) for (const { index } of indexedValues) {
+      const writeTime = plannedWriteTimes?.[index] ?? state.now
+      updatedAt = updatedAt && updatedAt.getTime() >= writeTime.getTime()
+        ? new Date(updatedAt.getTime() + 1) : writeTime
+    }
     for (const before of selected.filter(fact => fact.key === key)) {
-      const after = before.id === preserve?.id && desired ? { ...before, category: desired.category,
+      const after = before.id === preserve?.id && desired && updatedAt ? { ...before, category: desired.category,
         value: desired.value.trim(), normalizedValue: normalizeDiscoveryPersonaValue(desired.value),
         source: desired.source || "manual", evidence: { label: desired.label }, updatedAt } : null
       changes.push({ before, after })

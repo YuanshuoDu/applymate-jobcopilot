@@ -1,6 +1,7 @@
 import { parseArtifactReference, type ArtifactVersionReference } from "./role-results.js"
-import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import { artifactReferenceKey, type ObservedEvidenceIndex } from "./child-evidence.js"
+import { PRIVATE_MODEL_TEXT_PLACEHOLDER, redactPrivateModelText } from "./child-private-model-text.js"
+import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import type { SubagentLease, SubagentTaskRecord } from "./types.js"
 import type { TurnExecutionStore } from "../turns/turn-execution-types.js"
 import type { TurnEngineToolExecutor } from "../turns/turn-engine-types.js"
@@ -15,11 +16,6 @@ type PrivateToolExecutor = (context: PrivateArtifactToolContext, request: ToolCa
 type PublicDefinition = Pick<RuntimeToolDefinition, "name" | "version">
 type PrivateArtifactSafeStoreOptions = { readonly redactModelText?: boolean }
 
-const PRIVATE_MODEL_TEXT_PLACEHOLDER = "[Private selected-job response withheld]"
-const PRIVATE_MODEL_TEXT_KEYS = new Set([
-  "text", "body", "response", "final", "finalText", "finalResponse", "finalContent", "commentary", "reasoning", "summary", "narrative", "message", "content", "blocker", "feedback",
-])
-const SAFE_PRIVATE_STATUS = new Set(["completed", "failed", "passed", "needs_revision", "rejected", "stale"])
 const PRIVATE_REVIEW_IDENTIFIER = /^[a-z][a-z0-9_-]{0,39}$/
 const PRIVATE_REVIEW_PATHS = new Set(["text", "$.text", "opening", "$.opening", "body", "$.body", "closing", "$.closing", "signature", "$.signature"])
 const PRIVATE_REVIEW_INDEX_PATH = /^(?:\$\.)?(?:paragraphs|sentences)\[(?:0|[1-9]\d{0,2})\]$/
@@ -111,32 +107,6 @@ function redactPrivateArtifactData(value: unknown, ids: ReadonlySet<string>, dep
   }
   const result: Record<string, RepositoryJsonValue> = {}
   for (const [key, child] of Object.entries(row)) result[key] = redactPrivateArtifactData(child, ids, depth + 1)
-  return result
-}
-
-function redactPrivateModelText(value: unknown, key?: string, depth = 0, privateContext = false): RepositoryJsonValue {
-  if (depth > 32) return null
-  if (key === "artifactRef") {
-    try { return parseArtifactReference(value) as unknown as RepositoryJsonValue } catch { return null }
-  }
-  const redactContext = privateContext || (key !== undefined && PRIVATE_MODEL_TEXT_KEYS.has(key))
-  if (typeof value === "string") {
-    if (redactContext) {
-      if ((key === "status" || key === "reviewStatus") && SAFE_PRIVATE_STATUS.has(value)) return value
-      if (key === "reviewHash" && /^sha256:[a-f0-9]{64}$/.test(value)) return value
-      return PRIVATE_MODEL_TEXT_PLACEHOLDER
-    }
-    return value
-  }
-  if (value === null || typeof value === "boolean") return value
-  if (typeof value === "number") return Number.isFinite(value) ? value : null
-  if (Array.isArray(value)) return value.map(item => redactPrivateModelText(item, key, depth + 1, redactContext))
-  const row = value && typeof value === "object" ? value as Record<string, unknown> : null
-  if (!row) return null
-  const result: Record<string, RepositoryJsonValue> = {}
-  for (const [childKey, child] of Object.entries(row)) {
-    result[childKey] = redactPrivateModelText(child, childKey, depth + 1, redactContext)
-  }
   return result
 }
 

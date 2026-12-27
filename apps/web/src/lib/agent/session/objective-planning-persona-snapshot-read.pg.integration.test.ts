@@ -17,9 +17,12 @@ declare global {
 
 const routeMocks = vi.hoisted(() => {
   const state = { userId: "", database: undefined as unknown, requireAuth: vi.fn() }
-  const databaseProxy = new Proxy({}, { get: (_target, property) => state.database
-    ? Reflect.get(state.database as object, property) : undefined })
-  return { state, databaseProxy }
+  const databaseProxy = new Proxy({}, { get: (_target, property) => {
+    if (!state.database) return undefined
+    const value = Reflect.get(state.database as object, property)
+    return typeof value === "function" ? value.bind(state.database) : value
+  } })
+  return { state, requireAuth: state.requireAuth, databaseProxy }
 })
 vi.mock("@/lib/api-helpers", () => ({
   requireAuth: routeMocks.state.requireAuth,

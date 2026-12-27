@@ -1,6 +1,7 @@
 import type { SteeringReconciliationState } from "../subagents/steering-reconciliation-contract.js"
 import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
 import type { StoredTaskGraphNode } from "../subagents/task-graph-snapshot.js"
+import { taskGraphTerminalAnalystReplacement } from "../subagents/task-graph-terminal-analyst-replacement.js"
 
 type LatestUserRevision = NonNullable<SteeringReconciliationState["latestUserRevision"]>
 export type TaskGraphCompletionApplicability = Readonly<{
@@ -15,6 +16,7 @@ export function taskGraphCompletionApplicability(
   verifiedCompletedTaskIds: ReadonlySet<string>,
   compatibleRetainedScoutKeys: ReadonlySet<string> = new Set(),
   retiredScoutKeys: ReadonlySet<string> = new Set(),
+  verifiedFreshPlanHistoricalIndices: ReadonlySet<number> = new Set(),
 ): TaskGraphCompletionApplicability {
   if (!latestUserRevision) return retiredScoutKeys instanceof Set && retiredScoutKeys.size === 0
     ? { kind: "applicable", historicalNodeIndices: new Set() } : { kind: "replan" }
@@ -22,6 +24,11 @@ export function taskGraphCompletionApplicability(
     || latestUserRevision.resultingRevision > currentRevision || latestUserRevision.inputThroughSequence < 0n
     || !loaded.sourceInputCheckpointByNodeKey || !validRetiredScouts(loaded, retiredScoutKeys, latestUserRevision)) return { kind: "replan" }
 
+  const replacement = taskGraphTerminalAnalystReplacement(loaded)
+  if (replacement && (replacement.inputThroughSequence !== latestUserRevision.inputThroughSequence.toString()
+    || !verifiedCompletedTaskIds.has(replacement.replacement.taskId))) return { kind: "replan" }
+  if (!(verifiedFreshPlanHistoricalIndices instanceof Set) || verifiedFreshPlanHistoricalIndices.size > loaded.snapshot.nodes.length
+    || [...verifiedFreshPlanHistoricalIndices].some(index => !Number.isSafeInteger(index) || index < 0 || index >= loaded.snapshot!.nodes.length)) return { kind: "replan" }
   const historicalNodeIndices = new Set<number>(), historicalKeys = new Set<string>(), currentRoles = new Set<string>()
   const { nodes } = loaded.snapshot
   const currentScouts: StoredTaskGraphNode[] = []
@@ -36,12 +43,18 @@ export function taskGraphCompletionApplicability(
     const source = loaded.sourceInputCheckpointByNodeKey.get(node.key)
     if (!source || typeof source.inputThroughSequence !== "bigint" || source.inputThroughSequence < 0n) return { kind: "replan" }
     if (source.inputThroughSequence < latestUserRevision.inputThroughSequence) {
+      if (verifiedFreshPlanHistoricalIndices.has(nodeIndex)) {
+        historicalNodeIndices.add(nodeIndex)
+        historicalKeys.add(node.key)
+        continue
+      }
       if (role === "scout" && compatibleRetainedScoutKeys.has(node.key) && task?.status === "completed"
         && task.failureReason === null && verifiedCompletedTaskIds.has(task.id)) {
         currentRoles.add(role)
         continue
       }
-      if (task?.status === "completed" && task.failureReason === null && verifiedCompletedTaskIds.has(task.id)) {
+      if (replacement && (nodeIndex === replacement.original.nodeIndex || nodeIndex === replacement.repair.nodeIndex)
+        || task?.status === "completed" && task.failureReason === null && verifiedCompletedTaskIds.has(task.id)) {
         historicalNodeIndices.add(nodeIndex)
         historicalKeys.add(node.key)
       } else return { kind: "replan" }
@@ -52,6 +65,7 @@ export function taskGraphCompletionApplicability(
     if (task?.status === "completed" && task.failureReason === null && verifiedCompletedTaskIds.has(task.id)) currentRoles.add(role)
   }
 
+  if ([...verifiedFreshPlanHistoricalIndices].some(index => !historicalNodeIndices.has(index))) return { kind: "replan" }
   for (const [nodeIndex, node] of nodes.entries()) {
     if (historicalNodeIndices.has(nodeIndex) || retiredScoutKeys.has(node.key)) continue
     if (node.dependsOn.some(key => historicalKeys.has(key) || retiredScoutKeys.has(key))

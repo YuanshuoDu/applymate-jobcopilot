@@ -30,26 +30,27 @@ function overflowPayload() {
   if (result.kind !== "overflow") throw new Error("Expected overflow snapshot")
   return result.payload
 }
-function makeEvent(type: string, key: string, payload: unknown, eventTurnId = turnId, eventTaskId = taskId): Event {
-  return { id: "agent-objective-planning-persona-" + createHash("sha256").update(key).digest("hex"), sessionId: input.sessionId,
+function makeEvent(type: string, key: string, payload: unknown, eventTurnId = turnId, eventTaskId = taskId,
+  eventSessionId = input.sessionId): Event {
+  return { id: "agent-objective-planning-persona-" + createHash("sha256").update(key).digest("hex"), sessionId: eventSessionId,
     turnId: eventTurnId, taskId: eventTaskId, itemId: null, sequence: BigInt(9), type, actor: "orchestrator", correlationId: eventTaskId,
     causationId: null, idempotencyKey: key, payload, createdAt: new Date("2026-10-24T12:30:00.000Z") }
 }
 function makeOutbox(event: Event): Outbox {
-  return { id: "agent-outbox-" + event.id, topic: "agent.events", aggregateId: input.sessionId,
+  return { id: "agent-outbox-" + event.id, topic: "agent.events", aggregateId: event.sessionId,
     idempotencyKey: "agent-event:" + event.id, payload: { eventId: event.id, sessionId: event.sessionId,
       turnId: event.turnId, taskId: event.taskId, itemId: null, sequence: String(event.sequence), type: event.type,
       actor: event.actor, correlationId: event.correlationId, causationId: null, idempotencyKey: event.idempotencyKey, payload: event.payload } }
 }
 function fixture(initialEvent: Event | null = makeEvent(OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT,
-  `objective-planning-persona-snapshot:${input.sessionId}:v1`, acceptedPayload())) {
+  `objective-planning-persona-snapshot:${input.sessionId}:v1`, acceptedPayload()), sessionId = input.sessionId) {
   const state = { events: initialEvent ? [initialEvent] : [] as Event[], outboxes: initialEvent ? [makeOutbox(initialEvent)] : [] as Outbox[] }
   const tx = {
-    agentSession: { findFirst: vi.fn(async (): Promise<{ id: string; userId: string } | null> => ({ id: input.sessionId, userId: input.userId })) },
+    agentSession: { findFirst: vi.fn(async (): Promise<{ id: string; userId: string } | null> => ({ id: sessionId, userId: input.userId })) },
     agentEvent: { findMany: vi.fn(async () => state.events) },
-    agentTurn: { findMany: vi.fn(async () => state.events.map(event => ({ id: event.turnId, sessionId: input.sessionId,
+    agentTurn: { findMany: vi.fn(async () => state.events.map(event => ({ id: event.turnId, sessionId: event.sessionId,
       userId: input.userId, source: "user", executionMode: "canonical_task_graph", rootTaskId: event.taskId }))) },
-    subAgentTask: { findMany: vi.fn(async () => state.events.map(event => ({ id: event.taskId, sessionId: input.sessionId,
+    subAgentTask: { findMany: vi.fn(async () => state.events.map(event => ({ id: event.taskId, sessionId: event.sessionId,
       turnId: event.turnId, rootTaskId: event.taskId, parentTaskId: null, role: "orchestrator", taskType: "root" }))) },
     agentOutbox: { findMany: vi.fn(async () => state.outboxes) },
   }
@@ -109,6 +110,34 @@ describe("owner-scoped objective-planning Persona snapshot reader", () => {
     expect(result).toEqual({ kind: "overflow", reason: "byte_limit", observedFactCount: 1 })
     expect(JSON.stringify(result)).not.toContain("secret-key")
     expect(JSON.stringify(result)).not.toContain("too-large")
+  })
+
+  it("accepts the exact overflow key composed from maximum valid Session and Turn IDs", async () => {
+    const sessionId = "s".repeat(128), longTurnId = "t".repeat(128), longRootId = "r".repeat(128)
+    const key = `objective-planning-persona-overflow:${sessionId}:${longTurnId}:v1`
+    expect(key.length).toBeGreaterThan(128)
+    const f = fixture(makeEvent(OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, key, overflowPayload(), longTurnId, longRootId, sessionId), sessionId)
+    await expect(readObjectivePlanningPersonaSnapshot(f.database, { userId: input.userId, sessionId }))
+      .resolves.toEqual({ kind: "overflow", reason: "byte_limit", observedFactCount: 1 })
+  })
+
+  it("rejects malformed or oversized identity components and a modified full overflow key", async () => {
+    const longTurnId = "t".repeat(129)
+    const longTurnKey = `objective-planning-persona-overflow:${input.sessionId}:${longTurnId}:v1`
+    const invalidTurn = fixture(makeEvent(OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, longTurnKey,
+      overflowPayload(), longTurnId, taskId))
+    await expect(readObjectivePlanningPersonaSnapshot(invalidTurn.database, input)).resolves.toEqual({ kind: "unavailable" })
+    expect(invalidTurn.tx.agentTurn.findMany).not.toHaveBeenCalled()
+
+    const expectedKey = `objective-planning-persona-overflow:${input.sessionId}:${turnId}:v1`
+    const tampered = fixture(makeEvent(OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, `${expectedKey}:extra`, overflowPayload()))
+    await expect(readObjectivePlanningPersonaSnapshot(tampered.database, input)).resolves.toEqual({ kind: "unavailable" })
+    expect(tampered.tx.agentTurn.findMany).not.toHaveBeenCalled()
+
+    const invalidSession = fixture()
+    await expect(readObjectivePlanningPersonaSnapshot(invalidSession.database, { userId: input.userId,
+      sessionId: "s".repeat(129) })).resolves.toEqual({ kind: "not_found" })
+    expect(invalidSession.database.$transaction).not.toHaveBeenCalled()
   })
 
   it("rejects a persisted fact-limit overflow count that the bounded SQL query cannot produce", async () => {

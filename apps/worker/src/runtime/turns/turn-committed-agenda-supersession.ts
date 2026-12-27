@@ -9,6 +9,7 @@ import { readInputBoundStepAgenda, recheckCommittedAgenda, resolveCommittedAgend
 import { SUPERSEDED_AGENDA_STEP_REASON, ownedPreAgendaRootEvent, parsePreAgendaStep, preAgendaSequence, readBoundAgendaSteer, readPreAgendaSuccessor,
   type BoundAgendaSteer, type PreAgendaScope, type PreAgendaStep } from "./turn-pre-agenda-resume.js"
 import { readCommittedAgendaWaitProof } from "./turn-committed-agenda-wait-proof.js"
+import { readCommittedAgendaRetirementAfterLostAck } from "./turn-committed-agenda-retirement-readback.js"
 
 type Client = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
@@ -48,23 +49,47 @@ export function agendaSupersessionKey(stepId: string): string { return "step-age
 /** No retirement authority escapes until the exact Step close and causal event both commit. */
 export async function commitAgendaRetirement(pool: Pick<pg.Pool, "connect">, owner: ExecutionOwnerFence, proof: PreAgendaStepResume,
   append: (client: pg.PoolClient, input: TurnEngineEventInput) => Promise<{ id: string }>): Promise<Error | undefined> {
-  const client = await pool.connect(); let committed = false, commitAttempted = false, discard: Error | undefined
+  const client = await pool.connect(); let committed = false, commitAttempted = false, rollbackComplete = false
+  let uncertain = false, discard: Error | undefined
+  let candidate: AgendaSupersession | undefined, retirement: AgendaStepRetirement | undefined
   try {
     await client.query("BEGIN")
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", owner.userId])
-    const candidate = await resolveCommittedAgendaRetirement(client, proof, owner)
-    if (!candidate) { await client.query("ROLLBACK"); return undefined }
-    const receipt = await retireCommittedAgendaStep(client, { ...candidate, owner, append: input => append(client, input) })
+    candidate = await resolveCommittedAgendaRetirement(client, proof, owner) ?? undefined
+    if (!candidate) {
+      const rollback = await client.query("ROLLBACK")
+      if (rollback.command !== "ROLLBACK") throw new Error("agenda_supersession_rollback_unconfirmed")
+      rollbackComplete = true
+      return undefined
+    }
+    retirement = await retireCommittedAgendaStep(client, { ...candidate, owner, append: input => append(client, input) })
+    const commit = client.query("COMMIT")
     commitAttempted = true
-    const result = await client.query("COMMIT")
+    const result = await commit
     if (result.command !== "COMMIT") throw new Error("agenda_supersession_commit_unconfirmed")
     committed = true; revokeCommittedAgendaProof(proof)
-    return committedAgendaRetirement(receipt)
+    return committedAgendaRetirement(retirement)
   } catch (error: unknown) {
-    if (!committed) await client.query("ROLLBACK").catch(() => undefined)
-    if (commitAttempted && !committed) discard = new Error("agenda_supersession_commit_unconfirmed")
-    throw error
+    if (commitAttempted && !committed) {
+      uncertain = true
+      discard = new Error("agenda_supersession_commit_unconfirmed")
+    } else {
+      if (!committed && !rollbackComplete) {
+        try {
+          const rollback = await client.query("ROLLBACK")
+          if (rollback.command !== "ROLLBACK") discard = new Error("agenda_supersession_rollback_unconfirmed")
+        } catch { discard = new Error("agenda_supersession_rollback_unconfirmed") }
+      }
+      throw error
+    }
   } finally { client.release(discard) }
+  if (!uncertain || !candidate || !retirement) throw new Error("agenda_supersession_commit_unconfirmed")
+  let readback: AgendaStepRetirement | undefined
+  try { readback = await readCommittedAgendaRetirementAfterLostAck(pool, owner, proof, candidate, retirement) }
+  catch { readback = undefined }
+  if (!readback) throw new Error("agenda_supersession_commit_unconfirmed")
+  revokeCommittedAgendaProof(proof)
+  return committedAgendaRetirement(readback)
 }
 
 /** The caller already holds the tenant Session, Turn, Root and exact Step locks. */

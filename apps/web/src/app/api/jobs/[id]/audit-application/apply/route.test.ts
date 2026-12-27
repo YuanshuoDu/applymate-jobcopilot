@@ -185,6 +185,8 @@ describe('POST /api/jobs/[id]/audit-application/apply', () => {
     expect(body.audit.findings[0]).toMatchObject({ applied: true, target: 'summary', proposedValue: 'Supported summary.' })
     expect(mocks.resumeVersionCreate).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ resumeId: 'resume_final', content: resumeContent }) }))
     expect(mocks.resumeUpdate).toHaveBeenCalledWith(expect.objectContaining({ data: { content: { ...resumeContent, summary: 'Supported summary.' } } }))
+    expect(mocks.withLock).toHaveBeenNthCalledWith(1, scope, expect.any(Function))
+    expect(mocks.withLock).toHaveBeenNthCalledWith(2, scope, expect.any(Function), { sourceMaterialFence: true })
     const stored = await readAuditOperation({ activity: { findFirst: mocks.activityFindFirst, findUnique: mocks.activityFindUnique } } as never, scope)
     expect(stored.kind).toBe('completed')
     if (stored.kind !== 'completed') throw new Error('Expected completed correction')
@@ -213,6 +215,8 @@ describe('POST /api/jobs/[id]/audit-application/apply', () => {
     expect(body.audit.findings[0].applied).toBe(true)
     expect(mocks.coverLetterUpdate).toHaveBeenCalledWith(expect.objectContaining({ data: { content: 'Dear Acme, I bring supported delivery experience.' } }))
     expect(mocks.resumeUpdate).not.toHaveBeenCalled()
+    expect(mocks.withLock).toHaveBeenNthCalledWith(1, scope, expect.any(Function))
+    expect(mocks.withLock).toHaveBeenNthCalledWith(2, scope, expect.any(Function), undefined)
   })
 
   it('rejects an audit finding when the audited resume has changed', async () => {
@@ -320,6 +324,9 @@ describe('POST /api/jobs/[id]/audit-application/apply', () => {
     expect(body.appliedContent).toBe('Generated supported summary.')
     expect(mocks.modelChat).toHaveBeenCalled()
     expect(mocks.buildPersona).toHaveBeenCalledWith('user_1', 'tailor')
+    expect(mocks.withLock).toHaveBeenNthCalledWith(1, scope, expect.any(Function))
+    expect(mocks.withLock).toHaveBeenNthCalledWith(2, scope, expect.any(Function), { sourceMaterialFence: true })
+    expect(mocks.modelChat.mock.invocationCallOrder[0]).toBeLessThan(mocks.withLock.mock.invocationCallOrder[1])
   })
 
   it('does not write a generated replacement that would be truncated', async () => {

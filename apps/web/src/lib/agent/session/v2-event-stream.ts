@@ -2,6 +2,8 @@ import type { PrismaClient } from "@prisma/client"
 import { Redis } from "ioredis"
 import { AGENT_STREAM_SCHEMA_VERSION, agentDeltaStream, type AgentDeltaEnvelope, type AgentStreamEnvelope } from "@jobcopilot/agent-protocol"
 
+import { parseApprovalLedgerEvent } from "@/components/agent-workspace/v2/approval-ledger-parser"
+import { waitItemId } from "../broker/item-ids"
 import { BoundedStreamBuffer, type StreamFrame } from "./stream-buffer"
 import { classifyPublicItemType, preservePublicToolCallId, projectPublicEventEnvelope, readPublicItemTypes, type PublicToolItemKind } from "./public-tool-identity"
 import { redactStreamEventPayload } from "./stream-redaction"
@@ -127,7 +129,7 @@ async function durableEventLoop(
         if (sequence <= lastSequence) continue
         if (isPrivateV2EventType(row.type)) { lastSequence = sequence; continue }
         const itemKind = row.type.startsWith("tool_call.") ? "tool_call" : row.type.startsWith("item.") ? classifyPublicItemType(itemTypes.get(row.itemId ?? "")) : null
-        const result = buffer.push({ kind: "durable", body: durableFrame(row, itemKind) })
+        const result = buffer.push({ kind: "durable", body: durableFrame(row, itemKind, options.sessionId) })
         if (!result.accepted) {
           buffer.close()
           return
@@ -193,18 +195,19 @@ async function heartbeatLoop(options: V2EventStreamOptions, buffer: BoundedStrea
     if (!signal.aborted) buffer.push({ kind: "transient", body: ": heartbeat\n\n" })
   }
 }
-function durableFrame(row: DurableEventRow, itemKind: PublicToolItemKind | null): string {
+function durableFrame(row: DurableEventRow, itemKind: PublicToolItemKind | null, sessionId: string): string {
   const projected = projectPublicEventEnvelope<AgentStreamEnvelope>({
     schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: row.id, sessionId: row.sessionId, turnId: row.turnId,
     itemId: row.itemId, taskId: row.taskId, type: row.type, actor: row.actor,
     correlationId: row.correlationId, causationId: row.causationId, idempotencyKey: row.idempotencyKey,
     sequence: row.sequence.toString(), payload: row.payload,
   }, itemKind)
-  const redacted = redactStreamEventPayload(row.type, projected.payload, {
-    sessionId: row.sessionId, turnId: row.turnId, itemId: projected.itemId, taskId: row.taskId,
-  })
-  const payload = { ...projected, payload: preservePublicToolCallId(redacted, projected.payload, itemKind) }
-  return sseFrame(row.type, row.sequence.toString(), payload)
+  const redacted = redactStreamEventPayload(row.type, projected.payload, projected)
+  const receipt = row.type === "approval.resolved" ? parseApprovalLedgerEvent({ ...projected, payload: row.payload }, sessionId)?.receipt : undefined
+  const exactDecision = receipt?.kind === "broker" && receipt.answerAvailable === false && (receipt.nextTurnRevision ?? 0) > 0
+    && row.correlationId === receipt.approvalId && row.itemId === waitItemId("approval", receipt.approvalId) && row.causationId === row.itemId
+  const payload = exactDecision && redacted && typeof redacted === "object" ? { ...redacted, answerAvailable: false } : redacted
+  return sseFrame(row.type, row.sequence.toString(), { ...projected, payload: preservePublicToolCallId(payload, projected.payload, itemKind) })
 }
 function deltaFrame(streamId: string, envelope: AgentDeltaEnvelope, itemKind: PublicToolItemKind | null): string {
   const projected = projectPublicEventEnvelope<AgentDeltaEnvelope>(envelope, itemKind)

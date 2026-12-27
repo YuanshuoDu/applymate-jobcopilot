@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { canonicalJson, OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT, projectObjectivePlanningPersonaFacts, utf8ByteLength } from "@jobcopilot/shared"
+import { canonicalJson, OBJECTIVE_PLANNING_PERSONA_BYTE_LIMIT, OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT, projectObjectivePlanningPersonaFacts, utf8ByteLength } from "@jobcopilot/shared"
 import {
   checkObjectivePlanningPersonaCapacity, evaluateObjectivePlanningPersonaCapacity,
   checkObjectivePlanningPersonaFactConfirmCapacity, readObjectivePlanningPersonaCapacityState,
@@ -18,6 +18,22 @@ function tx(rows: readonly ObjectivePlanningCapacityFact[] = []) {
     strings.join("").includes("clock_timestamp") ? [{ now }] : []))
   mocks.findMany.mockResolvedValue(rows)
   return { $queryRaw: mocks.clock, personaFact: { findMany: mocks.findMany } } as never
+}
+function projectedBytes(row: ObjectivePlanningCapacityFact): number | null {
+  const projection = projectObjectivePlanningPersonaFacts([row])
+  return projection.kind === "accepted" ? projection.payload.canonicalUtf8Bytes
+    : projection.payload.reason === "byte_limit" ? projection.payload.canonicalUtf8Bytes : null
+}
+function factAtProjectedByteSize(target: number): ObjectivePlanningCapacityFact {
+  let low = 1, high = target
+  while (low <= high) {
+    const length = Math.floor((low + high) / 2), candidate = fact(0, "value-0", { evidence: { label: "x".repeat(length) } })
+    const bytes = projectedBytes(candidate)
+    if (bytes === target) return candidate
+    if (bytes !== null && bytes < target) low = length + 1
+    else high = length - 1
+  }
+  throw new Error("Could not construct a fact at the requested shared projection byte size")
 }
 
 describe("objective-planning prospective capacity", () => {
@@ -46,6 +62,24 @@ describe("objective-planning prospective capacity", () => {
     const candidate = fact(5, "y".repeat(1_100))
     expect(projectObjectivePlanningPersonaFacts([...rows, candidate]).kind).toBe("overflow")
     expect(await checkObjectivePlanningPersonaCapacity(tx(rows), "user-1", [{ before: null, after: candidate }]))
+      .toEqual({ kind: "capacity_exceeded", reason: "byte_limit" })
+  })
+
+  it("admits exactly the shared UTF-8 byte limit and rejects the next byte prospectively", async () => {
+    const atLimit = factAtProjectedByteSize(OBJECTIVE_PLANNING_PERSONA_BYTE_LIMIT)
+    const exactProjection = projectObjectivePlanningPersonaFacts([atLimit])
+    expect(exactProjection.kind).toBe("accepted")
+    if (exactProjection.kind !== "accepted") throw new Error("Expected the exact shared byte limit to be accepted")
+    expect(exactProjection.payload.canonicalUtf8Bytes).toBe(OBJECTIVE_PLANNING_PERSONA_BYTE_LIMIT)
+    expect(await checkObjectivePlanningPersonaCapacity(tx(), "user-1", [{ before: null, after: atLimit }]))
+      .toEqual({ kind: "within_limit" })
+
+    const nextByte = { ...atLimit, evidence: { label: `${String((atLimit.evidence as { label: string }).label)}x` } }
+    const overflowProjection = projectObjectivePlanningPersonaFacts([nextByte])
+    expect(overflowProjection).toMatchObject({ kind: "overflow", payload: {
+      reason: "byte_limit", canonicalUtf8Bytes: OBJECTIVE_PLANNING_PERSONA_BYTE_LIMIT + 1,
+    } })
+    expect(await checkObjectivePlanningPersonaCapacity(tx(), "user-1", [{ before: null, after: nextByte }]))
       .toEqual({ kind: "capacity_exceeded", reason: "byte_limit" })
   })
 
