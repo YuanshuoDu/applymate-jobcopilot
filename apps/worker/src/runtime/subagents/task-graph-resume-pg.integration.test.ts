@@ -19299,8 +19299,97 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       taskId: string, rootTaskId: string, reference: { ref: string; sha256: string; sizeBytes: number },
       worker: ProcessFixtureChild,
     ) => {
+      const diagnosticQuery = <Row extends QueryResultRow>(text: string, values: unknown[]) => {
+        const config: QueryConfig<unknown[]> & { query_timeout: number } = {
+          text, values, query_timeout: ANALYST_WAIT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+        }
+        return pool!.query<Row, unknown[]>(config)
+      }
+      const readTaskGraph = async (): Promise<RecordValue> => {
+        try {
+          const result = await diagnosticQuery<{
+            revision: number; content: unknown
+          }>(`SELECT item."revision", item."content" FROM "agent_items" AS item
+               JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
+               JOIN "agent_sessions" AS session ON session."id" = item."sessionId" AND session."userId" = turn."userId"
+              WHERE item."id" = $1 AND item."sessionId" = $2 AND item."turnId" = $3 AND item."taskId" = $4
+                AND item."type" = 'task_graph' AND turn."rootTaskId" = $4
+                AND turn."userId" = $5 AND session."userId" = $5
+              ORDER BY item."revision" DESC, item."updatedAt" DESC LIMIT 2`,
+          [taskGraphItemId(rootTaskId), value.sessionId, value.turnId, rootTaskId, value.userId])
+          const row = result.rows[0]
+          let graph: ReturnType<typeof parseTaskGraphSnapshot> | null = null
+          try { if (row) graph = parseTaskGraphSnapshot(row.content) } catch { /* Keep parser details private. */ }
+          return {
+            available: true,
+            rowCount: diagnosticBoundedCount(result.rows.length),
+            revision: row ? boundedWorkerDiagnosticNumber(row.revision, 0, 100_000) : null,
+            snapshotState: !row ? "missing" : graph ? "valid" : "invalid",
+            nodeCount: graph ? diagnosticBoundedCount(graph.nodes.length) : null,
+            hasExactScoutNode: graph?.nodes.some(node => node.key === "scout" && node.taskId === taskId) === true,
+          }
+        } catch {
+          return { available: false }
+        }
+      }
+      const readDurableWaits = async (): Promise<RecordValue> => {
+        try {
+          const keys = [
+            `p3-process-restart-discovery-wait:${value.turnId}`,
+            `p3-process-restart-discovery-recovery-wait:${value.turnId}`,
+            `p3-process-restart-discovery-analyst-wait:${value.turnId}`,
+          ]
+          const result = await diagnosticQuery<{
+            idempotencyKey: string; status: string; targetTaskIds: unknown; matchedTaskIds: unknown; result: unknown
+            suspendedAt: Date | null; resolvedAt: Date | null; consumedAt: Date | null
+          }>(`SELECT "idempotencyKey", "status", "targetTaskIds", "matchedTaskIds", "result",
+                     "suspendedAt", "resolvedAt", "consumedAt"
+                FROM "agent_wait_conditions"
+               WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "parentTaskId" = $4
+                 AND "idempotencyKey" = ANY($5::text[])
+               ORDER BY "idempotencyKey" LIMIT 4`,
+          [value.userId, value.sessionId, value.turnId, rootTaskId, keys])
+          const diagnosticIds = (input: unknown): unknown[] => {
+            if (Array.isArray(input)) return input
+            if (typeof input !== "string") return []
+            try {
+              const parsed: unknown = JSON.parse(input)
+              return Array.isArray(parsed) ? parsed : []
+            } catch { return [] }
+          }
+          const rows = result.rows.slice(0, 3).map(row => {
+            const outcome = record(record(row.result)?.outcome)
+            const targetIds = diagnosticIds(row.targetTaskIds)
+            const matchedIds = diagnosticIds(row.matchedTaskIds)
+            const tasks = Array.isArray(outcome?.tasks) ? outcome.tasks.map(record) : []
+            const waitKind = row.idempotencyKey === keys[0] ? "original"
+              : row.idempotencyKey === keys[1] ? "recovery"
+                : row.idempotencyKey === keys[2] ? "analyst" : "other"
+            return {
+              kind: waitKind,
+              status: diagnosticEnum(row.status, WAIT_DIAGNOSTIC_STATUSES) ?? "other",
+              targetCount: diagnosticBoundedCount(targetIds.length),
+              targetHasExactScout: targetIds.includes(taskId),
+              matchedCount: diagnosticBoundedCount(matchedIds.length),
+              matchedHasExactScout: matchedIds.includes(taskId),
+              outcomeStatus: outcome
+                ? diagnosticEnum(outcome.status, WAIT_DIAGNOSTIC_STATUSES) ?? "other" : "missing",
+              resultTaskCount: diagnosticBoundedCount(tasks.length),
+              resultHasCompletedExactScout: tasks.some(task => task?.taskId === taskId
+                && task.role === "scout" && task.status === "completed"),
+              suspended: row.suspendedAt instanceof Date,
+              resolved: row.resolvedAt instanceof Date,
+              consumed: row.consumedAt instanceof Date,
+            }
+          })
+          return { available: true, rowCount: diagnosticBoundedCount(result.rows.length), rows }
+        } catch {
+          return { available: false }
+        }
+      }
+      const [taskGraphDiagnostic, durableWaitDiagnostic] = await Promise.all([readTaskGraph(), readDurableWaits()])
       try {
-        const snapshot = await pool!.query<{
+        const snapshot = await diagnosticQuery<{
           taskStatus: string; attemptCount: number; failureReason: string | null; leaseExpired: boolean
           recoveryTaskRunning: boolean; recoverySessionRunnable: boolean; retryDue: boolean; rootRecoveryEligible: boolean
           latestStepStatus: string | null; latestStepAttempt: number | null
@@ -19336,15 +19425,15 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
               AND task."rootTaskId" = $5 AND task."role" = 'scout'`,
         [value.userId, value.sessionId, value.turnId, taskId, rootTaskId])
         const current = snapshot.rows[0]
-        if (!current) return { snapshotAvailable: false }
+        if (!current) return { snapshotAvailable: false, taskGraph: taskGraphDiagnostic, durableWaits: durableWaitDiagnostic }
 
-        const references = await pool!.query<{ count: number; matchesExpected: boolean }>(
+        const references = await diagnosticQuery<{ count: number; matchesExpected: boolean }>(
           `SELECT COUNT(*)::int AS "count", COALESCE(BOOL_AND(ref."sha256" = $6 AND ref."byteCount" = $7), FALSE) AS "matchesExpected"
              FROM "agent_tool_result_references" AS ref
             WHERE ref."id" = $5 AND ref."userId" = $1 AND ref."sessionId" = $2 AND ref."turnId" = $3 AND ref."taskId" = $4`,
           [value.userId, value.sessionId, value.turnId, taskId, reference.ref, reference.sha256, reference.sizeBytes],
         )
-        const dispatches = await pool!.query<{ attemptCount: number; publishedAt: Date | null; payload: unknown }>(
+        const dispatches = await diagnosticQuery<{ attemptCount: number; publishedAt: Date | null; payload: unknown }>(
           `SELECT "attemptCount", "publishedAt", "payload" FROM "agent_outbox"
             WHERE "aggregateId" = $1 AND "topic" = 'agent.subagent.dispatch' AND "idempotencyKey" = $2`,
           [value.sessionId, `subagent-dispatch:${taskId}`],
@@ -19421,6 +19510,8 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
             expectedDigestAndSize: references.rows[0]?.matchesExpected === true,
             sizeBytes: boundedWorkerDiagnosticNumber(reference.sizeBytes, 0, 10_000_000),
           },
+          taskGraph: taskGraphDiagnostic,
+          durableWaits: durableWaitDiagnostic,
           worker: {
             scoutStartedMarkerCount: Math.min(worker.output.filter(line => line.startsWith(markerPrefix)).length, 100),
             scoutSettledMarkerCount: Math.min(worker.output.filter(line => line.startsWith(settledPrefix)).length, 100),
@@ -19433,7 +19524,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
           resumeLoaderFailure: scoutHistoryResumeFailureDiagnostics(worker.output),
         }
       } catch {
-        return { snapshotAvailable: false }
+        return { snapshotAvailable: false, taskGraph: taskGraphDiagnostic, durableWaits: durableWaitDiagnostic }
       }
     }
 
