@@ -5,6 +5,7 @@ import {
 } from "@jobcopilot/shared/llm"
 import { createHarnessModelRuntime, type HarnessModelRuntime, type HarnessModelRuntimeOptions } from "./harness-model.js"
 import type { SubagentTaskRecord } from "./subagents/types.js"
+import { bindModelUsageSettingsVersion } from "./model-usage-settings-version.js"
 
 type Dependencies = Readonly<{
   loadAgentRoute: (userId: string) => Promise<WorkerAgentAiRoute>
@@ -30,16 +31,19 @@ export function createCanonicalAgentModelRouting(dependencies: Dependencies = {
   return {
     async createRootRuntime(input: { userId: string; state: { modelProfileSnapshot: unknown } }): Promise<HarnessModelRuntime> {
       const route = await dependencies.loadAgentRoute(input.userId)
-      return runtime(bindRootModelProfileSnapshot(route, input.state.modelProfileSnapshot))
+      const selected = runtime(bindRootModelProfileSnapshot(route, input.state.modelProfileSnapshot))
+      bindModelUsageSettingsVersion(selected.adapter, route)
+      return selected
     },
 
     async createChildAdapter(input: { task: SnapshotOwner }): Promise<ModelAdapter> {
       const { task } = input
-      const isScheduledPrepare = usesScheduledPrepareModel(task.role, task.taskType)
-      const config = isScheduledPrepare
-        ? await dependencies.loadAutoApplyRoute(task.userId)
-        : (await dependencies.loadAgentRoute(task.userId)).config
-      return runtime(bindModelProfileSnapshot(config, task.modelProfileSnapshot)).adapter
+      if (usesScheduledPrepareModel(task.role, task.taskType)) {
+        const config = await dependencies.loadAutoApplyRoute(task.userId)
+        return runtime(bindModelProfileSnapshot(config, task.modelProfileSnapshot)).adapter
+      }
+      const route = await dependencies.loadAgentRoute(task.userId)
+      return bindModelUsageSettingsVersion(runtime(bindModelProfileSnapshot(route.config, task.modelProfileSnapshot)).adapter, route)
     },
   }
 }

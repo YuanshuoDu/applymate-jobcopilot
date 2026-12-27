@@ -40,6 +40,42 @@ describe("Worker AI usage bridge", () => {
     expect(JSON.parse(String(fetcher.mock.calls[2]?.[1]?.body))).toEqual(expect.objectContaining({ operation: "settle", input: expect.objectContaining({ operationId: "agent-usage-1", userId: "user-1", provider: "minimax", model: "MiniMax-M3" }) }))
   })
 
+  it("accepts a matching version echo solely on authorize", async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ status: "authorized", operationId: "agent-usage-1", startProtocolVersion: 1,
+        outputReservationRequired: false, maxOutputTokens: null, modelSettingsVersion: "739" }))
+      .mockResolvedValueOnce(response({ status: "started", startProtocolVersion: 1, outputReservationRequired: false, maxOutputTokens: null }))
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://applymate.example/usage", secret: "fixture", fetch: fetcher })
+    const reservation = await authorize({ ...input, modelSettingsVersion: "739" })
+    await expect(reservation.start?.()).resolves.toBeNull()
+    const bodies = fetcher.mock.calls.map(([, options]) => JSON.parse(String(options.body)))
+    expect(bodies).toEqual([
+      { operation: "authorize", input: { ...protocolInput, modelSettingsVersion: "739" } },
+      { operation: "start", input: { ...protocolInput, operationId: "agent-usage-1" } },
+    ])
+  })
+
+  it.each([undefined, "740"])("does not start a versioned call when the broker echoes %s", async echo => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ status: "authorized", operationId: "agent-usage-1", startProtocolVersion: 1,
+        outputReservationRequired: false, maxOutputTokens: null, modelSettingsVersion: echo }))
+      .mockResolvedValueOnce(response({ status: "released" }))
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://applymate.example/usage", secret: "fixture", fetch: fetcher })
+    await expect(authorize({ ...input, modelSettingsVersion: "739" })).rejects.toMatchObject({ code: "usage_model_settings_unconfirmed" })
+    const bodies = fetcher.mock.calls.map(([, options]) => JSON.parse(String(options.body)))
+    expect(bodies).toEqual([
+      { operation: "authorize", input: { ...protocolInput, modelSettingsVersion: "739" } },
+      { operation: "release", input: protocolInput },
+    ])
+  })
+
+  it("does not write a compensating release on a definite settings-version conflict", async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ code: "model_settings_version_conflict" }, 409))
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://applymate.example/usage", secret: "fixture", fetch: fetcher })
+    await expect(authorize({ ...input, modelSettingsVersion: "739" })).rejects.toMatchObject({ code: "model_settings_version_conflict" })
+    expect(fetcher).toHaveBeenCalledOnce()
+  })
+
   it("does not accept an input field as classification opt-in", async () => {
     const fetcher = vi.fn()
       .mockResolvedValueOnce(response({ status: "authorized", operationId: "agent-usage-1", startProtocolVersion: 1, outputReservationRequired: false, maxOutputTokens: null }))

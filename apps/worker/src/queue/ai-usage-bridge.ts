@@ -17,6 +17,7 @@ type WorkerUsageCommon = {
   attemptId?: string
   requestedOutputTokens?: number
   startProtocolVersion?: 1
+  modelSettingsVersion?: string
 }
 
 type WorkerLegacyTurnOwner = { executionOwner?: never; leaseOwnerId: string; leaseVersion: number }
@@ -86,8 +87,9 @@ function endpointFromEnvironment(): string | undefined {
 }
 
 function protocolInput(input: WorkerUsageAuthorizationInput): WorkerUsageAuthorizationInput & { startProtocolVersion: 1 } {
-  const { outputBudgetClassificationVersion: ignored, ...identity } = input as WorkerUsageAuthorizationInput & { outputBudgetClassificationVersion?: unknown }
-  void ignored
+  const { outputBudgetClassificationVersion: ignored, modelSettingsVersion, ...identity } =
+    input as WorkerUsageAuthorizationInput & { outputBudgetClassificationVersion?: unknown }
+  void ignored; void modelSettingsVersion
   return { ...identity, startProtocolVersion: 1 }
 }
 
@@ -146,9 +148,11 @@ export function createWorkerUsageAuthorizer(options: WorkerUsageBridgeOptions = 
     requiredContext(input)
     if (!endpoint || !secret || typeof fetcher !== "function") throw new UsageBridgeError("usage_authorization_unavailable")
     const baseProtocolInput = protocolInput(input)
-    const authorizationInput = outputBudgetClassificationVersion === OUTPUT_BUDGET_CLASSIFICATION_VERSION
-      ? { ...baseProtocolInput, outputBudgetClassificationVersion }
-      : baseProtocolInput
+    const authorizationInput = {
+      ...baseProtocolInput,
+      ...(input.modelSettingsVersion === undefined ? {} : { modelSettingsVersion: input.modelSettingsVersion }),
+      ...(outputBudgetClassificationVersion === OUTPUT_BUDGET_CLASSIFICATION_VERSION ? { outputBudgetClassificationVersion } : {}),
+    }
     let response: Record<string, unknown>
     try {
       response = await postWorkerUsageRequest(endpoint, secret, { operation: "authorize", input: authorizationInput }, fetcher, timeoutMs,
@@ -156,6 +160,10 @@ export function createWorkerUsageAuthorizer(options: WorkerUsageBridgeOptions = 
     } catch (error: unknown) {
       if (error instanceof UsageBridgeError && error.code === "usage_broker_unavailable") await release(input).catch(() => undefined)
       throw error
+    }
+    if (input.modelSettingsVersion !== undefined && response.modelSettingsVersion !== input.modelSettingsVersion) {
+      await release(input).catch(() => undefined)
+      throw new UsageBridgeError("usage_model_settings_unconfirmed")
     }
     const operationId = response.operationId
     if (typeof operationId !== "string" || operationId.length < 1) {
