@@ -100,13 +100,10 @@ export async function createReviewedFixtureQueueWorker(queue, reviewedTransport)
 }
 async function captureMultipart(request, page, approvedAttachment, fileName, expectedFirstName) {
   const browserFileEvidence = startReviewedMultipartFileEvidence(page, approvedAttachment, fileName, MAX_BODY_BYTES)
-  void browserFileEvidence.catch(() => undefined)
   const diagnostic = Object.fromEntries(("captureThrew requestBodyBuffer requestBodyNonempty requestBodyWithinLimit multipartContentTypeValid identityContentEncoding "
     + "formParsed formFieldsValid filePartPresent fileMimeValid fileSizeNonempty fileSizeWithinLimit fileMetadataValid filePdfMagicValid attachmentNameMatches attachmentBytesMatch firstNameMatches routeProjection "
     + "browserFilePresent browserFileMimeValid browserFileSizeNonempty browserFileSizeWithinLimit browserFileNameMatches browserFileBytesMatch multipartBodyReencoded finalBodyValid").split(" ").map(key => [key, false]))
-  diagnostic.routeProjection = "unavailable"
-  diagnostic.captureStage = "request_body"
-  diagnostic.captureFailureStage = "none"
+  Object.assign(diagnostic, { routeProjection: "unavailable", captureStage: "request_body", captureFailureStage: "none" })
   try {
     const raw = request.postDataBuffer()
     diagnostic.requestBodyBuffer = Buffer.isBuffer(raw)

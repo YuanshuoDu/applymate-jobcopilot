@@ -35,7 +35,9 @@ async function selectedFileEvidence(page, expected) {
 }
 
 export function startReviewedMultipartFileEvidence(page, approvedAttachment, fileName, maxBodyBytes) {
-  return selectedFileEvidence(page, { attachmentHash: sha256(approvedAttachment), fileName, maxBodyBytes })
+  const evidence = selectedFileEvidence(page, { attachmentHash: sha256(approvedAttachment), fileName, maxBodyBytes })
+  void evidence.catch(() => undefined)
+  return evidence
 }
 
 function exactForm(form, expectedCoverLetter, expectedFirstName) {
