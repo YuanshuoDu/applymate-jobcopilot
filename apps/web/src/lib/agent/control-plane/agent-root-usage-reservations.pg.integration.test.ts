@@ -37,6 +37,7 @@ function newFixtureIdentity() {
   const suffix = randomUUID().replaceAll("-", "")
   const taskIndices = [0, 1, 2, 3, 4, 5, 6, 7, 8]
   return {
+    suffix,
     schema: `root_usage_${suffix}`,
     runtimeRole: `root_usage_runtime_${suffix}`,
     ids: {
@@ -48,7 +49,7 @@ function newFixtureIdentity() {
     operationIds: taskIndices.map(() => randomUUID()),
   }
 }
-let { schema, runtimeRole, ids, operationIds } = newFixtureIdentity()
+let { suffix, schema, runtimeRole, ids, operationIds } = newFixtureIdentity()
 let admin: PrismaClient | undefined
 let runtime: PrismaClient | undefined
 let roleCreated = false
@@ -91,6 +92,7 @@ describePg("Root output-token reservations on disposable PostgreSQL", () => {
   beforeEach(async () => {
     // Each scenario gets its own ledger, including any started or settled charges.
     const fixture = newFixtureIdentity()
+    suffix = fixture.suffix
     schema = fixture.schema
     runtimeRole = fixture.runtimeRole
     ids = fixture.ids
@@ -106,14 +108,21 @@ describePg("Root output-token reservations on disposable PostgreSQL", () => {
       `CREATE TABLE "agent_sessions" ("id" TEXT PRIMARY KEY, "userId" TEXT NOT NULL, "status" TEXT NOT NULL, UNIQUE ("id", "userId"))`,
       `CREATE TABLE "agent_turns" ("id" TEXT PRIMARY KEY, "sessionId" TEXT NOT NULL, "userId" TEXT NOT NULL, "rootTaskId" TEXT,
         "status" TEXT NOT NULL, "leaseOwnerId" TEXT NOT NULL, "leaseVersion" INTEGER NOT NULL, "leaseExpiresAt" TIMESTAMP NOT NULL,
+        "leaseStartedAt" TIMESTAMP, "source" TEXT, "executionMode" TEXT, "input" JSONB,
         UNIQUE ("id", "sessionId"), UNIQUE ("id", "sessionId", "userId"))`,
-      `CREATE TABLE "sub_agent_tasks" ("id" TEXT PRIMARY KEY, "sessionId" TEXT NOT NULL, "turnId" TEXT NOT NULL,
+      `CREATE TABLE "sub_agent_tasks" ("id" TEXT PRIMARY KEY, "userId" TEXT NOT NULL, "sessionId" TEXT NOT NULL, "turnId" TEXT NOT NULL,
         "rootTaskId" TEXT NOT NULL, "parentTaskId" TEXT, "path" TEXT NOT NULL, "depth" INTEGER NOT NULL, "role" TEXT NOT NULL, "taskType" TEXT NOT NULL,
         "status" TEXT NOT NULL, "budgetSnapshot" JSONB NOT NULL, "outputTokenReservationVersion" INTEGER,
         "interruptRequestedAt" TIMESTAMP, "attemptCount" INTEGER NOT NULL, "leaseOwner" TEXT, "leaseExpiresAt" TIMESTAMP,
         UNIQUE ("id", "sessionId"), CHECK ("outputTokenReservationVersion" IS NULL OR "outputTokenReservationVersion" = 1))`,
       `CREATE TABLE "agent_steps" ("id" TEXT PRIMARY KEY, "sessionId" TEXT NOT NULL, "turnId" TEXT NOT NULL, "taskId" TEXT,
-        "attempt" INTEGER NOT NULL, "status" TEXT NOT NULL, UNIQUE ("id", "turnId", "sessionId"))`,
+        "attempt" INTEGER NOT NULL, "status" TEXT NOT NULL, "ordinal" INTEGER NOT NULL DEFAULT 0, "startedAt" TIMESTAMP,
+        "completedAt" TIMESTAMP, "errorCode" TEXT, "modelProfileSnapshot" JSONB, "inputTokens" INTEGER NOT NULL DEFAULT 0,
+        "outputTokens" INTEGER NOT NULL DEFAULT 0, "estimatedCostUsd" DECIMAL NOT NULL DEFAULT 0,
+        "providerResponseId" TEXT, "providerConversationId" TEXT, UNIQUE ("id", "turnId", "sessionId"))`,
+      `CREATE TABLE "agent_events" ("id" TEXT PRIMARY KEY, "sessionId" TEXT NOT NULL, "turnId" TEXT NOT NULL, "taskId" TEXT,
+        "itemId" TEXT, "sequence" BIGINT NOT NULL, "type" TEXT NOT NULL, "actor" TEXT NOT NULL, "correlationId" TEXT NOT NULL,
+        "causationId" TEXT, "idempotencyKey" TEXT, "payload" JSONB NOT NULL, UNIQUE ("sessionId", "sequence"), UNIQUE ("sessionId", "idempotencyKey"))`,
       `CREATE TABLE "agent_root_usage_reservations" ("id" TEXT PRIMARY KEY, "userId" TEXT NOT NULL, "sessionId" TEXT NOT NULL,
         "turnId" TEXT NOT NULL, "rootTaskId" TEXT NOT NULL, "taskId" TEXT NOT NULL, "stepId" TEXT NOT NULL,
         "executionOwnerKind" TEXT NOT NULL, "executionOwnerId" TEXT NOT NULL, "executionOwnerVersion" INTEGER NOT NULL,
@@ -141,26 +150,29 @@ describePg("Root output-token reservations on disposable PostgreSQL", () => {
     await runtime.$executeRawUnsafe(`ALTER TABLE "agent_turns" ENABLE ROW LEVEL SECURITY`)
     await runtime.$executeRawUnsafe(`ALTER TABLE "sub_agent_tasks" ENABLE ROW LEVEL SECURITY`)
     await runtime.$executeRawUnsafe(`ALTER TABLE "agent_steps" ENABLE ROW LEVEL SECURITY`)
+    await runtime.$executeRawUnsafe(`ALTER TABLE "agent_events" ENABLE ROW LEVEL SECURITY`)
     await runtime.$executeRawUnsafe(`ALTER TABLE "agent_root_usage_reservations" ENABLE ROW LEVEL SECURITY`)
     await runtime.$executeRawUnsafe(`CREATE POLICY "sessions_tenant" ON "agent_sessions" USING ("userId" = NULLIF(current_setting('app.user_id', true), ''))`)
     await runtime.$executeRawUnsafe(`CREATE POLICY "turns_tenant" ON "agent_turns" USING ("userId" = NULLIF(current_setting('app.user_id', true), ''))`)
-    await runtime.$executeRawUnsafe(`CREATE POLICY "tasks_tenant" ON "sub_agent_tasks" USING (EXISTS (
-      SELECT 1 FROM "agent_sessions" s WHERE s."id" = "sub_agent_tasks"."sessionId"
-        AND s."userId" = NULLIF(current_setting('app.user_id', true), '')))`)
+    await runtime.$executeRawUnsafe(`CREATE POLICY "tasks_tenant" ON "sub_agent_tasks" USING (
+      "userId" = NULLIF(current_setting('app.user_id', true), '') AND EXISTS (
+        SELECT 1 FROM "agent_sessions" s WHERE s."id" = "sub_agent_tasks"."sessionId"
+          AND s."userId" = "sub_agent_tasks"."userId"))`)
     await runtime.$executeRawUnsafe(`CREATE POLICY "steps_tenant" ON "agent_steps" USING (EXISTS (SELECT 1 FROM "agent_sessions" s WHERE s."id" = "agent_steps"."sessionId" AND s."userId" = NULLIF(current_setting('app.user_id', true), '')))`)
+    await runtime.$executeRawUnsafe(`CREATE POLICY "events_tenant" ON "agent_events" USING (EXISTS (SELECT 1 FROM "agent_sessions" s WHERE s."id" = "agent_events"."sessionId" AND s."userId" = NULLIF(current_setting('app.user_id', true), '')))`)
     await runtime.$executeRawUnsafe(`CREATE POLICY "root_usage_tenant" ON "agent_root_usage_reservations"
       USING ("userId" = NULLIF(current_setting('app.user_id', true), '')) WITH CHECK ("userId" = NULLIF(current_setting('app.user_id', true), ''))`)
     await runtime.$executeRawUnsafe(`CREATE ROLE "${runtimeRole}" NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`)
     roleCreated = true
     await runtime.$executeRawUnsafe(`GRANT USAGE ON SCHEMA "${schema}" TO "${runtimeRole}"`)
-    await runtime.$executeRawUnsafe(`GRANT SELECT ON "agent_sessions", "agent_turns", "sub_agent_tasks", "agent_steps" TO "${runtimeRole}"`)
+    await runtime.$executeRawUnsafe(`GRANT SELECT ON "agent_sessions", "agent_turns", "sub_agent_tasks", "agent_steps", "agent_events" TO "${runtimeRole}"`)
     await runtime.$executeRawUnsafe(`GRANT UPDATE ("status") ON "agent_sessions", "agent_turns", "sub_agent_tasks", "agent_steps" TO "${runtimeRole}"`)
     await runtime.$executeRawUnsafe(`GRANT SELECT, INSERT, UPDATE ON "agent_root_usage_reservations" TO "${runtimeRole}"`)
     await runtime.$executeRaw`INSERT INTO "agent_sessions" ("id", "userId", "status") VALUES (${ids.session}, ${ids.user}, 'running')`
     await runtime.$executeRaw`INSERT INTO "agent_turns" ("id", "sessionId", "userId", "rootTaskId", "status", "leaseOwnerId", "leaseVersion", "leaseExpiresAt")
       VALUES (${ids.turn}, ${ids.session}, ${ids.user}, ${ids.root}, 'in_progress', 'root-worker', 1, CURRENT_TIMESTAMP + INTERVAL '10 minutes')`
-    await runtime.$executeRaw`INSERT INTO "sub_agent_tasks" ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "budgetSnapshot", "outputTokenReservationVersion", "attemptCount", "leaseOwner", "leaseExpiresAt")
-      VALUES (${ids.root}, ${ids.session}, ${ids.turn}, ${ids.root}, NULL, ${`/${ids.root}`}, 0, 'orchestrator', 'root', 'running', '{"limits":{"maxOutputTokens":100}}'::jsonb, 1, 1, 'root-worker', CURRENT_TIMESTAMP + INTERVAL '10 minutes')`
+    await runtime.$executeRaw`INSERT INTO "sub_agent_tasks" ("id", "userId", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "budgetSnapshot", "outputTokenReservationVersion", "attemptCount", "leaseOwner", "leaseExpiresAt")
+      VALUES (${ids.root}, ${ids.user}, ${ids.session}, ${ids.turn}, ${ids.root}, NULL, ${`/${ids.root}`}, 0, 'orchestrator', 'root', 'running', '{"limits":{"maxOutputTokens":100}}'::jsonb, 1, 1, 'root-worker', CURRENT_TIMESTAMP + INTERVAL '10 minutes')`
     await runtime.$executeRaw`UPDATE "agent_turns" SET "rootTaskId" = ${ids.root} WHERE "id" = ${ids.turn}`
     for (let index = 0; index < ids.tasks.length; index++) {
       const parentIndex = index < 3 ? null : index < 6 ? 0 : 1
@@ -169,8 +181,8 @@ describePg("Root output-token reservations on disposable PostgreSQL", () => {
       const path = parentIndex === null
         ? `/${ids.root}/${ids.tasks[index]}`
         : `/${ids.root}/${ids.tasks[parentIndex]}/${ids.tasks[index]}`
-      await runtime.$executeRaw`INSERT INTO "sub_agent_tasks" ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "budgetSnapshot", "attemptCount", "leaseOwner", "leaseExpiresAt")
-        VALUES (${ids.tasks[index]}, ${ids.session}, ${ids.turn}, ${ids.root}, ${parentTaskId}, ${path}, ${depth}, 'scout', 'job_discovery', 'running', '{}'::jsonb, 1, ${`worker-${index}`}, CURRENT_TIMESTAMP + INTERVAL '10 minutes')`
+      await runtime.$executeRaw`INSERT INTO "sub_agent_tasks" ("id", "userId", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "budgetSnapshot", "attemptCount", "leaseOwner", "leaseExpiresAt")
+        VALUES (${ids.tasks[index]}, ${ids.user}, ${ids.session}, ${ids.turn}, ${ids.root}, ${parentTaskId}, ${path}, ${depth}, 'scout', 'job_discovery', 'running', '{}'::jsonb, 1, ${`worker-${index}`}, CURRENT_TIMESTAMP + INTERVAL '10 minutes')`
       await runtime.$executeRaw`INSERT INTO "agent_steps" ("id", "sessionId", "turnId", "taskId", "attempt", "status")
         VALUES (${ids.steps[index]}, ${ids.session}, ${ids.turn}, ${ids.tasks[index]}, 1, 'streaming')`
     }
@@ -184,6 +196,60 @@ describePg("Root output-token reservations on disposable PostgreSQL", () => {
       await admin.$executeRawUnsafe(`DROP ROLE IF EXISTS "${runtimeRole}"`)
     }
     await admin?.$disconnect()
+  })
+
+  it("reserves and starts the exact fitted ceiling for a default-budget Root under the disposable role", async () => {
+    const sessionId = `fitted-session-${suffix}`, turnId = `fitted-turn-${suffix}`, rootId = `fitted-root-${suffix}`
+    const previous = `fitted-previous-${suffix}`, current = `fitted-current-${suffix}`, operationId = randomUUID()
+    const own = { kind: "turn" as const, leaseOwnerId: "root-worker", leaseVersion: 4 }
+    const coordinates = { userId: ids.user, sessionId, turnId, stepId: current }
+    await runtime!.$executeRaw`INSERT INTO "agent_sessions" ("id", "userId", "status") VALUES (${sessionId}, ${ids.user}, 'running')`
+    await runtime!.$executeRaw`INSERT INTO "agent_turns"
+      ("id", "sessionId", "userId", "rootTaskId", "status", "leaseOwnerId", "leaseVersion", "leaseExpiresAt", "leaseStartedAt", "source", "executionMode", "input")
+      VALUES (${turnId}, ${sessionId}, ${ids.user}, ${rootId}, 'in_progress', 'root-worker', 4, CURRENT_TIMESTAMP + INTERVAL '10 minutes',
+        CURRENT_TIMESTAMP - INTERVAL '5 minutes', 'user', 'canonical_task_graph', '{"intent":{"kind":"objective_task_graph_execution","version":1}}'::jsonb)`
+    await runtime!.$executeRaw`INSERT INTO "sub_agent_tasks"
+      ("id", "userId", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "budgetSnapshot", "outputTokenReservationVersion", "attemptCount", "leaseOwner", "leaseExpiresAt")
+      VALUES (${rootId}, ${ids.user}, ${sessionId}, ${turnId}, ${rootId}, NULL, ${`/${rootId}`}, 0, 'orchestrator', 'root', 'running', '{}'::jsonb, 1, 1, 'root-worker', CURRENT_TIMESTAMP + INTERVAL '10 minutes')`
+    await runtime!.$executeRaw`INSERT INTO "agent_steps"
+      ("id", "sessionId", "turnId", "taskId", "attempt", "status", "ordinal", "startedAt", "completedAt", "errorCode", "modelProfileSnapshot")
+      VALUES
+        (${previous}, ${sessionId}, ${turnId}, ${rootId}, 1, 'failed', 3, CURRENT_TIMESTAMP - INTERVAL '6 minutes',
+          CURRENT_TIMESTAMP - INTERVAL '2 minutes', 'model_settings_version_conflict', '{"provider":"anthropic","model":"claude-sonnet-5"}'::jsonb),
+        (${current}, ${sessionId}, ${turnId}, ${rootId}, 1, 'streaming', 5, CURRENT_TIMESTAMP - INTERVAL '1 minute', NULL, NULL,
+          '{"provider":"minimax","model":"MiniMax-M3"}'::jsonb)`
+    const events = [
+      { kind: "model.failed", key: `model-failed:${previous}`, correlation: previous, cause: null,
+        payload: { taskId: rootId, provider: "anthropic", model: "claude-sonnet-5", errorCode: "model_settings_version_conflict" } },
+      { kind: "step.completed", key: `step-failed:${previous}`, correlation: previous, cause: `fitted-event-0-${suffix}`,
+        payload: { stepId: previous, taskId: rootId, status: "failed", errorCode: "model_settings_version_conflict" } },
+      { kind: "model.started", key: `model-started:${current}`, correlation: current, cause: `fitted-event-1-${suffix}`,
+        payload: { taskId: rootId, provider: "minimax", model: "MiniMax-M3" } },
+    ]
+    for (const [index, event] of events.entries()) await runtime!.$executeRaw`INSERT INTO "agent_events"
+      ("id", "sessionId", "turnId", "taskId", "sequence", "type", "actor", "correlationId", "causationId", "idempotencyKey", "payload")
+      VALUES (${`fitted-event-${index}-${suffix}`}, ${sessionId}, ${turnId}, ${rootId}, ${index + 1}, ${event.kind}, 'orchestrator',
+        ${event.correlation}, ${event.cause}, ${`turn:${turnId}:event:${event.key}`}, ${JSON.stringify(event.payload)}::jsonb)`
+
+    const reserve = () => runtimeTransaction(ids.user, async tx => reserveRootOutputTokens(
+      tx, await lockRootUsageAdmissionScope(tx, coordinates, own),
+      { operationId, attemptId: "route-1", provider: "minimax", model: "MiniMax-M3", requestedOutputTokens: 1407, startProtocolVersion: 2 },
+    ))
+    await runtime!.$executeRaw`UPDATE "agent_events" SET "causationId" = NULL WHERE "id" = ${`fitted-event-1-${suffix}`}`
+    await expect(reserve()).rejects.toMatchObject({ code: "usage_fence_rejected" })
+    await runtime!.$executeRaw`UPDATE "agent_events" SET "causationId" = ${`fitted-event-0-${suffix}`} WHERE "id" = ${`fitted-event-1-${suffix}`}`
+    await expect(reserve()).resolves.toEqual({ required: true, maxOutputTokens: 1407 })
+
+    const start = (ceiling?: number) => runtimeTransaction(ids.user, async tx => {
+      const reservation = await findRootOutputReservation(tx, operationId, ids.user)
+      expect(reservation).toMatchObject({ stepId: current, reservedOutputTokens: 1407, outputReservationRequired: true })
+      await lockRootUsageAdmissionScope(tx, coordinates, own, reservation!)
+      return startRootOutputReservation(tx, reservation!, ceiling)
+    })
+    await expect(start()).rejects.toMatchObject({ status: 409 })
+    await expect(start(1406)).rejects.toMatchObject({ status: 409 })
+    await expect(start(1407)).resolves.toBe(1407)
+    await expect(start(1407)).rejects.toMatchObject({ code: "usage_start_replayed" })
   })
 
   it("serializes sibling reservations and retains a started unknown-usage hold under tenant RLS", async () => {

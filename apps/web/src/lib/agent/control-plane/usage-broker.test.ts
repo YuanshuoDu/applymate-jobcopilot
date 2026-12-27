@@ -14,6 +14,7 @@ vi.mock("@jobcopilot/shared/llm", async importOriginal => ({
 import { admitAiUsage, admitAiUsageInTransaction, admitWorkerAiUsage, settleAiUsage, settleAiUsageInTransaction, startAiUsage, startAiUsageInTransaction,
   type UsageAdmissionInput, type UsageBrokerDatabase, type UsageBrokerQuery, type UsageStartInput } from "./usage-broker"
 import { normalizeUsageOwner } from "./usage-owner-fence"
+import type { RootUsageReservationRef } from "./agent-root-usage-reservations"
 // Preload the Worker-only module so its first cold import does not land inside a timed assertion.
 import "./usage-model-admission"
 
@@ -28,6 +29,7 @@ function sqlText(query: unknown): string {
 
 type StoredAdmission = {
   foreignSession?: boolean; missingModelRow?: boolean
+  fittedRead?: boolean
   turn?: { leaseVersion?: number; modelProfileSnapshot?: unknown }
   child?: { attemptCount?: number; role: string; taskType: string; modelProfileSnapshot: unknown }
 }
@@ -45,6 +47,9 @@ function database(
     $queryRaw: async <T>(raw: Parameters<UsageBrokerQuery["$queryRaw"]>[0]): Promise<T> => {
       const text = sqlText(raw)
       statements.push(text)
+      if (stored.fittedRead && (text.includes('WITH recent AS') || text.includes('FROM "agent_root_usage_reservations"'))) {
+        return await tx.$queryRaw(raw) as T
+      }
       if (text.includes('"modelProfileSnapshot"')) {
         // Old broker callers can run where only the original lock columns exist.
         if (text.includes("FOR UPDATE") || (!stored.turn && !stored.child && !stored.missingModelRow)) {
@@ -71,7 +76,7 @@ function database(
       }
       if (text.includes('FROM "agent_steps"')) {
         await tx.$queryRaw(raw)
-        return [{ id: admission.stepId, taskId: owner.kind === "task" ? owner.taskId : null,
+        return [{ id: admission.stepId, taskId: owner.kind === "task" ? owner.taskId : stored.fittedRead ? rootTaskId : null,
           attempt: owner.kind === "task" ? owner.attemptCount : 1, status: "streaming" }] as T
       }
       if (text.includes("SUM(CASE WHEN")) return await tx.$queryRaw(raw) as T
@@ -99,6 +104,67 @@ function startInput(admission: UsageAdmissionInput = input): UsageStartInput {
   const identity = [admission.userId, admission.sessionId, admission.turnId, admission.stepId, ...ownerIdentity,
     admission.attemptId ?? "1", admission.featureKey, admission.provider, admission.model, 1].join("\u001f")
   return { ...admission, startProtocolVersion: 1, operationId: `agent-usage-${createHash("sha256").update(identity).digest("hex")}` }
+}
+
+const fittedInput: UsageAdmissionInput = {
+  ...input, featureKey: "autoApply", attemptId: "route-1", startProtocolVersion: 1, fittedOutput: true,
+  requestedOutputTokens: 1407, modelSettingsVersion: "739", outputBudgetClassificationVersion: 1,
+}
+
+function fittedDatabase(limited: boolean, eligible = true) {
+  let reservation: (RootUsageReservationRef & { idempotencyKey: string }) | undefined
+  let event: { id: string; userId: string; provider: string; model: string; status: string; outputReservationRequired: boolean
+    startProtocolVersion: number; credentialSource: string; providerStartedAt: Date | null; errorCode: string | null } | undefined
+  let creditChanges = 0, claims = 0, aggregateReads = 0
+  const { db } = database(async raw => {
+    const text = sqlText(raw)
+    const values = (raw as Parameters<UsageBrokerQuery["$queryRaw"]>[0]).values
+    if (text.includes("WITH recent AS")) return [{ eligible }]
+    if (text.includes('FROM "sub_agent_tasks"')) return [{ id: "root-1" }]
+    if (text.includes('SUM("actualOutputTokens")')) { aggregateReads++; return [{ settled: 64, active: 0 }] }
+    if (text.includes('FROM "agent_root_usage_reservations" AS r')) return []
+    if (text.includes('FROM "agent_root_usage_reservations"')) {
+      return reservation && reservation.id === values[0] && reservation.userId === values[1] ? [{ ...reservation }] : []
+    }
+    if (text.includes('INSERT INTO "agent_root_usage_reservations"')) {
+      const [id, userId, sessionId, turnId, rootTaskId, taskId, stepId, executionOwnerKind, executionOwnerId,
+        executionOwnerVersion, attempt, attemptId, provider, model, outputReservationRequired, reservedOutputTokens, idempotencyKey] = values
+      reservation = { id, userId, sessionId, turnId, rootTaskId, taskId, stepId, executionOwnerKind, executionOwnerId,
+        executionOwnerVersion, attempt, attemptId, provider, model, outputReservationRequired, reservedOutputTokens, idempotencyKey,
+        status: "reserved", actualOutputTokens: null, outcomeStatus: null, errorCode: null } as typeof reservation
+      return []
+    }
+    if (text.includes('UPDATE "agent_root_usage_reservations" SET "status"')) {
+      if (!reservation || reservation.id !== values[0] || reservation.status !== "reserved") return []
+      if (text.includes("SET \"status\" = 'released'")) { reservation.status = "released"; return [] }
+      if (text.includes("NOT starts_with")) {
+        if (reservation.idempotencyKey.startsWith(String(values[1]))) return []
+      } else if (reservation.idempotencyKey !== values[1] || !reservation.outputReservationRequired ||
+          reservation.reservedOutputTokens < 1 || reservation.reservedOutputTokens > Number(values[2])) return []
+      reservation.status = "started"
+      return [{ reservedOutputTokens: reservation.reservedOutputTokens }]
+    }
+    if (text.includes("FROM ai_usage_events")) return event?.id === values[0] ? [{ ...event }] : []
+    if (text.includes("INSERT INTO ai_usage_events")) {
+      const [id, userId, ,provider, model, outputReservationRequired, errorCode, credentialSource, startProtocolVersion] = values
+      event = { id, userId, provider, model, status: "reserved", outputReservationRequired, startProtocolVersion, credentialSource,
+        providerStartedAt: null, errorCode } as typeof event
+      return [{ id }]
+    }
+    if (text.includes("UPDATE ai_usage_events SET provider_started_at") && event) {
+      event.providerStartedAt = new Date()
+      claims++
+      return [{ id: event.id }]
+    }
+    if (text.includes("UPDATE ai_usage_events SET status = 'released'") && event) { event.status = "released"; return [] }
+    if (text.includes("UPDATE ai_budgets SET used")) {
+      creditChanges += text.includes("GREATEST") ? -1 : 1
+      return [{ used: 1, userId: input.userId }]
+    }
+    return []
+  }, true, fittedInput, true, { budgetSnapshot: limited ? { limits: { maxOutputTokens: 768 } } : {}, outputTokenReservationVersion: 1 },
+  { fittedRead: true, turn: { modelProfileSnapshot: {} } })
+  return { db, inspect: () => ({ reservation, event, creditChanges, claims, aggregateReads }) }
 }
 
 type StartFenceState = Partial<{
@@ -174,6 +240,70 @@ function startDatabase(start: UsageStartInput, required = false, fence: StartFen
 
 describe("AI usage broker", () => {
   beforeEach(() => mocked.getEffectiveEntitlements.mockReset())
+
+  it.each([{ limited: false, grant: 1407 }, { limited: true, grant: 704 }])
+    ("persists and starts exactly one fitted attempt with cap $grant", async ({ limited, grant }) => {
+    mocked.getEffectiveEntitlements.mockResolvedValue({ limits: { ai_credits: 50 } })
+    mocked.loadAgentRoute.mockResolvedValue({ source: "agent", settingsVersion: "739", config: {
+      provider: input.provider, model: input.model, credentialSource: "user", apiKey: "fixture",
+    } })
+    const { db, inspect } = fittedDatabase(limited)
+    const { fittedOutput: _mode, ...ordinaryInput } = fittedInput
+    const authorized = await admitWorkerAiUsage(db, fittedInput)
+    expect(authorized).toEqual({ operationId: startInput(ordinaryInput).operationId, startProtocolVersion: 2,
+      outputReservationRequired: true, maxOutputTokens: grant, modelSettingsVersion: "739" })
+    expect(inspect()).toMatchObject({ aggregateReads: limited ? 1 : 0, creditChanges: 1, claims: 0,
+      reservation: { id: authorized.operationId, outputReservationRequired: true, reservedOutputTokens: grant, status: "reserved",
+        idempotencyKey: `fitted-output:2:${authorized.operationId}:1407` },
+      event: { id: authorized.operationId, startProtocolVersion: 1, outputReservationRequired: true, credentialSource: "user" } })
+    await expect(admitWorkerAiUsage(db, ordinaryInput)).rejects.toMatchObject({ code: "usage_attempt_in_flight" })
+    await expect(admitWorkerAiUsage(db, { ...fittedInput, requestedOutputTokens: 1408 })).rejects.toMatchObject({ code: "usage_attempt_in_flight" })
+    const normalStart = startInput(ordinaryInput)
+    const fittedStart = { ...normalStart, fittedOutput: true as const }
+    await expect(startAiUsage(db, normalStart)).rejects.toMatchObject({ status: 409 })
+    await expect(startAiUsage(db, { ...fittedStart, requestedOutputTokens: 1408 })).rejects.toMatchObject({ status: 409 })
+    const { executionOwner: _executionOwner, ...wrongLease } = fittedStart
+    await expect(startAiUsage(db, { ...wrongLease, leaseOwnerId: "worker-1", leaseVersion: 99 })).rejects.toMatchObject({ status: 409 })
+    await expect(startAiUsage(db, { ...fittedStart, stepId: "other-step" })).rejects.toMatchObject({ status: 409 })
+    expect(inspect()).toMatchObject({ creditChanges: 1, claims: 0, reservation: { status: "reserved" } })
+    await expect(startAiUsage(db, fittedStart)).resolves.toEqual({ startProtocolVersion: 2, outputReservationRequired: true, maxOutputTokens: grant })
+    await expect(startAiUsage(db, fittedStart)).rejects.toMatchObject({ code: "usage_start_replayed" })
+    expect(inspect()).toMatchObject({ creditChanges: 1, claims: 1, reservation: { status: "started" } })
+  })
+
+  it("uses the v1 lifecycle to release a fitted authorization and blocks fitted start against an ordinary reservation", async () => {
+    mocked.getEffectiveEntitlements.mockResolvedValue({ limits: { ai_credits: 50 } })
+    mocked.loadAgentRoute.mockResolvedValue({ source: "agent", settingsVersion: "739", config: {
+      provider: input.provider, model: input.model, credentialSource: "user", apiKey: "fixture",
+    } })
+    const fitted = fittedDatabase(false)
+    const { fittedOutput: _mode, ...ordinaryInput } = fittedInput
+    const start = startInput(ordinaryInput)
+    await admitWorkerAiUsage(fitted.db, fittedInput)
+    await settleAiUsage(fitted.db, { ...ordinaryInput, status: "released" })
+    expect(fitted.inspect()).toMatchObject({ creditChanges: 0, reservation: { status: "released" }, event: { status: "released" } })
+
+    const ordinary = fittedDatabase(false)
+    await expect(admitWorkerAiUsage(ordinary.db, ordinaryInput)).resolves.toMatchObject({
+      startProtocolVersion: 1, outputReservationRequired: false, maxOutputTokens: null,
+    })
+    await expect(admitWorkerAiUsage(ordinary.db, fittedInput)).rejects.toMatchObject({ code: "usage_attempt_in_flight" })
+    await expect(startAiUsage(ordinary.db, { ...start, fittedOutput: true })).rejects.toMatchObject({ status: 409 })
+    await expect(startAiUsage(ordinary.db, start)).resolves.toEqual({ startProtocolVersion: 1, outputReservationRequired: false, maxOutputTokens: null })
+    expect(ordinary.inspect()).toMatchObject({ claims: 1, creditChanges: 1 })
+  })
+
+  it("requires the closed prior Step before reserving fitted output and denies stale model settings", async () => {
+    mocked.getEffectiveEntitlements.mockResolvedValue({ limits: { ai_credits: 50 } })
+    mocked.loadAgentRoute.mockResolvedValue({ source: "agent", settingsVersion: "739", config: {
+      provider: input.provider, model: input.model, credentialSource: "user", apiKey: "fixture",
+    } })
+    const { db, inspect } = fittedDatabase(false, false)
+    await expect(admitWorkerAiUsage(db, fittedInput)).rejects.toMatchObject({ code: "usage_fence_rejected" })
+    await expect(admitWorkerAiUsage(db, { ...fittedInput, modelSettingsVersion: "738" })).rejects.toMatchObject({ code: "model_settings_version_conflict" })
+    await expect(admitAiUsage(db, fittedInput)).rejects.toMatchObject({ code: "usage_fence_rejected" })
+    expect(inspect()).toMatchObject({ reservation: undefined, event: undefined, claims: 0, creditChanges: 0 })
+  })
 
   it("claims a non-output-reserved provider start once and refuses release after that claim", async () => {
     const start = startInput()

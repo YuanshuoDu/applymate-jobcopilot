@@ -31,10 +31,41 @@ describe("internal agent runtime usage route", () => {
     mocks.startAiUsage.mockResolvedValue({ startProtocolVersion: 1, outputReservationRequired: true, maxOutputTokens: 128 })
   })
 
+  it("normalizes fitted authorize and start to the canonical ledger protocol with the original ceiling", async () => {
+    const request = (operation: string, input: unknown) => new Request("http://localhost", { method: "POST",
+      headers: { "x-agent-worker-secret": "secret", "content-type": "application/json" }, body: JSON.stringify({ operation, input }) }) as never
+    const fitted = { ...admission, featureKey: "autoApply", attemptId: "route-1", requestedOutputTokens: 1407, startProtocolVersion: 2 }
+    const grant = { startProtocolVersion: 2, outputReservationRequired: true, maxOutputTokens: 704 }
+    mocks.admitWorkerAiUsage.mockResolvedValue({ ...grant, operationId: "agent-usage-fitted", modelSettingsVersion: "739" })
+    mocks.startAiUsage.mockResolvedValue(grant)
+
+    const authorized = await POST(request("authorize", { ...fitted, modelSettingsVersion: "739" }))
+    await expect(authorized.json()).resolves.toMatchObject({ status: "authorized", ...grant, modelSettingsVersion: "739" })
+    expect(mocks.admitWorkerAiUsage).toHaveBeenCalledWith(expect.anything(), { ...fitted, modelSettingsVersion: "739", startProtocolVersion: 1, fittedOutput: true })
+    const started = await POST(request("start", { ...fitted, operationId: "agent-usage-fitted" }))
+    await expect(started.json()).resolves.toEqual({ status: "started", ...grant })
+    expect(mocks.startAiUsage).toHaveBeenCalledWith(expect.anything(), { ...fitted, operationId: "agent-usage-fitted", startProtocolVersion: 1, fittedOutput: true })
+  })
+
+  it("admits fitted wire only for the exact root authorize or start request", async () => {
+    const fitted = { ...admission, featureKey: "autoApply", attemptId: "route-1", requestedOutputTokens: 1407, startProtocolVersion: 2 }
+    const request = (operation: string, input: unknown) => new Request("http://localhost", { method: "POST",
+      headers: { "x-agent-worker-secret": "secret", "content-type": "application/json" }, body: JSON.stringify({ operation, input }) }) as never
+    expect((await POST(request("authorize", fitted))).status).toBe(400)
+    expect((await POST(request("authorize", { ...fitted, modelSettingsVersion: "739", requestedOutputTokens: 0 }))).status).toBe(400)
+    expect((await POST(request("start", { ...fitted, requestedOutputTokens: undefined, operationId: "agent-usage-fitted" }))).status).toBe(400)
+    expect((await POST(request("release", fitted))).status).toBe(400)
+    expect((await POST(request("settle", fitted))).status).toBe(400)
+    expect(mocks.resolveAiAccess).not.toHaveBeenCalled()
+    expect(mocks.admitWorkerAiUsage).not.toHaveBeenCalled()
+    expect(mocks.startAiUsage).not.toHaveBeenCalled()
+    expect(mocks.settleAiUsage).not.toHaveBeenCalled()
+  })
+
   it("authenticates the Worker and sends only the usage identity to locked admission", async () => {
     const response = await POST(new Request("http://localhost/api/internal/agent-runtime/usage", {
       method: "POST", headers: { "x-agent-worker-secret": "secret", "content-type": "application/json" },
-      body: JSON.stringify({ operation: "authorize", input: { ...admission, credentialSource: "user", route: "agent",
+      body: JSON.stringify({ operation: "authorize", input: { ...admission, fittedOutput: true, credentialSource: "user", route: "agent",
         taskType: "scheduled_application_prepare", role: "prepare", modelProfileSnapshot: { model: "other-model" } } }),
     }) as never)
     expect(response.status).toBe(200)

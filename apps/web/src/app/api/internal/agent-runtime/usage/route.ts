@@ -7,16 +7,18 @@ import {
   settleAiUsage,
   UsageBrokerError,
   type UsageAdmissionInput,
+  type UsageReleaseInput,
   type UsageStartInput,
   type UsageSettlementInput,
 } from "@/lib/agent/control-plane/usage-broker"
+import { FITTED_OUTPUT_START_PROTOCOL_VERSION, validOutputCeiling } from "@/lib/agent/control-plane/fitted-root-output-reservation"
 import { OUTPUT_BUDGET_CLASSIFICATION_VERSION } from "@/lib/agent/control-plane/root-output-budget-classification"
 import type { UsageExecutionOwner } from "@/lib/agent/control-plane/usage-owner-fence"
 
 type RequestBody =
   | { operation: "authorize"; input: UsageAdmissionInput }
   | { operation: "start"; input: UsageStartInput }
-  | { operation: "release"; input: UsageAdmissionInput }
+  | { operation: "release"; input: UsageReleaseInput }
   | { operation: "settle"; input: UsageSettlementInput }
 
 function authorized(request: NextRequest): boolean {
@@ -69,45 +71,43 @@ function parseInput(value: unknown): RequestBody | null {
   if (!row || (row.operation !== "authorize" && row.operation !== "start" && row.operation !== "settle" && row.operation !== "release")) return null
   const input = record(row.input)
   if (!input || !text(input.userId) || !text(input.provider) || !text(input.model)) return null
+  const fitted = input.startProtocolVersion === FITTED_OUTPUT_START_PROTOCOL_VERSION
+  if (fitted && (row.operation === "release" || row.operation === "settle")) return null
   const hasBudgetClassificationVersion = Object.prototype.hasOwnProperty.call(input, "outputBudgetClassificationVersion")
   if (hasBudgetClassificationVersion && (row.operation !== "authorize" ||
       input.outputBudgetClassificationVersion !== OUTPUT_BUDGET_CLASSIFICATION_VERSION)) return null
   const modelSettingsVersion = input.modelSettingsVersion
   if (Object.hasOwn(input, "modelSettingsVersion") && (row.operation !== "authorize" ||
       typeof modelSettingsVersion !== "string" || !/^[1-9][0-9]{0,9}$/.test(modelSettingsVersion))) return null
-  if (row.operation === "start") {
+  if (row.operation !== "settle") {
     const owner = parseOwner(input)
-    if (!text(input.operationId) || input.startProtocolVersion !== 1 || !text(input.sessionId) || !text(input.turnId) || !text(input.stepId) || !text(input.featureKey) || !owner ||
-        (Object.prototype.hasOwnProperty.call(input, "requestedOutputTokens") &&
-          (!Number.isSafeInteger(input.requestedOutputTokens) || Number(input.requestedOutputTokens) < 1 || Number(input.requestedOutputTokens) > 2_147_483_647))) return null
-    return { operation: "start", input: {
-      operationId: input.operationId, userId: input.userId, sessionId: input.sessionId, turnId: input.turnId, stepId: input.stepId, ...owner,
-      featureKey: input.featureKey, provider: input.provider, model: input.model,
-      startProtocolVersion: 1,
-      ...(text(input.attemptId) ? { attemptId: input.attemptId } : {}),
-      ...(Object.prototype.hasOwnProperty.call(input, "requestedOutputTokens") ? { requestedOutputTokens: Number(input.requestedOutputTokens) } : {}),
-    } }
-  }
-  if (row.operation === "authorize" || row.operation === "release") {
-    const owner = parseOwner(input)
-    if ((Object.prototype.hasOwnProperty.call(input, "startProtocolVersion") && input.startProtocolVersion !== 1) ||
-        !text(input.sessionId) || !text(input.turnId) || !text(input.stepId) || !text(input.featureKey) || !owner) return null
-    if (Object.prototype.hasOwnProperty.call(input, "requestedOutputTokens") &&
-        (!Number.isSafeInteger(input.requestedOutputTokens) || Number(input.requestedOutputTokens) < 1 || Number(input.requestedOutputTokens) > 2_147_483_647)) return null
+    const version = input.startProtocolVersion, requested = input.requestedOutputTokens
+    if (!text(input.sessionId) || !text(input.turnId) || !text(input.stepId) || !text(input.featureKey) || !owner ||
+        (Object.hasOwn(input, "startProtocolVersion") && version !== 1 && !fitted) ||
+        (Object.hasOwn(input, "requestedOutputTokens") && !validOutputCeiling(requested))) return null
+    if (fitted && ("executionOwner" in owner || input.featureKey !== "autoApply" ||
+        input.attemptId !== "route-1" || !validOutputCeiling(requested) ||
+        (row.operation === "authorize" && typeof modelSettingsVersion !== "string"))) return null
     const commonInput = {
       userId: input.userId, sessionId: input.sessionId, turnId: input.turnId, stepId: input.stepId,
       featureKey: input.featureKey,
       provider: input.provider, model: input.model, ...(text(input.attemptId) ? { attemptId: input.attemptId } : {}),
-      ...(input.startProtocolVersion === 1 ? { startProtocolVersion: 1 as const } : {}),
-      ...(Object.prototype.hasOwnProperty.call(input, "requestedOutputTokens") ? { requestedOutputTokens: Number(input.requestedOutputTokens) } : {}),
+      ...(validOutputCeiling(requested) ? { requestedOutputTokens: requested } : {}),
+    }
+    if (row.operation === "start") {
+      if (!text(input.operationId) || (version !== 1 && !fitted)) return null
+      return { operation: "start", input: { ...commonInput, ...owner, operationId: input.operationId,
+        startProtocolVersion: 1, ...(fitted ? { fittedOutput: true as const } : {}) } }
     }
     if (row.operation === "authorize") return { operation: "authorize", input: {
       ...commonInput, ...owner,
+      ...(version === 1 || fitted ? { startProtocolVersion: 1 as const } : {}),
+      ...(fitted ? { fittedOutput: true as const } : {}),
       ...(typeof modelSettingsVersion === "string" ? { modelSettingsVersion } : {}),
       ...(input.outputBudgetClassificationVersion === OUTPUT_BUDGET_CLASSIFICATION_VERSION
         ? { outputBudgetClassificationVersion: OUTPUT_BUDGET_CLASSIFICATION_VERSION } : {}),
     } }
-    return { operation: "release", input: { ...commonInput, ...owner } }
+    return { operation: "release", input: { ...commonInput, ...owner, status: "released", ...(version === 1 ? { startProtocolVersion: 1 as const } : {}) } }
   }
   if (!text(input.operationId) || (input.status !== "success" && input.status !== "error") ||
       !Object.prototype.hasOwnProperty.call(input, "inputTokens") || !nullableUsage(input.inputTokens, true) ||
@@ -139,7 +139,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       return NextResponse.json({ status: "settled" })
     }
     if (body.operation === "release") {
-      await settleAiUsage(db, { ...body.input, status: "released" })
+      await settleAiUsage(db, body.input)
       return NextResponse.json({ status: "released" })
     }
     if (body.operation === "start") {

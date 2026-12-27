@@ -1,6 +1,6 @@
 import type { HarnessModelRequest, ModelAdapter, ModelUsage } from "@jobcopilot/agent-model"
 import { hasSharedAiPrice } from "@jobcopilot/shared"
-import { resolveStartedOutput, settleWorkerUsage, UsageBridgeError, type WorkerUsageAuthorization, type WorkerUsageAuthorizationInput, type WorkerUsageSettlementInput } from "../queue/ai-usage-bridge.js"
+import { FITTED_OUTPUT_START_PROTOCOL_VERSION, resolveStartedOutput, settleWorkerUsage, UsageBridgeError, type WorkerUsageAuthorization, type WorkerUsageAuthorizationInput, type WorkerUsageSettlementInput } from "../queue/ai-usage-bridge.js"
 import { bindRefreshedRootOutputFit } from "./harness-model-admission.js"
 import type { HarnessModelRuntime } from "./harness-model.js"
 import type { TurnLease } from "./turns/lease.js"
@@ -117,6 +117,7 @@ export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, a
       const authorizeRoute = async (route: HarnessPreProviderRoute, fittedOutputTokens?: number): Promise<Attempt> => {
         if (request.signal.aborted) throw interrupted()
         const key = routeKey(route)
+        if (active?.locallyFittedOutput && routeKey(active.route) !== key) throw new UsageBridgeError("usage_attempt_conflict")
         let attempt = attempts.get(key)
         if (!attempt) {
           attempt = { route, requestedOutputTokens: fittedOutputTokens ?? request.maxOutputTokens ?? route.defaultMaxOutputTokens,
@@ -128,12 +129,12 @@ export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, a
           await settle(active, { status: "error", inputTokens: active.inputTokens, outputTokens: active.outputTokens, estimatedCostUsd: active.estimatedCostUsd, errorCode: "provider_rerouted" })
         }
         active = attempt
-        const { requestedOutputTokens } = attempt
+        const { requestedOutputTokens, locallyFittedOutput } = attempt
         attempt.authorizationPromise ??= Promise.resolve().then(() => authorize({
           userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, stepId: requestStepId(request),
           leaseOwnerId: lease.ownerId, leaseVersion: lease.leaseVersion, featureKey: "autoApply",
           provider: route.provider, model: route.model, attemptId: "route-1", ...modelUsageSettingsVersionInput(adapter),
-          ...(requestedOutputTokens == null ? {} : { requestedOutputTokens }),
+          ...(requestedOutputTokens == null ? {} : { requestedOutputTokens }), ...(locallyFittedOutput ? { startProtocolVersion: FITTED_OUTPUT_START_PROTOCOL_VERSION } : {}),
         })).then(value => { attempt!.authorization = value; return value })
         await attempt.authorizationPromise
         if (request.signal.aborted) throw interrupted()
@@ -244,7 +245,5 @@ export function modelWithUsage(runtime: HarnessModelRuntime, lease: TurnLease, a
 }
 
 export function defaultAuthorization(): never {
-  const error = new Error("usage_authorization_unavailable")
-  Object.assign(error, { code: "usage_authorization_unavailable" })
-  throw error
+  throw Object.assign(new Error("usage_authorization_unavailable"), { code: "usage_authorization_unavailable" })
 }
