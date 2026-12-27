@@ -1,11 +1,14 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
 import { existsSync } from "node:fs"
 import { PrismaClient } from "@prisma/client"
 import { fileURLToPath } from "node:url"
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { setObjectivePlanningPersonaFactConsent } from "@/lib/persona-facts"
-import { OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT } from "@jobcopilot/shared"
+import {
+  OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT, canonicalJson,
+  parseObjectivePlanningPersonaOverflowPayload, parseObjectivePlanningPersonaSnapshotPayload,
+} from "@jobcopilot/shared"
 import { readObjectivePlanningPersonaSnapshot } from "./objective-planning-persona-snapshot-read"
 
 declare global {
@@ -121,12 +124,63 @@ async function outboxCount(sessionId: string): Promise<number> {
     AND "idempotencyKey" LIKE 'agent-event:agent-objective-planning-persona-%'`, [sessionId])
   return Number(rows.rows[0]?.count ?? 0)
 }
-async function routeGet(userId: string, sessionId: string): Promise<Response> {
+type RouteDiagnosticCase = "owner" | "foreign" | "damaged"
+async function routeGet(userId: string, sessionId: string, caseName: RouteDiagnosticCase): Promise<Response> {
   routeMocks.userId = userId
   routeMocks.requireAuth.mockResolvedValue({ userId })
   const { GET } = await import("../../../app/api/agent/sessions/[id]/persona-memory/route")
-  return GET(new Request(`http://localhost/api/agent/sessions/${sessionId}/persona-memory`) as never,
-    { params: Promise.resolve({ id: sessionId }) })
+  const report = (routeReturned: boolean) => console.error("[persona-memory-route-proxy-diagnostic]", JSON.stringify({ case: caseName, routeReturned,
+    copiedDatabaseAssigned: routeMocks.database !== undefined && routeMocks.database !== null,
+    proxyTransactionIsFunction: typeof Reflect.get(routeMocks.databaseProxy, "$transaction") === "function", prismaTransactionIsFunction: typeof prisma.$transaction === "function" }))
+  try {
+    const response = await GET(new Request(`http://localhost/api/agent/sessions/${sessionId}/persona-memory`) as never,
+      { params: Promise.resolve({ id: sessionId }) })
+    if (typeof Reflect.get(routeMocks.databaseProxy, "$transaction") !== "function") report(true)
+    return response
+  } catch (error) { report(false); throw error }
+}
+
+type ReaderDiagnosticStage = "session_owner" | "event_history_bound" | "candidate_envelope" | "candidate_key" | "candidate_payload" | "candidate_history_collision" | "turn_owner" | "root_owner" | "outbox_cardinality" | "outbox_identity" | "history_collision" | "snapshot_wins" | "overflow_missing" | "overflow_result" | "none" | "diagnostic_query"
+async function reportOverflowReaderDiagnostic(fixture: Fixture): Promise<void> {
+  try {
+    const sp = `objective-planning-persona-snapshot:${fixture.sessionId}:`, op = `objective-planning-persona-overflow:${fixture.sessionId}:`
+    const [ss, es] = await Promise.all([
+      pool!.query<Record<string, unknown>>(`SELECT "id","userId" FROM "agent_sessions" WHERE "id"=$1 AND "userId"=$2 LIMIT 513`, [fixture.sessionId, fixture.userId]),
+      pool!.query<Record<string, unknown>>(`SELECT "id","sessionId","turnId","taskId","itemId","sequence","type","actor","correlationId","causationId","idempotencyKey","payload","createdAt" FROM "agent_events" WHERE "sessionId"=$1 AND ("type" IN ($2,$3) OR "idempotencyKey" LIKE $4 OR "idempotencyKey" LIKE $5) ORDER BY "sequence" ASC LIMIT 513`, [fixture.sessionId, OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT, OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, `${sp}%`, `${op}%`]),
+    ])
+    const id = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 128 && v.trim() === v
+    const rows = es.rows.map(e => {
+      const key = typeof e.idempotencyKey === "string" ? e.idempotencyKey : "", seq = typeof e.sequence === "bigint" ? e.sequence : typeof e.sequence === "string" && /^\d+$/.test(e.sequence) ? BigInt(e.sequence) : BigInt(0)
+      const kind = e.type === OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT ? "snapshot" : e.type === OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT ? "overflow" : null
+      const envelope = e.sessionId === fixture.sessionId && id(e.id) && id(e.turnId) && id(e.taskId) && e.itemId === null && e.actor === "orchestrator" && e.correlationId === e.taskId && e.causationId === null && seq > BigInt(0) && id(key)
+      const expected = kind === "snapshot" ? `${sp}v1` : kind === "overflow" && id(e.turnId) ? `${op}${e.turnId}:v1` : ""
+      const keyOk = id(e.id) && id(key) && key === expected && e.id === `agent-objective-planning-persona-${createHash("sha256").update(key).digest("hex")}`
+      let payload = e.payload
+      if (typeof payload === "string") { try { payload = JSON.parse(payload) as unknown } catch { payload = undefined } }
+      const parsed = kind === "snapshot" ? parseObjectivePlanningPersonaSnapshotPayload(payload) !== null : kind === "overflow" && parseObjectivePlanningPersonaOverflowPayload(payload) !== null
+      return { e, key, seq, kind, payload, envelope, keyOk, parsed }
+    })
+    const c = rows.filter(r => r.envelope && r.keyOk && r.parsed && r.kind && r.seq > BigInt(0)), sn = c.filter(r => r.kind === "snapshot"), ov = c.filter(r => r.kind === "overflow")
+    const duplicateOverflowTurn = new Set(ov.map(r => r.e.turnId)).size !== ov.length, tids = c.map(r => r.e.turnId as string), roots = c.map(r => r.e.taskId as string)
+    const [ts, rs, os] = await Promise.all([
+      pool!.query<Record<string, unknown>>(`SELECT t."id",t."sessionId",t."userId",t."source",t."executionMode",t."rootTaskId" FROM "agent_turns" t WHERE t."sessionId"=$1 AND t."userId"=$2 AND EXISTS (SELECT 1 FROM unnest($3::text[],$4::text[]) c("tid","rid") WHERE t."id"=c."tid" AND t."rootTaskId"=c."rid") LIMIT 513`, [fixture.sessionId, fixture.userId, tids, roots]),
+      pool!.query<Record<string, unknown>>(`SELECT r."id",r."sessionId",r."turnId",r."rootTaskId",r."parentTaskId",r."role",r."taskType" FROM "sub_agent_tasks" r WHERE r."sessionId"=$1 AND EXISTS (SELECT 1 FROM unnest($2::text[],$3::text[],$4::text[]) c("rid","tid","rtid") WHERE r."id"=c."rid" AND r."turnId"=c."tid" AND r."rootTaskId"=c."rtid" AND r."parentTaskId" IS NULL AND r."role"='orchestrator' AND r."taskType"='root') LIMIT 513`, [fixture.sessionId, roots, tids, roots]),
+      pool!.query<Record<string, unknown>>(`SELECT "id","topic","aggregateId","idempotencyKey","payload" FROM "agent_outbox" WHERE "aggregateId"=$1 AND ("idempotencyKey" LIKE $2 OR "id" LIKE $3) LIMIT 513`, [fixture.sessionId, "agent-event:agent-objective-planning-persona-%", "agent-outbox-agent-objective-planning-persona-%"]),
+    ])
+    const turnOk = c.length === ts.rows.length && c.every(({ e }) => ts.rows.some(r => r.id === e.turnId && r.sessionId === fixture.sessionId && r.userId === fixture.userId && r.rootTaskId === e.taskId && r.source === "user" && r.executionMode === "canonical_task_graph"))
+    const rootOk = c.length === rs.rows.length && c.every(({ e }) => rs.rows.some(r => r.id === e.taskId && r.sessionId === fixture.sessionId && r.turnId === e.turnId && r.rootTaskId === e.taskId && r.parentTaskId === null && r.role === "orchestrator" && r.taskType === "root"))
+    const byKey = new Map<string, Record<string, unknown>>(os.rows.flatMap(r => typeof r.idempotencyKey === "string" ? [[r.idempotencyKey, r] as [string, Record<string, unknown>]] : []))
+    const outboxOk = os.rows.length <= 512 && os.rows.length === c.length && byKey.size === os.rows.length && c.every(({ e, key, payload, seq }) => {
+      const eventId = e.id as string, k = `agent-event:${eventId}`, outbox = byKey.get(k), expected = { eventId, sessionId: fixture.sessionId, turnId: e.turnId, taskId: e.taskId, itemId: null, sequence: seq.toString(), type: e.type, actor: "orchestrator", correlationId: e.taskId, causationId: null, idempotencyKey: key, payload }
+      try { return !!outbox && outbox.id === `agent-outbox-${eventId}` && outbox.topic === "agent.events" && outbox.aggregateId === fixture.sessionId && outbox.idempotencyKey === k && canonicalJson(outbox.payload) === canonicalJson(expected) } catch { return false }
+    })
+    const collision = new Set(ov.map(r => r.e.turnId)).size !== ov.length || sn.length > 1 || sn.some(s => ov.some(o => o.e.turnId === s.e.turnId || o.seq >= s.seq))
+    const latest = parseObjectivePlanningPersonaOverflowPayload(ov.at(-1)?.payload), outcomeOk = latest?.reason === "fact_limit" && latest.observedFactCount === 33
+    const failedStage: ReaderDiagnosticStage = ss.rows.length !== 1 ? "session_owner" : es.rows.length > 512 ? "event_history_bound" : rows.some(r => !r.envelope) ? "candidate_envelope" : rows.some(r => !r.keyOk) ? "candidate_key" : rows.some(r => !r.parsed) ? "candidate_payload" : duplicateOverflowTurn ? "candidate_history_collision" : !turnOk ? "turn_owner" : !rootOk ? "root_owner" : os.rows.length > 512 || os.rows.length !== c.length ? "outbox_cardinality" : !outboxOk ? "outbox_identity" : collision ? "history_collision" : sn.length === 1 ? "snapshot_wins" : ov.length === 0 ? "overflow_missing" : !outcomeOk ? "overflow_result" : "none"
+    console.error("[persona-memory-overflow-reader-diagnostic]", JSON.stringify({ failedStage, eventRowCount: es.rows.length, turnCount: ts.rows.length, rootCount: rs.rows.length, outboxCount: os.rows.length, sessionOwnerMatches: ss.rows.length === 1, candidateEnvelopeValid: rows.every(r => r.envelope), candidateKeyDerivedIdValid: rows.every(r => r.keyOk), sharedPayloadParserValid: rows.every(r => r.parsed), outcomeOk, turnOwnerMatches: turnOk, rootOwnerMatches: rootOk, outboxIdentityMatches: outboxOk, historyCollision: collision }))
+  } catch {
+    console.error("[persona-memory-overflow-reader-diagnostic]", JSON.stringify({ failedStage: "diagnostic_query" }))
+  }
 }
 
 describe("Web-to-Worker snapshot writer build handoff", () => {
@@ -167,11 +221,11 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
     await expect(readObjectivePlanningPersonaSnapshot(prisma, { userId: foreignUserId, sessionId })).resolves.toEqual({ kind: "not_found" })
     await expect(readObjectivePlanningPersonaSnapshot(prisma, { userId, sessionId: `missing-${randomUUID()}` })).resolves.toEqual({ kind: "not_found" })
 
-    const response = await routeGet(userId, sessionId)
+    const response = await routeGet(userId, sessionId, "owner")
     expect(response.status).toBe(200)
     expect(response.headers.get("Cache-Control")).toBe("private, no-store")
     await expect(response.json()).resolves.toEqual({ snapshot: first })
-    const foreignResponse = await routeGet(foreignUserId, sessionId)
+    const foreignResponse = await routeGet(foreignUserId, sessionId, "foreign")
     expect(foreignResponse.status).toBe(404)
     expect(foreignResponse.headers.get("Cache-Control")).toBe("private, no-store")
 
@@ -199,20 +253,25 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
 
   it("reads value-free overflow and preserves it when live consent later changes", async () => {
     const userId = await createOwner("overflow"), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
-    const facts = await Promise.all(Array.from({ length: 33 }, (_, index) => seedFact(userId,
-      `objective_fact_${String(index).padStart(2, "0")}`, `PRIVATE_OBJECTIVE_FACT_${index}`, ["form_fill", "objective_planning"])))
-    const overflow = await writeWorkerSnapshot(fixture)
-    expect(overflow).toMatchObject({ kind: "overflow", reason: "fact_limit", observedFactCount: 33 })
-    const view = await readObjectivePlanningPersonaSnapshot(prisma, { userId, sessionId })
-    expect(view).toEqual({ kind: "overflow", reason: "fact_limit", observedFactCount: 33 })
-    expect(JSON.stringify(view)).not.toContain("PRIVATE_OBJECTIVE_FACT_")
-    expect(await writeWorkerSnapshot(fixture)).toEqual(overflow)
-    const currentFact = await prisma.personaFact.findUniqueOrThrow({ where: { id: facts[0]!.id } })
-    expect((await consent(userId, currentFact, false)).kind).toBe("updated")
-    expect(await writeWorkerSnapshot(fixture)).toEqual(overflow)
-    expect(await readObjectivePlanningPersonaSnapshot(prisma, { userId, sessionId })).toEqual(view)
-    expect(await eventCount(sessionId, OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT)).toBe(1)
-    expect(await outboxCount(sessionId)).toBe(1)
+    try {
+      const facts = await Promise.all(Array.from({ length: 33 }, (_, index) => seedFact(userId,
+        `objective_fact_${String(index).padStart(2, "0")}`, `PRIVATE_OBJECTIVE_FACT_${index}`, ["form_fill", "objective_planning"])))
+      const overflow = await writeWorkerSnapshot(fixture)
+      expect(overflow).toMatchObject({ kind: "overflow", reason: "fact_limit", observedFactCount: 33 })
+      const view = await readObjectivePlanningPersonaSnapshot(prisma, { userId, sessionId })
+      expect(view).toEqual({ kind: "overflow", reason: "fact_limit", observedFactCount: 33 })
+      expect(JSON.stringify(view)).not.toContain("PRIVATE_OBJECTIVE_FACT_")
+      expect(await writeWorkerSnapshot(fixture)).toEqual(overflow)
+      const currentFact = await prisma.personaFact.findUniqueOrThrow({ where: { id: facts[0]!.id } })
+      expect((await consent(userId, currentFact, false)).kind).toBe("updated")
+      expect(await writeWorkerSnapshot(fixture)).toEqual(overflow)
+      expect(await readObjectivePlanningPersonaSnapshot(prisma, { userId, sessionId })).toEqual(view)
+      expect(await eventCount(sessionId, OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT)).toBe(1)
+      expect(await outboxCount(sessionId)).toBe(1)
+    } catch (error) {
+      await reportOverflowReaderDiagnostic(fixture)
+      throw error
+    }
   })
 
   it("fails closed when the durable snapshot digest is damaged", async () => {
@@ -222,7 +281,7 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
     await pool!.query(`UPDATE "agent_events" SET "payload"=jsonb_set("payload",'{digest}',to_jsonb($2::text))
       WHERE "sessionId"=$1 AND "type"=$3`, [sessionId, "0".repeat(64), OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT])
     await expect(readObjectivePlanningPersonaSnapshot(prisma, { userId, sessionId })).resolves.toEqual({ kind: "unavailable" })
-    const response = await routeGet(userId, sessionId)
+    const response = await routeGet(userId, sessionId, "damaged")
     expect(response.status).toBe(503)
     expect(response.headers.get("Cache-Control")).toBe("private, no-store")
     const body = await response.text()
