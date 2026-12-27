@@ -196,7 +196,8 @@ const FRESH_ANALYST_STREAM_STAGES = new Set([
 ])
 const REPAIR_SCOUT_STREAM_STAGES = new Set([
   "not_started", "request_scope_check", "request_scope_rejected", "round_started", "search_tool_contract_check",
-  "search_requested", "search_receipt_check", "search_receipt_rejected", "empty_result_validated",
+  "search_requested", "search_receipt_check", "search_receipt_rejected", "independent_job_check",
+  "independent_job_rejected", "independent_job_accepted", "empty_result_validated",
   "result_payload_emitted", "completion_emitted", "unexpected_round",
 ])
 const REPAIR_SCOUT_RECEIPT_STATES = new Set([
@@ -611,6 +612,9 @@ describeWithServices("independent TaskGraph waves through production child Worke
     let repairScoutStage = "not_started"
     let repairScoutRound = 0
     let repairScoutReceiptState = "not_checked"
+    let freshScoutStage = "not_started"
+    let freshScoutRound = 0
+    let freshScoutReceiptState = "not_checked"
     let childToolsSeen = new Set<string>()
     let rootStage: RootStage = "initial_plan"
     let phase: AcceptancePhase = "service_probe"
@@ -641,7 +645,10 @@ describeWithServices("independent TaskGraph waves through production child Worke
         ...(kind === "failure" && repair2WaitFailure ? { repair2Wait: repair2WaitFailure } : {}),
         ...(kind === "failure" ? { repairScout: { stage: safeDiagnosticEnum(repairScoutStage, REPAIR_SCOUT_STREAM_STAGES),
           round: Math.min(3, Math.max(0, repairScoutRound)),
-          receipt: safeDiagnosticEnum(repairScoutReceiptState, REPAIR_SCOUT_RECEIPT_STATES) } } : {}) }))
+          receipt: safeDiagnosticEnum(repairScoutReceiptState, REPAIR_SCOUT_RECEIPT_STATES) },
+          freshScout: { stage: safeDiagnosticEnum(freshScoutStage, REPAIR_SCOUT_STREAM_STAGES),
+            round: Math.min(3, Math.max(0, freshScoutRound)),
+            receipt: safeDiagnosticEnum(freshScoutReceiptState, REPAIR_SCOUT_RECEIPT_STATES) } } : {}) }))
     }
     const diagnosticTimer = setTimeout(() => emitDiagnostic("watchdog"), 150_000)
     let testFailureObserved = false
@@ -958,16 +965,19 @@ describeWithServices("independent TaskGraph waves through production child Worke
             || (task.role !== "scout" && task.role !== "analyst")) throw new Error("Child Worker escaped exact synthetic owner/Root scope")
           let round = 0
           const repairOneScout = task.role === "scout" && task.goal === "Retry the original Dublin search once"
+          const freshIndependentScout = task.role === "scout" && task.goal === "Search synthetic Dublin roles independently"
           const searchInput = { target: "Software Engineer", location: "Dublin", page: 1, limit: 10 }
           const callId = `p3-1854-read:${task.id}:${task.attemptCount}`
           const adapter: ModelAdapter = {
             id: `p3-1854-scripted-${task.role}`, profile,
             async *stream(request: HarnessModelRequest) {
               if (repairOneScout) repairScoutStage = "request_scope_check"
+              if (freshIndependentScout) freshScoutStage = "request_scope_check"
               if (task.role === "analyst") independentAnalystStage = "request_scope_check"
               if (request.metadata.userId !== userId || request.metadata.sessionId !== sessionId
                 || request.metadata.turnId !== turnId || request.metadata.taskId !== task.id) {
                 if (repairOneScout) repairScoutStage = "request_scope_rejected"
+                if (freshIndependentScout) freshScoutStage = "request_scope_rejected"
                 if (task.role === "analyst") independentAnalystStage = "request_scope_rejected"
                 throw new Error("Child model request escaped its exact task scope")
               }
@@ -976,6 +986,10 @@ describeWithServices("independent TaskGraph waves through production child Worke
                 repairScoutRound = Math.min(3, round)
                 repairScoutStage = "round_started"
               }
+              if (freshIndependentScout) {
+                freshScoutRound = Math.min(3, round)
+                freshScoutStage = "round_started"
+              }
               if (task.role === "analyst") {
                 independentAnalystRound = Math.min(3, round)
                 independentAnalystStage = "round_started"
@@ -983,18 +997,23 @@ describeWithServices("independent TaskGraph waves through production child Worke
               if (task.role === "scout") {
                 if (round === 1) {
                   if (repairOneScout) repairScoutStage = "search_tool_contract_check"
+                  if (freshIndependentScout) freshScoutStage = "search_tool_contract_check"
                   expect(request.tools.map(tool => record(tool)?.name)).toContain("jobs.search")
                   childToolsSeen.add(`jobs.search:${task.id}`)
                   if (repairOneScout) repairScoutStage = "search_requested"
+                  if (freshIndependentScout) freshScoutStage = "search_requested"
                   yield { type: "tool_call_completed", callId, name: "jobs.search", arguments: searchInput }
                   if (repairOneScout) repairScoutStage = "completion_emitted"
+                  if (freshIndependentScout) freshScoutStage = "completion_emitted"
                   yield { type: "completed", finishReason: "tool_calls" }; return
                 }
                 if (round !== 2) {
                   if (repairOneScout) repairScoutStage = "unexpected_round"
+                  if (freshIndependentScout) freshScoutStage = "unexpected_round"
                   throw new Error("Scout Worker received an unexpected model round")
                 }
                 if (repairOneScout) repairScoutStage = "search_receipt_check"
+                if (freshIndependentScout) freshScoutStage = "search_receipt_check"
                 const pair = latestPair(request, callId), output = record(pair?.result)
                 const jobs = Array.isArray(output?.jobs) ? output.jobs.map(record) : []
                 const receiptIssue = !pair ? "missing_pair"
@@ -1003,14 +1022,22 @@ describeWithServices("independent TaskGraph waves through production child Worke
                       : output?.page !== 1 ? "page_mismatch"
                         : typeof output?.hasMore !== "boolean" ? "has_more_invalid" : null
                 if (repairOneScout) repairScoutReceiptState = receiptIssue ?? "accepted"
+                if (freshIndependentScout) freshScoutReceiptState = receiptIssue ?? "accepted"
                 if (receiptIssue || !pair || !output) {
                   if (repairOneScout) repairScoutStage = "search_receipt_rejected"
+                  if (freshIndependentScout) freshScoutStage = "search_receipt_rejected"
                   throw new Error("Scout did not observe the actual jobs.search result")
                 }
                 if (task.goal.includes("independently")) {
+                  if (freshIndependentScout) freshScoutStage = "independent_job_check"
                   const job = jobs.find(item => item?.id === jobId)
-                  if (!job || output.hasMore !== false) throw new Error("Independent Scout missed the synthetic owner job")
+                  if (!job || output.hasMore !== false) {
+                    if (freshIndependentScout) freshScoutStage = "independent_job_rejected"
+                    throw new Error("Independent Scout missed the synthetic owner job")
+                  }
+                  if (freshIndependentScout) freshScoutStage = "independent_job_accepted"
                   const evidence = { id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "greenhouse" }
+                  if (freshIndependentScout) freshScoutStage = "result_payload_emitted"
                   yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
                     candidates: [{ jobId, source: "greenhouse", url: null, evidenceIds: [evidence.id] }], evidence: [evidence],
                     summary: "Found one synthetic owner-scoped Dublin role" }) }
@@ -1022,6 +1049,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
                     candidates: [], evidence: [], summary: "No matching result on the synthetic first search page" }) }
                 }
                 if (repairOneScout) repairScoutStage = "completion_emitted"
+                if (freshIndependentScout) freshScoutStage = "completion_emitted"
                 yield { type: "completed", finishReason: "stop" }; return
               }
               if (round === 1) {
