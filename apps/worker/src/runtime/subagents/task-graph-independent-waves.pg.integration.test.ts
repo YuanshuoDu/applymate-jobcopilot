@@ -443,9 +443,11 @@ function repairWaitFailureProjection(request: HarnessModelRequest, callId: strin
   const candidateCount = criteria.find(row => row.criterionId === "candidate-count")
   const graph = graphFromRequest(request), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
   const original = nodes.find(node => node?.key === "original-scout")
-  const reportProjection = task?.taskGraphVerificationReport !== undefined ? "task_taskGraphVerificationReport"
-    : task?.verificationReport !== undefined ? "task_verificationReport"
-    : taskResult?.taskGraphVerificationReport !== undefined ? "task_result_taskGraphVerificationReport" : "missing"
+  const reportProjection = task?.taskGraphVerificationReport !== undefined && task.taskGraphVerificationReport !== null
+    ? "task_taskGraphVerificationReport"
+    : task?.verificationReport !== undefined && task.verificationReport !== null ? "task_verificationReport"
+    : taskResult?.taskGraphVerificationReport !== undefined && taskResult.taskGraphVerificationReport !== null
+      ? "task_result_taskGraphVerificationReport" : "missing"
   return {
     waitPairPresent: waitPair !== null,
     waitPairErrored: waitPair ? waitPair.isError : null,
