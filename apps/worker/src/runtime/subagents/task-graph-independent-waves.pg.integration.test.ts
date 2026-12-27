@@ -201,7 +201,8 @@ const REPAIR_SCOUT_STREAM_STAGES = new Set([
   "result_payload_emitted", "completion_emitted", "unexpected_round",
 ])
 const REPAIR_SCOUT_RECEIPT_STATES = new Set([
-  "not_checked", "accepted", "missing_pair", "wrong_tool", "tool_error", "page_mismatch", "has_more_invalid",
+  "not_checked", "accepted", "missing_pair", "missing_tool_use", "missing_tool_result", "result_content_invalid",
+  "result_parse_invalid", "wrong_tool", "tool_error", "page_mismatch", "has_more_invalid",
 ])
 const FRESH_WAIT_DIAGNOSTIC_STATUSES = new Set([
   "queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed",
@@ -1016,7 +1017,17 @@ describeWithServices("independent TaskGraph waves through production child Worke
                 if (freshIndependentScout) freshScoutStage = "search_receipt_check"
                 const pair = latestPair(request, callId), output = record(pair?.result)
                 const jobs = Array.isArray(output?.jobs) ? output.jobs.map(record) : []
-                const receiptIssue = !pair ? "missing_pair"
+                const hasToolUse = request.messages.some(message => message.role === "assistant"
+                  && message.content.some(part => part.type === "tool_use" && part.id === callId))
+                const hasToolResult = request.messages.some(message =>
+                  message.content.some(part => part.type === "tool_result" && part.toolUseId === callId))
+                const hasStringToolResult = request.messages.some(message =>
+                  message.content.some(part => part.type === "tool_result" && part.toolUseId === callId
+                    && typeof part.content === "string"))
+                const receiptIssue = !hasToolUse ? "missing_tool_use"
+                  : !hasToolResult ? "missing_tool_result"
+                    : !hasStringToolResult ? "result_content_invalid"
+                      : !pair ? "result_parse_invalid"
                   : pair.name !== "jobs.search" ? "wrong_tool"
                     : pair.isError ? "tool_error"
                       : output?.page !== 1 ? "page_mismatch"
