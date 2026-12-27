@@ -1114,6 +1114,27 @@ function multipartDiagnosticState(value: unknown, allowed: readonly string[]): s
   return typeof value === "string" && allowed.includes(value) ? value : "other"
 }
 
+type MultipartApplicationTaskStateDiagnostic = { read: "read" | "missing" | "unavailable" | "timeout"; status: string; checkpoint: string }
+async function multipartApplicationTaskStateDiagnostic(input: {
+  id: string; userId: string; sessionId: string; jobId: string; fillTurnId: string
+}): Promise<MultipartApplicationTaskStateDiagnostic> {
+  const query = testDb.applicationTask.findFirst({ where: input, select: { status: true, checkpoint: true } })
+    .then(row => ({ kind: "read" as const, row })).catch(() => ({ kind: "unavailable" as const }))
+  const timeout = new Promise<{ kind: "timeout" }>(resolve => setTimeout(() => resolve({ kind: "timeout" }), 1_000))
+  const result = await Promise.race([query, timeout])
+  if (result.kind === "timeout") return { read: "timeout", status: "missing", checkpoint: "missing" }
+  if (result.kind === "unavailable") return { read: "unavailable", status: "missing", checkpoint: "missing" }
+  if (!result.row) return { read: "missing", status: "missing", checkpoint: "missing" }
+  return {
+    read: "read",
+    status: multipartDiagnosticState(result.row.status, ["discovered", "queued", "running", "waiting_for_user", "filling",
+      "waiting_for_authorization", "submitted", "failed", "cancelled"]),
+    checkpoint: multipartDiagnosticState(result.row.checkpoint, ["prepare", "materials_ready", "form_answer_required",
+      "taskgraph_fill_queued", "form_filled", "submission_authorized", "submission_request_started", "submission_verified",
+      "submission_uncertain"]),
+  }
+}
+
 function multipartRootFailureProjection(input: {
   rootRows: readonly unknown[]; failedEvents: readonly unknown[]; userId: string; sessionId: string
   turnId: string; rootTaskId: string; turnStatus: unknown; turnError: unknown
@@ -2208,6 +2229,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     const fillScope = { id: fillTurnId, userId, sessionId }
     let nativeBound = false
     let holdTimeoutDiagnostics: Promise<[MultipartWakeDiagnostic, MultipartWakeDiagnostic]> | undefined
+    let taskStateDiagnostic: Promise<MultipartApplicationTaskStateDiagnostic> | undefined
     try {
       const pendingFill = await testDb.agentTurn.findFirstOrThrow({ where: fillScope,
         select: { status: true, executionMode: true, rootTaskId: true, leaseVersion: true } })
@@ -2255,6 +2277,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await waitLine(submitWorker, "REVIEWED_MULTIPART_FINAL_HELD").catch((error: unknown) => {
         if (error instanceof Error && error.message.startsWith("Fixture line REVIEWED_MULTIPART_FINAL_HELD missing;")) {
           holdTimeoutDiagnostics = Promise.all([atApprovalAck, captureMultipartWakeDiagnostic(wakeScope, undefined, submitWorker)])
+          taskStateDiagnostic = multipartApplicationTaskStateDiagnostic({ id: applicationTaskId, userId, sessionId, jobId, fillTurnId })
         }
         throw error
       })
@@ -2326,7 +2349,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       if (holdTimeoutDiagnostics) {
         try {
           const [approvalAck, holdTimeout] = await holdTimeoutDiagnostics
-          console.error("reviewed_multipart_wake_diagnostic " + JSON.stringify({ approvalAck, holdTimeout }))
+          const applicationTask = taskStateDiagnostic ? await taskStateDiagnostic
+            : { read: "unavailable", status: "missing", checkpoint: "missing" }
+          console.error("reviewed_multipart_wake_diagnostic " + JSON.stringify({ approvalAck, holdTimeout, applicationTask }))
         } catch { /* The original fixture timeout owns the test outcome. */ }
       }
     }
