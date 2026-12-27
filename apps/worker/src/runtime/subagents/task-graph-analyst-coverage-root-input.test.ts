@@ -1,6 +1,6 @@
 import type pg from "pg"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
-import { redactAgentEvent } from "@jobcopilot/shared"
+import { redactAgentEvent, redactSensitiveText } from "@jobcopilot/shared"
 import { describe, expect, it, vi } from "vitest"
 import { proveInheritedCoverageRepairRootInput } from "./task-graph-analyst-coverage-root-input.js"
 
@@ -41,19 +41,20 @@ describe("owned ObjectiveStart follow-up inheritance", () => {
     expect(sql).not.toMatch(/FOR (?:UPDATE|SHARE)/)
   })
 
-  it("binds the raw input and the accepted event even when its published IDs were redacted", async () => {
-    const rootInputId = "88776655-3322-4111-9999-887766554433", clientMessageId = "objective-start-887766554433"
+  it("binds the raw root UUID while preserving the exact accepted client-message projection", async () => {
+    const rootInputId = "88776655-3322-4111-9999-887766554433", clientMessageId = "objective-start-4155550100"
     const event = redactAgentEvent({ type: "input.accepted", body: "", data: { inputId: rootInputId, clientMessageId,
       delivery: "follow_up", source: "user", disposition: "started" },
-    routing: { sessionId: scope.sessionId, turnId: scope.turnId, itemId: "owned-message", taskId: null,
-      correlationId: scope.turnId, causationId: null, actor: "user", outboxTopic: "agent.session.event" } })
+    routing: { sessionId: "70463535-1444-4bba-ae3b-b80578d2dd0b", turnId: "70463535-1444-4bba-ae3b-b80578d2dd0c",
+      itemId: "45678901-4567-4def-8def-456789012345", taskId: null,
+      correlationId: "70463535-1444-4bba-ae3b-b80578d2dd0c", causationId: null, actor: "user", outboxTopic: "agent.session.event" } })
     const accepted = event.data as { inputId: string; clientMessageId: string }
-    expect(accepted.inputId).not.toBe(rootInputId)
-    expect(accepted.clientMessageId).not.toBe(clientMessageId)
+    expect(accepted.inputId).toBe(rootInputId)
+    expect(accepted.clientMessageId).toBe(redactSensitiveText(clientMessageId))
     const { client, query } = reader([{ ...anchorRow, rootInputId, clientMessageId, acceptedClientMessageId: accepted.clientMessageId }])
     expect(await proveInheritedCoverageRepairRootInput(client, scope, 3n, [{ ...first, consumedInputIds: [rootInputId] }, later]))
       .toEqual({ ...anchor, rootInputId })
-    expect(query.mock.calls[0]?.[1].at(-1)).toBe(accepted.inputId)
+    expect(query.mock.calls[0]?.[1].at(-1)).toBe(rootInputId)
     expect(query.mock.calls[0]?.[1][0]).toBe(rootInputId)
   })
 

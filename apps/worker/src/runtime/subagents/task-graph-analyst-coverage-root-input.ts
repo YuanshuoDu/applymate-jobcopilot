@@ -45,7 +45,7 @@ export async function proveInheritedCoverageRepairRootInput(
       AND origin."inputThroughSequence" BETWEEN input."acceptedSequence" AND $6::bigint
       AND $6::bigint <= session."eventSequence" LIMIT 2`,
   [rootInputId, scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, cursor.toString(),
-    JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), redactSensitiveText(rootInputId)])
+    JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), rootInputId])
 
   const anchor = rows[0]
   if (rows.length !== 1 || anchor?.rootInputId !== rootInputId || typeof anchor.acceptedEventId !== "string" || !anchor.acceptedEventId
