@@ -8,7 +8,7 @@ import {
 
 // The Worker Vitest config resolves this Web-only adapter for the cross-workspace PostgreSQL proof.
 // @ts-expect-error The Worker TypeScript project does not compile Web aliases.
-import { setObjectivePlanningPersonaFactConsent } from "@/lib/persona-facts"
+import { confirmPersonaFacts, setObjectivePlanningPersonaFactConsent } from "@/lib/persona-facts"
 import { loadOrCreateObjectivePlanningPersonaSnapshot } from "./objective-planning-persona-memory-pg.js"
 import type { TurnLease } from "../turns/lease.js"
 
@@ -177,5 +177,54 @@ describePg("objective-planning capacity and Worker snapshot on disposable Postgr
     expect(expected.kind).toBe("accepted")
     if (expected.kind !== "accepted") throw new Error("The retained single fact must remain below the Worker byte limit")
     expect(snapshot).toEqual({ kind: "accepted", projection: expected.payload.projection })
+  })
+
+  it("keeps same-value fact updates inside the exact count boundary and rejects a byte-growing update atomically", async () => {
+    const userId = await createOwner()
+    const rows = await Promise.all(Array.from({ length: OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT }, (_, index) =>
+      seedFact(userId, index, ["objective_planning"], { label: "L" })))
+    const target = rows[0]!
+    const sameValueField = { key: target.key, category: "location", label: "Preferred work region", value: target.value,
+      confidence: 1, source: "resume", updatedAt: target.updatedAt.toISOString() }
+
+    await expect(confirmPersonaFacts(userId, [sameValueField], prisma!)).resolves.toBeDefined()
+    const updated = await prisma!.personaFact.findUniqueOrThrow({ where: { id: target.id } })
+    expect(updated).toMatchObject({ id: target.id, key: target.key, category: "location", value: target.value,
+      normalizedValue: target.normalizedValue, source: "resume", allowedUses: ["objective_planning"],
+      evidence: { label: "Preferred work region" } })
+    expect(updated.updatedAt.getTime()).toBeGreaterThan(target.updatedAt.getTime())
+
+    const sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    const projectCurrentFacts = async () => {
+      const selected = await prisma!.personaFact.findMany({ where: { userId, status: "confirmed", revokedAt: null,
+        allowedUses: { has: "objective_planning" }, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+        orderBy: [{ key: "asc" }, { normalizedValue: "asc" }, { id: "asc" }],
+        select: { id: true, key: true, category: true, value: true, normalizedValue: true, source: true, evidence: true, updatedAt: true } })
+      return projectObjectivePlanningPersonaFacts(selected)
+    }
+    const expected = await projectCurrentFacts()
+    expect(expected.kind).toBe("accepted")
+    if (expected.kind !== "accepted") throw new Error("The same-value update must keep the count-boundary projection valid")
+    expect(expected.payload.projection.facts.map(fact => fact.factId)).toEqual(rows
+      .sort((left, right) => left.key.localeCompare(right.key)).map(fact => fact.id))
+    const captured = await loadOrCreateObjectivePlanningPersonaSnapshot(pool!, { scope: { userId }, lease: fixture.lease,
+      rootTaskId: fixture.rootTaskId, rootAttemptCount: 1, stepId: fixture.stepId })
+    expect(captured).toEqual({ kind: "accepted", projection: expected.payload.projection })
+
+    const beforeRejectedUpdate = await prisma!.personaFact.findUniqueOrThrow({ where: { id: target.id } })
+    const oversizedField = { ...sameValueField, label: "界".repeat(3_000) }
+    const prospective = projectObjectivePlanningPersonaFacts(expected.payload.projection.facts.map(fact => fact.factId === target.id
+      ? { id: fact.factId, key: fact.key, category: oversizedField.category, value: target.value,
+        normalizedValue: target.normalizedValue, source: oversizedField.source, evidence: { label: oversizedField.label },
+        updatedAt: beforeRejectedUpdate.updatedAt }
+      : { id: fact.factId, key: fact.key, category: fact.category, value: fact.value, normalizedValue: fact.normalizedValue,
+        source: fact.source, evidence: { label: fact.label }, updatedAt: new Date(fact.updatedAt) }))
+    expect(prospective).toMatchObject({ kind: "overflow", payload: { reason: "byte_limit" } })
+    await expect(confirmPersonaFacts(userId, [oversizedField], prisma!))
+      .rejects.toMatchObject({ code: "objective_planning_capacity_exceeded", status: 409 })
+    expect(await prisma!.personaFact.findUniqueOrThrow({ where: { id: target.id } })).toEqual(beforeRejectedUpdate)
+    expect(await projectCurrentFacts()).toEqual(expected)
+    expect(await loadOrCreateObjectivePlanningPersonaSnapshot(pool!, { scope: { userId }, lease: fixture.lease,
+      rootTaskId: fixture.rootTaskId, rootAttemptCount: 1, stepId: fixture.stepId })).toEqual(captured)
   })
 })
