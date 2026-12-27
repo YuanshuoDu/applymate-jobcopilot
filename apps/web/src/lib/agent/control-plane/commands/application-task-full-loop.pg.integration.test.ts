@@ -150,6 +150,54 @@ type PostIntentTurnEventBaseline = Readonly<{
   turnEvents: PostIntentTurnEventCounts
 }>
 
+type PostIntentEventBaselineDiagnostic = Readonly<{
+  parkRecognition: "recognized" | "not_recognized" | "missing" | "ambiguous" | "unavailable"
+  completedFillerBinding: "exact_completed" | "wrong_state" | "missing" | "ambiguous" | "mismatch" | "unavailable"
+  applicationBinding: "exact_form_filled" | "other_state" | "missing" | "mismatch" | "unavailable"
+  formBinding: "exact" | "missing" | "multiple" | "mismatch" | "unavailable"
+  approvalBinding: "exact_pending" | "other_state" | "missing" | "ambiguous" | "mismatch" | "unavailable"
+  waitBinding: "exact" | "missing" | "ambiguous" | "mismatch" | "unavailable"
+  waitState: "waiting_unconsumed" | "ready_consumed" | "other" | "missing" | "ambiguous" | "unavailable"
+  settlementReceipt: "exact" | "missing" | "multiple" | "mismatch" | "unavailable"
+  ownerMatches: "yes" | "no" | "unknown"
+  attemptMatches: "yes" | "no" | "unknown"
+}>
+const POST_INTENT_EVENT_BASELINE_DIAGNOSTIC_PREFIX = "REVIEWED_POST_INTENT_EVENT_BASELINE_DIAGNOSTIC "
+
+const POST_INTENT_EVENT_BASELINE_DIAGNOSTIC_VALUES = {
+  parkRecognition: new Set(["recognized", "not_recognized", "missing", "ambiguous", "unavailable"]),
+  completedFillerBinding: new Set(["exact_completed", "wrong_state", "missing", "ambiguous", "mismatch", "unavailable"]),
+  applicationBinding: new Set(["exact_form_filled", "other_state", "missing", "mismatch", "unavailable"]),
+  formBinding: new Set(["exact", "missing", "multiple", "mismatch", "unavailable"]),
+  approvalBinding: new Set(["exact_pending", "other_state", "missing", "ambiguous", "mismatch", "unavailable"]),
+  waitBinding: new Set(["exact", "missing", "ambiguous", "mismatch", "unavailable"]),
+  waitState: new Set(["waiting_unconsumed", "ready_consumed", "other", "missing", "ambiguous", "unavailable"]),
+  settlementReceipt: new Set(["exact", "missing", "multiple", "mismatch", "unavailable"]),
+} as const
+
+function projectPostIntentEventBaselineDiagnostic(value: unknown): PostIntentEventBaselineDiagnostic {
+  const record = jsonRecord(value)
+  const category = <K extends keyof typeof POST_INTENT_EVENT_BASELINE_DIAGNOSTIC_VALUES>(key: K) => {
+    const candidate = record?.[key]
+    return typeof candidate === "string" && POST_INTENT_EVENT_BASELINE_DIAGNOSTIC_VALUES[key].has(candidate)
+      ? candidate as PostIntentEventBaselineDiagnostic[K] : "unavailable" as PostIntentEventBaselineDiagnostic[K]
+  }
+  const ownerMatches = record?.ownerMatches
+  const attemptMatches = record?.attemptMatches
+  return {
+    parkRecognition: category("parkRecognition"),
+    completedFillerBinding: category("completedFillerBinding"),
+    applicationBinding: category("applicationBinding"),
+    formBinding: category("formBinding"),
+    approvalBinding: category("approvalBinding"),
+    waitBinding: category("waitBinding"),
+    waitState: category("waitState"),
+    settlementReceipt: category("settlementReceipt"),
+    ownerMatches: ownerMatches === true ? "yes" : ownerMatches === false ? "no" : "unknown",
+    attemptMatches: attemptMatches === true ? "yes" : attemptMatches === false ? "no" : "unknown",
+  }
+}
+
 function matchesPostIntentTurnEventBaseline(
   baseline: PostIntentTurnEventBaseline,
 ): boolean {
@@ -205,6 +253,25 @@ describe("post-intent held Turn event counts", () => {
       { ...empty, resumed: 1, failed: 1 })).toBe(false)
     expect(matchesPostIntentTurnEventCounts("published", suspendedAfterResume,
       { ...dependencyResumed, resumed: 1 })).toBe(false)
+  })
+})
+
+describe("post-intent baseline diagnostic projection", () => {
+  it("keeps only fixed categories and booleans", () => {
+    const projected = projectPostIntentEventBaselineDiagnostic({
+      parkRecognition: "recognized", completedFillerBinding: "exact_completed", applicationBinding: "exact_form_filled",
+      formBinding: "exact", approvalBinding: "exact_pending", waitBinding: "exact", waitState: "waiting_unconsumed",
+      settlementReceipt: "missing", ownerMatches: true, attemptMatches: false,
+      userId: "private-user", waitId: "private-wait", payload: { prose: "private material" },
+    })
+    expect(projected).toEqual({
+      parkRecognition: "recognized", completedFillerBinding: "exact_completed", applicationBinding: "exact_form_filled",
+      formBinding: "exact", approvalBinding: "exact_pending", waitBinding: "exact", waitState: "waiting_unconsumed",
+      settlementReceipt: "missing", ownerMatches: "yes", attemptMatches: "no",
+    })
+    expect(JSON.stringify(projected)).not.toContain("private-")
+    expect(JSON.stringify(projectPostIntentEventBaselineDiagnostic({ parkRecognition: "private detail", ownerMatches: "yes" })))
+      .not.toContain("private detail")
   })
 })
 
@@ -8317,6 +8384,116 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       turnEvents: eventCounts, dependencyResumeEvents: eventCounts.dependencyResumeEvents, waitSuspended: eventCounts.waitSuspended }
   }
 
+  async function readPostIntentEventBaselineDiagnostic(fill: ReviewedFillWitness, expectedRootTaskId: string) {
+    const unavailable = () => projectPostIntentEventBaselineDiagnostic({})
+    const { userId, sessionId, jobId, applicationTaskId, fillTurnId, fillerTaskId, fillerAttemptCount, approvalId } = fill
+    try {
+      const [turn, root, filler, scopedFillers, application, formEvents, approval, approvalCount] = await Promise.all([
+        testDb.agentTurn.findUnique({ where: { id: fillTurnId }, select: { id: true, userId: true, sessionId: true,
+          status: true, rootTaskId: true, leaseOwnerId: true, leaseStartedAt: true, leaseExpiresAt: true, completedAt: true } }),
+        testDb.subAgentTask.findUnique({ where: { id: expectedRootTaskId }, select: { id: true, rootTaskId: true,
+          sessionId: true, turnId: true, parentTaskId: true, role: true, taskType: true, depth: true, attemptCount: true,
+          status: true, leaseOwner: true, leaseExpiresAt: true, completedAt: true, result: true, session: { select: { userId: true } } } }),
+        testDb.subAgentTask.findUnique({ where: { id: fillerTaskId }, select: { id: true, sessionId: true, turnId: true,
+          rootTaskId: true, parentTaskId: true, role: true, taskType: true, attemptCount: true, status: true,
+          completedAt: true, leaseOwner: true, leaseExpiresAt: true, interruptRequestedAt: true, closedAt: true,
+          nextAttemptAt: true, failureReason: true } }),
+        testDb.subAgentTask.findMany({ where: { sessionId, turnId: fillTurnId, rootTaskId: expectedRootTaskId,
+          parentTaskId: expectedRootTaskId, role: "application_filler" }, take: 2, select: { id: true } }),
+        testDb.applicationTask.findUnique({ where: { id: applicationTaskId }, select: { id: true, userId: true,
+          sessionId: true, jobId: true, fillTurnId: true, fillTurnSessionId: true, fillTurnUserId: true,
+          status: true, checkpoint: true, workerTaskId: true, question: true } }),
+        testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId, type: "form_filled", actor: "worker" },
+          take: 2, select: { actor: true, data: true } }),
+        testDb.agentApproval.findUnique({ where: { id: approvalId },
+          select: { id: true, userId: true, sessionId: true, jobId: true, taskId: true, turnId: true,
+            type: true, status: true, decidedAt: true, consumedAt: true } }),
+        testDb.agentApproval.count({ where: { userId, sessionId, type: "submit_application" } }),
+      ])
+      const rootResult = jsonRecord(root?.result), waitId = jsonString(rootResult, "waitId")
+      const [waits, receipts] = await Promise.all([
+        waitId ? testDb.agentWaitCondition.findMany({ where: { id: waitId }, take: 2, select: { id: true, userId: true,
+          sessionId: true, turnId: true, parentTaskId: true, status: true, targetTaskIds: true, matchedTaskIds: true,
+          resolvedAt: true, consumedAt: true, deadlineAt: true, stepId: true } }) : Promise.resolve([]),
+        testDb.applicationTaskEvent.findMany({ where: { taskId: applicationTaskId,
+          type: "reviewed_fill_dependency_wait_consumed" }, take: 2, select: { id: true, actor: true, data: true, createdAt: true } }),
+      ])
+      const wait = waits[0], receipt = receipts[0], formEvent = formEvents[0]
+      const stepCount = rootResult?.stepCount, toolCallCount = rootResult?.toolCallCount
+      const rootResultExact = typeof waitId === "string" && waitId.length > 0 && typeof stepCount === "number"
+        && Number.isSafeInteger(stepCount) && stepCount > 0 && typeof toolCallCount === "number"
+        && Number.isSafeInteger(toolCallCount) && toolCallCount > 0
+        && isDeepStrictEqual(rootResult, { status: "waiting_for_dependency", waitId, stepCount, toolCallCount, finalItemId: null })
+      const turnOwnerExact = turn?.userId === userId && turn.sessionId === sessionId
+      const rootOwnerExact = root?.sessionId === sessionId && root.turnId === fillTurnId && root.rootTaskId === expectedRootTaskId
+        && root.parentTaskId === null && root.session?.userId === userId
+      const fillerOwnerExact = filler?.sessionId === sessionId && filler.turnId === fillTurnId
+        && filler.rootTaskId === expectedRootTaskId && filler.parentTaskId === expectedRootTaskId
+      const applicationOwnerExact = application?.userId === userId && application.sessionId === sessionId
+        && application.jobId === jobId && application.fillTurnId === fillTurnId
+        && application.fillTurnSessionId === sessionId && application.fillTurnUserId === userId
+      const approvalOwnerExact = approval?.id === approvalId && approval.userId === userId && approval.sessionId === sessionId
+        && approval.jobId === jobId && approval.taskId === applicationTaskId && approval.turnId === fillTurnId
+        && approval.type === "submit_application"
+      const waitOwnerExact = wait?.id === waitId && wait.userId === userId && wait.sessionId === sessionId
+        && wait.turnId === fillTurnId && wait.parentTaskId === expectedRootTaskId
+      const ownerMatches = turn && root && filler && application && approval && wait
+        ? turnOwnerExact && rootOwnerExact && fillerOwnerExact && applicationOwnerExact && approvalOwnerExact && waitOwnerExact
+        : null
+      const attemptMatches = root && filler
+        ? root.attemptCount === 1 && filler.id === fillerTaskId && filler.attemptCount === fillerAttemptCount
+        : null
+      const waitTargetExact = wait && isDeepStrictEqual(wait.targetTaskIds, [fillerTaskId])
+      const expectedReceiptId = waitId ? "reviewed-fill-wait-consumed-" + createHash("sha256")
+        .update(JSON.stringify([userId, sessionId, fillTurnId, expectedRootTaskId, applicationTaskId, jobId, approvalId, waitId])).digest("hex") : null
+      const receiptData = jsonRecord(receipt?.data), waitToolCallId = jsonString(receiptData, "waitToolCallId")
+      const exactReceipt = receipt !== undefined && expectedReceiptId !== null && receipt.id === expectedReceiptId
+        && receipt.actor === "worker" && wait && wait.consumedAt instanceof Date && receipt.createdAt.getTime() === wait.consumedAt.getTime()
+        && typeof waitToolCallId === "string" && waitToolCallId.length > 0
+        && isDeepStrictEqual(receiptData, { schemaVersion: "agent-harness.v2.reviewed-fill-dependency-wait-consumed.v1",
+          userId, sessionId, fillTurnId, rootTaskId: expectedRootTaskId, applicationTaskId, jobId, approvalId, waitId,
+          stepCount, toolCallCount, waitStepId: wait.stepId, waitToolCallId, fillerTaskId, fillerAttemptCount,
+          status: "ready", reason: "submit_application_approval", targetTaskIds: [fillerTaskId], matchedTaskIds: [fillerTaskId],
+          consumedAt: wait.consumedAt.toISOString() })
+      const parkRecognition = !turn || !root ? "missing"
+        : turn.status === "waiting_for_approval" && turn.rootTaskId === expectedRootTaskId && turnOwnerExact
+          && turn.leaseOwnerId === null && turn.leaseStartedAt === null && turn.leaseExpiresAt === null && turn.completedAt === null
+          && root.id === expectedRootTaskId && rootOwnerExact && root.role === "orchestrator" && root.taskType === "root"
+          && root.depth === 0 && root.attemptCount === 1 && root.status === "waiting" && root.leaseOwner === null
+          && root.leaseExpiresAt === null && root.completedAt === null && rootResultExact ? "recognized" : "not_recognized"
+      const completedFillerBinding = scopedFillers.length > 1 ? "ambiguous" : !filler ? "missing"
+        : scopedFillers.length !== 1 || scopedFillers[0]?.id !== fillerTaskId || !fillerOwnerExact
+          || filler.role !== "application_filler" || filler.taskType !== "application_fill_for_review" || !attemptMatches ? "mismatch"
+        : filler.status === "completed" && filler.completedAt instanceof Date && filler.leaseOwner === null
+          && filler.leaseExpiresAt === null && filler.interruptRequestedAt === null && filler.closedAt === null
+          && filler.nextAttemptAt === null && filler.failureReason === null ? "exact_completed" : "wrong_state"
+      const applicationBinding = !application ? "missing" : !applicationOwnerExact ? "mismatch"
+        : application.status === "waiting_for_authorization" && application.checkpoint === "form_filled"
+          && application.workerTaskId === null && application.question === null ? "exact_form_filled" : "other_state"
+      const formBinding = formEvents.length === 0 ? "missing" : formEvents.length > 1 ? "multiple"
+        : formEvent?.actor === "worker" && isDeepStrictEqual(formEvent.data, { turnId: fillTurnId }) ? "exact" : "mismatch"
+      const approvalBinding = !approval ? "missing" : approvalCount !== 1 ? "ambiguous" : !approvalOwnerExact ? "mismatch"
+        : approval.status === "pending" && approval.decidedAt === null && approval.consumedAt === null ? "exact_pending" : "other_state"
+      const waitBinding = !waitId || waits.length === 0 ? "missing" : waits.length > 1 ? "ambiguous"
+        : !wait || !waitOwnerExact || !waitTargetExact ? "mismatch" : "exact"
+      const waitState = !waitId || waits.length === 0 ? "missing" : waits.length > 1 ? "ambiguous" : !wait ? "missing"
+        : wait.status === "waiting" && wait.resolvedAt === null && wait.consumedAt === null ? "waiting_unconsumed"
+          : wait.status === "ready" && wait.resolvedAt instanceof Date && wait.consumedAt instanceof Date
+            && wait.resolvedAt.getTime() === wait.consumedAt.getTime() ? "ready_consumed" : "other"
+      const settlementReceipt = receipts.length === 0 ? "missing" : receipts.length > 1 ? "multiple" : exactReceipt ? "exact" : "mismatch"
+      return projectPostIntentEventBaselineDiagnostic({ parkRecognition, completedFillerBinding, applicationBinding,
+        formBinding, approvalBinding, waitBinding, waitState, settlementReceipt, ownerMatches, attemptMatches })
+    } catch {
+      return unavailable()
+    }
+  }
+
+  async function logPostIntentEventBaselineDiagnostic(fill: ReviewedFillWitness, rootTaskId: string) {
+    const diagnostic = await beforeDeadline(() => readPostIntentEventBaselineDiagnostic(fill, rootTaskId), Date.now() + 1_500)
+      .catch(() => projectPostIntentEventBaselineDiagnostic({}))
+    try { console.error(POST_INTENT_EVENT_BASELINE_DIAGNOSTIC_PREFIX + JSON.stringify(diagnostic)) } catch {}
+  }
+
   it("keeps the original reviewed Fill parked while its approved submit intent is held", async () => {
     const queue = applyQueue, turns = turnQueue
     if (!queue || !turns) throw new Error("reviewed_post_intent_queues_unavailable")
@@ -8373,7 +8550,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       }, 30_000)
       parkedSubstage = "event_baseline"
       stage = "parked"
-      const eventBaselineSnapshot = await readPostIntentParkedSnapshot(fill, rootTaskId)
+      let eventBaselineSnapshot: Awaited<ReturnType<typeof readPostIntentParkedSnapshot>>
+      try {
+        eventBaselineSnapshot = await readPostIntentParkedSnapshot(fill, rootTaskId)
+      } catch (error: unknown) {
+        await logPostIntentEventBaselineDiagnostic(fill, rootTaskId)
+        throw error
+      }
       const waitSuspended = eventBaselineSnapshot.waitSuspended
       const dependencyResumeEvents = eventBaselineSnapshot.dependencyResumeEvents
       const eventBaseline = eventBaselineSnapshot.turnEvents
@@ -8382,6 +8565,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         turnEvents: eventBaseline, historyMatches: isDeepStrictEqual(eventBaselineSnapshot.history, before) }
       if (eventBaselineSnapshot.turn.status !== "waiting_for_approval" || !isDeepStrictEqual(eventBaselineSnapshot.history, before)
         || !matchesPostIntentTurnEventBaseline(eventBaselineProof)) {
+        await logPostIntentEventBaselineDiagnostic(fill, rootTaskId)
         throw new Error("reviewed_post_intent_event_baseline_invalid")
       }
 
