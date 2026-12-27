@@ -7,16 +7,28 @@ import { RUNNABLE_SESSION } from "../session-gate.js"
 import type { ReclaimedTurn } from "./recovery-scanner-common.js"
 
 type GateRecoveryRow = {
-  turnId: string; sessionId: string; userId: string; rootTaskId: string; rootAttemptCount: number; turnLeaseOwnerId: string; turnLeaseVersion: number; executionId: string; executionAttemptCount: number
+  turnId: string; sessionId: string; userId: string; rootTaskId: string; rootAttemptCount: number; turnLeaseOwnerId: string; turnLeaseVersion: number; executionId: string; executionAttemptCount: number; scanUpdatedAt: string
   approvalId: string | null; approvalUserId: string | null; approvalSessionId: string | null; approvalTurnId: string | null; approvalJobId: string | null; approvalAction: string | null; approvalStatus: string | null; approvalToolCallId: string | null; approvalTitle: string | null; approvalBody: string | null; approvalImpact: unknown; approvalPayloadJobId: string | null
   resourceHash: string | null; materialHash: string | null; answersHash: string | null; scopeHash: string | null; nonceHash: string | null; approvalRevision: number | null; approvalExpiresAt: Date | null; approvalExpiresAtUtc: string | null; decidedAt: Date | null; consumedAt: Date | null
   waitItemId: string | null; waitSessionId: string | null; waitTurnId: string | null; waitType: string | null; waitStatus: string | null; waitRevision: number | null; waitStartedAt: Date | null; waitContent: unknown; waitCompletedAt: Date | null
 }
 export async function reclaimExpiredScheduledGateTurns(client: Pick<pg.PoolClient, "query">, now: Date, limit: number): Promise<ReclaimedTurn[]> {
-  if (limit < 1) return []
+  return (await scanScheduledGateTurns(client, now, limit)).reclaimed
+}
+export async function scanNextExpiredScheduledGateTurn(
+  client: Pick<pg.PoolClient, "query">, now: Date, window: { after: { updatedAt: string; turnId: string } | null; through: { updatedAt: string; turnId: string } },
+): Promise<{ attempted: { updatedAt: string; turnId: string } | null; reclaimed: ReclaimedTurn[] }> {
+  return scanScheduledGateTurns(client, now, 1, window)
+}
+async function scanScheduledGateTurns(client: Pick<pg.PoolClient, "query">, now: Date, limit: number,
+  window?: { after: { updatedAt: string; turnId: string } | null; through: { updatedAt: string; turnId: string } }): Promise<{
+    attempted: { updatedAt: string; turnId: string } | null; reclaimed: ReclaimedTurn[]
+  }> {
+  if (limit < 1) return { attempted: null, reclaimed: [] }
   const result = await client.query<GateRecoveryRow>(
     `WITH stale AS (
        SELECT turn."id" AS "turnId", turn."sessionId", turn."userId", turn."rootTaskId", turn."leaseOwnerId" AS "turnLeaseOwnerId", turn."leaseVersion" AS "turnLeaseVersion",
+              to_char(turn."updatedAt", 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS "scanUpdatedAt",
               root."attemptCount" AS "rootAttemptCount", execution."id" AS "executionId", execution."attemptCount" AS "executionAttemptCount"
        FROM "agent_sessions" AS session
        JOIN "agent_turns" AS turn ON turn."sessionId" = session."id" AND turn."userId" = session."userId"
@@ -50,6 +62,8 @@ export async function reclaimExpiredScheduledGateTurns(client: Pick<pg.PoolClien
          AND markers.claim->'owner'->'executionId' = to_jsonb(execution."id") AND markers.claim->'owner'->'executionAttemptCount' = to_jsonb(execution."attemptCount")
           AND markers.continuation->>'snapshotDigest' ~ '^sha256:[a-f0-9]{64}$' AND CASE WHEN jsonb_typeof(markers.continuation->'graphRevision') = 'number' AND markers.continuation->>'graphRevision' ~ '^[1-9][0-9]*$' THEN (markers.continuation->>'graphRevision')::numeric <= 9007199254740991 ELSE FALSE END
          AND markers.continuation->>'evidenceDigest' ~ '^[a-f0-9]{64}$'
+         AND ($3::timestamp(3) IS NULL OR (turn."updatedAt",turn."id") > ($3::timestamp(3),$4::text))
+         AND ($5::timestamp(3) IS NULL OR (turn."updatedAt",turn."id") <= ($5::timestamp(3),$6::text))
        ORDER BY turn."updatedAt" ASC, turn."id" ASC
        LIMIT $2 FOR UPDATE OF session, turn, execution, root SKIP LOCKED
      )
@@ -64,7 +78,8 @@ export async function reclaimExpiredScheduledGateTurns(client: Pick<pg.PoolClien
      FROM stale
       LEFT JOIN "agent_approvals" AS approval ON approval."turnId" = stale."turnId"
      LEFT JOIN "agent_items" AS item ON item."id" = 'agent-wait:approval:' || approval."id"`,
-    [now, limit],
+    [now, limit, window?.after?.updatedAt ?? null, window?.after?.turnId ?? null,
+      window?.through.updatedAt ?? null, window?.through.turnId ?? null],
   )
   const byTurn = new Map<string, GateRecoveryRow[]>()
   for (const row of result.rows) byTurn.set(row.turnId, [...(byTurn.get(row.turnId) ?? []), row])
@@ -95,7 +110,8 @@ export async function reclaimExpiredScheduledGateTurns(client: Pick<pg.PoolClien
     )
     const recovered = updated.rows[0]; if (recovered) reclaimed.push({ turnId: recovered.id, sessionId: recovered.sessionId, previousLeaseVersion: recovered.leaseVersion - 1 })
   }
-  return reclaimed
+  const first = byTurn.values().next().value?.[0]
+  return { reclaimed, attempted: first ? { updatedAt: first.scanUpdatedAt, turnId: first.turnId } : null }
 }
 function gateRecoveryIdentity(row: GateRecoveryRow) {
   const secret = process.env.AGENT_WORKER_SECRET?.trim()

@@ -5,6 +5,7 @@ import { OPEN_SESSION, RUNNABLE_SESSION } from "../session-gate.js"
 import { reclaimExpiredScheduledGateTurns } from "./recovery-scanner-scheduled-gate.js"
 import { beginReviewedFillRecoveryFence, reclaimExpiredReviewedFillTurns, rearmReviewedFillRecoveryDispatch } from "./recovery-scanner-reviewed-fill.js"
 import { reclaimReviewedCandidateWithReceipt, type StaleTurnReclaimRow } from "./recovery-scanner-reclaim-candidate.js"
+import { reclaimExpiredTurnsWithDurableCursor } from "./recovery-scanner-cursor-store.js"
 import {
   payloadJson,
   TURN_DISPATCH_LINEAGE_ERROR,
@@ -21,6 +22,8 @@ const reclaimScanCursors = new WeakMap<LeasePool, ReclaimScanCursor>()
 /** Reclaims stale in-progress rows and exact scheduled Gate waits. */
 export async function reclaimExpiredTurns(pool: LeasePool, now: Date, limit: number): Promise<ReclaimedTurn[]> {
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError("Recovery limit must be positive")
+  const durable = await reclaimExpiredTurnsWithDurableCursor(pool, now, limit)
+  if (durable !== null) return durable
   const reviewed = await reclaimExpiredReviewedFillTurns(pool, now, limit)
   const remaining = limit - reviewed.length
   if (remaining < 1) return reviewed

@@ -7,6 +7,7 @@ import { hashApprovalNonce, hashApprovalScope } from "@jobcopilot/agent-protocol
 
 import type { LeasePool, TurnJobPayload } from "./lease.js"
 import { persistTurnDispatch, persistTurnDispatchInTransaction, reclaimExpiredTurns } from "./recovery-scanner-storage.js"
+import * as recoveryCursorStore from "./recovery-scanner-cursor-store.js"
 
 const reclaimControl = vi.hoisted(() => ({ successfulReviewedTurnId: null as string | null }))
 vi.mock("./active-reviewed-fill-reclaim-receipt.js", async (importOriginal) => {
@@ -100,6 +101,56 @@ function gatePool(rows: Record<string, unknown>[], checkpoint = "gate", nextStag
 
 describe("recovery scanner persistence helpers", () => {
   afterEach(() => { reclaimControl.successfulReviewedTurnId = null })
+  it("falls back to the legacy scan when the durable cursor helper is unavailable", async () => {
+    vi.stubEnv("APPLYMATE_DURABLE_RECOVERY_SCANNER_ENABLED", "true")
+    const durable = vi.spyOn(recoveryCursorStore, "reclaimExpiredTurnsWithDurableCursor").mockResolvedValue(null)
+    const fake = fakePool(() => ({ rows: [], rowCount: 0 }))
+    const now = new Date("2030-01-01T00:00:00.000Z")
+    try {
+      await expect(reclaimExpiredTurns(fake.pool, now, 3)).resolves.toEqual([])
+      expect(durable).toHaveBeenCalledOnce()
+      expect(durable).toHaveBeenCalledWith(fake.pool, now, 3)
+      expect(fake.calls.some(([sql]) => sql.includes("WITH stale"))).toBe(true)
+    } finally {
+      durable.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it("returns an authorized durable result without running the legacy scan", async () => {
+    vi.stubEnv("APPLYMATE_DURABLE_RECOVERY_SCANNER_ENABLED", "true")
+    const candidate = { turnId: "durable-turn", sessionId: "durable-session", previousLeaseVersion: 4 }
+    const durable = vi.spyOn(recoveryCursorStore, "reclaimExpiredTurnsWithDurableCursor").mockResolvedValue([candidate])
+    const fake = fakePool(() => ({ rows: [], rowCount: 0 }))
+    const now = new Date("2030-01-01T00:00:00.000Z")
+    try {
+      await expect(reclaimExpiredTurns(fake.pool, now, 3)).resolves.toEqual([candidate])
+      expect(durable).toHaveBeenCalledOnce()
+      expect(durable).toHaveBeenCalledWith(fake.pool, now, 3)
+      expect(fake.calls.some(([sql]) => sql.includes("WITH stale"))).toBe(false)
+      expect(fake.pool.connect).not.toHaveBeenCalled()
+    } finally {
+      durable.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it("propagates durable authorization errors without running the legacy scan", async () => {
+    vi.stubEnv("APPLYMATE_DURABLE_RECOVERY_SCANNER_ENABLED", "true")
+    const failure = new Error("recovery_scan_authorization_denied")
+    const durable = vi.spyOn(recoveryCursorStore, "reclaimExpiredTurnsWithDurableCursor").mockRejectedValue(failure)
+    const fake = fakePool(() => ({ rows: [], rowCount: 0 }))
+    try {
+      await expect(reclaimExpiredTurns(fake.pool, new Date("2030-01-01T00:00:00.000Z"), 3)).rejects.toBe(failure)
+      expect(durable).toHaveBeenCalledOnce()
+      expect(fake.calls.some(([sql]) => sql.includes("WITH stale"))).toBe(false)
+      expect(fake.pool.connect).not.toHaveBeenCalled()
+    } finally {
+      durable.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
+
   it("locks an open session and verifies Turn lineage before persisting a reset dispatch", async () => {
     const fake = fakePool(sql => sql.includes('active_app."fillTurnId"=turn."id"')
       ? { rows: [], rowCount: 0 }
@@ -197,7 +248,7 @@ describe("recovery scanner persistence helpers", () => {
     expect(fake.calls.some(([sql]) => sql === "RELEASE SAVEPOINT active_reviewed_fill_reclaim_candidate")).toBe(true)
     expect(fake.calls.some(([sql]) => sql.startsWith('INSERT INTO "agent_outbox"'))).toBe(false)
     const scheduledScan = fake.calls.find(([sql]) => sql.includes("JOIN LATERAL"))
-    expect(scheduledScan?.[1]).toEqual([now, 1])
+    expect(scheduledScan?.[1]).toEqual([now, 1, null, null, null, null])
   })
 
   it("advances past multiple ineligible pages, reclaims later lanes, wraps, and holds its cursor on uncertain commit", async () => {
@@ -363,7 +414,7 @@ describe("recovery scanner persistence helpers", () => {
     expect(rollbackCandidate).toBeGreaterThan(privateInsert)
     expect(releaseCandidate).toBeGreaterThan(rollbackCandidate)
     const scheduledScan = fake.calls.find(([sql]) => sql.includes("JOIN LATERAL"))
-    expect(scheduledScan?.[1]).toEqual([now, 1])
+    expect(scheduledScan?.[1]).toEqual([now, 1, null, null, null, null])
     expect(fake.calls[turnCas]?.[1]).toEqual(["turn-1", "user-1", "root-1", "worker-1", start, expiry, 4, 7, now])
   })
   it("leaves unresolved and legacy automation Turns to their AgentRun retry", async () => {

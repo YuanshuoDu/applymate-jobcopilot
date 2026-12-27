@@ -2046,6 +2046,23 @@ model AgentTurn {
   @@map("agent_turns")
 }
 
+model AgentRecoveryScannerCursor {
+  lane             String    @id @db.VarChar(32)
+  cursorUpdatedAt  DateTime? @db.Timestamp(3)
+  cursorTurnId     String?
+  throughUpdatedAt DateTime? @db.Timestamp(3)
+  throughTurnId    String?
+
+  @@map("agent_recovery_scanner_cursors")
+}
+
+model AgentRecoveryScannerScheduler {
+  id       Int @id
+  nextLane Int @default(0)
+
+  @@map("agent_recovery_scanner_scheduler")
+}
+
 model AgentObjectiveHistoryIndexReadiness {
   indexName        String   @db.VarChar(64)
   semanticsVersion Int
