@@ -126,7 +126,9 @@ async function refreshSessionStatus(pool: Pool | PoolClient, sessionId: string):
       : "completed";
   await pool.query(
     `UPDATE agent_sessions SET status = $2, "completedAt" = CASE WHEN $2 = 'completed' THEN NOW() ELSE NULL END, "updatedAt" = NOW()
-      WHERE id = $1 AND status NOT IN ('aborted', 'archived', 'completed', 'failed')`,
+      WHERE id = $1 AND status NOT IN ('aborted', 'archived', 'completed', 'failed')
+        AND ($2 <> 'completed' OR NOT EXISTS (SELECT 1 FROM "agent_turns" AS active
+          WHERE active."sessionId" = $1 AND active."status" = 'in_progress'))`,
     [sessionId, status],
   );
 }

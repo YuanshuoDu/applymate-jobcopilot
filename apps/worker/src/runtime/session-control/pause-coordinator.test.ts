@@ -55,6 +55,7 @@ function fixture(options: { sessionStatus?: string; turnStatus?: string; turnRev
       return { rows: [], rowCount: 1 }
     }
     if (sql.includes('SELECT session."id" FROM "agent_sessions"')) return { rows: [{ id: input.sessionId }], rowCount: 1 }
+    if (sql.includes('active_app."fillTurnId"=turn."id"')) return { rows: [], rowCount: 0 }
     if (sql.includes('SELECT turn."id"') && sql.includes('FROM "agent_turns"')) return { rows: [{ id: input.turnId }], rowCount: 1 }
     return { rows: [], rowCount: 1 }
   }), release: vi.fn() }

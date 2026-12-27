@@ -16,12 +16,14 @@ type FixtureModelSupport = {
   }
 }
 type FixtureRuntime = { execute(input: { lease: typeof lease }): Promise<unknown> }
+type ObservationStore = { startStep?(input: unknown): Promise<unknown> }
+type ObservationRuntimeOptions = { stateLoader: Loader; applicationFillPreparationLoader: Loader; turnEngineStoreFactory?: (...args: unknown[]) => ObservationStore }
 type FixtureContract = {
   createMultipartRuntimeObservation(input: { expectedUserId: string; emit(line: string): void }): {
     arm(scope: unknown): boolean
     armFromCommands(commands: string[]): boolean
     wrapRuntimeFactory(
-      createRuntime: (pool: unknown, options: { stateLoader: Loader; applicationFillPreparationLoader: Loader }) => Promise<FixtureRuntime>,
+      createRuntime: (pool: unknown, options: ObservationRuntimeOptions) => Promise<FixtureRuntime>,
       loadState: Loader,
       loadFillPreparation: Loader,
     ): (pool: unknown, options: unknown) => Promise<FixtureRuntime>
@@ -183,6 +185,89 @@ describe("multipart runtime failure observation", () => {
     await expect(unknownRuntime.execute({ lease })).rejects.toBe(unknown)
     expect(unknownEmit).toHaveBeenCalledWith(expect.stringContaining('"category":"unknown"'))
     expect(JSON.stringify(unknownEmit.mock.calls)).not.toContain(unknown.message)
+  })
+
+  it("reports only Fill admission and exact Root startStep stages", async () => {
+    const emit = vi.fn(), failure = Object.assign(new Error("private step details"), { code: "persistence_conflict" })
+    const owner = { kind: "turn", userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
+      taskId: scope.rootTaskId, rootTaskId: scope.rootTaskId }
+    const observe = await createObservation(emit)
+    const createRuntime = async (_pool: unknown, options: ObservationRuntimeOptions) => ({
+      execute: async () => {
+        await options.applicationFillPreparationLoader("pool", lease)
+        try { await options.turnEngineStoreFactory?.().startStep?.({ owner }) } catch { /* Runtime owns the failure. */ }
+        return { status: "failed", summary: "turn_execution_failed" }
+      },
+    })
+    const runtime = await observe.wrapRuntimeFactory(createRuntime, sourceState, async () => ({ resumeOnly: true }))(
+      "pool", { turnEngineStoreFactory: () => ({ startStep: async () => { throw failure } }) })
+    expect(observe.arm(scope)).toBe(true)
+    await expect(runtime.execute({ lease })).resolves.toEqual({ status: "failed", summary: "turn_execution_failed" })
+    expect(emit).toHaveBeenCalledOnce()
+    expect(emit).toHaveBeenCalledWith(expect.stringContaining(JSON.stringify({ phase: "canonical_execute", outcome: "returned_failure",
+      category: "turn_execution_failed", fillPreparation: "resume_only", startStep: "threw", startStepCategory: "persistence_conflict" })))
+    expect(JSON.stringify(emit.mock.calls)).not.toContain("private step details")
+  })
+
+  it("projects the fixed reviewed Fill origin rejection without exposing error text", async () => {
+    const emit = vi.fn(), failure = Object.assign(new Error("active_reviewed_fill_step_origin_unconfirmed"),
+      { name: "TurnEnginePersistenceConflict" })
+    const owner = { kind: "turn", userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
+      taskId: scope.rootTaskId, rootTaskId: scope.rootTaskId }
+    const observe = await createObservation(emit)
+    const createRuntime = async (_pool: unknown, options: ObservationRuntimeOptions) => ({
+      execute: async () => {
+        await options.applicationFillPreparationLoader("pool", lease)
+        try { await options.turnEngineStoreFactory?.().startStep?.({ owner }) } catch { /* Runtime owns the failure. */ }
+        return { status: "failed", summary: "turn_execution_failed" }
+      },
+    })
+    const runtime = await observe.wrapRuntimeFactory(createRuntime, sourceState, async () => ({ resumeOnly: true }))(
+      "pool", { turnEngineStoreFactory: () => ({ startStep: async () => { throw failure } }) })
+    expect(observe.arm(scope)).toBe(true)
+    await expect(runtime.execute({ lease })).resolves.toEqual({ status: "failed", summary: "turn_execution_failed" })
+    expect(emit).toHaveBeenCalledWith(expect.stringContaining(JSON.stringify({ phase: "canonical_execute", outcome: "returned_failure",
+      category: "turn_execution_failed", fillPreparation: "resume_only", startStep: "threw",
+      startStepCategory: "active_reviewed_fill_step_origin_unconfirmed" })))
+    expect(JSON.stringify(emit.mock.calls)).not.toContain("private")
+  })
+
+  it("projects only an allowlisted non-enumerable Step-origin diagnostic", async () => {
+    const emit = vi.fn(), failure = Object.assign(new Error("private identity and database facts"),
+      { name: "TurnEnginePersistenceConflict" })
+    Object.defineProperty(failure, "activeReviewedFillStepOriginDiagnostic", {
+      value: "active_reviewed_fill_origin_prior_wait_dependency_invalid", enumerable: false,
+    })
+    const owner = { kind: "turn", userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId,
+      taskId: scope.rootTaskId, rootTaskId: scope.rootTaskId }
+    const observe = await createObservation(emit)
+    const runtime = await observe.wrapRuntimeFactory(async (_pool: unknown, options: ObservationRuntimeOptions) => ({
+      execute: async () => {
+        await options.applicationFillPreparationLoader("pool", lease)
+        try { await options.turnEngineStoreFactory?.().startStep?.({ owner }) } catch { /* Runtime owns the failure. */ }
+        return { status: "failed", summary: "turn_execution_failed" }
+      },
+    }), sourceState, async () => ({ resumeOnly: true }))(
+      "pool", { turnEngineStoreFactory: () => ({ startStep: async () => { throw failure } }) })
+    expect(observe.arm(scope)).toBe(true)
+    await runtime.execute({ lease })
+    expect(emit).toHaveBeenCalledWith(expect.stringContaining(JSON.stringify({
+      phase: "canonical_execute", outcome: "returned_failure", category: "turn_execution_failed",
+      fillPreparation: "resume_only", startStep: "threw", startStepCategory: "active_reviewed_fill_origin_prior_wait_dependency_invalid",
+    })))
+    expect(JSON.stringify(emit.mock.calls)).not.toContain("private identity and database facts")
+  })
+
+  it("distinguishes a failure before Fill admission or startStep", async () => {
+    const emit = vi.fn(), storeFactory = vi.fn(() => ({ startStep: vi.fn() }))
+    const observe = await createObservation(emit)
+    const runtime = await observe.wrapRuntimeFactory(async () => ({ execute: async () => ({ status: "failed", summary: "turn_execution_failed" }) }),
+      sourceState, async () => undefined)("pool", { turnEngineStoreFactory: storeFactory })
+    expect(observe.arm(scope)).toBe(true)
+    await runtime.execute({ lease })
+    expect(storeFactory).not.toHaveBeenCalled()
+    expect(emit).toHaveBeenCalledWith(expect.stringContaining(JSON.stringify({ phase: "canonical_execute", outcome: "returned_failure",
+      category: "turn_execution_failed", fillPreparation: "not_observed", startStep: "not_called", startStepCategory: "none" })))
   })
 
   it("rejects malformed, foreign, or different-turn observer arms", async () => {

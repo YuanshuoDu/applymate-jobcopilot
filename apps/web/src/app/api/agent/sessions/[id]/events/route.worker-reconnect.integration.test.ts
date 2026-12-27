@@ -164,6 +164,159 @@ function recentWorkerLines(lines: readonly string[] | undefined): string {
   return (lines ?? []).slice(-20).map(line => line.slice(0, 500)).join(" | ") || "missing"
 }
 
+const RECONNECT_CHECKPOINT_EVENTS = ["turn.started", "step.started", "model.started", "turn.completed", "turn.failed"] as const
+type ReconnectCheckpointInput = Readonly<{
+  turnRows: readonly { status: unknown; error: unknown; rootTaskId: unknown }[]
+  rootRows: readonly { id: unknown; status: unknown; attemptCount: unknown; leaseOwner: unknown; leaseExpiresAt: unknown }[]
+  stepRows: readonly { status: unknown; errorCode: unknown; finishReason: unknown }[]
+  eventCounts: readonly { taskId: unknown; type: unknown; count: unknown }[]
+  dlqRows: readonly { publishedAt: unknown; attemptCount: unknown }[]
+  workerReady: boolean
+  modelUsed: boolean
+  workerProcess: "running" | "clean_exit" | "failed_exit"
+}>
+
+function safeBucket(value: unknown): string {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return "invalid"
+  return value === 0 ? "none" : value === 1 ? "one" : "multiple"
+}
+
+function projectReconnectCheckpoint(input: ReconnectCheckpointInput) {
+  const allowedTurn = new Set(["queued", "in_progress", "waiting_for_user", "waiting_for_approval", "completed", "failed", "cancelled", "interrupted"])
+  const allowedTask = new Set(["pending", "queued", "running", "completed", "failed", "retrying", "cancelled", "waiting",
+    "waiting_for_user", "waiting_for_approval", "waiting_for_dependency"])
+  const allowedStep = new Set(["queued", "running", "completed", "failed", "interrupted", "waiting_for_tool", "waiting_for_user"])
+  const turn = input.turnRows.length === 1 ? input.turnRows[0] : undefined
+  const expectedRootId = typeof turn?.rootTaskId === "string" ? turn.rootTaskId : null
+  const root = input.rootRows.length === 1 && input.rootRows[0]?.id === expectedRootId ? input.rootRows[0] : undefined
+  const expiresAt = root?.leaseExpiresAt instanceof Date ? root.leaseExpiresAt.getTime() : Number.NaN
+  const lease = !root ? "unavailable" : root.leaseOwner == null && root.leaseExpiresAt == null ? "unleased"
+    : root.leaseOwner != null && Number.isFinite(expiresAt) ? expiresAt <= Date.now() ? "expired" : "active" : "incomplete"
+  const rootCounts = input.eventCounts.filter(row => row.taskId === root?.id)
+  const counts = new Map(rootCounts.map(row => [row.type, row.count] as const))
+  const rootRows = root ? "one" : input.rootRows.length === 0 ? "none" : input.rootRows.length === 1 ? "unavailable" : "multiple"
+  return {
+    turn: { rows: safeBucket(input.turnRows.length), status: turn?.status == null ? "missing"
+      : typeof turn.status === "string" && allowedTurn.has(turn.status) ? turn.status : "other", errorPresent: Boolean(turn?.error) },
+    root: { rows: rootRows, status: !root ? input.rootRows.length === 0 ? "missing" : "unavailable"
+      : typeof root.status === "string" && allowedTask.has(root.status) ? root.status : "other",
+      attempts: root ? safeBucket(root.attemptCount) : "unavailable", lease },
+    latestSteps: { rows: safeBucket(input.stepRows.length), entries: input.stepRows.slice(0, 3).map(step => ({
+      status: typeof step.status === "string" && allowedStep.has(step.status) ? step.status : "other",
+      errorPresent: step.errorCode != null, finishReasonPresent: step.finishReason != null,
+    })) },
+    eventCounts: Object.fromEntries(RECONNECT_CHECKPOINT_EVENTS.map(type => {
+      const raw = counts.get(type)
+      const numeric = raw === undefined ? 0 : typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw
+      const duplicates = rootCounts.filter(row => row.type === type).length > 1
+      return [type, !root ? "unavailable" : duplicates ? "ambiguous" : safeBucket(numeric)]
+    })),
+    dlq: { rows: safeBucket(input.dlqRows.length), published: input.dlqRows.length === 1
+      ? input.dlqRows[0]?.publishedAt != null : null,
+      attempts: input.dlqRows.length === 1 ? safeBucket(input.dlqRows[0]?.attemptCount) : "unavailable" },
+    worker: { ready: input.workerReady, modelUsed: input.modelUsed, process: input.workerProcess },
+  }
+}
+
+async function workerReconnectTimeoutCheckpoint(
+  db: NonNullable<typeof testDb>, userId: string, sessionId: string, turnId: string, worker: FixtureChild,
+) {
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const snapshot = await Promise.race([
+      db.$transaction(async tx => {
+        await tx.$executeRaw`SET LOCAL statement_timeout = '1500ms'`
+        const turnRows = await tx.$queryRaw<Array<{ status: unknown; error: unknown; rootTaskId: unknown }>>`
+          SELECT "status", "error", "rootTaskId" FROM "agent_turns"
+          WHERE "id" = ${turnId} AND "sessionId" = ${sessionId} AND "userId" = ${userId}`
+        const rootId = turnRows.length === 1 && typeof turnRows[0]?.rootTaskId === "string" ? turnRows[0].rootTaskId : null
+        const [rootRows, stepRows, eventCounts, dlqRows] = await Promise.all([
+          rootId ? tx.$queryRaw<Array<{ id: unknown; status: unknown; attemptCount: unknown; leaseOwner: unknown; leaseExpiresAt: unknown }>>`
+            SELECT "id", "status", "attemptCount", "leaseOwner", "leaseExpiresAt" FROM "sub_agent_tasks"
+            WHERE "id" = ${rootId} AND "sessionId" = ${sessionId} AND "turnId" = ${turnId} AND "parentTaskId" IS NULL` : Promise.resolve([]),
+          rootId ? tx.$queryRaw<Array<{ status: unknown; errorCode: unknown; finishReason: unknown }>>`
+            SELECT "status", "errorCode", "finishReason" FROM "agent_steps"
+            WHERE "sessionId" = ${sessionId} AND "turnId" = ${turnId} AND "taskId" = ${rootId}
+            ORDER BY "ordinal" DESC, "attempt" DESC LIMIT 3` : Promise.resolve([]),
+          rootId ? tx.$queryRaw<Array<{ taskId: unknown; type: unknown; count: unknown }>>`
+            SELECT ${rootId}::text AS "taskId", event_type.type,
+              CASE
+                WHEN EXISTS (SELECT 1 FROM "agent_events" WHERE "sessionId" = ${sessionId} AND "turnId" = ${turnId}
+                  AND "taskId" = ${rootId} AND "type" = event_type.type ORDER BY "sequence" LIMIT 1 OFFSET 1) THEN '2'
+                WHEN EXISTS (SELECT 1 FROM "agent_events" WHERE "sessionId" = ${sessionId} AND "turnId" = ${turnId}
+                  AND "taskId" = ${rootId} AND "type" = event_type.type LIMIT 1) THEN '1'
+                ELSE '0'
+              END AS "count"
+            FROM (VALUES ('turn.started'::text), ('step.started'), ('model.started'), ('turn.completed'), ('turn.failed')) AS event_type(type)` : Promise.resolve([]),
+          tx.$queryRaw<Array<{ publishedAt: unknown; attemptCount: unknown }>>`
+            SELECT "publishedAt", "attemptCount" FROM "agent_outbox"
+            WHERE "topic" = 'agent.turn.dlq' AND "aggregateId" = ${turnId} ORDER BY "createdAt" DESC LIMIT 2`,
+        ])
+        return { turnRows, rootRows, stepRows, eventCounts, dlqRows }
+      }, { maxWait: 500, timeout: 2_000 }),
+      new Promise<null>(resolveDeadline => {
+        deadlineTimer = setTimeout(() => resolveDeadline(null), 3_000)
+        deadlineTimer.unref?.()
+      }),
+    ])
+    if (!snapshot) return { state: "unavailable" as const }
+    return projectReconnectCheckpoint({ ...snapshot,
+      workerReady: worker.output.includes("WORKER_READY"), modelUsed: worker.output.includes("FIXTURE_MODEL_USED"),
+      workerProcess: !workerExited(worker) ? "running" : worker.exitCode === 0 ? "clean_exit" : "failed_exit" })
+  } catch {
+    return { state: "unavailable" as const }
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer)
+  }
+}
+
+describe("Worker reconnect timeout checkpoint", () => {
+  it("keeps exact durable progress and omits fixture identity and error contents", () => {
+    const projected = projectReconnectCheckpoint({
+      turnRows: [{ status: "in_progress", error: "private error text", rootTaskId: "private-root" }],
+      rootRows: [{ id: "private-root", status: "running", attemptCount: 2, leaseOwner: "private-owner", leaseExpiresAt: new Date(Date.now() + 60_000) }],
+      stepRows: [{ status: "running", errorCode: null, finishReason: null }],
+      eventCounts: [{ taskId: "private-root", type: "turn.started", count: "1" },
+        { taskId: "private-child", type: "model.started", count: "1" }],
+      dlqRows: [], workerReady: true, modelUsed: true, workerProcess: "running",
+    })
+    expect(projected).toMatchObject({ turn: { rows: "one", status: "in_progress", errorPresent: true },
+      root: { rows: "one", status: "running", attempts: "multiple", lease: "active" },
+      latestSteps: { rows: "one", entries: [{ status: "running", errorPresent: false, finishReasonPresent: false }] },
+      eventCounts: { "turn.started": "one", "model.started": "none", "turn.completed": "none" },
+      dlq: { rows: "none", published: null }, worker: { ready: true, modelUsed: true, process: "running" } })
+    expect(JSON.stringify(projected)).not.toContain("private")
+    const missing = projectReconnectCheckpoint({ turnRows: [], rootRows: [], stepRows: [], eventCounts: [], dlqRows: [],
+      workerReady: false, modelUsed: false, workerProcess: "clean_exit" })
+    expect(missing.turn.status).toBe("missing")
+    expect(missing.eventCounts["model.started"]).toBe("unavailable")
+    const duplicateRoot = projectReconnectCheckpoint({ turnRows: [{ status: "in_progress", error: null, rootTaskId: "private-root" }],
+      rootRows: [{ id: "private-root", status: "running", attemptCount: 1, leaseOwner: "owner", leaseExpiresAt: new Date() },
+        { id: "private-root", status: "failed", attemptCount: 1, leaseOwner: null, leaseExpiresAt: null }],
+      stepRows: [], eventCounts: [{ taskId: "private-root", type: "model.started", count: "invalid" }], dlqRows: [],
+      workerReady: false, modelUsed: false, workerProcess: "clean_exit" })
+    expect(duplicateRoot.eventCounts["model.started"]).toBe("unavailable")
+    expect(duplicateRoot.root.rows).toBe("multiple")
+    const wrongRoot = projectReconnectCheckpoint({ turnRows: [{ status: "in_progress", error: null, rootTaskId: "private-root" }],
+      rootRows: [{ id: "other-root", status: "running", attemptCount: 1, leaseOwner: null, leaseExpiresAt: null }],
+      stepRows: [], eventCounts: [{ taskId: "private-root", type: "model.started", count: "1" }], dlqRows: [],
+      workerReady: false, modelUsed: false, workerProcess: "clean_exit" })
+    expect(wrongRoot.root.rows).toBe("unavailable")
+    expect(wrongRoot.eventCounts["model.started"]).toBe("unavailable")
+    const invalidCount = projectReconnectCheckpoint({ turnRows: [{ status: "in_progress", error: null, rootTaskId: "private-root" }],
+      rootRows: [{ id: "private-root", status: "running", attemptCount: 1, leaseOwner: null, leaseExpiresAt: null }],
+      stepRows: [], eventCounts: [{ taskId: "private-root", type: "model.started", count: "unknown" }], dlqRows: [],
+      workerReady: false, modelUsed: false, workerProcess: "clean_exit" })
+    expect(invalidCount.eventCounts["model.started"]).toBe("invalid")
+    const duplicateCount = projectReconnectCheckpoint({ turnRows: [{ status: "in_progress", error: null, rootTaskId: "private-root" }],
+      rootRows: [{ id: "private-root", status: "running", attemptCount: 1, leaseOwner: null, leaseExpiresAt: null }],
+      stepRows: [], eventCounts: [{ taskId: "private-root", type: "model.started", count: "1" },
+        { taskId: "private-root", type: "model.started", count: "1" }], dlqRows: [],
+      workerReady: false, modelUsed: false, workerProcess: "clean_exit" })
+    expect(duplicateCount.eventCounts["model.started"]).toBe("ambiguous")
+  })
+})
+
 async function waitForWorkerExit(child: FixtureChild, timeoutMs: number): Promise<boolean> {
   if (workerExited(child)) return true
   return new Promise(resolveExit => {
@@ -421,7 +574,10 @@ describeWithServices("agent events route replays a disconnected Worker event", (
       }
       await new Promise(resolveWait => setTimeout(resolveWait, 50))
     }
-    expect(turnStatus).toBe("completed")
+    if (turnStatus !== "completed") {
+      const checkpoint = await workerReconnectTimeoutCheckpoint(testDatabase, ownerId, sessionId, turnId, worker)
+      throw new Error(`Worker turn did not complete before reconnect window; checkpoint=${JSON.stringify(checkpoint)}`)
+    }
     expect(worker.output).toContain("FIXTURE_MODEL_USED")
     await stopWorker(worker)
 

@@ -67,6 +67,7 @@ describe("active reviewed Fill dispatch recovery", () => {
     expect(calls[1]).toContain('"type"=\'submission_terminal_observed\'')
     expect(calls[1]).toContain("reclaim.\"payload\"->>'queuedLeaseVersion'")
     expect(calls[1]).toContain("LIMIT $2")
+    expect(calls[1]).toContain(`terminal."data"->>'workerTaskId'=app."workerTaskId"`)
     await expect(listActiveReviewedFillDispatchNominations(pool, 0)).rejects.toThrow("scan limit must be positive")
   })
 

@@ -9,7 +9,8 @@ import { activeReviewedFillDispatchLinkKey, activeReviewedFillRecoveryOwner, ACT
 import { ACTIVE_REVIEWED_FILL_RECLAIM_SCHEMA, ACTIVE_REVIEWED_FILL_RECLAIM_TOPIC,
   type ActiveReviewedFillReclaimRecord, type ActiveReviewedFillReclaimReceipt } from "./active-reviewed-fill-reclaim-receipt.js"
 import { acquireRootTaskHistoryChronologyLock, type RootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
-import { inspectActiveReviewedFillTerminalTransactionProof, withActiveReviewedFillTerminalClaim } from "./active-reviewed-fill-terminal-claim.js"
+import { inspectActiveReviewedFillTerminalTransactionProof, withActiveReviewedFillTerminalClaim,
+  type ActiveReviewedFillTerminalStage } from "./active-reviewed-fill-terminal-claim.js"
 import type { ApprovedFillSettledTerminalProof } from "./approved-fill-settled-terminal-proof.js"
 import type { AtomicTurnCompletionResult } from "./turn-engine-types.js"
 
@@ -192,7 +193,7 @@ function makeHarness(options: Options = {}): Harness {
 }
 
 function run(fake: Harness, request: TurnJobPayload = payload, jobId = turnJobId(payload.turnId, generation),
-  complete?: Parameters<typeof withActiveReviewedFillTerminalClaim>[1]) {
+  complete?: Parameters<typeof withActiveReviewedFillTerminalClaim>[1], onStage?: (stage: ActiveReviewedFillTerminalStage) => void) {
   capturedLease = null
   capturedCapability = undefined
   capturedChronologyLock = null
@@ -215,6 +216,7 @@ function run(fake: Harness, request: TurnJobPayload = payload, jobId = turnJobId
   deps.approvalStore.mockImplementation(() => { fake.state.trace.push("approval-store"); capturedApprovals = approvals; return approvals })
   const pool = { connect: async () => fake.client } as unknown as Pool
   return withActiveReviewedFillTerminalClaim({ pool, payload: request, jobId, now, leaseMs: 60_000,
+    ...(onStage ? { onStage } : {}),
     ...(fake.options.withSigner ? { accountingSigner: signer } : {}) }, complete ?? (async (client, lock, capability) => {
       capturedCapability = capability
       capturedChronologyLock = lock
@@ -240,6 +242,16 @@ function persistCanonicalCompletion(fake: Harness): void {
 }
 
 describe("active reviewed Fill terminal claim", () => {
+  it("reports only a fixed owner-lookup stage while preserving safe denial", async () => {
+    const stages: ActiveReviewedFillTerminalStage[] = []
+    await expect(run(makeHarness({ ownerRows: [] }), payload, turnJobId(payload.turnId, generation), undefined,
+      stage => { stages.push(stage) })).resolves.toBeNull()
+    expect(stages).toEqual(["input", "owner_lookup"])
+  })
+  it("keeps observer failures outside the claim transaction result", async () => {
+    await expect(run(makeHarness(), payload, turnJobId(payload.turnId, generation), undefined, () => { throw new Error("ignored") }))
+      .resolves.toEqual(completionResult)
+  })
   it("preserves the unconfigured path without demanding a terminal observation", async () => {
     const fake = makeHarness({ observation: "missing" })
     await expect(run(fake)).resolves.toEqual(completionResult)
