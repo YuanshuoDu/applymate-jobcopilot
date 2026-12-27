@@ -19,10 +19,10 @@ const routeMocks = vi.hoisted(() => {
   const state = { userId: "", database: undefined as unknown, requireAuth: vi.fn() }
   const databaseProxy = new Proxy({}, { get: (_target, property) => state.database
     ? Reflect.get(state.database as object, property) : undefined })
-  return { ...state, databaseProxy }
+  return { state, databaseProxy }
 })
 vi.mock("@/lib/api-helpers", () => ({
-  requireAuth: routeMocks.requireAuth,
+  requireAuth: routeMocks.state.requireAuth,
   isErrorResponse: (value: unknown) => value instanceof Response,
   ok: (data: unknown, status = 200) => Response.json(data, { status }),
   err: (message: string, status = 400) => Response.json({ error: message }, { status }),
@@ -72,14 +72,14 @@ async function createOwner(label: string): Promise<string> {
   return userId
 }
 async function createSession(userId: string): Promise<string> {
-  const sessionId = `persona-read-session-${randomUUID()}`
+  const sessionId = randomUUID()
   sessions.add(sessionId)
   await pool!.query(`INSERT INTO "agent_sessions" ("id","userId","goal","status","source","eventSequence","updatedAt")
     VALUES ($1,$2,'Objective planning reader integration','running','user',0,CURRENT_TIMESTAMP)`, [sessionId, userId])
   return sessionId
 }
 async function createTurn(userId: string, sessionId: string): Promise<Fixture> {
-  const now = new Date(), turnId = `persona-read-turn-${randomUUID()}`, rootTaskId = `persona-read-root-${randomUUID()}`
+  const now = new Date(), turnId = randomUUID(), rootTaskId = `persona-read-root-${randomUUID()}`
   const stepId = `persona-read-step-${randomUUID()}`, ownerId = `persona-read-owner-${randomUUID()}`
   const expiresAt = new Date(now.getTime() + 5 * 60_000)
   await pool!.query(`INSERT INTO "agent_turns" ("id","sessionId","userId","status","source","input","modelProfileSnapshot",
@@ -126,11 +126,11 @@ async function outboxCount(sessionId: string): Promise<number> {
 }
 type RouteDiagnosticCase = "owner" | "foreign" | "damaged"
 async function routeGet(userId: string, sessionId: string, caseName: RouteDiagnosticCase): Promise<Response> {
-  routeMocks.userId = userId
-  routeMocks.requireAuth.mockResolvedValue({ userId })
+  routeMocks.state.userId = userId
+  routeMocks.state.requireAuth.mockResolvedValue({ userId })
   const { GET } = await import("../../../app/api/agent/sessions/[id]/persona-memory/route")
   const report = (routeReturned: boolean) => console.error("[persona-memory-route-proxy-diagnostic]", JSON.stringify({ case: caseName, routeReturned,
-    copiedDatabaseAssigned: routeMocks.database !== undefined && routeMocks.database !== null,
+    sharedDatabaseAssigned: routeMocks.state.database !== undefined && routeMocks.state.database !== null,
     proxyTransactionIsFunction: typeof Reflect.get(routeMocks.databaseProxy, "$transaction") === "function", prismaTransactionIsFunction: typeof prisma.$transaction === "function" }))
   try {
     const response = await GET(new Request(`http://localhost/api/agent/sessions/${sessionId}/persona-memory`) as never,
@@ -152,13 +152,16 @@ async function reportOverflowReaderDiagnostic(fixture: Fixture): Promise<void> {
     const rows = es.rows.map(e => {
       const key = typeof e.idempotencyKey === "string" ? e.idempotencyKey : "", seq = typeof e.sequence === "bigint" ? e.sequence : typeof e.sequence === "string" && /^\d+$/.test(e.sequence) ? BigInt(e.sequence) : BigInt(0)
       const kind = e.type === OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT ? "snapshot" : e.type === OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT ? "overflow" : null
-      const envelope = e.sessionId === fixture.sessionId && id(e.id) && id(e.turnId) && id(e.taskId) && e.itemId === null && e.actor === "orchestrator" && e.correlationId === e.taskId && e.causationId === null && seq > BigInt(0) && id(key)
+      const eventIdValid = id(e.id), turnIdValid = id(e.turnId), taskIdValid = id(e.taskId), itemNull = e.itemId === null
+      const actorValid = e.actor === "orchestrator", correlationValid = e.correlationId === e.taskId, causationNull = e.causationId === null, sequencePositive = seq > BigInt(0)
+      const envelope = e.sessionId === fixture.sessionId && eventIdValid && turnIdValid && taskIdValid && itemNull && actorValid && correlationValid && causationNull && sequencePositive && id(key)
       const expected = kind === "snapshot" ? `${sp}v1` : kind === "overflow" && id(e.turnId) ? `${op}${e.turnId}:v1` : ""
-      const keyOk = id(e.id) && id(key) && key === expected && e.id === `agent-objective-planning-persona-${createHash("sha256").update(key).digest("hex")}`
+      const keyExpected = id(key) && key === expected, keyDerivedId = eventIdValid && id(key) && e.id === `agent-objective-planning-persona-${createHash("sha256").update(key).digest("hex")}`
+      const keyOk = keyExpected && keyDerivedId
       let payload = e.payload
       if (typeof payload === "string") { try { payload = JSON.parse(payload) as unknown } catch { payload = undefined } }
       const parsed = kind === "snapshot" ? parseObjectivePlanningPersonaSnapshotPayload(payload) !== null : kind === "overflow" && parseObjectivePlanningPersonaOverflowPayload(payload) !== null
-      return { e, key, seq, kind, payload, envelope, keyOk, parsed }
+      return { e, key, seq, kind, payload, envelope, keyOk, parsed, eventIdValid, turnIdValid, taskIdValid, itemNull, actorValid, correlationValid, causationNull, sequencePositive, keyExpected, keyDerivedId }
     })
     const c = rows.filter(r => r.envelope && r.keyOk && r.parsed && r.kind && r.seq > BigInt(0)), sn = c.filter(r => r.kind === "snapshot"), ov = c.filter(r => r.kind === "overflow")
     const duplicateOverflowTurn = new Set(ov.map(r => r.e.turnId)).size !== ov.length, tids = c.map(r => r.e.turnId as string), roots = c.map(r => r.e.taskId as string)
@@ -177,7 +180,8 @@ async function reportOverflowReaderDiagnostic(fixture: Fixture): Promise<void> {
     const collision = new Set(ov.map(r => r.e.turnId)).size !== ov.length || sn.length > 1 || sn.some(s => ov.some(o => o.e.turnId === s.e.turnId || o.seq >= s.seq))
     const latest = parseObjectivePlanningPersonaOverflowPayload(ov.at(-1)?.payload), outcomeOk = latest?.reason === "fact_limit" && latest.observedFactCount === 33
     const failedStage: ReaderDiagnosticStage = ss.rows.length !== 1 ? "session_owner" : es.rows.length > 512 ? "event_history_bound" : rows.some(r => !r.envelope) ? "candidate_envelope" : rows.some(r => !r.keyOk) ? "candidate_key" : rows.some(r => !r.parsed) ? "candidate_payload" : duplicateOverflowTurn ? "candidate_history_collision" : !turnOk ? "turn_owner" : !rootOk ? "root_owner" : os.rows.length > 512 || os.rows.length !== c.length ? "outbox_cardinality" : !outboxOk ? "outbox_identity" : collision ? "history_collision" : sn.length === 1 ? "snapshot_wins" : ov.length === 0 ? "overflow_missing" : !outcomeOk ? "overflow_result" : "none"
-    console.error("[persona-memory-overflow-reader-diagnostic]", JSON.stringify({ failedStage, eventRowCount: es.rows.length, turnCount: ts.rows.length, rootCount: rs.rows.length, outboxCount: os.rows.length, sessionOwnerMatches: ss.rows.length === 1, candidateEnvelopeValid: rows.every(r => r.envelope), candidateKeyDerivedIdValid: rows.every(r => r.keyOk), sharedPayloadParserValid: rows.every(r => r.parsed), outcomeOk, turnOwnerMatches: turnOk, rootOwnerMatches: rootOk, outboxIdentityMatches: outboxOk, historyCollision: collision }))
+    console.error("[persona-memory-overflow-reader-diagnostic]", JSON.stringify({ failedStage, eventRowCount: es.rows.length, turnCount: ts.rows.length, rootCount: rs.rows.length, outboxCount: os.rows.length, sessionOwnerMatches: ss.rows.length === 1,
+      candidateEnvelopeValid: rows.every(r => r.envelope), eventIdValid: rows.every(r => r.eventIdValid), turnIdValid: rows.every(r => r.turnIdValid), taskIdValid: rows.every(r => r.taskIdValid), itemNull: rows.every(r => r.itemNull), actor: rows.every(r => r.actorValid), correlation: rows.every(r => r.correlationValid), causationNull: rows.every(r => r.causationNull), sequencePositive: rows.every(r => r.sequencePositive), keyExpected: rows.every(r => r.keyExpected), keyDerivedId: rows.every(r => r.keyDerivedId), sharedPayloadParserValid: rows.every(r => r.parsed), outcomeOk, turnOwnerMatches: turnOk, rootOwnerMatches: rootOk, outboxIdentityMatches: outboxOk, historyCollision: collision }))
   } catch {
     console.error("[persona-memory-overflow-reader-diagnostic]", JSON.stringify({ failedStage: "diagnostic_query" }))
   }
@@ -196,12 +200,12 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
   beforeAll(async () => {
     await prisma.$connect()
     await pool!.query("SELECT 1")
-    routeMocks.database = prisma
+    routeMocks.state.database = prisma
   })
   afterEach(async () => {
     for (const sessionId of sessions) await pool!.query(`DELETE FROM "agent_outbox" WHERE "aggregateId"=$1`, [sessionId]).catch(() => undefined)
     for (const userId of owners) await pool!.query(`DELETE FROM "User" WHERE "id"=$1`, [userId]).catch(() => undefined)
-    owners.clear(); sessions.clear(); routeMocks.requireAuth.mockReset()
+    owners.clear(); sessions.clear(); routeMocks.state.requireAuth.mockReset()
   })
   afterAll(async () => { await prisma.$disconnect(); await pool?.end() })
 
