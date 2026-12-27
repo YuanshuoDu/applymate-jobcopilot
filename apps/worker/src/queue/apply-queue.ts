@@ -71,6 +71,13 @@ const APPLY_TIMEOUT_MS = Number(process.env.APPLY_TIMEOUT_MS ?? '300000');
 const TURN_STOPPED_MESSAGE = "Agent turn was stopped before the application submission request started.";
 const SUBMISSION_START_OBSERVATION_TIMEOUT_MS = 8_000;
 const BEST_EFFORT_PAGE_CLOSE_TIMEOUT_MS = 1_000;
+type ObjectiveSubmissionRouteCancellationSource =
+  | "not_observed"
+  | "not_cancelled"
+  | "stop"
+  | "submission_observation_timeout"
+  | "cancel_and_cleanup"
+  | "lifecycle_settle_timeout";
 
 export const QUEUE_NAME = "apply-tasks";
 
@@ -142,6 +149,7 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
       requestEventTargetPostServiceWorkerReadable: false,
       requestEventTargetPostFromServiceWorker: false,
       requestEventTargetPostRouteLifecycleCancelled: false,
+      requestEventTargetPostRouteCancellationSource: "not_observed" as ObjectiveSubmissionRouteCancellationSource,
       sameRequestTargetPostEventSeen: false,
       sameRequestTargetPostEventArmedIntentMatchedAtEvent: false,
       mainFrameSeen: false,
@@ -169,8 +177,13 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
       work: Promise<void> | null;
     } = { cleanup: null, observerCleanup: null, work: null };
     let objectiveSubmissionRouteLifecycle: ReturnType<typeof createObjectiveSubmissionRouteLifecycle> | null = null;
-    const cancelObjectiveSubmissionRoute = (): void => {
+    let objectiveSubmissionRouteCancellationSource: ObjectiveSubmissionRouteCancellationSource = "not_observed";
+    const cancelObjectiveSubmissionRoute = (source: ObjectiveSubmissionRouteCancellationSource = "cancel_and_cleanup"): void => {
       const lifecycle = objectiveSubmissionRouteLifecycle;
+      if (!lifecycle) return;
+      if (objectiveSubmissionRouteCancellationSource === "not_observed") {
+        objectiveSubmissionRouteCancellationSource = source;
+      }
       lifecycle?.cancel();
     };
     let activeBrowserExecution: Promise<void> | null = null;
@@ -256,9 +269,12 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
     const settleObjectiveSubmissionRoute = async (cancel: boolean): Promise<boolean> => {
       const lifecycle = objectiveSubmissionRouteLifecycle;
       if (!lifecycle) return true;
-      if (cancel) lifecycle.cancel();
+      if (cancel) cancelObjectiveSubmissionRoute("cancel_and_cleanup");
       const settled = await lifecycle.settle();
       if (!settled) {
+        if (objectiveSubmissionRouteCancellationSource === "not_observed") {
+          objectiveSubmissionRouteCancellationSource = "lifecycle_settle_timeout";
+        }
         submissionFenceUnavailable = true;
         if (submissionExecutionStartAttempted && !submissionRequestStarted) submissionRequestStarted = true;
         await closeActivePage();
@@ -499,7 +515,15 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
                 const routeLifecycle = objectiveMode ? createObjectiveSubmissionRouteLifecycle() : null;
                 if (routeLifecycle) {
                   objectiveSubmissionRouteLifecycle = routeLifecycle;
-                  stopController.signal.addEventListener("abort", routeLifecycle.cancel, { once: true });
+                  routeLifecycle.signal.addEventListener("abort", () => {
+                    if (objectiveSubmissionRouteCancellationSource === "not_observed") {
+                      objectiveSubmissionRouteCancellationSource = "lifecycle_settle_timeout";
+                    }
+                  }, { once: true });
+                  stopController.signal.addEventListener("abort", () => {
+                    cancelObjectiveSubmissionRoute(turnStopped ? "stop"
+                      : submissionFenceUnavailable ? "submission_observation_timeout" : "cancel_and_cleanup");
+                  }, { once: true });
                 }
                 const submissionFrame = page.mainFrame();
                 const pagesPresentWhenArmed = new Set(submissionContext.pages());
@@ -774,6 +798,8 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
                     if (!objectiveTargetPostEventCaptured) {
                       objectiveTargetPostEventCaptured = true;
                       objectiveSubmitRouteStage.requestEventTargetPostRouteLifecycleCancelled = Boolean(routeLifecycle?.signal.aborted);
+                      objectiveSubmitRouteStage.requestEventTargetPostRouteCancellationSource = routeLifecycle?.signal.aborted
+                        ? objectiveSubmissionRouteCancellationSource : "not_cancelled";
                       try {
                         objectiveSubmitRouteStage.requestEventTargetPostFromServiceWorker = request.serviceWorker() !== null;
                         objectiveSubmitRouteStage.requestEventTargetPostServiceWorkerReadable = true;
@@ -813,7 +839,7 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
                 submissionFenceTimer = setTimeout(() => {
                   if (!armedSubmissionIntent || submissionCandidateSeen || submissionRequestStarted) return;
                   submissionFenceUnavailable = true;
-                  routeLifecycle?.cancel();
+                  cancelObjectiveSubmissionRoute("submission_observation_timeout");
                   if (!stopController.signal.aborted) {
                     stopController.abort(new Error("The approved submission request did not start after the final approval gate."));
                   }
@@ -1103,6 +1129,7 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
             requestEventTargetPostServiceWorkerReadable: objectiveSubmitRouteStage.requestEventTargetPostServiceWorkerReadable,
             requestEventTargetPostFromServiceWorker: objectiveSubmitRouteStage.requestEventTargetPostFromServiceWorker,
             requestEventTargetPostRouteLifecycleCancelled: objectiveSubmitRouteStage.requestEventTargetPostRouteLifecycleCancelled,
+            requestEventTargetPostRouteCancellationSource: objectiveSubmitRouteStage.requestEventTargetPostRouteCancellationSource,
             sameRequestTargetPostEventSeen: objectiveSubmitRouteStage.sameRequestTargetPostEventSeen,
             sameRequestTargetPostEventArmedIntentMatchedAtEvent: objectiveSubmitRouteStage.sameRequestTargetPostEventArmedIntentMatchedAtEvent,
             mainFrameSeen: objectiveSubmitRouteStage.mainFrameSeen,

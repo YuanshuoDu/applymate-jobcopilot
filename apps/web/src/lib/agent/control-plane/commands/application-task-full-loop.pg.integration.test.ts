@@ -444,6 +444,9 @@ const enabled = databaseUrl !== null && redisUrl !== null
 const describeWithServices = enabled ? describe : describe.skip
 
 type Child = ChildProcess & { readonly lines: string[]; readonly errors: string[] }
+const OBJECTIVE_SUBMIT_ROUTE_CANCELLATION_SOURCES = ["not_observed", "not_cancelled", "stop",
+  "submission_observation_timeout", "cancel_and_cleanup", "lifecycle_settle_timeout"] as const
+type ObjectiveSubmitRouteCancellationSource = typeof OBJECTIVE_SUBMIT_ROUTE_CANCELLATION_SOURCES[number]
 type ObjectiveSubmitBoundary = Readonly<{
   armed: boolean; candidateSeen: boolean; fenceEntered: boolean; taskInactive: boolean
   fenceUnavailable: boolean; stopped: boolean; requestStarted: boolean; requestForwarded: boolean
@@ -452,6 +455,7 @@ type ObjectiveSubmitBoundary = Readonly<{
   requestEventTargetPostPageReadable: boolean; requestEventTargetPostCurrentPage: boolean
   requestEventTargetPostMainFrame: boolean; requestEventTargetPostServiceWorkerReadable: boolean
   requestEventTargetPostFromServiceWorker: boolean; requestEventTargetPostRouteLifecycleCancelled: boolean
+  requestEventTargetPostRouteCancellationSource: ObjectiveSubmitRouteCancellationSource
   sameRequestTargetPostEventSeen: boolean
   sameRequestTargetPostEventArmedIntentMatchedAtEvent: boolean
   mainFrameSeen: boolean; normalizedTargetMatched: boolean
@@ -464,7 +468,8 @@ const OBJECTIVE_SUBMIT_BOUNDARY_KEYS = ["armed", "candidateSeen", "fenceEntered"
   "requestEventSeen", "requestEventTargetPostSeen", "requestEventArmedIntentSeen",
   "requestEventTargetPostFrameReadable", "requestEventTargetPostPageReadable", "requestEventTargetPostCurrentPage",
   "requestEventTargetPostMainFrame", "requestEventTargetPostServiceWorkerReadable",
-  "requestEventTargetPostFromServiceWorker", "requestEventTargetPostRouteLifecycleCancelled", "mainFrameSeen",
+  "requestEventTargetPostFromServiceWorker", "requestEventTargetPostRouteLifecycleCancelled",
+  "requestEventTargetPostRouteCancellationSource", "mainFrameSeen",
   "sameRequestTargetPostEventSeen", "sameRequestTargetPostEventArmedIntentMatchedAtEvent",
   "normalizedTargetMatched", "postMethodMatched", "armedIntentMatched"] as const
 type FixtureStats = {
@@ -996,6 +1001,7 @@ describe("Objective submit boundary diagnostic window", () => {
     requestEventTargetPostPageReadable: true, requestEventTargetPostCurrentPage: true,
     requestEventTargetPostMainFrame: true, requestEventTargetPostServiceWorkerReadable: true,
     requestEventTargetPostFromServiceWorker: false, requestEventTargetPostRouteLifecycleCancelled: false,
+    requestEventTargetPostRouteCancellationSource: "not_cancelled",
     sameRequestTargetPostEventSeen: true,
     sameRequestTargetPostEventArmedIntentMatchedAtEvent: true,
     mainFrameSeen: true, normalizedTargetMatched: true, postMethodMatched: true,
@@ -1020,6 +1026,8 @@ describe("Objective submit boundary diagnostic window", () => {
       + JSON.stringify({ ...boundary, privateValue: "hidden" })], 0)).toBeUndefined()
     expect(objectiveSubmitBoundaryFromLines([OBJECTIVE_SUBMIT_BOUNDARY_PREFIX
       + JSON.stringify({ ...boundary, postMethodMatched: 0 })], 0)).toBeUndefined()
+    expect(objectiveSubmitBoundaryFromLines([OBJECTIVE_SUBMIT_BOUNDARY_PREFIX
+      + JSON.stringify({ ...boundary, requestEventTargetPostRouteCancellationSource: "raw error" })], 0)).toBeUndefined()
   })
 
   it("rejects duplicate keys and invalid line offsets", () => {
@@ -1510,7 +1518,11 @@ function objectiveSubmitBoundaryFromLines(lines: readonly string[] | undefined,
         return descriptor?.enumerable === true && Object.hasOwn(descriptor, "value")
       }) || JSON.stringify(value) !== encoded) return undefined
     const row = value as Record<string, unknown>
-    if (OBJECTIVE_SUBMIT_BOUNDARY_KEYS.some(key => typeof row[key] !== "boolean")) return undefined
+    const cancellationSource = row.requestEventTargetPostRouteCancellationSource
+    if (typeof cancellationSource !== "string"
+      || !OBJECTIVE_SUBMIT_ROUTE_CANCELLATION_SOURCES.includes(cancellationSource as ObjectiveSubmitRouteCancellationSource)) return undefined
+    if (OBJECTIVE_SUBMIT_BOUNDARY_KEYS.filter(key => key !== "requestEventTargetPostRouteCancellationSource")
+      .some(key => typeof row[key] !== "boolean")) return undefined
     return { armed: row.armed as boolean, candidateSeen: row.candidateSeen as boolean,
       fenceEntered: row.fenceEntered as boolean, taskInactive: row.taskInactive as boolean,
       fenceUnavailable: row.fenceUnavailable as boolean, stopped: row.stopped as boolean,
@@ -1525,6 +1537,7 @@ function objectiveSubmitBoundaryFromLines(lines: readonly string[] | undefined,
       requestEventTargetPostServiceWorkerReadable: row.requestEventTargetPostServiceWorkerReadable as boolean,
       requestEventTargetPostFromServiceWorker: row.requestEventTargetPostFromServiceWorker as boolean,
       requestEventTargetPostRouteLifecycleCancelled: row.requestEventTargetPostRouteLifecycleCancelled as boolean,
+      requestEventTargetPostRouteCancellationSource: cancellationSource as ObjectiveSubmitRouteCancellationSource,
       sameRequestTargetPostEventSeen: row.sameRequestTargetPostEventSeen as boolean,
       sameRequestTargetPostEventArmedIntentMatchedAtEvent: row.sameRequestTargetPostEventArmedIntentMatchedAtEvent as boolean,
       mainFrameSeen: row.mainFrameSeen as boolean,
