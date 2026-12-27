@@ -135,6 +135,13 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
       requestEventSeen: false,
       requestEventTargetPostSeen: false,
       requestEventArmedIntentSeen: false,
+      requestEventTargetPostFrameReadable: false,
+      requestEventTargetPostPageReadable: false,
+      requestEventTargetPostCurrentPage: false,
+      requestEventTargetPostMainFrame: false,
+      requestEventTargetPostServiceWorkerReadable: false,
+      requestEventTargetPostFromServiceWorker: false,
+      requestEventTargetPostRouteLifecycleCancelled: false,
       sameRequestTargetPostEventSeen: false,
       sameRequestTargetPostEventArmedIntentMatchedAtEvent: false,
       mainFrameSeen: false,
@@ -147,6 +154,7 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
       armedIntentMatchedAtEvent: boolean;
     }>();
     const objectiveRoutedRequests = new WeakSet<import("playwright-core").Request>();
+    let objectiveTargetPostEventCaptured = false;
     const projectSameRequestObjectiveEvent = (request: import("playwright-core").Request): void => {
       const event = objectiveRequestEvents.get(request);
       if (!event?.targetPost) return;
@@ -763,6 +771,26 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
                     if (observation.armedIntentMatchedAtEvent) {
                       objectiveSubmitRouteStage.requestEventArmedIntentSeen = true;
                     }
+                    if (!objectiveTargetPostEventCaptured) {
+                      objectiveTargetPostEventCaptured = true;
+                      objectiveSubmitRouteStage.requestEventTargetPostRouteLifecycleCancelled = Boolean(routeLifecycle?.signal.aborted);
+                      try {
+                        objectiveSubmitRouteStage.requestEventTargetPostFromServiceWorker = request.serviceWorker() !== null;
+                        objectiveSubmitRouteStage.requestEventTargetPostServiceWorkerReadable = true;
+                      } catch {
+                        // Keep the fixed diagnostic closed when source inspection is unavailable.
+                      }
+                      try {
+                        const requestFrame = request.frame();
+                        objectiveSubmitRouteStage.requestEventTargetPostFrameReadable = true;
+                        const requestPage = requestFrame.page();
+                        objectiveSubmitRouteStage.requestEventTargetPostPageReadable = true;
+                        objectiveSubmitRouteStage.requestEventTargetPostCurrentPage = requestPage === page;
+                        objectiveSubmitRouteStage.requestEventTargetPostMainFrame = requestPage === page && requestFrame === submissionFrame;
+                      } catch {
+                        // Request.frame() is unavailable for Service Worker and early navigation requests.
+                      }
+                    }
                   } catch {
                     // This is observation only. Do not affect browser routing.
                   }
@@ -1068,6 +1096,13 @@ export const applyWorker = new Worker<ApplyTaskPayload>(
             requestEventSeen: objectiveSubmitRouteStage.requestEventSeen,
             requestEventTargetPostSeen: objectiveSubmitRouteStage.requestEventTargetPostSeen,
             requestEventArmedIntentSeen: objectiveSubmitRouteStage.requestEventArmedIntentSeen,
+            requestEventTargetPostFrameReadable: objectiveSubmitRouteStage.requestEventTargetPostFrameReadable,
+            requestEventTargetPostPageReadable: objectiveSubmitRouteStage.requestEventTargetPostPageReadable,
+            requestEventTargetPostCurrentPage: objectiveSubmitRouteStage.requestEventTargetPostCurrentPage,
+            requestEventTargetPostMainFrame: objectiveSubmitRouteStage.requestEventTargetPostMainFrame,
+            requestEventTargetPostServiceWorkerReadable: objectiveSubmitRouteStage.requestEventTargetPostServiceWorkerReadable,
+            requestEventTargetPostFromServiceWorker: objectiveSubmitRouteStage.requestEventTargetPostFromServiceWorker,
+            requestEventTargetPostRouteLifecycleCancelled: objectiveSubmitRouteStage.requestEventTargetPostRouteLifecycleCancelled,
             sameRequestTargetPostEventSeen: objectiveSubmitRouteStage.sameRequestTargetPostEventSeen,
             sameRequestTargetPostEventArmedIntentMatchedAtEvent: objectiveSubmitRouteStage.sameRequestTargetPostEventArmedIntentMatchedAtEvent,
             mainFrameSeen: objectiveSubmitRouteStage.mainFrameSeen,

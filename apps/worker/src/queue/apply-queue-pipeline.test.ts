@@ -77,6 +77,7 @@ const mocks = vi.hoisted(() => {
     acquireStartFence: vi.fn(),
     routeHandler: undefined as unknown,
     requestListener: undefined as unknown,
+    abortStopController: undefined as undefined | (() => void),
     submissionEvents: [] as string[],
     gotoCountAtToolExecution: null as number | null,
     detectCaptcha: vi.fn().mockResolvedValue(false),
@@ -227,7 +228,10 @@ vi.mock("../runtime/approval/pg-store.js", () => ({
 vi.mock("../runtime/interrupt/application-submission-probe.js", () => ({
   acquireApplicationSubmissionStartFence: mocks.acquireStartFence,
   isApplicationSubmissionStopped: vi.fn().mockResolvedValue(false),
-  startApplicationSubmissionStopProbe: vi.fn(() => ({ stop: vi.fn() })),
+  startApplicationSubmissionStopProbe: vi.fn((options: { controller: AbortController }) => {
+    mocks.abortStopController = () => options.controller.abort(new Error("synthetic route lifecycle cancellation"));
+    return { stop: vi.fn() };
+  }),
 }));
 vi.mock("../runtime/tools/application-submit-tool.js", () => ({
   createPgApplicationSubmitTool: submitToolMocks.create.mockImplementation((
@@ -304,6 +308,7 @@ describe("apply-queue Phase 5 pipeline", () => {
     mocks.objectiveMaterial = undefined;
     mocks.acquireStartFence.mockReset().mockResolvedValue({ state: "ready", release: vi.fn().mockResolvedValue(undefined) });
     mocks.routeHandler = undefined;
+    mocks.abortStopController = undefined;
     mocks.submissionEvents.length = 0;
     mocks.gotoCountAtToolExecution = null;
     mocks.outcomeQuery.mockClear();
@@ -568,12 +573,19 @@ describe("apply-queue Phase 5 pipeline", () => {
       expect(Object.keys(payload as Record<string, unknown>)).toEqual([
         "armed", "candidateSeen", "fenceEntered", "taskInactive", "fenceUnavailable", "stopped", "requestStarted", "requestForwarded",
         "routeInvocationSeen", "requestEventSeen", "requestEventTargetPostSeen", "requestEventArmedIntentSeen",
+        "requestEventTargetPostFrameReadable", "requestEventTargetPostPageReadable", "requestEventTargetPostCurrentPage",
+        "requestEventTargetPostMainFrame", "requestEventTargetPostServiceWorkerReadable", "requestEventTargetPostFromServiceWorker",
+        "requestEventTargetPostRouteLifecycleCancelled",
         "sameRequestTargetPostEventSeen", "sameRequestTargetPostEventArmedIntentMatchedAtEvent",
         "mainFrameSeen", "normalizedTargetMatched", "postMethodMatched", "armedIntentMatched",
       ]);
       expect(payload).toEqual({ armed: false, candidateSeen: false, fenceEntered: false, taskInactive: false,
         fenceUnavailable: false, stopped: false, requestStarted: false, requestForwarded: false,
         routeInvocationSeen: false, requestEventSeen: false, requestEventTargetPostSeen: false,
+        requestEventTargetPostFrameReadable: false, requestEventTargetPostPageReadable: false,
+        requestEventTargetPostCurrentPage: false, requestEventTargetPostMainFrame: false,
+        requestEventTargetPostServiceWorkerReadable: false, requestEventTargetPostFromServiceWorker: false,
+        requestEventTargetPostRouteLifecycleCancelled: false,
         requestEventArmedIntentSeen: false, sameRequestTargetPostEventSeen: false,
         sameRequestTargetPostEventArmedIntentMatchedAtEvent: false, mainFrameSeen: false, normalizedTargetMatched: false,
         postMethodMatched: false, armedIntentMatched: false });
@@ -585,22 +597,54 @@ describe("apply-queue Phase 5 pipeline", () => {
   it.each([
     { name: "same exact POST when the event callback runs first", target: true, method: "POST", routeInvoked: true,
       requestIdentity: "same", callbackOrder: "event-first", unarmedAtEvent: false,
-      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: true, sameArmedMatchSeen: true },
+      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: true, sameArmedMatchSeen: true,
+      frameReadable: true, pageReadable: true, currentPage: true, mainFrame: true, serviceWorkerReadable: true,
+      fromServiceWorker: false, routeLifecycleCancelled: false },
     { name: "same exact POST when the route callback runs first", target: true, method: "POST", routeInvoked: true,
       requestIdentity: "same", callbackOrder: "route-first", unarmedAtEvent: false,
-      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: true, sameArmedMatchSeen: true },
+      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: true, sameArmedMatchSeen: true,
+      frameReadable: true, pageReadable: true, currentPage: true, mainFrame: true, serviceWorkerReadable: true,
+      fromServiceWorker: false, routeLifecycleCancelled: false },
     { name: "same exact POST observed while intent is unarmed", target: true, method: "POST", routeInvoked: true,
       requestIdentity: "same", callbackOrder: "event-first", unarmedAtEvent: true,
-      targetPostSeen: true, armedIntentSeen: false, sameTargetPostSeen: true, sameArmedMatchSeen: false },
+      targetPostSeen: true, armedIntentSeen: false, sameTargetPostSeen: true, sameArmedMatchSeen: false,
+      frameReadable: true, pageReadable: true, currentPage: true, mainFrame: true, serviceWorkerReadable: true,
+      fromServiceWorker: false, routeLifecycleCancelled: false },
     { name: "different Request objects for event and route callbacks", target: true, method: "POST", routeInvoked: true,
       requestIdentity: "different", callbackOrder: "event-first", unarmedAtEvent: false,
-      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: false, sameArmedMatchSeen: false },
+      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: false, sameArmedMatchSeen: false,
+      frameReadable: true, pageReadable: true, currentPage: true, mainFrame: true, serviceWorkerReadable: true,
+      fromServiceWorker: false, routeLifecycleCancelled: false },
     { name: "exact approved POST whose route callback is missed", target: true, method: "POST", routeInvoked: false,
       requestIdentity: "same", callbackOrder: "event-first", unarmedAtEvent: false,
-      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: false, sameArmedMatchSeen: false },
+      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: false, sameArmedMatchSeen: false,
+      frameReadable: true, pageReadable: true, currentPage: true, mainFrame: true, serviceWorkerReadable: true,
+      fromServiceWorker: false, routeLifecycleCancelled: false },
+    { name: "target POST event from another page", target: true, method: "POST", routeInvoked: true,
+      requestIdentity: "same", callbackOrder: "event-first", unarmedAtEvent: false, requestPage: "other",
+      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: true, sameArmedMatchSeen: true,
+      frameReadable: true, pageReadable: true, currentPage: false, mainFrame: false, serviceWorkerReadable: true,
+      fromServiceWorker: false, routeLifecycleCancelled: false },
+    { name: "Service Worker target POST without a request frame", target: true, method: "POST", routeInvoked: false,
+      requestIdentity: "same", callbackOrder: "event-first", unarmedAtEvent: false, frameAvailable: false, serviceWorker: true,
+      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: false, sameArmedMatchSeen: false,
+      frameReadable: false, pageReadable: false, currentPage: false, mainFrame: false, serviceWorkerReadable: true,
+      fromServiceWorker: true, routeLifecycleCancelled: false },
+    { name: "target POST event after route lifecycle cancellation", target: true, method: "POST", routeInvoked: false,
+      requestIdentity: "same", callbackOrder: "event-first", unarmedAtEvent: false, stopRouteBeforeEvent: true,
+      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: false, sameArmedMatchSeen: false,
+      frameReadable: true, pageReadable: true, currentPage: true, mainFrame: true, serviceWorkerReadable: true,
+      fromServiceWorker: false, routeLifecycleCancelled: true },
+    { name: "target POST event with unavailable non-Service-Worker frame", target: true, method: "POST", routeInvoked: false,
+      requestIdentity: "same", callbackOrder: "event-first", unarmedAtEvent: false, frameAvailable: false, serviceWorker: false,
+      targetPostSeen: true, armedIntentSeen: true, sameTargetPostSeen: false, sameArmedMatchSeen: false,
+      frameReadable: false, pageReadable: false, currentPage: false, mainFrame: false, serviceWorkerReadable: true,
+      fromServiceWorker: false, routeLifecycleCancelled: false },
     { name: "safe GET observed before route dispatch", target: false, method: "GET", routeInvoked: true,
       requestIdentity: "same", callbackOrder: "event-first", unarmedAtEvent: false,
-      targetPostSeen: false, armedIntentSeen: false, sameTargetPostSeen: false, sameArmedMatchSeen: false },
+      targetPostSeen: false, armedIntentSeen: false, sameTargetPostSeen: false, sameArmedMatchSeen: false,
+      frameReadable: false, pageReadable: false, currentPage: false, mainFrame: false, serviceWorkerReadable: false,
+      fromServiceWorker: false, routeLifecycleCancelled: false },
   ])("captures a $name request event", async probe => {
     const approvedUrl = "https://boards.greenhouse.io/acme/jobs/123";
     mocks.readApplyQueueMaterialMode.mockResolvedValueOnce("objective");
@@ -615,11 +659,21 @@ describe("apply-queue Phase 5 pipeline", () => {
       task: { beforeSubmit?: (intent: { url: string; method: string }) => Promise<boolean> };
     }) => {
       const intent = { url: `${approvedUrl}/application`, method: "POST" };
-      const frame = mocks.fakePage.mainFrame();
+      const currentFrame = { page: () => mocks.fakePage };
+      const otherPage = {};
+      mocks.fakePage.mainFrame.mockReturnValue(currentFrame);
+      const frameAvailable = !("frameAvailable" in probe) || probe.frameAvailable !== false;
+      const requestPageIsOther = "requestPage" in probe && probe.requestPage === "other";
+      const serviceWorkerSource = "serviceWorker" in probe && probe.serviceWorker === true;
+      const frame = !frameAvailable ? undefined : requestPageIsOther ? { page: () => otherPage } : currentFrame;
       const observedRequest = {
         url: () => probe.target ? intent.url : `${approvedUrl}/unrelated`,
         method: () => probe.method,
-        frame: () => frame,
+        frame: () => {
+          if (!frame) throw new Error("frame unavailable in diagnostic probe");
+          return frame;
+        },
+        serviceWorker: () => serviceWorkerSource ? ({} as import("playwright-core").Worker) : null,
         isNavigationRequest: () => false,
       };
       if (probe.unarmedAtEvent) {
@@ -632,6 +686,10 @@ describe("apply-queue Phase 5 pipeline", () => {
       await expect(input.task.beforeSubmit?.(intent)).resolves.toBe(true);
       const requestListener = mocks.requestListener as ((request: unknown) => void) | undefined;
       expect(requestListener).toEqual(expect.any(Function));
+      if ("stopRouteBeforeEvent" in probe && probe.stopRouteBeforeEvent === true) {
+        expect(mocks.abortStopController).toEqual(expect.any(Function));
+        mocks.abortStopController?.();
+      }
       if (!probe.unarmedAtEvent && probe.callbackOrder === "event-first") requestListener?.(observedRequest);
       if (probe.routeInvoked) {
         const handler = mocks.routeHandler as ((route: unknown) => Promise<void>) | undefined;
@@ -659,6 +717,13 @@ describe("apply-queue Phase 5 pipeline", () => {
         requestEventSeen: true,
         requestEventTargetPostSeen: probe.targetPostSeen,
         requestEventArmedIntentSeen: probe.armedIntentSeen,
+        requestEventTargetPostFrameReadable: probe.frameReadable,
+        requestEventTargetPostPageReadable: probe.pageReadable,
+        requestEventTargetPostCurrentPage: probe.currentPage,
+        requestEventTargetPostMainFrame: probe.mainFrame,
+        requestEventTargetPostServiceWorkerReadable: probe.serviceWorkerReadable,
+        requestEventTargetPostFromServiceWorker: probe.fromServiceWorker,
+        requestEventTargetPostRouteLifecycleCancelled: probe.routeLifecycleCancelled,
         sameRequestTargetPostEventSeen: probe.sameTargetPostSeen,
         sameRequestTargetPostEventArmedIntentMatchedAtEvent: probe.sameArmedMatchSeen,
       });

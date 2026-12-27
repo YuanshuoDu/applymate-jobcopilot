@@ -448,7 +448,11 @@ type ObjectiveSubmitBoundary = Readonly<{
   armed: boolean; candidateSeen: boolean; fenceEntered: boolean; taskInactive: boolean
   fenceUnavailable: boolean; stopped: boolean; requestStarted: boolean; requestForwarded: boolean
   routeInvocationSeen: boolean; requestEventSeen: boolean; requestEventTargetPostSeen: boolean
-  requestEventArmedIntentSeen: boolean; sameRequestTargetPostEventSeen: boolean
+  requestEventArmedIntentSeen: boolean; requestEventTargetPostFrameReadable: boolean
+  requestEventTargetPostPageReadable: boolean; requestEventTargetPostCurrentPage: boolean
+  requestEventTargetPostMainFrame: boolean; requestEventTargetPostServiceWorkerReadable: boolean
+  requestEventTargetPostFromServiceWorker: boolean; requestEventTargetPostRouteLifecycleCancelled: boolean
+  sameRequestTargetPostEventSeen: boolean
   sameRequestTargetPostEventArmedIntentMatchedAtEvent: boolean
   mainFrameSeen: boolean; normalizedTargetMatched: boolean
   postMethodMatched: boolean; armedIntentMatched: boolean
@@ -457,7 +461,10 @@ type ObjectiveSubmitBoundaryTrace = Readonly<{ child: Child; lineOffset: number 
 const OBJECTIVE_SUBMIT_BOUNDARY_PREFIX = "OBJECTIVE_SUBMIT_BOUNDARY "
 const OBJECTIVE_SUBMIT_BOUNDARY_KEYS = ["armed", "candidateSeen", "fenceEntered", "taskInactive",
   "fenceUnavailable", "stopped", "requestStarted", "requestForwarded", "routeInvocationSeen",
-  "requestEventSeen", "requestEventTargetPostSeen", "requestEventArmedIntentSeen", "mainFrameSeen",
+  "requestEventSeen", "requestEventTargetPostSeen", "requestEventArmedIntentSeen",
+  "requestEventTargetPostFrameReadable", "requestEventTargetPostPageReadable", "requestEventTargetPostCurrentPage",
+  "requestEventTargetPostMainFrame", "requestEventTargetPostServiceWorkerReadable",
+  "requestEventTargetPostFromServiceWorker", "requestEventTargetPostRouteLifecycleCancelled", "mainFrameSeen",
   "sameRequestTargetPostEventSeen", "sameRequestTargetPostEventArmedIntentMatchedAtEvent",
   "normalizedTargetMatched", "postMethodMatched", "armedIntentMatched"] as const
 type FixtureStats = {
@@ -985,7 +992,11 @@ describe("Objective submit boundary diagnostic window", () => {
   const boundary: ObjectiveSubmitBoundary = { armed: true, candidateSeen: true, fenceEntered: true,
     taskInactive: false, fenceUnavailable: false, stopped: false, requestStarted: true, requestForwarded: false,
     routeInvocationSeen: true, requestEventSeen: true, requestEventTargetPostSeen: true,
-    requestEventArmedIntentSeen: true, sameRequestTargetPostEventSeen: true,
+    requestEventArmedIntentSeen: true, requestEventTargetPostFrameReadable: true,
+    requestEventTargetPostPageReadable: true, requestEventTargetPostCurrentPage: true,
+    requestEventTargetPostMainFrame: true, requestEventTargetPostServiceWorkerReadable: true,
+    requestEventTargetPostFromServiceWorker: false, requestEventTargetPostRouteLifecycleCancelled: false,
+    sameRequestTargetPostEventSeen: true,
     sameRequestTargetPostEventArmedIntentMatchedAtEvent: true,
     mainFrameSeen: true, normalizedTargetMatched: true, postMethodMatched: true,
     armedIntentMatched: true }
@@ -1507,6 +1518,13 @@ function objectiveSubmitBoundaryFromLines(lines: readonly string[] | undefined,
       routeInvocationSeen: row.routeInvocationSeen as boolean, requestEventSeen: row.requestEventSeen as boolean,
       requestEventTargetPostSeen: row.requestEventTargetPostSeen as boolean,
       requestEventArmedIntentSeen: row.requestEventArmedIntentSeen as boolean,
+      requestEventTargetPostFrameReadable: row.requestEventTargetPostFrameReadable as boolean,
+      requestEventTargetPostPageReadable: row.requestEventTargetPostPageReadable as boolean,
+      requestEventTargetPostCurrentPage: row.requestEventTargetPostCurrentPage as boolean,
+      requestEventTargetPostMainFrame: row.requestEventTargetPostMainFrame as boolean,
+      requestEventTargetPostServiceWorkerReadable: row.requestEventTargetPostServiceWorkerReadable as boolean,
+      requestEventTargetPostFromServiceWorker: row.requestEventTargetPostFromServiceWorker as boolean,
+      requestEventTargetPostRouteLifecycleCancelled: row.requestEventTargetPostRouteLifecycleCancelled as boolean,
       sameRequestTargetPostEventSeen: row.sameRequestTargetPostEventSeen as boolean,
       sameRequestTargetPostEventArmedIntentMatchedAtEvent: row.sameRequestTargetPostEventArmedIntentMatchedAtEvent as boolean,
       mainFrameSeen: row.mainFrameSeen as boolean,
