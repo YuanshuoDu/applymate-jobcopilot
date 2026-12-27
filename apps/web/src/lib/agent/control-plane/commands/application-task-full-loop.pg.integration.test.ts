@@ -719,6 +719,127 @@ async function waitForSubmissionTerminalProof(expected: {
   throw new Error(`Timed out waiting for one exact Worker submission terminal proof; count=${latestCount}`)
 }
 
+function multipartSubmissionTerminalWaitProjection(input: {
+  expected: { taskId: string; userId: string; jobId: string; sessionId: string; fillTurnId: string; workerTaskId: string; approvalId: string; constraintHash: string }
+  taskRows: readonly unknown[]
+  attemptRows: readonly unknown[]
+  proofRows: readonly unknown[]
+  queueRows: readonly unknown[]
+  timeline: unknown
+  worker: { exited: boolean; lineCount: number; errorCount: number; startAcknowledged: boolean; receiptVerified: boolean }
+}) {
+  const task = input.taskRows.length === 1 ? jsonRecord(input.taskRows[0]) : null
+  const attempt = input.attemptRows.length === 1 ? jsonRecord(input.attemptRows[0]) : null
+  const proof = input.proofRows.length === 1 ? jsonRecord(input.proofRows[0]) : null
+  const proofData = jsonRecord(proof?.data)
+  const job = input.queueRows.length === 1 ? jsonRecord(input.queueRows[0]) : null
+  const jobData = jsonRecord(job?.data)
+  const { expected } = input
+  const category = (value: unknown, allowed: readonly string[]) =>
+    value == null ? "missing" : typeof value === "string" && allowed.includes(value) ? value : "other"
+  const countCategory = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value === 0 ? "none" : value === 1 ? "one" : "multiple" : "unavailable"
+  return {
+    task: { rows: boundedCount(input.taskRows.length), status: category(task?.status,
+      ["pending", "filling", "waiting_for_authorization", "waiting_for_user", "submitted", "failed", "cancelled"]),
+      checkpoint: category(task?.checkpoint, ["browser_active", "form_filled", "submission_authorized", "submission_request_started",
+        "submission_uncertain", "submission_verified", "execution_failed"]), workerTaskMatches: task?.workerTaskId === expected.workerTaskId },
+    attempt: { rows: boundedCount(input.attemptRows.length), state: category(attempt?.state,
+      ["reserved", "submitted", "uncertain", "failed", "cancelled"]), errorCode: diagnosticSubmissionAttemptErrorCode(attempt?.errorCode) },
+    proof: { rows: boundedCount(input.proofRows.length), identityExact: !!proofData
+      && proof?.taskId === expected.taskId && proof?.type === "submission_terminal_observed" && proof?.actor === "worker"
+      && proofData.applicationTaskId === expected.taskId && proofData.userId === expected.userId
+      && proofData.jobId === expected.jobId && proofData.sessionId === expected.sessionId && proofData.fillTurnId === expected.fillTurnId
+      && proofData.workerTaskId === expected.workerTaskId && proofData.approvalId === expected.approvalId
+      && proofData.receiptId === expected.approvalId && proofData.constraintHash === expected.constraintHash,
+      terminalState: category(proofData?.terminalState, ["completed", "failed"]) },
+    queue: { rows: boundedCount(input.queueRows.length), state: category(job?.state,
+      ["waiting", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized"]),
+      identityExact: job?.id === expected.workerTaskId && job?.name === "apply" && matchesApplyTaskSubmitPayload(jobData, {
+        applicationTaskId: expected.taskId, userId: expected.userId, jobId: expected.jobId, sessionId: expected.sessionId,
+        fillTurnId: expected.fillTurnId, receiptId: expected.approvalId, constraintHash: expected.constraintHash,
+      }), attemptsMade: countCategory(job?.attemptsMade), attemptsStarted: countCategory(job?.attemptsStarted) },
+    timeline: multipartAttemptTimelineProjection(input.timeline),
+    worker: { exited: input.worker.exited, lineCount: countCategory(input.worker.lineCount), errorCount: countCategory(input.worker.errorCount),
+      startAcknowledged: input.worker.startAcknowledged, receiptVerified: input.worker.receiptVerified },
+  }
+}
+
+describe("multipart submission terminal wait projection", () => {
+  const expected = { taskId: "private-task", userId: "private-user", jobId: "private-job", sessionId: "private-session",
+    fillTurnId: "private-turn", workerTaskId: "private-worker-task", approvalId: "private-approval", constraintHash: "a".repeat(64) }
+  const submitPayload = { operation: "submit", applicationTaskId: expected.taskId, userId: expected.userId, jobId: expected.jobId,
+    sessionId: expected.sessionId, fillTurnId: expected.fillTurnId, receiptId: expected.approvalId, constraintHash: expected.constraintHash,
+    applyUrl: "https://synthetic.invalid/apply", personaId: "private-persona", resumePath: "private-resume" }
+
+  it("projects the exact terminal state and queue outcome without identities or private payload", () => {
+    const projected = multipartSubmissionTerminalWaitProjection({ expected,
+      taskRows: [{ status: "submitted", checkpoint: "submission_verified", workerTaskId: expected.workerTaskId }],
+      attemptRows: [{ state: "submitted", errorCode: null }],
+      proofRows: [{ taskId: expected.taskId, type: "submission_terminal_observed", actor: "worker", data: {
+        applicationTaskId: expected.taskId, userId: expected.userId, jobId: expected.jobId, sessionId: expected.sessionId,
+        fillTurnId: expected.fillTurnId, workerTaskId: expected.workerTaskId, approvalId: expected.approvalId,
+        receiptId: expected.approvalId, constraintHash: expected.constraintHash, terminalState: "completed",
+      } }],
+      queueRows: [{ id: expected.workerTaskId, name: "apply", state: "completed", attemptsMade: 1, attemptsStarted: 1, data: submitPayload }],
+      timeline: [], worker: { exited: false, lineCount: 8, errorCount: 0, startAcknowledged: true, receiptVerified: true } })
+    expect(projected).toEqual({
+      task: { rows: "one", status: "submitted", checkpoint: "submission_verified", workerTaskMatches: true },
+      attempt: { rows: "one", state: "submitted", errorCode: null },
+      proof: { rows: "one", identityExact: true, terminalState: "completed" },
+      queue: { rows: "one", state: "completed", identityExact: true, attemptsMade: "one", attemptsStarted: "one" },
+      timeline: { state: "observed", samples: [] },
+      worker: { exited: false, lineCount: "multiple", errorCount: "none", startAcknowledged: true, receiptVerified: true },
+    })
+    const serialized = JSON.stringify(projected)
+    for (const privateValue of Object.values(expected).concat(["private-persona", "private-resume", "synthetic.invalid"])) {
+      expect(serialized.includes(privateValue)).toBe(false)
+    }
+  })
+
+  it("marks ambiguous, malformed, and unrecognized evidence without emitting source values", () => {
+    const projected = multipartSubmissionTerminalWaitProjection({ expected, taskRows: [{ status: "new_private_value" }, {}],
+      attemptRows: [{ state: "new_private_value", errorCode: "private_error" }], proofRows: [],
+      queueRows: [{ id: "foreign-job", name: "unexpected", state: "new_private_state", attemptsMade: -1, data: { applyUrl: "private" } }, {}],
+      timeline: [{ stage: "private_stage", state: "private_state", errorCode: "private_error", applyAttemptsMade: "1", applyAttemptsStarted: "1" }],
+      worker: { exited: true, lineCount: 1, errorCount: 1, startAcknowledged: false, receiptVerified: false } })
+    expect(projected).toMatchObject({ task: { rows: "multiple", status: "missing", workerTaskMatches: false },
+      attempt: { rows: "one", state: "other", errorCode: "other" }, proof: { rows: "none", identityExact: false, terminalState: "missing" },
+      queue: { rows: "multiple", state: "missing", identityExact: false, attemptsMade: "unavailable" }, timeline: { state: "invalid" } })
+    expect(JSON.stringify(projected)).not.toContain("private_error")
+    expect(JSON.stringify(projected)).not.toContain("foreign-job")
+  })
+})
+
+async function readMultipartSubmissionTerminalWaitProjection(expected: {
+  taskId: string; userId: string; jobId: string; sessionId: string; fillTurnId: string; workerTaskId: string; approvalId: string; constraintHash: string
+}, child: Child, timelineObserver: ReturnType<typeof watchMultipartAttemptTimeline> | undefined) {
+  const worker = { exited: exited(child), lineCount: child.lines.length, errorCount: child.errors.length,
+    startAcknowledged: child.lines.includes("REVIEWED_MULTIPART_START_ACKNOWLEDGED"),
+    receiptVerified: child.lines.includes("REVIEWED_MULTIPART_RECEIPT_VERIFIED") }
+  try {
+    const [taskRows, attemptRows, proofRows] = await testDb.$transaction(tx => Promise.all([
+      tx.applicationTask.findMany({ where: { id: expected.taskId, userId: expected.userId, jobId: expected.jobId,
+        sessionId: expected.sessionId, fillTurnId: expected.fillTurnId }, take: 2,
+        select: { status: true, checkpoint: true, workerTaskId: true } }),
+      tx.submissionAttempt.findMany({ where: { receiptId: expected.approvalId, userId: expected.userId, jobId: expected.jobId }, take: 2,
+        select: { state: true, errorCode: true } }),
+      tx.applicationTaskEvent.findMany({ where: { taskId: expected.taskId, type: "submission_terminal_observed", actor: "worker" }, take: 2,
+        select: { taskId: true, type: true, actor: true, data: true } }),
+    ]), { maxWait: 2_000, timeout: 2_000 })
+    const deadline = Date.now() + 2_000
+    const job = applyQueue ? await beforeDeadline(() => applyQueue!.getJob(expected.workerTaskId), deadline) : null
+    const state = job ? await beforeDeadline(() => job.getState(), deadline) : null
+    const queueRows = job ? [{ id: job.id ?? null, name: job.name, state, attemptsMade: job.attemptsMade,
+      attemptsStarted: job.attemptsStarted, data: job.data }] : []
+    const timeline = await timelineObserver?.stop() ?? { state: "unavailable" as const }
+    return multipartSubmissionTerminalWaitProjection({ expected, taskRows, attemptRows, proofRows, queueRows, timeline, worker })
+  } catch {
+    return { state: "unavailable" as const, worker: { exited: worker.exited, lineCount: worker.lineCount > 0,
+      errorCount: worker.errorCount > 0, startAcknowledged: worker.startAcknowledged, receiptVerified: worker.receiptVerified } }
+  }
+}
+
 async function matchingQueueJobs(queue: InstanceType<typeof Queue> | undefined, field: "turnId" | "taskId", id: string) {
   if (!queue) return []
   const jobs = await queue.getJobs(["waiting", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized"], 0, -1)
@@ -3682,7 +3803,14 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       receiverCommands.write("release-reviewed-multipart-receipt\n")
       await waitLine(submitWorker, "REVIEWED_MULTIPART_RECEIPT_VERIFIED")
 
-      await waitForSubmissionTerminalProof({ taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash })
+      const terminalIdentity = { taskId: applicationTaskId, userId, jobId, sessionId, fillTurnId, workerTaskId, approvalId, constraintHash }
+      try {
+        await waitForSubmissionTerminalProof(terminalIdentity)
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.startsWith("Timed out waiting for one exact Worker submission terminal proof")) throw error
+        const terminalWait = await readMultipartSubmissionTerminalWaitProjection(terminalIdentity, submitWorker, attemptTimelineObserver)
+        throw new Error(`reviewed_multipart_terminal_proof_timeout; projection=${JSON.stringify(terminalWait)}`)
+      }
       const [attempt, terminalTask, approvedReceipt] = await Promise.all([
         testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
         testDb.applicationTask.findUniqueOrThrow({ where: { id: applicationTaskId } }),
