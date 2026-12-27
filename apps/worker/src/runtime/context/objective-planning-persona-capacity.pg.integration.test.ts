@@ -110,8 +110,9 @@ describePg("objective-planning capacity and Worker snapshot on disposable Postgr
 
   it("captures the exact accepted count-boundary writes and leaves an over-limit grant untouched", async () => {
     const userId = await createOwner()
+    // Keep this count-boundary proof below the independent UTF-8 byte limit.
     const granted = await Promise.all(Array.from({ length: OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT - 1 }, (_, index) =>
-      seedFact(userId, index, ["form_fill", "objective_planning"])))
+      seedFact(userId, index, ["form_fill", "objective_planning"], { label: "L" })))
     const expired = await seedFact(userId, OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT - 1, ["form_fill", "objective_planning"])
     await pool!.query(`UPDATE "persona_facts" SET "expires_at"=clock_timestamp()-INTERVAL '1 minute' WHERE "id"=$1`, [expired.id])
     const expiry = await pool!.query<{ expired: boolean }>(`SELECT "expires_at"<clock_timestamp() AS expired FROM "persona_facts" WHERE "id"=$1`, [expired.id])
