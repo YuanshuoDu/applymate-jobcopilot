@@ -22,7 +22,7 @@ const intent: SubmitOutboxIntent = {
   ...identity, workerTaskId: "bull-submit-1",
   submitPayload: { ...identity, operation: "submit", applyUrl: "https://jobs.example/apply", personaId: "server", resumePath: "" },
 }
-let terminalProofRows: Array<{ data: unknown }> = []
+let terminalProofRows: Array<{ body: string; data: unknown }> = []
 let failTerminalProofInsert = false
 let taskState = { status: "filling", checkpoint: "browser_active" as string | null }
 
@@ -54,6 +54,13 @@ function makeQueue(options: { job?: ReturnType<typeof makeJob>; lock?: string | 
   return { queue: queue as unknown as SubmitOutboxQueue, redis, prune: () => { retainedJob = undefined; addedJob = undefined } }
 }
 
+function completedTerminalProofData() {
+  return { applicationTaskId: identity.applicationTaskId, userId: identity.userId, jobId: identity.jobId,
+    sessionId: identity.sessionId, fillTurnId: identity.fillTurnId, workerTaskId: intent.workerTaskId,
+    approvalId: identity.receiptId, receiptId: identity.receiptId, constraintHash: identity.constraintHash,
+    terminalState: "completed", attemptsMade: 3, attempts: 3 }
+}
+
 beforeEach(() => {
   terminalProofRows = []
   failTerminalProofInsert = false
@@ -64,7 +71,7 @@ beforeEach(() => {
     if (query.includes('FROM "application_task_events"')) return { rows: terminalProofRows, rowCount: terminalProofRows.length }
     if (query.includes('INSERT INTO "application_task_events"') && query.includes("submission_terminal_observed")) {
       if (failTerminalProofInsert) { failTerminalProofInsert = false; throw new Error("injected terminal proof write failure") }
-      terminalProofRows.push({ data: JSON.parse(String(values?.[1])) as unknown })
+      terminalProofRows.push({ body: "Worker observed a final terminal submit delivery", data: JSON.parse(String(values?.[1])) as unknown })
       return { rows: [], rowCount: 1 }
     }
     return { rows: [], rowCount: 0 }
@@ -168,15 +175,71 @@ describe("claimed submit terminal recovery", () => {
     expect(job.remove).toHaveBeenCalledOnce()
   })
 
-  it("cleans a matching terminal delivery after the exact task has a durable final outcome", async () => {
+  it("persists the exact completed queue receipt after a submitted task is already durable", async () => {
     taskState = { status: "submitted", checkpoint: "submission_verified" }
     const job = makeJob("completed")
-    const { queue } = makeQueue({ job })
+    const { queue, prune } = makeQueue({ job })
 
     await expect(reconcileTerminalSubmitJob({} as Pool, queue, job as never, "completed")).resolves.toBeUndefined()
 
     expect(job.remove).toHaveBeenCalledOnce()
+    expect(terminalProofRows).toHaveLength(1)
+    expect(terminalProofRows[0]?.data).toMatchObject({ ...identity, workerTaskId: intent.workerTaskId,
+      terminalState: "completed", attemptsMade: 3, attempts: 3 })
+    expect(queue.add).not.toHaveBeenCalled()
+
+    prune()
+    await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent)).resolves.toBe("reconciled")
+    expect(terminalProofRows).toHaveLength(1)
+    expect(queue.add).not.toHaveBeenCalled()
+  })
+
+  it("does not infer a completed receipt when a submitted task has no queue receipt", async () => {
+    taskState = { status: "submitted", checkpoint: "submission_verified" }
+    const { queue } = makeQueue()
+
+    await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent)).resolves.toBe("unchanged")
+
     expect(terminalProofRows).toHaveLength(0)
+    expect(queue.add).not.toHaveBeenCalled()
+  })
+
+  it("does not persist a failed queue receipt as proof for a submitted task", async () => {
+    taskState = { status: "submitted", checkpoint: "submission_verified" }
+    const job = makeJob("failed", { attemptsMade: 3, attempts: 3 })
+    const { queue } = makeQueue({ job })
+
+    await reconcileTerminalSubmitJob({} as Pool, queue, job as never, "failed")
+
+    expect(terminalProofRows).toHaveLength(0)
+    expect(job.remove).not.toHaveBeenCalled()
+    expect(queue.add).not.toHaveBeenCalled()
+  })
+
+  it("does not reuse or remove a job for a completed proof with an extra field", async () => {
+    taskState = { status: "submitted", checkpoint: "submission_verified" }
+    terminalProofRows.push({ body: "Worker observed a final terminal submit delivery",
+      data: { ...completedTerminalProofData(), unexpected: true } })
+    const job = makeJob("completed")
+    const { queue } = makeQueue({ job })
+
+    await reconcileTerminalSubmitJob({} as Pool, queue, job as never, "completed")
+
+    expect(terminalProofRows).toHaveLength(1)
+    expect(job.remove).not.toHaveBeenCalled()
+    expect(queue.add).not.toHaveBeenCalled()
+  })
+
+  it("does not reuse a completed proof with an unrecognized body", async () => {
+    taskState = { status: "submitted", checkpoint: "submission_verified" }
+    terminalProofRows.push({ body: "unexpected body", data: completedTerminalProofData() })
+    const job = makeJob("completed")
+    const { queue } = makeQueue({ job })
+
+    await reconcileTerminalSubmitJob({} as Pool, queue, job as never, "completed")
+
+    expect(terminalProofRows).toHaveLength(1)
+    expect(job.remove).not.toHaveBeenCalled()
     expect(queue.add).not.toHaveBeenCalled()
   })
 
@@ -192,7 +255,8 @@ describe("claimed submit terminal recovery", () => {
   })
 
   it("does not accept mismatched persisted proof for a pruned job", async () => {
-    terminalProofRows = [{ data: { ...identity, workerTaskId: "other-job", terminalState: "completed", attemptsMade: 3, attempts: 3 } }]
+    terminalProofRows = [{ body: "Worker observed a final terminal submit delivery",
+      data: { ...completedTerminalProofData(), workerTaskId: "other-job" } }]
     const { queue } = makeQueue()
     await expect(reconcileClaimedTerminalSubmit({} as Pool, queue, intent)).resolves.toBe("unchanged")
   })

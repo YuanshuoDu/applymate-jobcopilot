@@ -2,12 +2,7 @@ import type { Queue } from "bullmq"
 import type { Pool, PoolClient } from "pg"
 import { matchesApplyTaskSubmitPayload, type ApplyTaskPayload, type ApplyTaskSubmitIdentity, type ApplyTaskSubmitPayload } from "@jobcopilot/shared"
 import { reconcileClaimedSubmissionUncertain } from "../db/submission-guard.js"
-import {
-  isValidApplicationSubmitTerminalObservation,
-  matchesExactApplicationSubmitTerminalProof,
-  type ApplicationSubmitIdentity,
-  type ApplicationSubmitTerminalObservation,
-} from "./application-submit-fence.js"
+import { isValidApplicationSubmitTerminalObservation, matchesExactApplicationSubmitTerminalProof, type ApplicationSubmitIdentity, type ApplicationSubmitTerminalObservation } from "./application-submit-fence.js"
 
 const ADD_OPTIONS = { attempts: 3, backoff: { type: "exponential" as const, delay: 60_000 }, removeOnComplete: false, removeOnFail: false }
 const RETRY_OPTIONS = { resetAttemptsMade: true, resetAttemptsStarted: true }
@@ -66,7 +61,6 @@ export function matchesSubmitJobPayload(actual: unknown, intent: SubmitOutboxInt
   return Object.keys(row).sort().join(",") === Object.keys(intent.submitPayload).sort().join(",") &&
     Object.entries(intent.submitPayload).every(([key, value]) => row[key] === value)
 }
-
 export async function inspectSubmitDelivery(
   queue: SubmitOutboxQueue, intent: SubmitOutboxIntent, allowAbsent: boolean,
 ): Promise<SubmitDeliveryState> {
@@ -81,7 +75,6 @@ export async function inspectSubmitDelivery(
   if (state !== "failed" || job.attemptsMade < (job.opts.attempts ?? 1)) return "deferred"
   return "terminal"
 }
-
 export async function ensureSubmitQueueJob(
   queue: SubmitOutboxQueue, intent: SubmitOutboxIntent,
 ): Promise<"ready" | "deferred" | "mismatch"> {
@@ -127,13 +120,17 @@ export async function resetExpiredSubmitAuthorization(client: PoolClient, intent
   [intent.applicationTaskId, intent.userId, intent.jobId, intent.sessionId, intent.fillTurnId, intent.receiptId, intent.workerTaskId])
 }
 
-async function readTerminalProof(client: PoolClient, intent: SubmitOutboxIntent): Promise<{ present: boolean; valid: boolean }> {
-  const rows = await client.query<{ data: unknown }>(`SELECT "data" FROM "application_task_events"
+async function readTerminalProof(client: PoolClient, intent: SubmitOutboxIntent): Promise<{ present: boolean; valid: boolean; completed: boolean }> {
+  const rows = await client.query<{ body: string; data: unknown }>(`SELECT "body", "data" FROM "application_task_events"
     WHERE "taskId" = $1 AND "type" = 'submission_terminal_observed' AND "actor" = 'worker'
       AND "data"->>'fillTurnId' = $2 FOR SHARE`, [intent.applicationTaskId, intent.fillTurnId])
-  return { present: rows.rows.length > 0, valid: rows.rows.length === 1 && matchesExactApplicationSubmitTerminalProof(rows.rows[0]?.data, intent) }
+  const data = rows.rows[0]?.data
+  const exact = typeof data === "object" && data !== null && !Array.isArray(data) &&
+    Object.keys(data).sort().join(",") === "applicationTaskId,approvalId,attempts,attemptsMade,constraintHash,fillTurnId,jobId,receiptId,sessionId,terminalState,userId,workerTaskId"
+  const valid = rows.rows.length === 1 && rows.rows[0]?.body === "Worker observed a final terminal submit delivery" && exact &&
+    matchesExactApplicationSubmitTerminalProof(data, intent)
+  return { present: rows.rows.length > 0, valid, completed: valid && (data as Record<string, unknown>).terminalState === "completed" }
 }
-
 async function persistTerminalProof(
   client: PoolClient, intent: SubmitOutboxIntent, observation: SubmitTerminalObservation,
 ): Promise<boolean> {
@@ -151,7 +148,6 @@ async function persistTerminalProof(
       'Worker observed a final terminal submit delivery', $2::jsonb, NOW())`, [intent.applicationTaskId, JSON.stringify(data)])
   return inserted.rowCount === 1
 }
-
 async function observedTerminalJob(queue: SubmitOutboxQueue, intent: SubmitOutboxIntent): Promise<SubmitTerminalObservation | null> {
   const job = await queue.getJob(intent.workerTaskId)
   if (!job || job.id !== intent.workerTaskId || !matchesSubmitJobPayload(job.data, intent)) return null
@@ -160,7 +156,6 @@ async function observedTerminalJob(queue: SubmitOutboxQueue, intent: SubmitOutbo
   if (state !== "completed" && (state !== "failed" || attemptsMade < attempts)) return null
   return { terminalState: state, attemptsMade, attempts }
 }
-
 async function removeTerminalJobAfterProof(
   queue: SubmitOutboxQueue, intent: SubmitOutboxIntent,
 ): Promise<"removed" | "absent" | "deferred" | "mismatch"> {
@@ -173,20 +168,19 @@ async function removeTerminalJobAfterProof(
   await job.remove()
   return "removed"
 }
-
-async function terminalAttemptDisposition(client: PoolClient, intent: SubmitOutboxIntent): Promise<"claimed" | "uncertain" | "final" | "stale"> {
+async function terminalAttemptDisposition(client: PoolClient, intent: SubmitOutboxIntent): Promise<"claimed" | "uncertain" | "submitted" | "final" | "stale"> {
   const task = (await client.query<{ status: string; checkpoint: string | null }>(`SELECT "status", "checkpoint" FROM "application_tasks"
     WHERE "id" = $1 AND "userId" = $2 AND "jobId" = $3 AND "sessionId" = $4 AND "fillTurnId" = $5 AND "workerTaskId" = $6 FOR UPDATE`,
   [intent.applicationTaskId, intent.userId, intent.jobId, intent.sessionId, intent.fillTurnId, intent.workerTaskId])).rows[0]
   if (!task) return "stale"
   if (task.status === "filling" && ["browser_active", "submission_request_started"].includes(task.checkpoint ?? "")) return "claimed"
   if (task.status === "waiting_for_user" && task.checkpoint === "submission_uncertain") return "uncertain"
-  if (["submitted", "failed"].includes(task.status) || task.status === "waiting_for_authorization" && task.checkpoint === "form_filled" ||
+  if (task.status === "submitted" && task.checkpoint === "submission_verified") return "submitted"
+  if (task.status === "failed" || task.status === "waiting_for_authorization" && task.checkpoint === "form_filled" ||
     task.status === "waiting_for_user" && ["submission_blocked", "user_takeover"].includes(task.checkpoint ?? "") ||
     task.status === "cancelled" && task.checkpoint === "turn_stopped_before_submit") return "final"
   return "stale"
 }
-
 export async function reconcileClaimedTerminalSubmit(
   pool: Pool, queue: SubmitOutboxQueue, intent: SubmitOutboxIntent, observed?: SubmitTerminalObservation,
 ): Promise<SubmitDeliveryState | "reconciled" | "unchanged"> {
@@ -206,6 +200,13 @@ export async function reconcileClaimedTerminalSubmit(
     const disposition = await terminalAttemptDisposition(client, intent)
     if (disposition === "final") { terminalOutcomeDurable = true; return false }
     if (disposition === "stale") return false
+    if (disposition === "submitted") {
+      const proof = await readTerminalProof(client, intent)
+      const terminal = fencedDelivery === "terminal" ? await observedTerminalJob(queue, intent) : observed
+      terminalOutcomeDurable = proof.completed || !proof.present && terminal?.terminalState === "completed" &&
+        await persistTerminalProof(client, intent, terminal)
+      return terminalOutcomeDurable
+    }
     if (fencedDelivery === "absent") {
       terminalOutcomeDurable = observed
         ? await persistTerminalProof(client, intent, observed)
