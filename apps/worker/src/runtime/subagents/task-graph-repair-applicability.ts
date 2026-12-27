@@ -22,11 +22,16 @@ const refreshedWaitProjections = new WeakSet<ContextSeedBlock>()
 /** Includes dependent results even when visible snapshot order is not topological. */
 export function taskGraphResultLineageKeys(snapshot: TaskGraphSnapshot, sources: Iterable<string>): ReadonlySet<string> {
   const keys = new Set(sources)
+  const nodesByTaskId = new Map(snapshot.nodes.map(node => [node.taskId, node] as const))
   let priorSize: number
   do {
     priorSize = keys.size
     for (const node of snapshot.nodes) {
       if (node.dependsOn.some(key => keys.has(key)) || node.repairOf && keys.has(node.repairOf.nodeKey)) keys.add(node.key)
+      const source = node.nativeDelegation?.source
+      if (source?.origin !== "task_graph") continue
+      const sourceNode = nodesByTaskId.get(source.taskId)
+      if (source.graphNodeKey && keys.has(source.graphNodeKey) || sourceNode && keys.has(sourceNode.key)) keys.add(node.key)
     }
   } while (keys.size > priorSize)
   return keys

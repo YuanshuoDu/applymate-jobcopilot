@@ -9,6 +9,7 @@ import { TASK_GRAPH_HISTORICAL_DISCOVERY_PAGE_SCHEMA, parseTaskGraphHistoricalDi
 import {
   attachTaskGraphResultApplicability, carryTaskGraphRepairInputBoundary, mergeRevalidatedWaitProjections,
   omitUnavailableTaskGraphWaitResults, projectClaimedTaskGraphRepairObservations, projectCurrentTaskGraphObservations,
+  taskGraphResultLineageKeys,
 } from "./task-graph-repair-applicability.js"
 import type { StoredAgentInput } from "../context/input-claim-types.js"
 import { mergeTaskGraphCurrentObservation } from "../canonical-turn-task-graph-context.js"
@@ -57,6 +58,37 @@ const currentNode: TaskGraphCurrentNode = {
 const otherNode: TaskGraphCurrentNode = { ...currentNode, key: "scout-1", taskId: "scout-task", templateId: "scout" }
 const scope = { userId: "owner", sessionId: "session", turnId: "turn", rootTaskId: "root", parentTaskId: "root" }
 const JOB_ID = `c${"0".repeat(23)}1`
+
+describe("TaskGraph unavailable-result lineage", () => {
+  it("withdraws native follow-ups linked to a superseded source and their descendants", () => {
+    const snapshot = { nodes: [
+      { key: "old-analyst", taskId: "old-analyst-task", dependsOn: [] },
+      { key: "native-followup", taskId: "native-followup-task", dependsOn: [],
+        nativeDelegation: { source: { origin: "task_graph", graphNodeKey: "old-analyst", taskId: "old-analyst-task" } } },
+      { key: "native-descendant", taskId: "native-descendant-task", dependsOn: [],
+        nativeDelegation: { source: { origin: "task_graph", graphNodeKey: "native-followup", taskId: "native-followup-task" } } },
+      { key: "unrelated", taskId: "unrelated-task", dependsOn: [] },
+    ] } as unknown as import("./task-graph-snapshot.js").TaskGraphSnapshot
+
+    expect(taskGraphResultLineageKeys(snapshot, ["old-analyst"])).toEqual(
+      new Set(["old-analyst", "native-followup", "native-descendant"]))
+  })
+
+  it("fails closed when either stored native source identity points at unavailable history", () => {
+    const snapshot = { nodes: [
+      { key: "old-analyst", taskId: "old-analyst-task", dependsOn: [] },
+      { key: "native-key-mismatch", taskId: "native-key-mismatch-task", dependsOn: [],
+        nativeDelegation: { source: { origin: "task_graph", graphNodeKey: "old-analyst", taskId: "another-task" } } },
+      { key: "native-task-mismatch", taskId: "native-task-mismatch-task", dependsOn: [],
+        nativeDelegation: { source: { origin: "task_graph", graphNodeKey: "another-key", taskId: "old-analyst-task" } } },
+      { key: "unrelated", taskId: "unrelated-task", dependsOn: [],
+        nativeDelegation: { source: { origin: "native_legacy", graphNodeKey: null, taskId: "old-analyst-task" } } },
+    ] } as unknown as import("./task-graph-snapshot.js").TaskGraphSnapshot
+
+    expect(taskGraphResultLineageKeys(snapshot, ["old-analyst"])).toEqual(
+      new Set(["old-analyst", "native-key-mismatch", "native-task-mismatch"]))
+  })
+})
 
 function unavailableGraph(revision: number, withInputBoundary = false): LoadedGraph {
   return {
