@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto"
+import { createHash, webcrypto } from "node:crypto"
 import { describe, expect, it, vi } from "vitest"
-import { bindReviewedMultipartBody, parseReviewedMultipartReceiverAttachment, reviewedRequestProjectionOutcome,
-  startReviewedMultipartFileEvidence } from "./application-task-full-loop.reviewed-multipart-body.mjs"
+import { bindReviewedMultipartBody, parseReviewedMultipartReceiverAttachment, reviewedRequestProjectionOutcome
+} from "./application-task-full-loop.reviewed-multipart-body.mjs"
 
 const fileName = "approved-resume.pdf"
 const coverLetter = "Exact approved cover letter"
@@ -21,19 +21,68 @@ async function encodedForm(resumeBytes: Uint8Array) {
   return { body: Buffer.from(await request.arrayBuffer()), contentType: request.headers.get("content-type") ?? "" }
 }
 
-function pageWithFile(overrides: Record<string, boolean> = {}, throwOnWait = false) {
-  const evidence = { browserFilePresent: true, browserFileMimeValid: true, browserFileSizeNonempty: true,
-    browserFileSizeWithinLimit: true, browserFileNameMatches: true, browserFileBytesMatch: true, ...overrides }
-  return { waitForFunction: vi.fn(async (_operation: unknown, expected: { attachmentHash: string }, options: { timeout: number }) => {
-    if (throwOnWait) throw new Error("private fixture detail")
-    expect(expected.attachmentHash).toBe(attachmentHash)
-    expect(options.timeout).toBe(45_000)
-    return { jsonValue: vi.fn().mockResolvedValue(evidence), dispose: vi.fn().mockResolvedValue(undefined) }
-  }) }
+type TestFile = { name: string; type: string; size: number; arrayBuffer(): Promise<ArrayBuffer> }
+type TestInput = { files: TestFile[] }
+type BrowserBinding = { attachmentHash: string; fileName: string; maxBodyBytes: number }
+type BrowserPredicate = () => boolean
+type BrowserEvaluation = (binding: BrowserBinding) => Promise<Record<string, boolean>>
+
+function testFile(bytes: Uint8Array, name = fileName, type = "application/pdf", size = bytes.byteLength): TestFile {
+  const data = new ArrayBuffer(bytes.byteLength)
+  new Uint8Array(data).set(bytes)
+  return { name, type, size, arrayBuffer: async () => data }
 }
 
-async function capture(body: Buffer, contentType: string, page = pageWithFile()) {
-  return bindReviewedMultipartBody({ page, body, contentType, approvedAttachment, fileName, expectedFirstName: firstName,
+async function inBrowser(input: TestInput, run: () => unknown) {
+  const oldDocument = Object.getOwnPropertyDescriptor(globalThis, "document")
+  const oldCrypto = Object.getOwnPropertyDescriptor(globalThis, "crypto")
+  Object.defineProperty(globalThis, "document", { configurable: true, value: { querySelectorAll: () => [input] } })
+  Object.defineProperty(globalThis, "crypto", { configurable: true, value: webcrypto })
+  try { return await run() }
+  finally {
+    if (oldDocument) Object.defineProperty(globalThis, "document", oldDocument)
+    else Reflect.deleteProperty(globalThis, "document")
+    if (oldCrypto) Object.defineProperty(globalThis, "crypto", oldCrypto)
+    else Reflect.deleteProperty(globalThis, "crypto")
+  }
+}
+
+function pageWithFile(overrides: Record<string, boolean> = {}, throwOnWait = false, driftAfterWait = false) {
+  const input: TestInput = { files: [] }
+  const readyFile = testFile(approvedAttachment)
+  let predicatePolls = 0
+  const postWaitFile = overrides.browserFilePresent === false ? undefined
+    : testFile(overrides.browserFileBytesMatch === false ? Buffer.from("%PDF-different-resume") : approvedAttachment,
+      overrides.browserFileNameMatches === false ? "other.pdf" : fileName,
+      overrides.browserFileMimeValid === false ? "text/plain" : "application/pdf",
+      overrides.browserFileSizeNonempty === false ? 0 : overrides.browserFileSizeWithinLimit === false ? maxBodyBytes + 1 : approvedAttachment.length)
+  const page = {
+    waitForFunction: vi.fn(async (operation: unknown, _arg: undefined, options: { timeout: number }) => {
+      if (throwOnWait) throw new Error("private fixture detail")
+      expect(options.timeout).toBe(45_000)
+      if (typeof operation !== "function") throw new Error("Missing readiness predicate")
+      const predicate = operation as BrowserPredicate
+      await inBrowser(input, () => {
+        input.files = []
+        expect(predicate()).toBe(false)
+        predicatePolls += 1
+        input.files = [readyFile]
+        expect(predicate()).toBe(true)
+        predicatePolls += 1
+      })
+      return { dispose: vi.fn().mockResolvedValue(undefined) }
+    }),
+    evaluate: vi.fn(async (operation: unknown, _binding: BrowserBinding) => {
+      if (typeof operation !== "function") throw new Error("Missing selected-file evidence read")
+      input.files = driftAfterWait || !postWaitFile ? [] : [postWaitFile]
+      return inBrowser(input, () => (operation as BrowserEvaluation)(_binding))
+    }),
+  }
+  return { page, predicatePolls: () => predicatePolls }
+}
+
+async function capture(body: Buffer, contentType: string, pageState = pageWithFile()) {
+  return bindReviewedMultipartBody({ page: pageState.page, body, contentType, approvedAttachment, fileName, expectedFirstName: firstName,
     expectedCoverLetter: coverLetter, maxBodyBytes })
 }
 
@@ -58,7 +107,8 @@ describe("reviewed multipart body binding", () => {
 
   it("reconstructs only a CDP-empty file part after exact DOM file proof", async () => {
     const projected = await encodedForm(Buffer.alloc(0))
-    const result = await capture(projected.body, projected.contentType)
+    const pageState = pageWithFile()
+    const result = await capture(projected.body, projected.contentType, pageState)
 
     expect(result.status).toBe("bound")
     expect(result.checks).toMatchObject({ filePartPresent: true, fileSizeNonempty: false, browserFileBytesMatch: true,
@@ -76,30 +126,24 @@ describe("reviewed multipart body binding", () => {
     expect(parsed.get("first_name")).toBe(firstName)
   })
 
-  it("starts waiting for exact DOM file proof before asynchronous request-header reads", async () => {
+  it("synchronously polls an initially empty input until one exact PDF is ready, then re-reads and hashes it", async () => {
     const projected = await encodedForm(Buffer.alloc(0))
-    const order: string[] = []
-    const evidence = { browserFilePresent: true, browserFileMimeValid: true, browserFileSizeNonempty: true,
-      browserFileSizeWithinLimit: true, browserFileNameMatches: true, browserFileBytesMatch: true }
-    let resolveReady: ((handle: { jsonValue: () => Promise<typeof evidence>; dispose: () => Promise<void> }) => void) | undefined
-    const ready = new Promise<{ jsonValue: () => Promise<typeof evidence>; dispose: () => Promise<void> }>(resolve => { resolveReady = resolve })
-    const page = { waitForFunction: vi.fn((_operation: unknown, expected: { attachmentHash: string }, _options: { timeout: number }) => {
-      expect(expected.attachmentHash).toBe(attachmentHash)
-      order.push("selected_file_wait_started")
-      return ready
-    }) }
-    const browserFileEvidence = startReviewedMultipartFileEvidence(page, approvedAttachment, fileName, maxBodyBytes)
-    const readHeaders = Promise.resolve().then(() => { order.push("request_headers_read") })
-
-    await readHeaders
-    expect(order).toEqual(["selected_file_wait_started", "request_headers_read"])
-    resolveReady?.({ jsonValue: async () => evidence, dispose: async () => undefined })
-    const result = await bindReviewedMultipartBody({ page, body: projected.body, contentType: projected.contentType,
-      approvedAttachment, fileName, expectedFirstName: firstName, expectedCoverLetter: coverLetter, maxBodyBytes, browserFileEvidence })
+    const pageState = pageWithFile()
+    const result = await capture(projected.body, projected.contentType, pageState)
 
     expect(result.status).toBe("bound")
     expect(result.checks.browserFileBytesMatch).toBe(true)
-    expect(page.waitForFunction).toHaveBeenCalledOnce()
+    expect(pageState.predicatePolls()).toBe(2)
+    expect(pageState.page.waitForFunction).toHaveBeenCalledOnce()
+    expect(pageState.page.evaluate).toHaveBeenCalledOnce()
+  })
+
+  it("fails closed if the exact input changes after readiness and before the digest read", async () => {
+    const projected = await encodedForm(Buffer.alloc(0))
+    const result = await capture(projected.body, projected.contentType, pageWithFile({}, false, true))
+
+    expect(result.status).toBe("attachment_unavailable")
+    expect("body" in result).toBe(false)
   })
 
   it("preserves a complete captured native body when its file matches the approval", async () => {

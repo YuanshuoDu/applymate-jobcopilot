@@ -19,30 +19,36 @@ export function reviewedRequestProjectionOutcome({ method, contentType, contentE
 }
 
 async function selectedFileEvidence(page, expected) {
-  const handle = await page.waitForFunction(async binding => {
-    const inputs = document.querySelectorAll('input[name="resume"][type="file"]')
-    const element = inputs.length === 1 ? inputs[0] : undefined
-    if (!(element instanceof HTMLInputElement) || element.files?.length !== 1) return false
-    const file = element.files[0]
-    if (!file.size) return false
-    const fileMimeValid = file.type === "application/pdf", fileSizeWithinLimit = file.size <= binding.maxBodyBytes
+  const ready = await page.waitForFunction(() => {
+    const inputs = globalThis.document.querySelectorAll('input[name="resume"][type="file"]')
+    const input = inputs.length === 1 ? inputs[0] : undefined
+    const file = input?.files?.length === 1 ? input.files[0] : undefined
+    return Boolean(file && Number.isSafeInteger(file.size) && file.size > 0)
+  }, undefined, { timeout: DOM_FILE_EVIDENCE_TIMEOUT_MS })
+  try { return await page.evaluate(async binding => {
+    const empty = { browserFilePresent: false, browserFileMimeValid: false, browserFileSizeNonempty: false,
+      browserFileSizeWithinLimit: false, browserFileNameMatches: false, browserFileBytesMatch: false }
+    const inputs = globalThis.document.querySelectorAll('input[name="resume"][type="file"]')
+    const input = inputs.length === 1 ? inputs[0] : undefined
+    const file = input?.files?.length === 1 ? input.files[0] : undefined
+    if (!file) return empty
+    const fileMimeValid = file.type === "application/pdf"
+    const fileSizeNonempty = Number.isSafeInteger(file.size) && file.size > 0
+    const fileSizeWithinLimit = fileSizeNonempty && file.size <= binding.maxBodyBytes
     const fileNameMatches = file.name === binding.fileName
     if (!fileMimeValid || !fileSizeWithinLimit || !fileNameMatches) return { browserFilePresent: true,
-      browserFileMimeValid: fileMimeValid, browserFileSizeNonempty: true, browserFileSizeWithinLimit: fileSizeWithinLimit,
+      browserFileMimeValid: fileMimeValid, browserFileSizeNonempty: fileSizeNonempty, browserFileSizeWithinLimit: fileSizeWithinLimit,
       browserFileNameMatches: fileNameMatches, browserFileBytesMatch: false }
-    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", await file.arrayBuffer()))
+    const digest = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", await file.arrayBuffer()))
     const fileHash = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("")
-    return { browserFilePresent: true, browserFileMimeValid: fileMimeValid, browserFileSizeNonempty: true,
+    return { browserFilePresent: true, browserFileMimeValid: fileMimeValid, browserFileSizeNonempty: fileSizeNonempty,
       browserFileSizeWithinLimit: fileSizeWithinLimit, browserFileNameMatches: fileNameMatches,
       browserFileBytesMatch: fileHash === binding.attachmentHash }
-  }, expected, { timeout: DOM_FILE_EVIDENCE_TIMEOUT_MS })
-  try { return await handle.jsonValue() } finally { await handle.dispose() }
+  }, expected) } finally { await ready.dispose() }
 }
 
 export function startReviewedMultipartFileEvidence(page, approvedAttachment, fileName, maxBodyBytes) {
-  const evidence = selectedFileEvidence(page, { attachmentHash: sha256(approvedAttachment), fileName, maxBodyBytes })
-  void evidence.catch(() => undefined)
-  return evidence
+  return selectedFileEvidence(page, { attachmentHash: sha256(approvedAttachment), fileName, maxBodyBytes })
 }
 
 function exactForm(form, expectedCoverLetter, expectedFirstName) {
