@@ -4,7 +4,8 @@ import { createServer, request as httpsRequest } from "node:https"
 import { basename } from "node:path"
 import { REVIEWED_COVER_LETTER } from "./application-task-full-loop.fixture-support.mjs"
 import { isReviewedSubmissionRoutePhase, isReviewedSubmissionRunnerPhase } from "./application-submission-route-protocol.js"
-import { bindReviewedMultipartBody, parseReviewedMultipartReceiverAttachment, reviewedRequestProjectionOutcome } from "./application-task-full-loop.reviewed-multipart-body.mjs"
+import { bindReviewedMultipartBody, parseReviewedMultipartReceiverAttachment, reviewedRequestProjectionOutcome,
+  startReviewedMultipartFileEvidence } from "./application-task-full-loop.reviewed-multipart-body.mjs"
 const HOST = "boards.greenhouse.io"
 export const REVIEWED_MULTIPART_PATH = "/example-reviewed-native/jobs/1"
 export const REVIEWED_MULTIPART_URL = "https://" + HOST + REVIEWED_MULTIPART_PATH
@@ -98,6 +99,8 @@ export async function createReviewedFixtureQueueWorker(queue, reviewedTransport)
   return worker
 }
 async function captureMultipart(request, page, approvedAttachment, fileName, expectedFirstName) {
+  const browserFileEvidence = startReviewedMultipartFileEvidence(page, approvedAttachment, fileName, MAX_BODY_BYTES)
+  void browserFileEvidence.catch(() => undefined)
   const diagnostic = Object.fromEntries(("captureThrew requestBodyBuffer requestBodyNonempty requestBodyWithinLimit multipartContentTypeValid identityContentEncoding "
     + "formParsed formFieldsValid filePartPresent fileMimeValid fileSizeNonempty fileSizeWithinLimit fileMetadataValid filePdfMagicValid attachmentNameMatches attachmentBytesMatch firstNameMatches routeProjection "
     + "browserFilePresent browserFileMimeValid browserFileSizeNonempty browserFileSizeWithinLimit browserFileNameMatches browserFileBytesMatch multipartBodyReencoded finalBodyValid").split(" ").map(key => [key, false]))
@@ -118,7 +121,7 @@ async function captureMultipart(request, page, approvedAttachment, fileName, exp
     diagnostic.routeProjection = reviewedRequestProjectionOutcome({ method: request.method(), contentType, contentEncoding: headers.get("content-encoding"), contentLength: headers.get("content-length"), body, fieldName: "cover_letter", text: REVIEWED_COVER_LETTER })
     diagnostic.captureStage = "multipart_form"
     const binding = await bindReviewedMultipartBody({ page, body, contentType, approvedAttachment, fileName,
-      expectedFirstName, expectedCoverLetter: REVIEWED_COVER_LETTER, maxBodyBytes: MAX_BODY_BYTES })
+      expectedFirstName, expectedCoverLetter: REVIEWED_COVER_LETTER, maxBodyBytes: MAX_BODY_BYTES, browserFileEvidence })
     if (binding.failureStage) {
       diagnostic.captureThrew = true
       diagnostic.captureFailureStage = binding.failureStage

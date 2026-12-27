@@ -5,6 +5,14 @@ export type ReviewedMultipartFailureStage = "original_form_parse" | "form_inspec
   | "browser_file_evidence" | "multipart_rebuild" | "final_form_parse" | "final_form_inspection" | "final_file_read"
 export type ReviewedRequestProjectionOutcome = "accepted" | "length_mismatch" | "rejected"
 export type ReviewedMultipartReceiverAttachment = Readonly<{ name: string; bytes: Buffer }>
+export type ReviewedMultipartBrowserFileEvidence = Readonly<{
+  browserFilePresent: boolean
+  browserFileMimeValid: boolean
+  browserFileSizeNonempty: boolean
+  browserFileSizeWithinLimit: boolean
+  browserFileNameMatches: boolean
+  browserFileBytesMatch: boolean
+}>
 
 export type ReviewedMultipartBodyResult =
   | { status: "bound"; body: Buffer; contentType: string; checks: ReviewedMultipartBodyChecks }
@@ -19,7 +27,15 @@ export declare function bindReviewedMultipartBody(input: {
   expectedFirstName: string
   expectedCoverLetter: string
   maxBodyBytes: number
+  browserFileEvidence?: Promise<ReviewedMultipartBrowserFileEvidence>
 }): Promise<ReviewedMultipartBodyResult>
+
+export declare function startReviewedMultipartFileEvidence(
+  page: unknown,
+  approvedAttachment: Buffer,
+  fileName: string,
+  maxBodyBytes: number,
+): Promise<ReviewedMultipartBrowserFileEvidence>
 
 export declare function reviewedRequestProjectionOutcome(input: {
   method: string

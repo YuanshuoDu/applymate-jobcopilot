@@ -34,6 +34,10 @@ async function selectedFileEvidence(page, expected) {
   }, expected)
 }
 
+export function startReviewedMultipartFileEvidence(page, approvedAttachment, fileName, maxBodyBytes) {
+  return selectedFileEvidence(page, { attachmentHash: sha256(approvedAttachment), fileName, maxBodyBytes })
+}
+
 function exactForm(form, expectedCoverLetter, expectedFirstName) {
   const entries = [...form.entries()]
   const letters = form.getAll("cover_letter"), firstNames = form.getAll("first_name"), files = form.getAll("resume")
@@ -70,7 +74,7 @@ function rebuildMultipart(entries, approvedAttachment, fileName) {
 }
 
 export async function bindReviewedMultipartBody({ page, body, contentType, approvedAttachment, fileName,
-  expectedFirstName, expectedCoverLetter, maxBodyBytes }) {
+  expectedFirstName, expectedCoverLetter, maxBodyBytes, browserFileEvidence }) {
   const checks = blankChecks()
   if (!Buffer.isBuffer(body) || body.length === 0 || body.length > maxBodyBytes) return { status: "attachment_unavailable", checks }
   let failureStage = "original_form_parse"
@@ -94,7 +98,7 @@ export async function bindReviewedMultipartBody({ page, body, contentType, appro
     const approvedPdf = approvedAttachment.subarray(0, 5).toString("ascii") === "%PDF-"
     checks.filePdfMagicValid = approvedPdf
     failureStage = "browser_file_evidence"
-    const browser = await selectedFileEvidence(page, { attachmentHash: sha256(approvedAttachment), fileName, maxBodyBytes })
+    const browser = await (browserFileEvidence ?? startReviewedMultipartFileEvidence(page, approvedAttachment, fileName, maxBodyBytes))
     for (const key of ["browserFilePresent", "browserFileMimeValid", "browserFileSizeNonempty", "browserFileSizeWithinLimit",
       "browserFileNameMatches", "browserFileBytesMatch"]) checks[key] = browser[key] === true
 

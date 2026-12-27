@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { describe, expect, it, vi } from "vitest"
-import { bindReviewedMultipartBody, parseReviewedMultipartReceiverAttachment, reviewedRequestProjectionOutcome } from "./application-task-full-loop.reviewed-multipart-body.mjs"
+import { bindReviewedMultipartBody, parseReviewedMultipartReceiverAttachment, reviewedRequestProjectionOutcome,
+  startReviewedMultipartFileEvidence } from "./application-task-full-loop.reviewed-multipart-body.mjs"
 
 const fileName = "approved-resume.pdf"
 const coverLetter = "Exact approved cover letter"
@@ -74,6 +75,31 @@ describe("reviewed multipart body binding", () => {
     expect(Buffer.from(await received.arrayBuffer()).equals(approvedAttachment)).toBe(true)
     expect(parsed.get("cover_letter")).toBe(coverLetter)
     expect(parsed.get("first_name")).toBe(firstName)
+  })
+
+  it("starts selected DOM file proof before asynchronous request-header reads", async () => {
+    const projected = await encodedForm(Buffer.alloc(0))
+    const order: string[] = []
+    const page = { locator: vi.fn((_selector: string) => {
+      order.push("selected_file_evidence_started")
+      return { count: vi.fn().mockResolvedValue(1), evaluate: vi.fn(async (_operation: unknown,
+        expected: { attachmentHash: string }) => {
+        expect(expected.attachmentHash).toBe(attachmentHash)
+        return { browserFilePresent: true, browserFileMimeValid: true, browserFileSizeNonempty: true,
+          browserFileSizeWithinLimit: true, browserFileNameMatches: true, browserFileBytesMatch: true }
+      }) }
+    }) }
+    const browserFileEvidence = startReviewedMultipartFileEvidence(page, approvedAttachment, fileName, maxBodyBytes)
+    const readHeaders = Promise.resolve().then(() => { order.push("request_headers_read") })
+
+    await readHeaders
+    expect(order).toEqual(["selected_file_evidence_started", "request_headers_read"])
+    const result = await bindReviewedMultipartBody({ page, body: projected.body, contentType: projected.contentType,
+      approvedAttachment, fileName, expectedFirstName: firstName, expectedCoverLetter: coverLetter, maxBodyBytes, browserFileEvidence })
+
+    expect(result.status).toBe("bound")
+    expect(result.checks.browserFileBytesMatch).toBe(true)
+    expect(page.locator).toHaveBeenCalledOnce()
   })
 
   it("preserves a complete captured native body when its file matches the approval", async () => {
