@@ -4,12 +4,12 @@ import { createTurnBudgetLedger, type TurnBudgetLimits } from "../budget.js"
 import { createProgressDetector, progressCheckpointFromStepContext } from "../progress.js"
 import { normalizeProjectedToolCallIds, projectChildToolCallIdsForModelContext, scopeChildExecutionReceipts } from "./turn-tool-call-id-projection.js"
 import type { ModelStepResult } from "./turn-engine-model.js"
-import { prepareTurnExecutionModelRequest, runTurnExecutionModelStep } from "./turn-execution-model-step.js"
+import { prepareTurnExecutionModelRequest, recoverTurnExecutionModelStepFailure, runTurnExecutionModelStep } from "./turn-execution-model-step.js"
 import { schedulePlanSchemaRepair, withPlanSchemaRepairSnapshot } from "./turn-execution-plan-repair.js"
 import { TurnEngineError, toRepositoryJson, type TurnEngineResult, type TurnEngineStep } from "./turn-engine-types.js"
 import { publishCommentary, publishReasoningSummary, TurnExecutionEventWriter } from "./turn-execution-events.js"
 import { READ_TASK_GRAPH_DENIAL_CHECKPOINT, RESET_NATIVE_SEMANTIC_PROGRESS, type TurnExecutionOptions } from "./turn-execution-types.js"
-import { assertExecutionAlive, assertModelAllowance, assertPreAgendaContext, discoveryReplayOverflowStepIds, hasAcceptedAgentPlan, makeExecutionId, reopenOrRetirePreAgendaStep, resumedBudgetLimits, retiredPriorAgendaReceipt, retirePreAgendaStep, withRemainingTurnStepBudget, type ObjectiveProgressContextBuilder } from "./turn-engine-helpers.js"
+import { assertExecutionAlive, assertModelAllowance, assertPreAgendaContext, discoveryReplayOverflowStepIds, hasAcceptedAgentPlan, makeExecutionId, reopenOrRetirePreAgendaStep, resumedBudgetLimits, retiredPriorAgendaReceipt, withRemainingTurnStepBudget, type ObjectiveProgressContextBuilder } from "./turn-engine-helpers.js"
 import { excludeUnconsumedRootReferenceFromAgenda } from "./cognitive-action-agenda.js"
 import { hasFreshSteering, recoverPersistedToolCalls, rememberSteeringMarkers, withServerGeneratedFinalDependencyWait } from "./turn-execution-tools.js"
 import { stopForRepeatedTaskGraphDenial } from "./turn-execution-final-candidate.js"
@@ -25,7 +25,7 @@ import { resolveTurnFinalAnswerMarkers } from "./turn-execution-evidence.js"
 import { completeTurnExecutionFinalAnswer, replayScheduledFinalAnswer } from "./turn-execution-final-answer.js"
 import { scheduledPipelineRecoveryStepMarker, withScheduledPipelineRecoveryStepProfile } from "../subagents/scheduled-pipeline-recovery-step.js"
 import { handleTurnExecutionStepError, matchedTaskGraphDenialCheckpoint, terminalizeTurnExecutionError, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminalization.js"
-import { digestProviderResultUnknownContext, ProviderResultUnknownTerminalError } from "./turn-provider-result-unknown-terminal.js"
+import { digestProviderResultUnknownContext } from "./turn-provider-result-unknown-terminal.js"
 import { persistTurnExecutionAgenda } from "./turn-execution-agenda.js"
 export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promise<TurnEngineResult> {
   const signal = options.signal ?? new AbortController().signal, now = options.now ?? (() => new Date()), writer = new TurnExecutionEventWriter({ ...options, signal, now })
@@ -165,11 +165,11 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
           assertExecutionAlive(options, signal)
           answerEvidenceBindingMap = preparedRequest.bindingMap
           const reservation = budget.reserveModel()
-          if (canonicalRootTurn && planSchemaRepair?.retryPending) planSchemaRepair = { ...planSchemaRepair, retryPending: false }
           output = await runTurnExecutionModelStep({ options, writer, stepId: step.id, request: locationRenewalModelRequest(locationRenewal, preparedRequest.request), reservation,
             classifyRootPlanSchemaRejection: canonicalRootTurn, now: now(), agendaEventId,
             contextDigest: contextBindingRequired ? digestProviderResultUnknownContext(requestContext, options.identity, step.id) : null, contextBindingRequired,
             onUsageAccepted: accepted => { stepOutput = accepted } })
+          if (canonicalRootTurn && planSchemaRepair?.retryPending) planSchemaRepair = { ...planSchemaRepair, retryPending: false }
         }
         output = enforceLocationRenewalOutput(locationRenewal, output, options.identity); if (retiredProof) protectingReopen = false
         output = toolCallProjection ? { ...output, toolCalls: normalizeProjectedToolCallIds(output.toolCalls, toolCallProjection) } : output; stepOutput = output; continuation = output.continuation ?? undefined
@@ -228,17 +228,11 @@ export async function runTurnExecutionLoop(options: TurnExecutionOptions): Promi
         if (outcome.kind === "wait" || outcome.kind === "completed") return outcome.result
         snapshot = applyVerifiedScheduledPostGateRecovery(denialProgress.replan(snapshot, step.id, outcome.feedback, outcome.taskGraphDenialCheckpoint, context), outcome.feedback, outcome[SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY]); continuation = undefined; continue
       } catch (error: unknown) {
-        if (error instanceof ProviderResultUnknownTerminalError) {
-          if (!error.commit) throw error
-          protectingReopen = false; closedSteps.add(step.id)
-          return { status: "failed", stepCount: steps, toolCallCount: toolCalls, errorCode: error.commit.errorCode }
-        }
-        if (protectingReopen) {
-          if (!reuse || signal.aborted || options.isOwnershipLost?.(error, signal) || error instanceof Error && error.message === "pre_agenda_commit_unconfirmed") throw error
-          const retirement = await retirePreAgendaStep(options)
-          if (!retirement) throw error
-          protectingReopen = false; closedSteps.add(step.id); writer.seedCausationId(retirement.eventId); continue
-        }
+        const recovery = await recoverTurnExecutionModelStepFailure({ error, options, stepId: step.id, writer, signal, now,
+          protectingReopen, canRetireReopenedStep: !!reuse, onClosed: () => { closedSteps.add(step.id) } })
+        if (recovery?.kind === "terminal") { protectingReopen = false; return { status: "failed", stepCount: steps, toolCallCount: toolCalls, errorCode: recovery.errorCode } }
+        if (recovery?.kind === "refreshed") { options = { ...options, model: recovery.model }; continuation = undefined; protectingReopen = false; continue }
+        if (recovery?.kind === "retired") { protectingReopen = false; writer.seedCausationId(recovery.eventId); continue }
         await handleTurnExecutionStepError({ error, options, writer, step, stepOutput, questionIntentCallId, executionOptions, signal, now, closedSteps, receiptClosedSteps })
       }
     }
