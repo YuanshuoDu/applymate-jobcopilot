@@ -34,6 +34,16 @@ describe('/api/me/persona/objective-planning', () => {
     expect(response.headers.get('Cache-Control')).toBe('private, no-store')
   })
 
+  it('maps an unavailable capacity clock to a sanitized 503 on GET', async () => {
+    mocks.list.mockRejectedValueOnce(Object.assign(new Error('database details must stay private'), {
+      code: 'objective_planning_capacity_unavailable', status: 503,
+    }))
+    const { GET } = await import('./route')
+    const response = await GET(new Request('http://localhost/api/me/persona/objective-planning') as never)
+    expect(response.status).toBe(503)
+    await expect(response.json()).resolves.toEqual({ error: 'objective_planning_capacity_unavailable' })
+  })
+
   it('uses the authenticated owner and fixed server-side purpose, ignoring body selectors', async () => {
     const { PUT } = await import('./route')
     const response = await PUT(new Request('http://localhost/api/me/persona/objective-planning', {
@@ -54,6 +64,40 @@ describe('/api/me/persona/objective-planning', () => {
     expect(response.status).toBe(409)
     await expect(response.json()).resolves.toEqual({ error: 'persona_fact_stale' })
     expect(mocks.set).toHaveBeenCalledWith('owner-1', { ...consent, enabled: false })
+  })
+
+  it('returns a stable capacity conflict without changing the consent request', async () => {
+    mocks.set.mockResolvedValue({ kind: 'capacity_exceeded' })
+    const { PUT } = await import('./route')
+    const response = await PUT(new Request('http://localhost/api/me/persona/objective-planning', {
+      method: 'PUT', body: JSON.stringify(consent),
+    }) as never)
+    expect(response.status).toBe(409)
+    await expect(response.json()).resolves.toEqual({ error: 'objective_planning_capacity_exceeded' })
+    expect(mocks.set).toHaveBeenCalledWith('owner-1', consent)
+  })
+
+  it('maps capacity-unavailable to a generic 503 without leaking the internal error', async () => {
+    mocks.set.mockRejectedValueOnce(Object.assign(new Error('database details must stay private'), {
+      code: 'objective_planning_capacity_unavailable', status: 503,
+    }))
+    const { PUT } = await import('./route')
+    const response = await PUT(new Request('http://localhost/api/me/persona/objective-planning', {
+      method: 'PUT', body: JSON.stringify(consent),
+    }) as never)
+
+    expect(response.status).toBe(503)
+    await expect(response.json()).resolves.toEqual({ error: 'objective_planning_capacity_unavailable' })
+    expect(mocks.set).toHaveBeenCalledWith('owner-1', consent)
+  })
+
+  it('does not translate unrelated failures into capacity responses', async () => {
+    const failure = new Error('database unavailable')
+    mocks.set.mockRejectedValueOnce(failure)
+    const { PUT } = await import('./route')
+    await expect(PUT(new Request('http://localhost/api/me/persona/objective-planning', {
+      method: 'PUT', body: JSON.stringify(consent),
+    }) as never)).rejects.toBe(failure)
   })
 
   it('hides missing and foreign-owned facts behind the same 404', async () => {
