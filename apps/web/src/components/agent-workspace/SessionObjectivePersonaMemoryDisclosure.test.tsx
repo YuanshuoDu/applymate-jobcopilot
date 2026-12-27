@@ -79,7 +79,7 @@ describe('SessionObjectivePersonaMemoryDisclosure', () => {
     await probe.render('session-b')
     expect(probe.current()).toMatchObject({ open: false, state: { kind: 'unloaded', sessionId: 'session-b' } })
     await act(async () => {
-      responses[0]!(Response.json({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: captured.facts } }))
+      responses[0]!(Response.json({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: captured.facts, instructions: [] } }))
       await Promise.resolve()
       await Promise.resolve()
     })
@@ -89,11 +89,11 @@ describe('SessionObjectivePersonaMemoryDisclosure', () => {
     expect(get).toHaveBeenCalledTimes(2)
     expect(String(get.mock.calls[1]![0])).toBe('/api/agent/sessions/session-b/persona-memory')
     await act(async () => {
-      responses[1]!(Response.json({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [] } }))
+      responses[1]!(Response.json({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [], instructions: [] } }))
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(probe.current().state).toEqual({ kind: 'captured', sessionId: 'session-b', capturedAt: captured.capturedAt, facts: [] })
+    expect(probe.current().state).toEqual({ kind: 'captured', sessionId: 'session-b', capturedAt: captured.capturedAt, facts: [], instructions: [] })
   })
 
   it('keeps the disclosure closed until its native details control reports an open event', () => {

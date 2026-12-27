@@ -3,7 +3,7 @@ import { createRequire } from "node:module"
 import { existsSync } from "node:fs"
 import { PrismaClient } from "@prisma/client"
 import { fileURLToPath } from "node:url"
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { setObjectivePlanningPersonaFactConsent } from "@/lib/persona-facts"
 import { commandEventKey } from "@/lib/agent/control-plane/commands/transaction"
 import { TaskMessageService } from "@/lib/agent/control-plane/commands/task-message-service"
@@ -36,6 +36,7 @@ vi.mock("@/lib/api-helpers", () => ({
 vi.mock("@/lib/db", () => ({ db: routeMocks.databaseProxy }))
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
+const ORIGIN_V2_WRITE_FLAG = "ENABLE_OBJECTIVE_PLANNING_PERSONA_ORIGIN_V2"
 function disposableUrl(): string | null {
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
   if (!value) {
@@ -233,6 +234,7 @@ describe("Web-to-Worker snapshot writer build handoff", () => {
 })
 
 describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", () => {
+  beforeEach(() => vi.stubEnv(ORIGIN_V2_WRITE_FLAG, undefined))
   beforeAll(async () => {
     await prisma.$connect()
     await pool!.query("SELECT 1")
@@ -242,6 +244,7 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
     for (const sessionId of sessions) await pool!.query(`DELETE FROM "agent_outbox" WHERE "aggregateId"=$1`, [sessionId]).catch(() => undefined)
     for (const userId of owners) await pool!.query(`DELETE FROM "User" WHERE "id"=$1`, [userId]).catch(() => undefined)
     owners.clear(); sessions.clear(); routeMocks.state.requireAuth.mockReset()
+    vi.unstubAllEnvs()
   })
   afterAll(async () => { await prisma.$disconnect(); await pool?.end() })
 
@@ -278,6 +281,7 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
   })
 
   it("captures exact AgentInput and mailbox origins privately, then reports a deleted source as unavailable", async () => {
+    vi.stubEnv(ORIGIN_V2_WRITE_FLAG, "1")
     const userId = await createOwner("instruction-origin"), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
     const input = await seedPlanningInputSource(fixture, "Please keep the plan practical")
     const mailbox = await seedPlanningMailboxSource(fixture)
