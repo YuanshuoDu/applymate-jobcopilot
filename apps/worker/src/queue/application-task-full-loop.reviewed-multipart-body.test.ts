@@ -21,16 +21,15 @@ async function encodedForm(resumeBytes: Uint8Array) {
   return { body: Buffer.from(await request.arrayBuffer()), contentType: request.headers.get("content-type") ?? "" }
 }
 
-function pageWithFile(overrides: Record<string, boolean> = {}, throwOnEvaluate = false) {
+function pageWithFile(overrides: Record<string, boolean> = {}, throwOnWait = false) {
   const evidence = { browserFilePresent: true, browserFileMimeValid: true, browserFileSizeNonempty: true,
     browserFileSizeWithinLimit: true, browserFileNameMatches: true, browserFileBytesMatch: true, ...overrides }
-  return { locator: vi.fn(() => ({ count: vi.fn().mockResolvedValue(1),
-    evaluate: vi.fn(async (_operation: unknown, expected: { attachmentHash: string }) => {
-      if (throwOnEvaluate) throw new Error("private fixture detail")
-      expect(expected.attachmentHash).toBe(attachmentHash)
-      return evidence
-    }),
-  })) }
+  return { waitForFunction: vi.fn(async (_operation: unknown, expected: { attachmentHash: string }, options: { timeout: number }) => {
+    if (throwOnWait) throw new Error("private fixture detail")
+    expect(expected.attachmentHash).toBe(attachmentHash)
+    expect(options.timeout).toBe(45_000)
+    return { jsonValue: vi.fn().mockResolvedValue(evidence), dispose: vi.fn().mockResolvedValue(undefined) }
+  }) }
 }
 
 async function capture(body: Buffer, contentType: string, page = pageWithFile()) {
@@ -77,29 +76,30 @@ describe("reviewed multipart body binding", () => {
     expect(parsed.get("first_name")).toBe(firstName)
   })
 
-  it("starts selected DOM file proof before asynchronous request-header reads", async () => {
+  it("starts waiting for exact DOM file proof before asynchronous request-header reads", async () => {
     const projected = await encodedForm(Buffer.alloc(0))
     const order: string[] = []
-    const page = { locator: vi.fn((_selector: string) => {
-      order.push("selected_file_evidence_started")
-      return { count: vi.fn().mockResolvedValue(1), evaluate: vi.fn(async (_operation: unknown,
-        expected: { attachmentHash: string }) => {
-        expect(expected.attachmentHash).toBe(attachmentHash)
-        return { browserFilePresent: true, browserFileMimeValid: true, browserFileSizeNonempty: true,
-          browserFileSizeWithinLimit: true, browserFileNameMatches: true, browserFileBytesMatch: true }
-      }) }
+    const evidence = { browserFilePresent: true, browserFileMimeValid: true, browserFileSizeNonempty: true,
+      browserFileSizeWithinLimit: true, browserFileNameMatches: true, browserFileBytesMatch: true }
+    let resolveReady: ((handle: { jsonValue: () => Promise<typeof evidence>; dispose: () => Promise<void> }) => void) | undefined
+    const ready = new Promise<{ jsonValue: () => Promise<typeof evidence>; dispose: () => Promise<void> }>(resolve => { resolveReady = resolve })
+    const page = { waitForFunction: vi.fn((_operation: unknown, expected: { attachmentHash: string }, _options: { timeout: number }) => {
+      expect(expected.attachmentHash).toBe(attachmentHash)
+      order.push("selected_file_wait_started")
+      return ready
     }) }
     const browserFileEvidence = startReviewedMultipartFileEvidence(page, approvedAttachment, fileName, maxBodyBytes)
     const readHeaders = Promise.resolve().then(() => { order.push("request_headers_read") })
 
     await readHeaders
-    expect(order).toEqual(["selected_file_evidence_started", "request_headers_read"])
+    expect(order).toEqual(["selected_file_wait_started", "request_headers_read"])
+    resolveReady?.({ jsonValue: async () => evidence, dispose: async () => undefined })
     const result = await bindReviewedMultipartBody({ page, body: projected.body, contentType: projected.contentType,
       approvedAttachment, fileName, expectedFirstName: firstName, expectedCoverLetter: coverLetter, maxBodyBytes, browserFileEvidence })
 
     expect(result.status).toBe("bound")
     expect(result.checks.browserFileBytesMatch).toBe(true)
-    expect(page.locator).toHaveBeenCalledOnce()
+    expect(page.waitForFunction).toHaveBeenCalledOnce()
   })
 
   it("preserves a complete captured native body when its file matches the approval", async () => {

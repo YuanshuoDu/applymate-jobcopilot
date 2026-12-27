@@ -98,8 +98,7 @@ export async function createReviewedFixtureQueueWorker(queue, reviewedTransport)
   })
   return worker
 }
-async function captureMultipart(request, page, approvedAttachment, fileName, expectedFirstName) {
-  const browserFileEvidence = startReviewedMultipartFileEvidence(page, approvedAttachment, fileName, MAX_BODY_BYTES)
+async function captureMultipart(request, page, approvedAttachment, fileName, expectedFirstName, browserFileEvidence) {
   const diagnostic = Object.fromEntries(("captureThrew requestBodyBuffer requestBodyNonempty requestBodyWithinLimit multipartContentTypeValid identityContentEncoding "
     + "formParsed formFieldsValid filePartPresent fileMimeValid fileSizeNonempty fileSizeWithinLimit fileMetadataValid filePdfMagicValid attachmentNameMatches attachmentBytesMatch firstNameMatches routeProjection "
     + "browserFilePresent browserFileMimeValid browserFileSizeNonempty browserFileSizeWithinLimit browserFileNameMatches browserFileBytesMatch multipartBodyReencoded finalBodyValid").split(" ").map(key => [key, false]))
@@ -171,12 +170,13 @@ export function provisionReviewedSubmitTransport({ socketPath, ca, resumePath, e
     if (!file.isFile() || !file.size || file.size > MAX_BODY_BYTES) return null
     const approvedAttachment = await readFile(resumePath)
     if (approvedAttachment.length !== file.size) return null
+    const browserFileEvidence = startReviewedMultipartFileEvidence(page, approvedAttachment, basename(resumePath), MAX_BODY_BYTES)
     let observed, flight, used = false, started = false, observing = false
     let routePhaseRecordCount = 0
     const inspect = request => {
       if (observed || request.method() !== "POST" || request.url() !== intent.url || request.redirectedFrom() !== null
         || !request.isNavigationRequest() || request.frame() !== page.mainFrame()) return
-      const proof = captureMultipart(request, page, approvedAttachment, basename(resumePath), expectedFirstName)
+      const proof = captureMultipart(request, page, approvedAttachment, basename(resumePath), expectedFirstName, browserFileEvidence)
         .then(capture => {
           report("REVIEWED_MULTIPART_CAPTURE " + capture.status)
           if (capture.diagnostic) report("REVIEWED_MULTIPART_CAPTURE_DIAGNOSTIC " + JSON.stringify(capture.diagnostic))
