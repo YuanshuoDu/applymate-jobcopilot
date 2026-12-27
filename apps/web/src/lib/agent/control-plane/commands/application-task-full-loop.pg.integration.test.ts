@@ -208,6 +208,20 @@ function matchesPostIntentTurnEventBaseline(
     && turnEvents.resumed === dependencyResumeEvents && turnEvents.completed === 0 && turnEvents.failed === 0
 }
 
+function recognizePostIntentPark(input: Readonly<{
+  turnStatus: unknown
+  turnRootMatches: boolean
+  turnLeaseClear: boolean
+  rootShapeMatches: boolean
+  rootWaiting: boolean
+  rootLeaseClear: boolean
+  rootResultExact: boolean
+}>): "recognized" | "not_recognized" {
+  const acceptedTurnStatus = input.turnStatus === "waiting_for_approval" || input.turnStatus === "queued"
+  return acceptedTurnStatus && input.turnRootMatches && input.turnLeaseClear && input.rootShapeMatches
+    && input.rootWaiting && input.rootLeaseClear && input.rootResultExact ? "recognized" : "not_recognized"
+}
+
 function matchesPostIntentTurnEventCounts(
   state: PostIntentHeldWakeState,
   baseline: PostIntentTurnEventBaseline,
@@ -253,6 +267,21 @@ describe("post-intent held Turn event counts", () => {
       { ...empty, resumed: 1, failed: 1 })).toBe(false)
     expect(matchesPostIntentTurnEventCounts("published", suspendedAfterResume,
       { ...dependencyResumed, resumed: 1 })).toBe(false)
+  })
+})
+
+describe("post-intent parked-state recognition", () => {
+  const exact = {
+    turnStatus: "waiting_for_approval", turnRootMatches: true, turnLeaseClear: true,
+    rootShapeMatches: true, rootWaiting: true, rootLeaseClear: true, rootResultExact: true,
+  }
+
+  it("recognizes both snapshot-accepted Turn states while retaining the other fences", () => {
+    expect(recognizePostIntentPark(exact)).toBe("recognized")
+    expect(recognizePostIntentPark({ ...exact, turnStatus: "queued" })).toBe("recognized")
+    expect(recognizePostIntentPark({ ...exact, turnStatus: "running" })).toBe("not_recognized")
+    expect(recognizePostIntentPark({ ...exact, rootShapeMatches: false })).toBe("not_recognized")
+    expect(recognizePostIntentPark({ ...exact, rootResultExact: false })).toBe("not_recognized")
   })
 })
 
@@ -8455,12 +8484,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           stepCount, toolCallCount, waitStepId: wait.stepId, waitToolCallId, fillerTaskId, fillerAttemptCount,
           status: "ready", reason: "submit_application_approval", targetTaskIds: [fillerTaskId], matchedTaskIds: [fillerTaskId],
           consumedAt: wait.consumedAt.toISOString() })
-      const parkRecognition = !turn || !root ? "missing"
-        : turn.status === "waiting_for_approval" && turn.rootTaskId === expectedRootTaskId && turnOwnerExact
-          && turn.leaseOwnerId === null && turn.leaseStartedAt === null && turn.leaseExpiresAt === null && turn.completedAt === null
-          && root.id === expectedRootTaskId && rootOwnerExact && root.role === "orchestrator" && root.taskType === "root"
-          && root.depth === 0 && root.attemptCount === 1 && root.status === "waiting" && root.leaseOwner === null
-          && root.leaseExpiresAt === null && root.completedAt === null && rootResultExact ? "recognized" : "not_recognized"
+      const parkRecognition = !turn || !root ? "missing" : recognizePostIntentPark({
+        turnStatus: turn.status, turnRootMatches: turn.rootTaskId === expectedRootTaskId && turnOwnerExact,
+        turnLeaseClear: turn.leaseOwnerId === null && turn.leaseStartedAt === null
+          && turn.leaseExpiresAt === null && turn.completedAt === null,
+        rootShapeMatches: root.id === expectedRootTaskId && rootOwnerExact && root.role === "orchestrator"
+          && root.taskType === "root" && root.depth === 0 && root.attemptCount === 1,
+        rootWaiting: root.status === "waiting",
+        rootLeaseClear: root.leaseOwner === null && root.leaseExpiresAt === null && root.completedAt === null,
+        rootResultExact,
+      })
       const completedFillerBinding = scopedFillers.length > 1 ? "ambiguous" : !filler ? "missing"
         : scopedFillers.length !== 1 || scopedFillers[0]?.id !== fillerTaskId || !fillerOwnerExact
           || filler.role !== "application_filler" || filler.taskType !== "application_fill_for_review" || !attemptMatches ? "mismatch"
