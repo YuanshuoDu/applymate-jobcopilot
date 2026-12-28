@@ -513,6 +513,76 @@ function settledTerminalDiagnostic(child: Child) {
   return Object.fromEntries(SETTLED_TERMINAL_DIAGNOSTIC_MARKERS.map(marker => [marker, child.lines.filter(line => line === marker).length]))
 }
 
+const SETTLED_TERMINAL_DIAGNOSTIC_ENUMS = {
+  queue: ["waiting", "active", "completed", "failed", "delayed", "paused", "waiting-children", "absent", "unavailable"],
+  turn: ["queued", "in_progress", "waiting_for_user", "waiting_for_approval", "completed", "failed", "cancelled", "interrupted"],
+  root: ["pending", "running", "waiting_for_dependency", "waiting_for_user", "completed", "failed", "cancelled"],
+  step: ["pending", "streaming", "completed", "failed", "interrupted", "cancelled"],
+  task: ["pending", "filling", "waiting_for_authorization", "submitted", "failed", "cancelled", "submission_uncertain"],
+  checkpoint: ["form_filled", "submission_request_started", "submission_verified", "submission_uncertain"],
+  attempt: ["reserved", "started", "submitted", "failed", "cancelled", "uncertain"],
+  approval: ["pending", "approved", "consumed", "revoked", "expired"],
+  result: ["completed", "waiting_for_user", "waiting_for_approval", "failed", "interrupted", "skipped", "requeued", "dead_lettered"],
+} as const
+
+function settledTerminalRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+}
+
+function settledTerminalEnum(value: unknown, allowed: readonly string[], fallback = "other"): string {
+  return typeof value === "string" && allowed.includes(value) ? value : fallback
+}
+
+function settledTerminalCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? Math.min(value, 999) : null
+}
+
+function settledTerminalRows(value: unknown): unknown[] {
+  return Array.isArray(value) ? value.slice(0, 999) : []
+}
+
+function settledTerminalFailureProjection(input: Readonly<{ markers: unknown; queue: unknown; snapshot: unknown }>) {
+  const queue = settledTerminalRecord(input.queue), snapshot = settledTerminalRecord(input.snapshot)
+  const turn = settledTerminalRecord(snapshot?.turn), root = settledTerminalRecord(snapshot?.root)
+  const history = settledTerminalRecord(snapshot?.history), task = settledTerminalRecord(snapshot?.task)
+  const attempt = settledTerminalRecord(snapshot?.attemptRow), approval = settledTerminalRecord(snapshot?.approvalRow)
+  const rootResult = settledTerminalRecord(root?.result), returned = settledTerminalRecord(queue?.returnValue)
+  const markerCounts = settledTerminalRecord(input.markers)
+  const steps = settledTerminalRows(history?.steps), receipts = settledTerminalRows(snapshot?.receipts)
+  const statuses = steps.map(step => settledTerminalEnum(settledTerminalRecord(step)?.status, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.step))
+  const receiptCount = (kind: string) => receipts.filter(receipt => settledTerminalRecord(receipt)?.type === kind).length
+  return {
+    markers: Object.fromEntries(SETTLED_TERMINAL_DIAGNOSTIC_MARKERS.map(marker => [marker, settledTerminalCount(markerCounts?.[marker]) ?? 0])),
+    queue: {
+      state: settledTerminalEnum(queue?.state, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.queue, "unavailable"),
+      attemptsMade: settledTerminalCount(queue?.attemptsMade),
+      attemptsStarted: settledTerminalCount(queue?.attemptsStarted),
+      stalledCount: settledTerminalCount(queue?.stalledCounter),
+      returnStatus: settledTerminalEnum(returned?.status, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.result, "unavailable"),
+    },
+    snapshot: snapshot ? {
+      turnStatus: settledTerminalEnum(turn?.status, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.turn, "unavailable"),
+      turnLeased: Boolean(turn && (("leaseOwnerId" in turn && turn.leaseOwnerId !== null)
+        || ("leaseExpiresAt" in turn && turn.leaseExpiresAt !== null))),
+      turnRevision: settledTerminalCount(turn?.revision),
+      rootStatus: settledTerminalEnum(root?.status, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.root, "unavailable"),
+      rootResultStatus: settledTerminalEnum(rootResult?.status, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.result, "unavailable"),
+      stepCount: settledTerminalCount(steps.length),
+      streamingStepCount: statuses.filter(status => status === "streaming").length,
+      completedStepCount: statuses.filter(status => status === "completed").length,
+      failedStepCount: statuses.filter(status => status === "failed").length,
+      modelOrToolStartCount: settledTerminalCount(history?.executionStarts),
+      finalItemCount: settledTerminalCount(settledTerminalRows(snapshot.items).length),
+      submissionStartCount: receiptCount("submission_execution_started"),
+      submissionTerminalCount: receiptCount("submission_terminal_observed"),
+      taskStatus: settledTerminalEnum(task?.status, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.task, "unavailable"),
+      taskCheckpoint: settledTerminalEnum(task?.checkpoint, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.checkpoint, "unavailable"),
+      attemptState: settledTerminalEnum(attempt?.state, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.attempt, "unavailable"),
+      approvalStatus: settledTerminalEnum(approval?.status, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.approval, "unavailable"),
+    } : { state: "unavailable" },
+  }
+}
+
 describe("settled terminal acknowledgement diagnostics", () => {
   it("counts only fixed marker lines", () => {
     const child = { lines: [SETTLED_TERMINAL_DIAGNOSTIC_MARKERS[0], SETTLED_TERMINAL_DIAGNOSTIC_MARKERS[0], "raw fixture detail"] } as unknown as Child
@@ -524,6 +594,42 @@ describe("settled terminal acknowledgement diagnostics", () => {
       REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN: 0,
       REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD: 0,
     })
+  })
+
+  it("projects only allowlisted queue and durable states, bounded counts, and booleans", () => {
+    const projection = settledTerminalFailureProjection({
+      markers: { REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED: 1, privateMarker: "private" },
+      queue: { state: "active", attemptsMade: 2, attemptsStarted: 3, stalledCounter: 1, returnValue: { status: "failed", summary: "private result" },
+        id: "private-queue-id", failedReason: "private queue error" },
+      snapshot: {
+        turn: { status: "failed", revision: 6, leaseOwnerId: "private-owner", leaseExpiresAt: new Date(), error: "private turn error" },
+        root: { status: "failed", result: { status: "failed", summary: "private root result" }, leaseOwner: "private-root-owner" },
+        history: { steps: [{ status: "streaming", id: "private-step-id" }, { status: "completed", consumedInputIds: ["private-id"] }], executionStarts: 4 },
+        items: [{ id: "private-item-id", content: "private final" }],
+        receipts: [{ type: "submission_execution_started", data: "private receipt" }, { type: "submission_terminal_observed", data: "private receipt" }],
+        task: { status: "submitted", checkpoint: "submission_verified", workerTaskId: "private-worker-id" },
+        attemptRow: { state: "submitted", responseRef: "private-response" }, approvalRow: { status: "consumed", resourceHash: "private-hash" },
+      },
+    })
+    expect(projection).toEqual({
+      markers: { REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED: 1 },
+      queue: { state: "active", attemptsMade: 2, attemptsStarted: 3, stalledCount: 1, returnStatus: "failed" },
+      snapshot: {
+        turnStatus: "failed", turnLeased: true, turnRevision: 6, rootStatus: "failed", rootResultStatus: "failed", stepCount: 2,
+        streamingStepCount: 1, completedStepCount: 1, failedStepCount: 0, modelOrToolStartCount: 4, finalItemCount: 1,
+        submissionStartCount: 1, submissionTerminalCount: 1, taskStatus: "submitted", taskCheckpoint: "submission_verified",
+        attemptState: "submitted", approvalStatus: "consumed",
+      },
+    })
+    const serialized = JSON.stringify(projection)
+    for (const privateValue of ["private", "private-queue-id", "private-owner", "private-step-id", "private-item-id", "private-worker-id", "private-hash"]) {
+      expect(serialized).not.toContain(privateValue)
+    }
+    const capped = settledTerminalFailureProjection({ markers: { REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED: 2_000 },
+      queue: { state: "unknown", attemptsMade: 2_000 }, snapshot: { history: { steps: Array.from({ length: 1_200 }, () => ({ status: "failed" })) } } })
+    expect(capped.markers.REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED).toBe(999)
+    expect(capped.queue).toMatchObject({ state: "other", attemptsMade: 999 })
+    expect(capped.snapshot).toMatchObject({ stepCount: 999, failedStepCount: 999 })
   })
 })
 
@@ -3919,6 +4025,16 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         ])
         return { turn, root, history, items, receipts, task, attemptRow, approvalRow }
       }
+      const readSettledTerminalAckFailureProjection = async () => {
+        let queue: unknown = { state: "unavailable" }, snapshot: unknown
+        try {
+          const job = await turns.getJob(resumedJobId)
+          queue = job ? { state: await job.getState(), attemptsMade: job.attemptsMade, attemptsStarted: job.attemptsStarted,
+            stalledCounter: job.stalledCounter, returnValue: job.returnvalue } : { state: "absent" }
+        } catch { queue = { state: "unavailable" } }
+        try { snapshot = await readSettledSnapshot() } catch { snapshot = undefined }
+        return settledTerminalFailureProjection({ markers: settledTerminalDiagnostic(submitWorker), queue, snapshot })
+      }
       submitWorkerCommands.write(`arm-reviewed-settled-terminal ${fillTurnId}\n`)
       await waitLine(submitWorker, "REVIEWED_MULTIPART_TERMINAL_BARRIER_ARMED")
       await turns.resume()
@@ -3926,7 +4042,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await waitLine(submitWorker, `TURN_JOB_ACTIVE ${resumedJobId} turnId=${fillTurnId}`, 30_000)
       try { await waitLine(submitWorker, "REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD", 60_000) }
       catch {
-        throw new Error(`reviewed_settled_terminal_ack_timeout; markers=${JSON.stringify(settledTerminalDiagnostic(submitWorker))}; child=${JSON.stringify(childSummary(submitWorker))}`)
+        const projection = await readSettledTerminalAckFailureProjection()
+        throw new Error(`reviewed_settled_terminal_ack_timeout; projection=${JSON.stringify(projection)}; child=${JSON.stringify(childSummary(submitWorker))}`)
       }
       await assertReviewedApprovedFillTerminal({ userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash,
         fillerTaskId, fillerAttemptCount }, rootTaskId, pendingFill.leaseVersion, before, "settled")
