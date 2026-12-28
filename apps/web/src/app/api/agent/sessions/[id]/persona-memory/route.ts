@@ -19,5 +19,10 @@ export async function GET(request: NextRequest, context: RouteContext): Promise<
     .catch(() => ({ kind: 'unavailable' as const }))
   if (snapshot.kind === 'not_found') return noStore(err('Session not found', 404))
   if (snapshot.kind === 'unavailable') return noStore(Response.json({ snapshot }, { status: 503 }))
-  return noStore(ok({ snapshot }))
+  if (snapshot.kind !== 'captured') return noStore(ok({ snapshot }))
+  const facts = snapshot.facts.filter(fact => fact.category !== 'planning_instruction')
+  if (new URL(request.url).searchParams.get('projection') === 'v2') {
+    return noStore(ok({ snapshot: { ...snapshot, facts } }))
+  }
+  return noStore(ok({ snapshot: { kind: snapshot.kind, capturedAt: snapshot.capturedAt, facts } }))
 }

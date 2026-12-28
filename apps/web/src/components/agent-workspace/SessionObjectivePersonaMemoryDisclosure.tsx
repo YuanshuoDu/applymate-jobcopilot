@@ -29,7 +29,7 @@ const messages: Record<Lang, Record<string, string>> = {
     instructionSaved: 'These instructions were captured after your explicit confirmation. They are advisory; this does not show whether the model used them or affected a decision.',
     originInputSteer: 'Accepted Session steer', originInputFollow: 'Accepted Session follow-up', originMailboxFollow: 'Task-targeted follow-up',
     originSession: 'This Session', originOtherSession: 'Another Session', originAcceptedAt: 'Source accepted', originPreview: 'Original message',
-    originUnavailable: 'The source cannot be verified now; no source text is shown.', legacyOriginUnavailable: 'This legacy snapshot did not capture a verifiable source.' },
+    originUnavailable: 'The source cannot be verified now; no source text is shown.', legacyOriginUnavailable: 'A verifiable source is unavailable in this response version.' },
   de: { title: 'Gespeicherter Planungskontext', loading: 'Gespeicherter Kontext dieser Session wird geprüft…', notFound: 'Diese Session ist nicht verfügbar.',
     notCaptured: 'Es wurde noch kein Snapshot erstellt. Der erste geeignete Objective-Planungsschritt erstellt ihn anhand der dann geltenden Zustimmung. Änderungen der Zustimmung können diese Session bis zur Erfassung beeinflussen.',
     capturedAt: 'Snapshot erstellt', empty: 'Dieser Snapshot enthält keine bestätigten Persona-Fakten.', saved: 'Diese Fakten wurden als Planungskontext gespeichert. Daraus geht nicht hervor, ob das Modell sie verwendet oder ob sie eine Entscheidung beeinflusst haben.',
@@ -40,7 +40,7 @@ const messages: Record<Lang, Record<string, string>> = {
     instructionSaved: 'Diese Anweisungen wurden nach deiner ausdrücklichen Bestätigung erfasst. Sie sind unverbindliche Hinweise; dies zeigt nicht, ob das Modell sie verwendet oder eine Entscheidung beeinflusst hat.',
     originInputSteer: 'Bestätigte Session-Steuerung', originInputFollow: 'Bestätigte Session-Nachricht', originMailboxFollow: 'Aufgabe betreffende Rückfrage',
     originSession: 'Diese Session', originOtherSession: 'Andere Session', originAcceptedAt: 'Quelle angenommen', originPreview: 'Ursprüngliche Nachricht',
-    originUnavailable: 'Die Quelle kann derzeit nicht verifiziert werden; ihr Text wird nicht angezeigt.', legacyOriginUnavailable: 'Dieser ältere Snapshot enthält keine verifizierbare Quelle.' },
+    originUnavailable: 'Die Quelle kann derzeit nicht verifiziert werden; ihr Text wird nicht angezeigt.', legacyOriginUnavailable: 'Eine verifizierbare Quelle ist in dieser Antwortversion nicht verfügbar.' },
   fr: { title: 'Contexte de planification enregistré', loading: 'Vérification du contexte enregistré dans cette session…', notFound: 'Cette session n’est pas disponible.',
     notCaptured: 'Aucun instantané n’a encore été créé. La première étape admissible de planification d’objectif en crée un selon les autorisations en vigueur à ce moment-là. Les changements d’autorisation peuvent affecter cette session avant sa capture.',
     capturedAt: 'Instantané créé', empty: 'Cet instantané ne contient aucun fait Persona confirmé.', saved: 'Ces faits ont été enregistrés comme contexte de planification. Cela ne prouve pas que le modèle les a utilisés ni qu’ils ont influencé une décision.',
@@ -51,7 +51,7 @@ const messages: Record<Lang, Record<string, string>> = {
     instructionSaved: 'Ces instructions ont été capturées après votre confirmation explicite. Elles restent consultatives ; cela ne prouve pas que le modèle les a utilisées ou qu’elles ont influencé une décision.',
     originInputSteer: 'Consigne de session acceptée', originInputFollow: 'Suivi de session accepté', originMailboxFollow: 'Suivi adressé à une tâche',
     originSession: 'Cette session', originOtherSession: 'Une autre session', originAcceptedAt: 'Source acceptée', originPreview: 'Message d’origine',
-    originUnavailable: 'La source ne peut pas être vérifiée actuellement ; son texte n’est pas affiché.', legacyOriginUnavailable: 'Cet ancien instantané ne contient pas de source vérifiable.' },
+    originUnavailable: 'La source ne peut pas être vérifiée actuellement ; son texte n’est pas affiché.', legacyOriginUnavailable: 'Aucune source vérifiable n’est disponible dans cette version de réponse.' },
   es: { title: 'Contexto de planificación guardado', loading: 'Comprobando el contexto guardado de esta sesión…', notFound: 'Esta sesión no está disponible.',
     notCaptured: 'Aún no se ha capturado ninguna instantánea. El primer paso de planificación de objetivos que cumpla los requisitos la captura según el consentimiento vigente en ese momento. Los cambios de consentimiento pueden afectar a esta sesión hasta la captura.',
     capturedAt: 'Instantánea capturada', empty: 'Esta instantánea no contiene datos Persona confirmados.', saved: 'Estos datos se guardaron como contexto de planificación. Esto no demuestra que el modelo los usara ni que influyeran en una decisión.',
@@ -62,7 +62,7 @@ const messages: Record<Lang, Record<string, string>> = {
     instructionSaved: 'Estas instrucciones se capturaron tras tu confirmación explícita. Son orientativas; esto no demuestra que el modelo las usara ni que influyeran en una decisión.',
     originInputSteer: 'Indicación de sesión aceptada', originInputFollow: 'Seguimiento de sesión aceptado', originMailboxFollow: 'Seguimiento dirigido a una tarea',
     originSession: 'Esta sesión', originOtherSession: 'Otra sesión', originAcceptedAt: 'Fuente aceptada', originPreview: 'Mensaje original',
-    originUnavailable: 'La fuente no se puede verificar ahora; no se muestra su texto.', legacyOriginUnavailable: 'Esta instantánea antigua no guardó una fuente verificable.' },
+    originUnavailable: 'La fuente no se puede verificar ahora; no se muestra su texto.', legacyOriginUnavailable: 'No hay una fuente verificable disponible en esta versión de respuesta.' },
   nl: { title: 'Opgeslagen planningscontext', loading: 'Opgeslagen context van deze Session controleren…', notFound: 'Deze Session is niet beschikbaar.',
     notCaptured: 'Er is nog geen snapshot vastgelegd. De eerste geschikte Objective-planningsstap legt er een vast met de toestemming die dan geldt. Toestemmingswijzigingen kunnen deze Session beïnvloeden totdat de snapshot is vastgelegd.',
     capturedAt: 'Snapshot vastgelegd', empty: 'Deze snapshot bevat geen bevestigde Persona-feiten.', saved: 'Deze feiten zijn opgeslagen als planningscontext. Dit toont niet aan dat het model ze heeft gebruikt of dat ze een beslissing hebben beïnvloed.',
@@ -73,7 +73,7 @@ const messages: Record<Lang, Record<string, string>> = {
     instructionSaved: 'Deze instructies zijn na je uitdrukkelijke bevestiging vastgelegd. Ze zijn adviserend; dit laat niet zien of het model ze heeft gebruikt of een besluit hebben beïnvloed.',
     originInputSteer: 'Geaccepteerde Session-sturing', originInputFollow: 'Geaccepteerde Session-follow-up', originMailboxFollow: 'Taakgerichte follow-up',
     originSession: 'Deze Session', originOtherSession: 'Andere Session', originAcceptedAt: 'Bron geaccepteerd', originPreview: 'Oorspronkelijk bericht',
-    originUnavailable: 'De bron kan nu niet worden geverifieerd; de tekst wordt niet getoond.', legacyOriginUnavailable: 'Deze oudere snapshot bevat geen verifieerbare bron.' },
+    originUnavailable: 'De bron kan nu niet worden geverifieerd; de tekst wordt niet getoond.', legacyOriginUnavailable: 'Er is geen verifieerbare bron beschikbaar in deze antwoordversie.' },
   zh: { title: '本 Session 保存的规划上下文', loading: '正在核验此 Session 保存的上下文…', notFound: '此 Session 不可用。',
     notCaptured: '尚未创建快照。首个符合条件的目标规划步骤会按当时生效的授权创建快照。在快照创建前，授权变化可能影响此 Session。',
     capturedAt: '快照创建时间', empty: '此快照未保存任何已确认的 Persona 事实。', saved: '这些事实已保存为规划上下文。这不代表模型实际使用了它们，也不证明它们影响了某项决定。',
@@ -84,7 +84,7 @@ const messages: Record<Lang, Record<string, string>> = {
     instructionSaved: '这些指令是在你明确确认后捕获的，仅供参考；这不代表模型使用过它们，也不证明它们影响了决策。',
     originInputSteer: '已接收的 Session 指示', originInputFollow: '已接收的 Session 追问', originMailboxFollow: '发给任务的追问',
     originSession: '此 Session', originOtherSession: '另一 Session', originAcceptedAt: '来源接收时间', originPreview: '原始消息',
-    originUnavailable: '目前无法核验来源，因此不显示来源文本。', legacyOriginUnavailable: '此旧版快照没有记录可核验的来源。' },
+    originUnavailable: '目前无法核验来源，因此不显示来源文本。', legacyOriginUnavailable: '此响应版本未提供可核验的来源信息。' },
 }
 
 function msg(lang: Lang, key: string): string { return messages[lang][key] ?? messages.en![key]! }
@@ -103,8 +103,10 @@ export function parseSessionObjectivePersonaSnapshot(value: unknown): Snapshot |
     && Number.isSafeInteger(snapshot.observedFactCount) && Number(snapshot.observedFactCount) >= 0) {
     return { kind: 'overflow', reason: snapshot.reason, observedFactCount: Number(snapshot.observedFactCount) }
   }
+  const hasInstructions = Object.prototype.hasOwnProperty.call(snapshot, 'instructions')
+  const keys = hasInstructions ? ['kind', 'capturedAt', 'facts', 'instructions'] : ['kind', 'capturedAt', 'facts']
   if (snapshot.kind !== 'captured' || !iso(snapshot.capturedAt) || !Array.isArray(snapshot.facts) || snapshot.facts.length > 32
-    || !exact(snapshot, ['kind', 'capturedAt', 'facts', 'instructions']) || !Array.isArray(snapshot.instructions) || snapshot.instructions.length > 32) return null
+    || !exact(snapshot, keys) || (hasInstructions && (!Array.isArray(snapshot.instructions) || snapshot.instructions.length > 32))) return null
   const facts: Fact[] = []
   for (const candidate of snapshot.facts) {
     if (!record(candidate) || !exact(candidate, ['key', 'label', 'category', 'source', 'value', 'updatedAt'])
@@ -113,8 +115,11 @@ export function parseSessionObjectivePersonaSnapshot(value: unknown): Snapshot |
     facts.push({ key: candidate.key, label: candidate.label, category: candidate.category, source: candidate.source,
       value: candidate.value, updatedAt: candidate.updatedAt })
   }
-  const instructions: Instruction[] = []
-  for (const candidate of snapshot.instructions) {
+  const legacyFacts = facts.filter(fact => fact.category === 'planning_instruction')
+  if (hasInstructions && legacyFacts.length) return null
+  const instructions: Instruction[] = legacyFacts.map(fact => ({ text: fact.value, updatedAt: fact.updatedAt, origin: { kind: 'legacy_unavailable' } }))
+  const rawInstructions: unknown[] = hasInstructions && Array.isArray(snapshot.instructions) ? snapshot.instructions : []
+  for (const candidate of rawInstructions) {
     if (!record(candidate) || !exact(candidate, ['text', 'updatedAt', 'origin']) || !text(candidate.text) || !iso(candidate.updatedAt)
       || !record(candidate.origin)) return null
     const origin = candidate.origin
@@ -128,7 +133,7 @@ export function parseSessionObjectivePersonaSnapshot(value: unknown): Snapshot |
     instructions.push({ text: candidate.text, updatedAt: candidate.updatedAt, origin: { kind: 'verified', sourceKind: origin.sourceKind,
       sourceSession: origin.sourceSession, delivery: origin.delivery, sourceText: origin.sourceText, sourceCreatedAt: origin.sourceCreatedAt } })
   }
-  return { kind: 'captured', capturedAt: snapshot.capturedAt, facts, instructions }
+  return { kind: 'captured', capturedAt: snapshot.capturedAt, facts: facts.filter(fact => fact.category !== 'planning_instruction'), instructions }
 }
 
 export function createSessionObjectivePersonaMemoryRequestFence() {
@@ -204,7 +209,7 @@ export function useSessionObjectivePersonaMemoryDisclosure(sessionId: string | n
     if (!open) { fence.cancel(); return }
     const ticket = fence.begin(sessionId)
     setState({ kind: 'loading', sessionId })
-    void fetch(`/api/agent/sessions/${encodeURIComponent(sessionId)}/persona-memory`, { cache: 'no-store' }).then(async response => {
+    void fetch(`/api/agent/sessions/${encodeURIComponent(sessionId)}/persona-memory?projection=v2`, { cache: 'no-store' }).then(async response => {
       if (!fence.isCurrent(ticket, sessionId)) return
       if (response.status === 404) { setState({ kind: 'not_found', sessionId }); return }
       if (!response.ok) { setState({ kind: 'unavailable', sessionId }); return }

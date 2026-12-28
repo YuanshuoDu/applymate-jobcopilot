@@ -24,11 +24,18 @@ const capturedInstruction = {
 describe('SessionObjectivePersonaMemoryDisclosure', () => {
   it('accepts only closed snapshot projections and distinguishes absent, empty, captured and overflow', () => {
     expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'not_captured' } })).toEqual({ kind: 'not_captured' })
-    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [] } })).toBeNull()
+    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [] } }))
+      .toEqual({ kind: 'captured', capturedAt: captured.capturedAt, facts: [], instructions: [] })
     expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [], instructions: [] } }))
       .toEqual({ kind: 'captured', capturedAt: captured.capturedAt, facts: [], instructions: [] })
     expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: captured.facts, instructions: [] } }))
       .toMatchObject({ kind: 'captured', facts: [{ value: 'Dublin' }] })
+    expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [
+      ...captured.facts, { key: 'planning_instruction', label: 'Planning instruction', category: 'planning_instruction', source: 'confirmed',
+        value: 'Prefer accessibility roles.', updatedAt: captured.capturedAt },
+    ] } })).toMatchObject({ kind: 'captured', facts: [{ value: 'Dublin' }], instructions: [
+      { text: 'Prefer accessibility roles.', origin: { kind: 'legacy_unavailable' } },
+    ] })
     expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'overflow', reason: 'byte_limit', observedFactCount: 2 } }))
       .toEqual({ kind: 'overflow', reason: 'byte_limit', observedFactCount: 2 })
     expect(parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [], digest: 'private' } })).toBeNull()
@@ -75,7 +82,7 @@ describe('SessionObjectivePersonaMemoryDisclosure', () => {
 
     await probe.toggle(true)
     expect(get).toHaveBeenCalledOnce()
-    expect(String(get.mock.calls[0]![0])).toBe('/api/agent/sessions/session-a/persona-memory')
+    expect(String(get.mock.calls[0]![0])).toBe('/api/agent/sessions/session-a/persona-memory?projection=v2')
     await probe.render('session-b')
     expect(probe.current()).toMatchObject({ open: false, state: { kind: 'unloaded', sessionId: 'session-b' } })
     await act(async () => {
@@ -87,13 +94,18 @@ describe('SessionObjectivePersonaMemoryDisclosure', () => {
 
     await probe.toggle(true)
     expect(get).toHaveBeenCalledTimes(2)
-    expect(String(get.mock.calls[1]![0])).toBe('/api/agent/sessions/session-b/persona-memory')
+    expect(String(get.mock.calls[1]![0])).toBe('/api/agent/sessions/session-b/persona-memory?projection=v2')
     await act(async () => {
-      responses[1]!(Response.json({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [], instructions: [] } }))
+      responses[1]!(Response.json({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [
+        { key: 'target_location', label: 'Preferred city', category: 'preferences', source: 'confirmed',
+          value: 'Dublin', updatedAt: captured.capturedAt },
+      ] } }))
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(probe.current().state).toEqual({ kind: 'captured', sessionId: 'session-b', capturedAt: captured.capturedAt, facts: [], instructions: [] })
+    expect(probe.current().state).toEqual({ kind: 'captured', sessionId: 'session-b', capturedAt: captured.capturedAt,
+      facts: [{ key: 'target_location', label: 'Preferred city', category: 'preferences', source: 'confirmed',
+        value: 'Dublin', updatedAt: captured.capturedAt }], instructions: [] })
   })
 
   it('keeps the disclosure closed until its native details control reports an open event', () => {
@@ -120,6 +132,17 @@ describe('SessionObjectivePersonaMemoryDisclosure', () => {
     expect(html).toContain('cannot remove this Session’s snapshot')
     expect(html).toContain('content already sent to a model provider')
     expect(html).not.toContain('session-a')
+  })
+
+  it('renders generic planning instructions from a v1 API response with an unavailable origin', () => {
+    const parsed = parseSessionObjectivePersonaSnapshot({ snapshot: { kind: 'captured', capturedAt: captured.capturedAt, facts: [
+      { key: 'planning_instruction', label: 'Planning instruction', category: 'planning_instruction', source: 'confirmed',
+        value: 'Prefer accessibility roles.', updatedAt: captured.capturedAt },
+    ] } })
+    const html = renderToStaticMarkup(<SessionObjectivePersonaMemoryDisclosureView state={{ ...parsed!, sessionId: 's' }} lang="en" open onOpenChange={vi.fn()} onRetry={vi.fn()} />)
+    expect(html).toContain('Captured planning instructions')
+    expect(html).toContain('Prefer accessibility roles.')
+    expect(html).toContain('A verifiable source is unavailable in this response version')
   })
 
   it('distinguishes empty, not-yet-captured, overflow and unavailable states', () => {
@@ -159,7 +182,7 @@ describe('SessionObjectivePersonaMemoryDisclosure', () => {
     expect(html).toContain('Task-targeted follow-up')
     expect(html).toContain('Another Session')
     expect(html).toContain(capturedInstruction.origin.sourceText)
-    expect(html).toContain('This legacy snapshot did not capture a verifiable source')
+    expect(html).toContain('A verifiable source is unavailable in this response version')
     expect(html).toContain('The source cannot be verified now; no source text is shown')
     expect(html).not.toContain('private-source-id')
     expect(html).not.toContain('sourceSessionId')

@@ -180,6 +180,14 @@ the instruction origin as unavailable for that snapshot. Later enabling the
 flag does not enrich or replace an existing v1 snapshot. The saved instruction
 continues to be available in the existing model-facing projection.
 
+The Session Persona-memory API keeps its original v1 response as the default so
+already deployed disclosure clients continue to receive the same closed shape.
+The new disclosure opts into the separated instruction-origin response with
+`projection=v2`; it also accepts the v1 response from an older Web API and shows
+captured planning instructions with origin unavailable. Deploying the API and
+client can overlap without sending new fields to old clients. Keep the default
+v1 projection until old clients are no longer served.
+
 Roll out the writer in stages.
 
 1. Deploy the Web build with the dual-version reader.
