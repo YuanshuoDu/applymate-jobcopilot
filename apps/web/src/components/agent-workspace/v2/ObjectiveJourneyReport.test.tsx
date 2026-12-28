@@ -85,6 +85,26 @@ describe('ObjectiveJourneyReport', () => {
     expect(html).toContain('Submission confirmed with verified fill evidence.')
   })
 
+  it.each([
+    { statuses: ['uncertain'], en: '0 observed; some outcomes unavailable', zh: '0 条已确认；部分结果不可用' },
+    { statuses: ['submitted', 'uncertain'], en: '1 observed; some outcomes unavailable', zh: '1 条已确认；部分结果不可用' },
+    { statuses: ['unknown'], en: '0 observed; some outcomes unavailable', zh: '0 条已确认；部分结果不可用' },
+    { statuses: ['submitted', 'failed'], en: '1', zh: '1' },
+    { statuses: ['failed'], en: '0', zh: '0' },
+  ])('renders the site-confirmed total for $statuses in both languages', ({ statuses, en, zh }) => {
+    const reportSlots = statuses.map((applicationStatus, index) => ({
+      ...journey.slots[0]!, ordinal: index + 1, tailoringStatus: 'ready' as const, applicationStatus,
+      reviewTurnId: `review-turn-${index + 1}`,
+      submissionEvidence: applicationStatus === 'submitted' ? journey.slots[0]!.submissionEvidence : null,
+    }))
+    api.state.data = { report: { ...journey, reviewCoverage: 'complete', slots: reportSlots } }
+    api.state.loading = false
+    for (const [lang, label, expected] of [['en', 'Site-confirmed', en], ['zh', '网站已确认', zh]] as const) {
+      const html = renderToStaticMarkup(<ObjectiveJourneyReport {...identity} sourceCounts={sourceCounts} slots={reportSlots} lang={lang} />)
+      expect(html).toContain(`<dt>${label}</dt><dd>${expected}</dd>`)
+    }
+  })
+
   it('shows observed confirmations and an unresolved count when some application states are unknown', () => {
     const report = { ...journey, reviewCoverage: 'partial', slots: [
       journey.slots[0], { ...journey.slots[1], reviewStatus: 'unknown', reviewTurnId: null, retirementReason: null,

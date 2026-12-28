@@ -129,8 +129,8 @@ function nextStep(slot: Report['slots'][number], copy: typeof en): string | null
 
 function submittedSummary(report: Report, copy: typeof en): string {
   const confirmed = report.slots.filter(slot => slot.applicationStatus === 'submitted').length
-  const unknown = report.slots.some(slot => slot.applicationStatus === 'unknown')
-  return `${confirmed}${unknown ? copy.outcomeUnavailableSuffix : ''}`
+  const incomplete = report.slots.some(slot => slot.applicationStatus === 'unknown' || slot.applicationStatus === 'uncertain')
+  return `${confirmed}${incomplete ? copy.outcomeUnavailableSuffix : ''}`
 }
 
 function safeId(value: unknown): value is string {
