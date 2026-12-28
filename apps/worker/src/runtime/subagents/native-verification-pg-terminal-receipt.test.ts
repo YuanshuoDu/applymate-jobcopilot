@@ -33,6 +33,31 @@ function proof(overrides: Partial<NativeVerificationControlProof> = {}): NativeV
     control, packet, result: { nativeVerificationReport: report } }
   return { task, report, reportDigest: digestNativeVerificationValue(report), disposition: "passed", ...overrides }
 }
+function rootGoalProof(markerBindingDigest: string, packetBindingDigests: readonly string[] = [markerBindingDigest],
+  status = "completed", attemptCount = 1): NativeVerificationControlProof {
+  const candidateText = "The bounded final response"
+  const candidateDigest = digestNativeVerificationValue(candidateText)
+  const controlOperationId = "root-operation-1"
+  const goal = "Verify the final response against the current child set"
+  const criteria = [{ criterionId: "criterion-1", requirement: "Use the current child set" }]
+  const packet: NativeVerificationPacket = {
+    schemaVersion: "agent-harness.v2.native-verifier-packet.v1", controlOperationId,
+    controlTaskId: control.controlTaskId, goal, criteria,
+    target: { kind: "root_goal", candidateDigest, referenceId: "candidate-1", candidateText },
+    evidence: packetBindingDigests.map((digest, index) => ({ referenceId: `binding-${index + 1}`, kind: "child_binding_set",
+      summary: JSON.stringify({ kind: "current_child_binding_set", digest }) })),
+  }
+  const rootControl: NativeVerificationControl = {
+    ...control, controlOperationId, target: { kind: "root_goal", candidateDigest, childBindingSetDigest: markerBindingDigest },
+    goalDigest: digestNativeVerificationValue(goal), criteriaDigest: digestNativeVerificationValue(criteria),
+    evidencePacketDigest: digestNativeVerificationValue(packet),
+  }
+  const rootReport = status === "completed" ? attachNativeVerificationReport(rootControl, attemptCount, { schemaVersion: NATIVE_VERIFICATION_MODEL_REPORT_SCHEMA,
+    criteria: [{ criterionId: "criterion-1", disposition: "passed", reasonCode: "meets_criterion", evidenceReferenceIds: ["candidate-1"] }] }) : null
+  return { task: { taskId: rootControl.controlTaskId, status, attemptCount, failureReason: null,
+    control: rootControl, packet, result: rootReport ? { nativeVerificationReport: rootReport } : null }, report: rootReport,
+  reportDigest: rootReport ? digestNativeVerificationValue(rootReport) : null, disposition: rootReport?.disposition ?? "uncertain" }
+}
 const request = { schemaVersion: "agent-harness.v2.native-verification-request.v1", controlOperationId: control.controlOperationId,
   controlTaskId: control.controlTaskId, ownerDigest: digestNativeVerificationValue(control.owner),
   targetDigest: digestNativeVerificationValue(control.target), goalDigest: control.goalDigest, criteriaDigest: control.criteriaDigest,
@@ -67,6 +92,23 @@ function client(overrides: { eventRows?: unknown[]; requestTaskRows?: unknown[];
 const ids = ["graph-1", control.controlTaskId]
 function read(source: ReturnType<typeof client>, directIds = ids, graphIds = ["graph-1"], allFamilyIds = familyIds) {
   return readNativeVerificationTerminalReceipts(source as never, scope, directIds, graphIds, allFamilyIds)
+}
+function rootGoalClient(value: NativeVerificationControlProof): ReturnType<typeof client> {
+  const rootRequest = { schemaVersion: "agent-harness.v2.native-verification-request.v1",
+    controlOperationId: value.task.control.controlOperationId, controlTaskId: value.task.taskId,
+    ownerDigest: digestNativeVerificationValue(value.task.control.owner), targetDigest: digestNativeVerificationValue(value.task.control.target),
+    goalDigest: value.task.control.goalDigest, criteriaDigest: value.task.control.criteriaDigest,
+    evidencePacketDigest: value.task.control.evidencePacketDigest }
+  const rootEvent = { ...event, id: "123e4567-e89b-12d3-a456-426614174002", taskId: value.task.taskId,
+    idempotencyKey: `native-verification-request:${value.task.control.controlOperationId}`, payload: rootRequest }
+  const rootEnvelope = { ...envelope, eventId: rootEvent.id, taskId: value.task.taskId,
+    idempotencyKey: rootEvent.idempotencyKey, payload: rootRequest }
+  const rootDispatch = { ...dispatch, payload: { ...dispatch.payload, taskId: value.task.taskId } }
+  const rootEventOutbox = { ...eventOutbox, id: `agent-outbox-${rootEvent.id}`, idempotencyKey: `agent-event:${rootEvent.id}`, payload: rootEnvelope }
+  const rootCandidate = { ...candidateRow, expectedOutputSchema: value.task.control,
+    context: { nativeVerificationPacket: value.task.packet } }
+  return client({ requestTaskRows: [{ taskId: value.task.taskId }], eventRows: [rootEvent],
+    candidateRows: [rootCandidate], outboxRows: [rootDispatch, rootEventOutbox] })
 }
 
 beforeEach(() => proofsMock.mockReset().mockResolvedValue([proof()]))
@@ -165,6 +207,37 @@ describe("native verification terminal request receipts", () => {
       { taskId: control.controlTaskId, status: "failed", disposition: "uncertain", reportDigest: null },
     ])
   })
+
+  it("binds a root-goal marker child-set digest to its unique packet evidence", async () => {
+    const bindingDigest = digestNativeVerificationValue({ currentChildSet: "current" })
+    const matching = rootGoalProof(bindingDigest)
+    proofsMock.mockResolvedValue([matching])
+    await expect(read(rootGoalClient(matching))).resolves.toMatchObject([
+      { taskId: matching.task.taskId, status: "completed", disposition: "passed" },
+    ])
+
+    const mismatched = rootGoalProof(bindingDigest, [digestNativeVerificationValue({ currentChildSet: "other" })])
+    proofsMock.mockResolvedValue([mismatched])
+    await expect(read(rootGoalClient(mismatched))).rejects.toThrow("root_terminal_native_control_unavailable")
+
+    for (const packetDigests of [[], [bindingDigest, bindingDigest]]) {
+      const ambiguous = rootGoalProof(bindingDigest, packetDigests)
+      proofsMock.mockResolvedValue([ambiguous])
+      await expect(read(rootGoalClient(ambiguous))).rejects.toThrow("root_terminal_native_control_unavailable")
+    }
+  })
+
+  it.each(["failed", "interrupted", "cancelled", "closed"] as const)(
+    "keeps a bound root-goal %s control at attempt zero as uncertain",
+    async status => {
+      const bindingDigest = digestNativeVerificationValue({ currentChildSet: "current" })
+      const value = rootGoalProof(bindingDigest, [bindingDigest], status, 0)
+      proofsMock.mockResolvedValue([value])
+      await expect(read(rootGoalClient(value))).resolves.toMatchObject([{
+        taskId: value.task.taskId, status, disposition: "uncertain", reportDigest: null,
+      }])
+    },
+  )
 
   it.each(["failed", "interrupted", "cancelled", "closed"] as const)(
     "projects a pre-claim %s control as uncertain at attempt zero without a report",

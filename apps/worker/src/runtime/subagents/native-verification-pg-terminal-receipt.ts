@@ -47,7 +47,10 @@ function packetTargetMatchesControl(proof: NativeVerificationControlProof): bool
   const { control } = proof.task, target = proof.task.packet.target
   if (control.target.kind === "child") return target.kind === "child" && target.taskId === control.target.taskId
     && target.attempt === control.target.attempt && target.resultDigest === control.target.resultDigest
-  return target.kind === "root_goal" && target.candidateDigest === control.target.candidateDigest
+  if (target.kind !== "root_goal" || target.candidateDigest !== control.target.candidateDigest) return false
+  const bindings = proof.task.packet.evidence.filter(item => item.kind === "child_binding_set")
+  if (bindings.length !== 1) return false
+  return bindings[0]?.summary === JSON.stringify({ kind: "current_child_binding_set", digest: control.target.childBindingSetDigest })
 }
 function expectedEventEnvelope(event: Row, scope: NativeVerificationReadScope, taskId: string, key: string, payload: Row, seq: string) {
   return { eventId: event.id, sessionId: scope.sessionId, turnId: scope.turnId, itemId: null, taskId, sequence: seq,
