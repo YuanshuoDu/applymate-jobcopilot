@@ -11,6 +11,7 @@ import { isCanonicalTaskGraphSourceManifest } from './final-task-graph-source-de
 import { parseFinalTaskGraphSourceManifest } from './final-task-graph-source-manifest'
 import { OBJECTIVE_TAILOR_FINAL_OUTCOMES_FIELD, parseObjectiveTailorFinalOutcomesFromContent, stripObjectiveTailorFinalOutcomes } from './objective-tailor-final-content'
 import { objectiveTailorProgressHint, parseObjectiveTailorProgressSnapshot } from './objective-tailor-progress-snapshot'
+import { isRejectedChildFollowUpCandidate, projectAcceptedChildFollowUp } from './accepted-child-follow-up-projection'
 
 const TASK_GRAPH_PROPOSAL_KEYS = ['kind', 'fingerprint', 'receipt', 'revision', 'item'] as const
 const TASK_GRAPH_PROPOSAL_CONTENT_KEYS = [...TASK_GRAPH_PROPOSAL_KEYS, 'content'] as const
@@ -35,12 +36,7 @@ const TASK_GRAPH_ITEM_KEYS = [
 // Worker task IDs use root-${turnId} for leased roots and subagent-${randomUUID()} otherwise.
 const SUBAGENT_TASK_ID = /^subagent-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
-type StreamItemIdentity = Readonly<{
-  sessionId: string
-  turnId: string
-  itemId: string | null
-  taskId: string | null
-}>
+type StreamItemIdentity = Readonly<{ sessionId: string; turnId: string; itemId: string | null; taskId: string | null; actor?: string; correlationId?: string }>
 export function redactStreamString(value: string): string {
   return redactSensitiveText(value)
 }
@@ -55,13 +51,14 @@ export function isPrivateNativeVerificationEventType(type: string): boolean {
 
 export function redactStreamEventPayload(eventType: string, payload: unknown, identity: StreamItemIdentity): unknown {
   if (isPrivateNativeVerificationEventType(eventType)) return {}
+  const acceptedFollowUp = projectAcceptedChildFollowUp(eventType, payload, identity); if (acceptedFollowUp) return acceptedFollowUp
+  if (isRejectedChildFollowUpCandidate(eventType, payload, identity)) return {}
   const finalContent = projectCompletedFinalContent(eventType, payload, identity)
   if (finalContent) return finalContent
   const markedFallback = hasObjectiveTailorMarker(payload) ? rejectedObjectiveTailorProjection(payload, identity) : null
   const redacted = stripObjectiveTailorFinalOutcomes(redactStreamValue(payload))
   if (isRecord(redacted) && (redacted.kind === 'proposal' || (isRecord(redacted.item) && redacted.item.type === 'task_graph'))) {
-    delete redacted.operationKey
-    delete redacted.observedRevision
+    delete redacted.operationKey; delete redacted.observedRevision
   }
   if (eventType === 'turn.completed') return markedFallback ?? projectCompletedTurnIdentity(payload, redacted, identity)
   if (eventType !== 'item.started' && eventType !== 'item.delta') return markedFallback ?? redacted

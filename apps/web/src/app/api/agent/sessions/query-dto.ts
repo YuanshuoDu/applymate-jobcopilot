@@ -9,10 +9,8 @@ import { publicToolCallIdOrNull, publicToolItemId } from "@/lib/agent/session/pu
 import { toIso, type CursorRow } from "./query-helpers"
 import { projectTaskEvidencePreview } from "./task-evidence-preview"
 import { parseSelectedJobBatchTurnIdentity, projectSelectedJobId } from "@/lib/agent/session/selected-job-batch-turn-identity"
-
 const SENSITIVE_KEY = /(api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|cookie|password|secret|private[_-]?key|credential|token|answer|(?:full[_-]?)?resume(?:[_-]?(text|content|data))?|cv(?:[_-]?(text|content|data))?|raw[_-]?(content|text))/i
 function redactString(value: string): string { return redactFinalAnswerText(value) }
-
 function redactValue(value: unknown, key: string | null = null, depth = 0): unknown {
   if (key && SENSITIVE_KEY.test(key)) return "[REDACTED]"
   if (typeof value === "string") return redactString(value)
@@ -22,36 +20,37 @@ function redactValue(value: unknown, key: string | null = null, depth = 0): unkn
   if (typeof value !== "object") return "[REDACTED]"
   return Object.fromEntries(Object.entries(value).map(([entryKey, entryValue]) => [entryKey, redactValue(entryValue, entryKey, depth + 1)]))
 }
-
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
-
 function displayText(value: unknown): string {
   const row = record(value)
   if (typeof row.text === "string") return redactString(row.text)
   if (typeof row.body === "string") return redactString(row.body)
   return ""
 }
-
 function displayParts(value: unknown): unknown[] {
   const parts = record(value).parts
   if (!Array.isArray(parts)) return []
-  return parts.reduce<unknown[]>((result, part) => {
+  return parts.flatMap(part => {
     const item = record(part)
-    if (item.type === "text" && typeof item.text === "string") {
-      result.push({ type: "text", text: redactString(item.text) })
-    } else if (item.type === "attachment_ref") {
-      result.push({
-        type: "attachment_ref",
-        mediaType: typeof item.mediaType === "string" ? redactString(item.mediaType) : "application/octet-stream",
-        ...(typeof item.filename === "string" ? { filename: redactString(item.filename) } : {}),
-      })
-    }
-    return result
-  }, [])
+    if (item.type === "text" && typeof item.text === "string") return [{ type: "text", text: redactString(item.text) }]
+    return item.type === "attachment_ref" ? [{ type: "attachment_ref", mediaType: typeof item.mediaType === "string" ? redactString(item.mediaType) : "application/octet-stream",
+      ...(typeof item.filename === "string" ? { filename: redactString(item.filename) } : {}) }] : []
+  })
 }
-
+function projectUserMessageContent(row: ItemQueryRow): Record<string, unknown> {
+  const raw = record(row.content), parts = displayParts(row.content)
+  const part = Array.isArray(raw.parts) && raw.parts.length === 1 ? record(raw.parts[0]) : null
+  const attempt = raw.targetAttemptCount, keys = Object.keys(raw).sort().join(',')
+  const followUp = row.taskId !== null && row.stepId === null && row.status === 'completed' && row.phase === 'commentary'
+    && keys === 'clientMessageId,delivery,disposition,parts,source,targetAttemptCount'
+    && typeof raw.clientMessageId === 'string' && raw.clientMessageId.trim().length > 0 && raw.source === 'user' && raw.delivery === 'follow_up'
+    && raw.disposition === 'queued_follow_up' && typeof attempt === 'number' && Number.isSafeInteger(attempt) && attempt > 0
+    && !!part && Object.keys(part).sort().join(',') === 'text,type' && part.type === 'text'
+    && typeof part.text === 'string' && part.text.trim().length > 0 && part.text.length <= 20_000
+  return { parts, ...(followUp ? { source: 'user', delivery: 'follow_up', disposition: 'queued_follow_up', targetAttemptCount: attempt } : {}) }
+}
 export interface ItemQueryRow extends CursorRow {
   sessionId: string
   turnId: string
@@ -70,7 +69,7 @@ export interface ItemQueryRow extends CursorRow {
 export function itemDto(row: ItemQueryRow) {
   const raw = record(row.content)
   let content: unknown
-  if (row.type === "user_message") content = { parts: displayParts(row.content) }
+  if (row.type === "user_message") content = projectUserMessageContent(row)
   else if (row.type === "agent_message") {
     const summary = projectFinalSummary(row.type, row.phase, row.status, row.content)
     const answerEvidence = projectCompletedAnswerEvidence(row.content, row.phase, row.status)

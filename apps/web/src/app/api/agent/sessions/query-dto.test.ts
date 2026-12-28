@@ -621,6 +621,39 @@ describe("agent query DTO redaction", () => {
     ] })
   })
 
+  it("projects only the closed server-owned metadata for a task follow-up", () => {
+    const row = {
+      id: "follow-up-item", sessionId: "session_1", turnId: "turn_1", stepId: null, taskId: "child_1",
+      type: "user_message", status: "completed", phase: "commentary", revision: 1,
+      content: { clientMessageId: "client_1", parts: [{ type: "text", text: "Use Bearer user-token" }], source: "user",
+        delivery: "follow_up", disposition: "queued_follow_up", targetAttemptCount: 2 },
+      startedAt: date, completedAt: date, createdAt: date, updatedAt: date,
+    }
+    expect(itemDto(row).content).toEqual({ parts: [{ type: "text", text: "Use Bearer [REDACTED]" }],
+      source: "user", delivery: "follow_up", disposition: "queued_follow_up", targetAttemptCount: 2 })
+    expect(JSON.stringify(itemDto(row).content)).not.toContain("client_1")
+  })
+
+  it.each([
+    ["root message", { taskId: null }],
+    ["non-null step binding", { stepId: "step_1" }],
+    ["missing client message ID", { content: { parts: [{ type: "text", text: "Follow up" }], source: "user", delivery: "follow_up", disposition: "queued_follow_up", targetAttemptCount: 2 } }],
+    ["empty client message ID", { content: { clientMessageId: " ", parts: [{ type: "text", text: "Follow up" }], source: "user", delivery: "follow_up", disposition: "queued_follow_up", targetAttemptCount: 2 } }],
+    ["wrong delivery", { content: { ...{ clientMessageId: "client_1", parts: [{ type: "text", text: "Follow up" }], source: "user", delivery: "steer", disposition: "queued_follow_up", targetAttemptCount: 2 } } }],
+    ["invalid attempt", { content: { clientMessageId: "client_1", parts: [{ type: "text", text: "Follow up" }], source: "user", delivery: "follow_up", disposition: "queued_follow_up", targetAttemptCount: 0 } }],
+    ["unknown stored field", { content: { clientMessageId: "client_1", parts: [{ type: "text", text: "Follow up" }], source: "user", delivery: "follow_up", disposition: "queued_follow_up", targetAttemptCount: 2, private: "secret" } }],
+  ] as const)("does not disclose follow-up metadata for %s", (_label, override) => {
+    const base = {
+      id: "follow-up-item", sessionId: "session_1", turnId: "turn_1", stepId: null, taskId: "child_1",
+      type: "user_message", status: "completed", phase: "commentary", revision: 1,
+      content: { clientMessageId: "client_1", parts: [{ type: "text", text: "Follow up" }], source: "user",
+        delivery: "follow_up", disposition: "queued_follow_up", targetAttemptCount: 2 },
+      startedAt: date, completedAt: date, createdAt: date, updatedAt: date,
+    }
+    const dto = itemDto({ ...base, ...override })
+    expect(dto.content).toEqual({ parts: [{ type: "text", text: "Follow up" }] })
+  })
+
   it("projects refreshable waits without returning the private answer or receipt payload", () => {
     const dto = itemDto({
       id: "agent-wait:question:q1", sessionId: "session_1", turnId: "turn_1", stepId: null, taskId: null,

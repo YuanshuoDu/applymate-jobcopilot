@@ -98,6 +98,86 @@ describe("agent stream redaction", () => {
     expect(redactStreamString("Bearer very-secret-token sk-12345678")).toBe("Bearer [REDACTED] [REDACTED]")
   })
 
+  it('projects only an identity-bound accepted child follow-up with redacted text', () => {
+    const followUpIdentity = { sessionId: 'session-follow-up', turnId: 'turn-follow-up', itemId: 'item-follow-up',
+      taskId: childTaskId, actor: 'user', correlationId: 'turn-follow-up' }
+    const text = 'Contact private@example.com. Bearer very-secret-token'
+    const payload = {
+      messageId: 'private-message-id', clientMessageId: 'private-client-id', source: 'user', delivery: 'follow_up',
+      disposition: 'queued_follow_up', targetAttemptCount: 2,
+      item: {
+        schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: followUpIdentity.itemId, sessionId: followUpIdentity.sessionId,
+        turnId: followUpIdentity.turnId, stepId: null, taskId: followUpIdentity.taskId, type: 'user_message',
+        status: 'completed', phase: 'commentary', revision: 0, content: { parts: [{ type: 'text', text }] },
+        startedAt: '2026-10-27T12:00:00.000Z', completedAt: '2026-10-27T12:00:00.000Z',
+        createdAt: '2026-10-27T12:00:00.000Z', updatedAt: '2026-10-27T12:00:00.000Z',
+      },
+    }
+    const projected = redactStreamEventPayload('input.accepted', payload, followUpIdentity)
+    expect(projected).toMatchObject({ source: 'user', delivery: 'follow_up', disposition: 'queued_follow_up', targetAttemptCount: 2,
+      item: { id: followUpIdentity.itemId, sessionId: followUpIdentity.sessionId, turnId: followUpIdentity.turnId,
+        taskId: followUpIdentity.taskId, type: 'user_message', content: { parts: [{ type: 'text' }] } } })
+    expect(JSON.stringify(projected)).not.toContain('private-message-id')
+    expect(JSON.stringify(projected)).not.toContain('private-client-id')
+    expect(JSON.stringify(projected)).not.toContain('private@example.com')
+    expect(JSON.stringify(projected)).not.toContain('very-secret-token')
+  })
+
+  it.each([
+    ['wrong actor', { actor: 'orchestrator' }, {}],
+    ['wrong correlation', { correlationId: 'other-turn' }, {}],
+    ['wrong task', { taskId: secondChildTaskId }, {}],
+    ['wrong nested item', {}, { item: { id: 'foreign-item' } }],
+    ['extra payload field', {}, { privatePayload: 'must not escape' }],
+    ['invalid attempt', {}, { targetAttemptCount: 0 }],
+    ['nested message identifiers and extra text', {}, { item: { type: 'user_message', taskId: childTaskId,
+      content: { parts: [{ type: 'text', text: 'Nested private text' }], clientMessageId: 'nested-client-id', secret: 'nested-secret' } } }],
+  ])('keeps generic redaction for a follow-up with %s', (_label, identityOverride, payloadOverride) => {
+    const expectedIdentity = { sessionId: 'session-follow-up', turnId: 'turn-follow-up', itemId: 'item-follow-up',
+      taskId: childTaskId, actor: 'user', correlationId: 'turn-follow-up' }
+    const followUpIdentity = { ...expectedIdentity, ...identityOverride }
+    const text = 'Private follow-up text must stay redacted'
+    const payload = {
+      messageId: 'message-id', clientMessageId: 'client-id', source: 'user', delivery: 'follow_up',
+      disposition: 'queued_follow_up', targetAttemptCount: 2,
+      item: {
+        schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: expectedIdentity.itemId, sessionId: expectedIdentity.sessionId,
+        turnId: expectedIdentity.turnId, stepId: null, taskId: expectedIdentity.taskId, type: 'user_message',
+        status: 'completed', phase: 'commentary', revision: 0, content: { parts: [{ type: 'text', text }] },
+        startedAt: '2026-10-27T12:00:00.000Z', completedAt: '2026-10-27T12:00:00.000Z',
+        createdAt: '2026-10-27T12:00:00.000Z', updatedAt: '2026-10-27T12:00:00.000Z',
+      },
+      ...payloadOverride,
+    }
+    const projected = redactStreamEventPayload('input.accepted', payload, followUpIdentity)
+    expect(projected).toEqual({})
+    expect(JSON.stringify(projected)).not.toContain(text)
+    expect(JSON.stringify(projected)).not.toContain('message-id')
+    expect(JSON.stringify(projected)).not.toContain('client-id')
+    expect(projected).not.toHaveProperty('item.content.parts')
+  })
+
+  it('keeps ordinary accepted user messages on their existing redaction path', () => {
+    const ordinary = { source: 'user', messageId: 'ordinary-message', item: { type: 'user_message', content: { text: 'ordinary' } } }
+    expect(redactStreamEventPayload('input.accepted', ordinary, { ...identity, taskId: null, actor: 'user', correlationId: turnId }))
+      .toEqual(redactStreamValue(ordinary))
+  })
+
+  it('keeps a root follow-up with no task binding on its existing redaction path', () => {
+    const rootIdentity = { sessionId, turnId, itemId, taskId: null, actor: 'user', correlationId: turnId }
+    const rootPayload = {
+      inputId: 'root-input', clientMessageId: 'root-client-message', delivery: 'follow_up', source: 'user', disposition: 'queued_follow_up',
+    }
+    expect(redactStreamEventPayload('input.accepted', rootPayload, rootIdentity)).toEqual(redactStreamValue(rootPayload))
+  })
+
+  it('closes a child-bound accepted payload even when all follow-up markers are missing', () => {
+    const childIdentity = { sessionId, turnId, itemId, taskId: childTaskId, actor: 'user', correlationId: turnId }
+    const malformed = { messageId: 'private-message', clientMessageId: 'private-client', privatePayload: 'secret',
+      item: { taskId: childTaskId, content: { parts: [{ type: 'text', text: 'private child follow-up text' }] } } }
+    expect(redactStreamEventPayload('input.accepted', malformed, childIdentity)).toEqual({})
+  })
+
   it("preserves a redacted terminal identity only for a matching generated UUID composite", () => {
     const phoneShapedTurnId = "12345678-9012-4def-8abc-123456789abc"
     const generatedTaskId = `root-${phoneShapedTurnId}`

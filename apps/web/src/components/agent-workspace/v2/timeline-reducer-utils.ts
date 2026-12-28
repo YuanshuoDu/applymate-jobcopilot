@@ -1,3 +1,5 @@
+import { AGENT_STREAM_SCHEMA_VERSION } from '@jobcopilot/agent-protocol'
+import { redactSensitiveText } from '@jobcopilot/shared/agent-redaction'
 import type { TimelineEvent, TimelineItem, TimelineItemSource } from './timeline-reducer'
 
 /** Index helpers for the canonical Phase 9 timeline state root. */
@@ -112,7 +114,11 @@ export function itemFromTimelineEvent(
   const payload = isRecord(event.payload) ? event.payload : {}
   const source = event.kind ? 'transient' : 'durable'
   const candidate = normalize(payload.item, source) ?? (payload.id === event.itemId ? normalize(payload, source) : null)
-  if (candidate) return { ...candidate, status, revision: revision ?? candidate.revision, sequence: event.sequence ?? candidate.sequence }
+  if (candidate) {
+    const item = { ...candidate, status, revision: revision ?? candidate.revision, sequence: event.sequence ?? candidate.sequence }
+    const followUpContent = acceptedChildFollowUpContent(event, payload, candidate)
+    return followUpContent ? { ...item, status: candidate.status, content: followUpContent } : item
+  }
   if (!existing && event.itemId) return {
     schemaVersion: event.schemaVersion, id: event.itemId, sessionId: event.sessionId, turnId: event.turnId,
     stepId: null, taskId: event.taskId, type: 'unknown', status, phase: null, revision: revision ?? 0,
@@ -121,6 +127,7 @@ export function itemFromTimelineEvent(
     createdAt: event.createdAt ?? new Date(0).toISOString(), updatedAt: event.createdAt ?? new Date(0).toISOString(),
     source: event.kind ? 'transient' : 'unknown', sequence: event.sequence,
   }
+
   if (!existing) return null
   const content = event.type === 'item.completed' || event.type === 'item.failed' || event.kind === 'snapshot'
     ? payload.content ?? payload
@@ -128,6 +135,43 @@ export function itemFromTimelineEvent(
   return { ...existing, taskId: event.taskId ?? existing.taskId, status, revision: revision ?? existing.revision,
     content, completedAt: status === 'completed' ? event.createdAt ?? existing.completedAt : existing.completedAt,
     updatedAt: event.createdAt ?? existing.updatedAt, sequence: event.sequence ?? existing.sequence }
+}
+
+function acceptedChildFollowUpContent(event: TimelineEvent, payload: Record<string, unknown>, item: TimelineItem): Record<string, unknown> | null {
+  if (event.schemaVersion !== AGENT_STREAM_SCHEMA_VERSION || event.kind !== undefined || event.type !== 'input.accepted' || event.actor !== 'user'
+    || !event.itemId || !event.taskId || event.correlationId !== event.turnId || item.schemaVersion !== event.schemaVersion
+    || item.id !== event.itemId || item.sessionId !== event.sessionId || item.turnId !== event.turnId || item.taskId !== event.taskId
+    || item.stepId !== null || item.type !== 'user_message' || item.status !== 'completed' || item.phase !== 'commentary') return null
+  if (Object.keys(payload).sort().join(',') !== 'delivery,disposition,item,source,targetAttemptCount'
+    || payload.source !== 'user' || payload.delivery !== 'follow_up' || payload.disposition !== 'queued_follow_up'
+    || typeof payload.targetAttemptCount !== 'number' || !Number.isSafeInteger(payload.targetAttemptCount) || payload.targetAttemptCount < 1) return null
+  const rawItem = isRecord(payload.item) ? payload.item : null
+  const content = rawItem && isRecord(rawItem.content) ? rawItem.content : null
+  const part = content && Array.isArray(content.parts) && content.parts.length === 1 ? content.parts[0] : null
+  if (!rawItem || rawItem.schemaVersion !== event.schemaVersion || rawItem.id !== event.itemId || rawItem.sessionId !== event.sessionId
+    || rawItem.turnId !== event.turnId || rawItem.taskId !== event.taskId || rawItem.stepId !== null || rawItem.type !== 'user_message'
+    || rawItem.status !== 'completed' || rawItem.phase !== 'commentary' || typeof rawItem.revision !== 'number'
+    || !Number.isSafeInteger(rawItem.revision) || rawItem.revision !== item.revision || !content || Object.keys(content).join(',') !== 'parts'
+    || !isRecord(part) || Object.keys(part).sort().join(',') !== 'text,type' || part.type !== 'text'
+    || typeof part.text !== 'string' || part.text.trim().length === 0 || part.text.length > 20_000) return null
+  return { parts: content.parts, source: 'user', delivery: 'follow_up', disposition: 'queued_follow_up', targetAttemptCount: payload.targetAttemptCount }
+}
+
+export interface ChildFollowUpProjection { readonly attempt: number; readonly text: string }
+export interface ChildFollowUpScope { readonly sessionId: string; readonly turnId: string; readonly taskId: string; readonly currentAttemptCount?: number | null }
+
+export function projectDurableChildFollowUp(item: TimelineItem, scope: ChildFollowUpScope): ChildFollowUpProjection | null {
+  const content = isRecord(item.content) ? item.content : null, attempt = content?.targetAttemptCount, current = scope.currentAttemptCount
+  if (item.schemaVersion !== AGENT_STREAM_SCHEMA_VERSION || item.type !== 'user_message' || (item.source !== 'durable' && item.source !== 'replay')
+    || item.status !== 'completed' || item.phase !== 'commentary' || item.stepId !== null || item.sessionId !== scope.sessionId
+    || item.turnId !== scope.turnId || item.taskId !== scope.taskId || !Number.isSafeInteger(current) || Number(current) < 1
+    || !content || Object.keys(content).sort().join(',') !== 'delivery,disposition,parts,source,targetAttemptCount'
+    || content.source !== 'user' || content.delivery !== 'follow_up' || content.disposition !== 'queued_follow_up'
+    || typeof attempt !== 'number' || !Number.isSafeInteger(attempt) || attempt < 1 || attempt > Number(current)) return null
+  const part = Array.isArray(content.parts) && content.parts.length === 1 && isRecord(content.parts[0]) ? content.parts[0] : null
+  if (!part || Object.keys(part).sort().join(',') !== 'text,type' || part.type !== 'text' || typeof part.text !== 'string'
+    || part.text.trim().length === 0 || part.text.length > 20_000) return null
+  return { attempt, text: redactSensitiveText(part.text) }
 }
 
 export function buildIndexes(itemsById: Record<string, TimelineItem>) {

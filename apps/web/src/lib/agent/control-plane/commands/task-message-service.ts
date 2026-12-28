@@ -220,20 +220,19 @@ export class TaskMessageService {
         idempotencyKey: outboxKey(command.sessionId, clientMessageId),
         payload: { messageId, sessionId: command.sessionId, turnId, toTaskId: command.taskId, targetAttemptCount: attempt },
       } })
-      const createdAt = now
-      await tx.agentItem.create({ data: {
+      const persistedItem = await tx.agentItem.create({ data: {
         id: itemId, sessionId: command.sessionId, turnId, taskId: command.taskId, type: "user_message",
         status: "completed", phase: "commentary", revision: 0,
         content: { parts: [{ type: "text", text }], clientMessageId, source: "user", delivery: "follow_up",
           disposition: "queued_follow_up", targetAttemptCount: attempt },
-        startedAt: createdAt, completedAt: createdAt,
-      } })
+        startedAt: now, completedAt: now,
+      }, select: { startedAt: true, completedAt: true, createdAt: true, updatedAt: true } })
       const item = {
         schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: itemId, sessionId: command.sessionId, turnId,
         stepId: null, taskId: command.taskId, type: "user_message", status: "completed", phase: "commentary",
         revision: 0, content: { parts: [{ type: "text", text }] },
-        startedAt: createdAt.toISOString(), completedAt: createdAt.toISOString(),
-        createdAt: createdAt.toISOString(), updatedAt: createdAt.toISOString(),
+        startedAt: persistedItem.startedAt?.toISOString() ?? null, completedAt: persistedItem.completedAt?.toISOString() ?? null,
+        createdAt: persistedItem.createdAt.toISOString(), updatedAt: persistedItem.updatedAt.toISOString(),
       } satisfies AgentItemRecord & { schemaVersion: typeof AGENT_STREAM_SCHEMA_VERSION }
       const event = await appendAgentEventWithOutboxInTransaction(tx, {
         sessionId: command.sessionId, turnId, taskId: command.taskId, itemId,

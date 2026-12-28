@@ -6,6 +6,10 @@ vi.mock("../../session/fact-store", () => ({ appendAgentEventWithOutboxInTransac
 import { TaskMessageError, TaskMessageService } from "./task-message-service"
 
 const now = new Date("2026-10-18T09:00:00.000Z")
+const persistedItemTimes = {
+  startedAt: new Date("2026-10-18T09:00:00.010Z"), completedAt: new Date("2026-10-18T09:00:00.020Z"),
+  createdAt: new Date("2026-10-18T08:59:59.900Z"), updatedAt: new Date("2026-10-18T09:00:00.030Z"),
+}
 const identity = {
   id: "task-child", sessionId: "session-1", turnId: "turn-1", rootTaskId: "task-root", parentTaskId: "task-root",
   path: "/task-root/task-child", depth: 1, status: "running", attemptCount: 3, leaseOwner: "worker-1",
@@ -37,7 +41,7 @@ function harness(options: { session?: Array<{ id: string; status: string }>; ide
         messageId: "message-1", sessionId: "session-1", turnId: "turn-1", toTaskId: "task-child", targetAttemptCount: 3,
       } }),
     },
-    agentItem: { create: vi.fn().mockResolvedValue({}) },
+    agentItem: { create: vi.fn().mockResolvedValue(persistedItemTimes) },
     agentEvent: { findFirst: vi.fn().mockResolvedValue({ sequence: BigInt(9), itemId: "item-1", taskId: "task-child", turnId: "turn-1",
       payload: { messageId: "message-1", clientMessageId: "client-1", targetAttemptCount: 3 } }) },
   }
@@ -73,11 +77,15 @@ describe("TaskMessageService", () => {
     }) })
     expect(tx.agentItem.create).toHaveBeenCalledWith({ data: expect.objectContaining({
       sessionId: "session-1", turnId: "turn-1", taskId: "task-child", type: "user_message", status: "completed",
-    }) })
+      content: expect.objectContaining({ source: "user", delivery: "follow_up", disposition: "queued_follow_up", targetAttemptCount: 3 }),
+    }), select: { startedAt: true, completedAt: true, createdAt: true, updatedAt: true } })
     expect(mocks.append).toHaveBeenCalledWith(tx, expect.objectContaining({
       sessionId: "session-1", turnId: "turn-1", taskId: "task-child", itemId: expect.any(String),
       type: "input.accepted", actor: "user", outboxTopic: "agent.session.event",
-      payload: expect.objectContaining({ delivery: "follow_up", targetAttemptCount: 3, item: expect.objectContaining({ taskId: "task-child" }) }),
+      payload: expect.objectContaining({ source: "user", delivery: "follow_up", disposition: "queued_follow_up", targetAttemptCount: 3,
+        item: expect.objectContaining({ sessionId: "session-1", turnId: "turn-1", taskId: "task-child",
+          startedAt: persistedItemTimes.startedAt.toISOString(), completedAt: persistedItemTimes.completedAt.toISOString(),
+          createdAt: persistedItemTimes.createdAt.toISOString(), updatedAt: persistedItemTimes.updatedAt.toISOString() }) }),
     }))
   })
 

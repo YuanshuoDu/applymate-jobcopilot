@@ -12,6 +12,95 @@ import { createTimelineState, selectTimelineItems, timelineReducer, type Timelin
 import { reduceTimelineEvent } from './timeline-event-reducer'
 
 describe('timeline event reducer helper', () => {
+  it('projects the same closed follow-up identity from durable SSE and timeline hydration', () => {
+    const now = new Date('2026-10-27T12:00:00.000Z')
+    const item = {
+      schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: 'follow-up-item', sessionId: 'session-1', turnId: 'turn-1',
+      stepId: null, taskId: 'child-1', type: 'user_message', status: 'completed', phase: 'commentary', revision: 0,
+      content: { parts: [{ type: 'text', text: 'Narrow the search to Berlin roles' }] },
+      startedAt: now.toISOString(), completedAt: now.toISOString(), createdAt: now.toISOString(), updatedAt: now.toISOString(),
+    }
+    const event = projectPublicEventEnvelope({
+      schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: 'event-1', sessionId: 'session-1', turnId: 'turn-1', itemId: item.id,
+      taskId: item.taskId, type: 'input.accepted', actor: 'user', correlationId: 'turn-1', causationId: null,
+      idempotencyKey: 'agent-task-follow-up-accepted:session-1:client-1', sequence: '9',
+      payload: { messageId: 'message-1', clientMessageId: 'client-1', source: 'user', delivery: 'follow_up',
+        disposition: 'queued_follow_up', targetAttemptCount: 2, item },
+    })
+    const frame = { ...event, payload: redactStreamEventPayload(event.type, event.payload, event) }
+    const live = reduceTimelineEvent(createTimelineState('session-1'), frame).itemsById[item.id]
+    const hydrated = itemDto({
+      ...item, content: { clientMessageId: 'client-1', ...item.content, source: 'user', delivery: 'follow_up',
+        disposition: 'queued_follow_up', targetAttemptCount: 2 }, startedAt: now, completedAt: now, createdAt: now, updatedAt: now,
+    })
+    expect(live?.status).toBe('completed')
+    expect(live?.content).toEqual(hydrated.content)
+    expect(live?.createdAt).toBe(hydrated.createdAt)
+    expect(live?.updatedAt).toBe(hydrated.updatedAt)
+    expect(live?.startedAt).toBe(hydrated.startedAt)
+    expect(live?.completedAt).toBe(hydrated.completedAt)
+    expect(live?.content).toEqual({ parts: [{ type: 'text', text: 'Narrow the search to Berlin roles' }], source: 'user',
+      delivery: 'follow_up', disposition: 'queued_follow_up', targetAttemptCount: 2 })
+  })
+
+  it('keeps realtime and hydrated order identical for two accepted child follow-ups', () => {
+    const makeItem = (id: string, createdAt: string) => ({
+      schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id, sessionId: 'session-1', turnId: 'turn-1', stepId: null,
+      taskId: 'child-1', type: 'user_message', status: 'completed', phase: 'commentary', revision: 0,
+      content: { parts: [{ type: 'text', text: `Follow-up ${id}` }] }, startedAt: createdAt, completedAt: createdAt,
+      createdAt, updatedAt: createdAt,
+    })
+    const first = makeItem('follow-up-first', '2026-10-27T12:00:01.000Z')
+    const second = makeItem('follow-up-second', '2026-10-27T12:00:02.000Z')
+    const frame = (item: typeof first, sequence: string) => {
+      const event = projectPublicEventEnvelope({
+        schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: `event-${item.id}`, sessionId: item.sessionId,
+        turnId: item.turnId, itemId: item.id, taskId: item.taskId, type: 'input.accepted', actor: 'user',
+        correlationId: item.turnId, causationId: null, idempotencyKey: `ik-${item.id}`, sequence,
+        payload: { messageId: `message-${item.id}`, clientMessageId: `client-${item.id}`, source: 'user',
+          delivery: 'follow_up', disposition: 'queued_follow_up', targetAttemptCount: 2, item },
+      })
+      return { ...event, payload: redactStreamEventPayload(event.type, event.payload, event) }
+    }
+    let realtime = reduceTimelineEvent(createTimelineState('session-1'), frame(first, '1'))
+    realtime = reduceTimelineEvent(realtime, frame(second, '2'))
+    const toHydratedDto = (item: typeof first) => itemDto({
+      ...item, content: { clientMessageId: `client-${item.id}`, ...item.content, source: 'user', delivery: 'follow_up',
+        disposition: 'queued_follow_up', targetAttemptCount: 2 }, startedAt: new Date(item.startedAt),
+      completedAt: new Date(item.completedAt), createdAt: new Date(item.createdAt), updatedAt: new Date(item.updatedAt),
+    })
+    const hydrated = timelineReducer(createTimelineState('session-1'), { type: 'hydrate', items: [toHydratedDto(second), toHydratedDto(first)] })
+    expect(selectTimelineItems(realtime).map(item => item.id)).toEqual(['follow-up-first', 'follow-up-second'])
+    expect(selectTimelineItems(hydrated).map(item => item.id)).toEqual(selectTimelineItems(realtime).map(item => item.id))
+    expect(selectTimelineItems(realtime).map(item => item.createdAt)).toEqual(selectTimelineItems(hydrated).map(item => item.createdAt))
+  })
+
+  it.each([
+    ['session', { sessionId: 'other-session' }, {}],
+    ['turn', {}, { turnId: 'other-turn' }],
+    ['task', {}, { taskId: 'other-task' }],
+    ['item', { itemId: 'other-item' }, {}],
+  ] as const)('does not promote a follow-up when the %s identity disagrees', (_label, envelope, nested) => {
+    const item = {
+      schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: 'follow-up-item', sessionId: 'session-1', turnId: 'turn-1',
+      stepId: null, taskId: 'child-1', type: 'user_message', status: 'completed', phase: 'commentary', revision: 0,
+      content: { parts: [{ type: 'text', text: 'Do not misbind' }] },
+    }
+    const event = {
+      schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: 'event-1', sessionId: 'session-1', turnId: 'turn-1', itemId: item.id,
+      taskId: item.taskId, type: 'input.accepted', actor: 'user', correlationId: 'turn-1', sequence: '9',
+      payload: { messageId: 'message-1', clientMessageId: 'client-1', source: 'user', delivery: 'follow_up',
+        disposition: 'queued_follow_up', targetAttemptCount: 2, item: { ...item, ...nested } },
+      ...envelope,
+    }
+    const next = reduceTimelineEvent(createTimelineState('session-1'), event)
+    const stored = next.itemsById[item.id]
+    if (stored) {
+      expect(stored.content).not.toHaveProperty('targetAttemptCount')
+      expect(stored.content).not.toHaveProperty('delivery')
+    } else expect(stored).toBeUndefined()
+  })
+
   it('keeps ordinary status events in the shared stream and advances lifecycle revision', () => {
     const state = createTimelineState('session-1')
     const next = reduceTimelineEvent(state, {

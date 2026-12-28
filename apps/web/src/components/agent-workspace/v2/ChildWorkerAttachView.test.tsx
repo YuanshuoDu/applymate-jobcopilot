@@ -29,6 +29,12 @@ function item(id: string, taskId: string, text: string, type = 'agent_message', 
   }
 }
 
+function followUpItem(id: string, text: string, attempt: number, options: ItemOptions = {}, metadata: Record<string, unknown> = {}) {
+  return item(id, child.id, text, 'user_message', {
+    parts: [{ type: 'text', text }], source: 'user', delivery: 'follow_up', disposition: 'queued_follow_up', targetAttemptCount: attempt, ...metadata,
+  }, options)
+}
+
 function opaqueCallId(seed: number): string { return `tc_${seed.toString(16).padStart(64, '0')}` }
 
 describe('ChildWorkerAttachView', () => {
@@ -243,6 +249,30 @@ describe('ChildWorkerAttachView', () => {
     expect(markup).toContain('No activity recorded for this worker yet.')
     expect(markup).not.toContain('data-agent-harness-item="own-event"')
     expect(markup).toContain('disabled=""')
+  })
+
+  it('shows only closed durable follow-ups and labels each target attempt', () => {
+    const history = followUpItem('follow-up-2', 'Use the German-language posting.', 2)
+    const current = followUpItem('follow-up-3', 'Use API_KEY=sk_live_12345678901234567890 for alice@example.com.', 3, { source: 'durable' })
+    const hidden = [
+      followUpItem('future', 'FUTURE_ATTEMPT_BODY', 4),
+      followUpItem('transient', 'TRANSIENT_BODY', 3, { source: 'transient' }),
+      followUpItem('wrong-source', 'WRONG_SOURCE_BODY', 3, {}, { source: 'worker' }),
+      followUpItem('extra-field', 'EXTRA_FIELD_BODY', 3, {}, { private: 'secret' }),
+      followUpItem('wrong-task', 'WRONG_TASK_BODY', 3, {}, { source: 'user' }),
+    ].map((entry, index) => index === 4 ? { ...entry, taskId: 'other-child' } : entry)
+    const projected = taskTimelineItems([history, ...hidden, current], child, 'session-1')
+    expect(projected.map(entry => entry.id)).toEqual(['follow-up-2', 'follow-up-3'])
+    expect(projected[0]?.content).toEqual({ parts: [{ type: 'text', text: 'Use the German-language posting.' }], source: 'user',
+      delivery: 'follow_up', disposition: 'queued_follow_up', targetAttemptCount: 2 })
+
+    const markup = renderToStaticMarkup(<ChildWorkerAttachView sessionId="session-1" task={child} items={[history, ...hidden, current]} onClose={vi.fn()} onConflict={vi.fn()} />)
+    expect(markup).toContain('Follow-up for past attempt 2')
+    expect(markup).toContain('Follow-up for current attempt 3')
+    expect(markup).toContain('Use the German-language posting.')
+    expect(markup).not.toContain('sk_live_12345678901234567890')
+    expect(markup).not.toContain('alice@example.com')
+    for (const entry of hidden) expect(markup).not.toContain(`data-child-follow-up-item="${entry.id}"`)
   })
 
   it('shows only canonical discovery tool names from durable or replayed lifecycle cards', () => {
