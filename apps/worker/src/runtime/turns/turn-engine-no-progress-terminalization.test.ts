@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { createWorkerUsageAuthorizer, isTrustedWorkerBudgetDenial } from "../../queue/ai-usage-bridge.js"
+import { createWorkerUsageAuthorizer, isTrustedWorkerBudgetDenial, UsageBridgeError } from "../../queue/ai-usage-bridge.js"
 import { acquireRootTaskHistoryChronologyLock, appendRootTaskHistoryChronologyWitness,
   ROOT_TASK_HISTORY_CHRONOLOGY_WITNESS_EVENT_TYPE } from "../context/root-task-history-chronology-witness.js"
 import { InterruptRequestedError } from "../interrupt/registry.js"
@@ -13,13 +13,16 @@ import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "../subagents
 import { TASK_GRAPH_SNAPSHOT_VERSION, type StoredTaskGraphNode } from "../subagents/task-graph-snapshot.js"
 import type { AtomicTurnNoProgressInput, TurnEngineEvent, TurnEngineEventInput } from "./turn-engine-types.js"
 import type { TurnEnginePool, TurnEngineQueryClient } from "./turn-engine-owner-sql.js"
-import { READ_TASK_GRAPH_DENIAL_CHECKPOINT, TASK_GRAPH_DENIAL_CHECKPOINT, type TurnExecutionOptions } from "./turn-execution-types.js"
+import { READ_TASK_GRAPH_DENIAL_CHECKPOINT, TASK_GRAPH_DENIAL_CHECKPOINT, type TurnExecutionOptions, type TurnExecutionStore } from "./turn-execution-types.js"
 import { buildTaskGraphDenialCheckpoint, parseTaskGraphDenialCheckpoint, taskGraphDenialCheckpointFromDecision,
   taskGraphScoutPartialProgress, TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import { NoProgressError } from "../progress.js"
 import { commitTurnNoProgress, matchedTaskGraphDenialCheckpoint, terminalizeNoProgressFailure, terminalizeTurnExecutionError, withTaskGraphDenialCheckpoint } from "./turn-engine-no-progress-terminalization.js"
 import { TurnEngineError } from "./turn-engine-types.js"
 import { stopForRepeatedTaskGraphDenial } from "./turn-execution-final-candidate.js"
+import { runTurnExecutionLoop } from "./turn-execution-loop.js"
+import { createUsageAwareModelAdapter } from "./usage-aware-model.js"
+import type { HarnessModelRequest, ModelAdapter, ModelStreamEvent } from "@jobcopilot/agent-model"
 
 const { cleanupMock, eligibleCandidateMock, prepareTerminalMock } = vi.hoisted(() => ({
   cleanupMock: vi.fn(async () => undefined),
@@ -235,6 +238,115 @@ describe("atomic no-progress terminalization", () => {
     const failed = events.find(event => event.type === "turn.failed")
     expect(failed?.payload).toMatchObject({ errorCode: "discovery_memory_overflow", final: { response: recovery, summary: recovery } })
     expect(JSON.stringify({ result, final, finalItemContent, events })).not.toContain(privateValue)
+  })
+
+  it.each([
+    ["configured_zero_limit", "root_output_budget_configured_zero_limit", "configured output limit is zero"],
+    ["settled_exhausted", "root_output_budget_settled_exhausted", "settled usage leaves no output allowance"],
+    ["active_reservation_hold", "root_output_budget_active_reservation_hold", "holds the remaining allowance"],
+  ] as const)("persists a negotiated Root budget outcome as fixed code %s", async (disposition, code, messageFragment) => {
+    const fetcher = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({
+      code: "output_budget_exhausted", outputBudgetClassificationVersion: 1, outputBudgetDisposition: disposition,
+    }), { status: 429, headers: { "content-type": "application/json" } }))
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://applymate.example/api/internal/agent-runtime/usage", secret: "secret", fetch: fetcher, outputBudgetClassificationVersion: 1 })
+    let error: unknown
+    try {
+      await authorize({ userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, stepId: "step-budget",
+        leaseOwnerId: owner.ownerId, leaseVersion: owner.leaseVersion, featureKey: "agent", provider: "minimax", model: "MiniMax-M3" })
+    } catch (caught: unknown) { error = caught }
+
+    const events: Array<{ type: string; payload: unknown }> = []
+    let persistedResponse = ""
+    const writer = {
+      startItem: vi.fn(async (item: { id: string; type: string; phase: string }) => ({ ...item, revision: 0 })),
+      completeItem: vi.fn(async () => undefined),
+      append: vi.fn(async (type: string, _correlationId: string, _itemId: string | null, payload: unknown) => { events.push({ type, payload }) }),
+    }
+    const result = await terminalizeTurnExecutionError({
+      error, options: { identity: owner, goal: "Find jobs", store: { recordFinalResponse: vi.fn(async (input: { response: string }) => { persistedResponse = input.response }) } } as unknown as TurnExecutionOptions,
+      writer: writer as never, signal: new AbortController().signal, lastStep: { id: "step-budget", ordinal: 0 }, stepOpen: false,
+      stepCount: 1, toolCallCount: 0, usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, now: () => now,
+      inputThroughSequence: 0n, consumedInputIds: [],
+    })
+
+    expect(result).toMatchObject({ status: "failed", errorCode: code })
+    const final = JSON.parse(persistedResponse) as Record<string, unknown>
+    expect(final.response).toContain(messageFragment)
+    expect(final.next).toEqual([expect.stringContaining("before starting")])
+    expect(JSON.stringify(events)).toContain(code)
+    expect(JSON.stringify({ final, events })).not.toContain("outputBudgetDisposition")
+    expect(JSON.stringify({ final, events })).not.toContain("private server detail")
+  })
+
+  it("keeps an owned Root's configured zero-output denial on the legacy budget path before model or usage authorization", async () => {
+    const rootOwner = { ...owner, leaseExpiresAt: new Date(now.getTime() + 60_000) }
+    const events: Array<{ type: string; payload: unknown }> = []
+    const provider = vi.fn(async function* (_request: HarnessModelRequest): AsyncGenerator<ModelStreamEvent> {
+      yield { type: "completed", finishReason: "stop" }
+    })
+    const authorize = vi.fn(async () => { throw new Error("usage authorization must not run") })
+    const model: ModelAdapter = createUsageAwareModelAdapter({
+      id: "fixture-model",
+      profile: { provider: "fixture", model: "fixture-model", nativeTools: true, structuredOutput: true, streaming: true,
+        continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: true, supportsReasoningSummary: false,
+        supportsResponseContinuation: false, supportsProviderConversation: false, supportsBackgroundResponse: false,
+        maxContextTokens: null, maxOutputTokens: null, costClass: "low" },
+      stream: provider,
+    }, { owner: rootOwner, authorize })
+    const store: TurnExecutionStore = {
+      startStep: vi.fn(async ({ stepId, ordinal }) => ({ id: stepId, ordinal })),
+      updateStep: vi.fn(async () => undefined),
+      createItem: vi.fn(async ({ itemId }) => ({ id: itemId, revision: 0 })),
+      updateItem: vi.fn(async ({ itemId, expectedRevision }) => ({ id: itemId, revision: expectedRevision + 1 })),
+      appendEvent: vi.fn(async ({ id, type, payload }) => { events.push({ type, payload }); return { id } }),
+      recordFinalResponse: vi.fn(async () => undefined),
+    }
+    const result = await runTurnExecutionLoop({
+      identity: rootOwner, scope: { userId: rootOwner.userId }, goal: "Find jobs",
+      snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
+      contextBuilder: { build: async ({ identity, stepId }) => ({ schemaVersion: "agent-harness.v2", sessionId: identity.sessionId,
+        turnId: identity.turnId, stepId, inputThroughSequence: 0n, consumedInputIds: [], blocks: [], canonicalJson: "{}" }) },
+      store, model, tools: [], executeTool: vi.fn(async () => { throw new Error("no tool should run") }),
+      budget: { maxOutputTokens: 0 }, idFactory: prefix => prefix, now: () => now,
+    })
+
+    expect(result).toMatchObject({ status: "failed", errorCode: "budget_exhausted" })
+    expect(provider).not.toHaveBeenCalled()
+    expect(authorize).not.toHaveBeenCalled()
+    expect(events.map(event => event.type)).not.toContain("model.started")
+    expect(events.map(event => event.type)).not.toContain("model.usage")
+    expect(events.map(event => event.type)).not.toContain("turn.completed")
+    expect(events.find(event => event.type === "turn.budget_exhausted")?.payload).toMatchObject({ limit: 0, used: 0 })
+    expect(events.find(event => event.type === "turn.failed")?.payload).toMatchObject({ errorCode: "budget_exhausted" })
+  })
+
+  it("keeps untrusted, legacy, and child budget errors on the existing failure code", async () => {
+    const run = async (identity: unknown, error: unknown) => {
+      const writer = {
+        startItem: vi.fn(async (item: { id: string; type: string; phase: string }) => ({ ...item, revision: 0 })),
+        completeItem: vi.fn(async () => undefined), append: vi.fn(async () => undefined),
+      }
+      return terminalizeTurnExecutionError({
+        error, options: { identity, goal: "Find jobs", store: {} } as unknown as TurnExecutionOptions,
+        writer: writer as never, signal: new AbortController().signal, lastStep: { id: "step-budget", ordinal: 0 }, stepOpen: false,
+        stepCount: 1, toolCallCount: 0, usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }, now: () => now,
+        inputThroughSequence: 0n, consumedInputIds: [],
+      })
+    }
+    const trustedResponse = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({
+      code: "output_budget_exhausted", outputBudgetClassificationVersion: 1, outputBudgetDisposition: "active_reservation_hold",
+    }), { status: 429, headers: { "content-type": "application/json" } }))
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://applymate.example/api/internal/agent-runtime/usage", secret: "secret", fetch: trustedResponse, outputBudgetClassificationVersion: 1 })
+    let trustedError: unknown
+    try {
+      await authorize({ userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, stepId: "step-budget",
+        leaseOwnerId: owner.ownerId, leaseVersion: owner.leaseVersion, featureKey: "agent", provider: "minimax", model: "MiniMax-M3" })
+    } catch (caught: unknown) { trustedError = caught }
+
+    await expect(run(owner, new UsageBridgeError("output_budget_exhausted", "output_budget_exhausted", false, "settled_exhausted")))
+      .resolves.toMatchObject({ status: "failed", errorCode: "output_budget_exhausted" })
+    await expect(run({ ...owner, kind: "task", attemptCount: 1 }, trustedError))
+      .resolves.toMatchObject({ status: "failed", errorCode: "output_budget_exhausted" })
   })
 
   it.each([{ pending: true }, { staleStepFence: true }, { differentConsumedInputs: true }])("returns input_changed without terminal writes when the input or Step fence changed", async race => {

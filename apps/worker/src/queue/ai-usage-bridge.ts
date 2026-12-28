@@ -1,4 +1,5 @@
-import { OUTPUT_BUDGET_CLASSIFICATION_VERSION, postWorkerUsageRequest, UsageBridgeError, type WorkerUsageBridgeOptions } from "./ai-usage-bridge-http.js"
+import { OUTPUT_BUDGET_CLASSIFICATION_VERSION, isTrustedWorkerBudgetDenial, postWorkerUsageRequest, UsageBridgeError,
+  type WorkerOutputBudgetDisposition, type WorkerUsageBridgeOptions } from "./ai-usage-bridge-http.js"
 export { carryTrustedWorkerBudgetDenial, isTrustedWorkerBudgetDenial, UsageBridgeError } from "./ai-usage-bridge-http.js"
 export type { WorkerOutputBudgetDisposition, WorkerUsageBridgeOptions } from "./ai-usage-bridge-http.js"
 
@@ -43,6 +44,30 @@ export interface WorkerUsageAuthorization {
   settleUnknown?(input: WorkerUsageSettlementInput): Promise<void> | void
 }
 
+const NEGOTIATED_ROOT_OUTPUT_BUDGET_ERRORS = new WeakMap<UsageBridgeError, WorkerOutputBudgetDisposition>()
+
+/** Read classification only from the exact bridge error produced by a negotiated v1 Root authorization. */
+export function negotiatedRootOutputBudgetDisposition(error: unknown): WorkerOutputBudgetDisposition | undefined {
+  if (!(error instanceof UsageBridgeError) || error.code !== "output_budget_exhausted"
+    || !NEGOTIATED_ROOT_OUTPUT_BUDGET_ERRORS.has(error)) return undefined
+  return NEGOTIATED_ROOT_OUTPUT_BUDGET_ERRORS.get(error)
+}
+
+export function rootOutputBudgetFailure(disposition: WorkerOutputBudgetDisposition | undefined):
+  { readonly code: string; readonly message: string; readonly next: string } | undefined {
+  switch (disposition) {
+    case "configured_zero_limit": return { code: "root_output_budget_configured_zero_limit",
+      message: "This model attempt stopped before producing output because its configured output limit is zero. No automatic retry was made.",
+      next: "Review the output budget before starting another Turn." }
+    case "settled_exhausted": return { code: "root_output_budget_settled_exhausted",
+      message: "This model attempt stopped before producing output because settled usage leaves no output allowance for this Root Turn. No automatic retry was made.",
+      next: "Review the usage allowance before starting another Turn." }
+    case "active_reservation_hold": return { code: "root_output_budget_active_reservation_hold",
+      message: "This model attempt stopped before producing output because an existing usage reservation holds the remaining allowance. It was not automatically replayed.",
+      next: "Check the reservation status before starting another attempt." }
+    default: return undefined
+  }
+}
 export async function settleWorkerUsage(authorization: WorkerUsageAuthorization, input: WorkerUsageSettlementInput): Promise<void> {
   if (input.inputTokens === null || input.outputTokens === null || input.estimatedCostUsd === null) {
     if (authorization.settleUnknown) return authorization.settleUnknown(input)
@@ -146,14 +171,22 @@ export function createWorkerUsageAuthorizer(options: WorkerUsageBridgeOptions = 
     requiredContext(input)
     if (!endpoint || !secret || typeof fetcher !== "function") throw new UsageBridgeError("usage_authorization_unavailable")
     const baseProtocolInput = protocolInput(input)
-    const authorizationInput = outputBudgetClassificationVersion === OUTPUT_BUDGET_CLASSIFICATION_VERSION
-      ? { ...baseProtocolInput, outputBudgetClassificationVersion }
+    const executionOwner = baseProtocolInput.executionOwner
+    const isRootOwner = !executionOwner || executionOwner.kind === "turn"
+    const negotiatedClassificationVersion = isRootOwner ? outputBudgetClassificationVersion : undefined
+    const authorizationInput = negotiatedClassificationVersion === OUTPUT_BUDGET_CLASSIFICATION_VERSION
+      ? { ...baseProtocolInput, outputBudgetClassificationVersion: negotiatedClassificationVersion }
       : baseProtocolInput
     let response: Record<string, unknown>
     try {
       response = await postWorkerUsageRequest(endpoint, secret, { operation: "authorize", input: authorizationInput }, fetcher, timeoutMs,
-        outputBudgetClassificationVersion)
+        negotiatedClassificationVersion)
     } catch (error: unknown) {
+      if (negotiatedClassificationVersion === OUTPUT_BUDGET_CLASSIFICATION_VERSION && isRootOwner
+        && error instanceof UsageBridgeError && isTrustedWorkerBudgetDenial(error)
+        && error.code === "output_budget_exhausted" && error.outputBudgetDisposition) {
+        NEGOTIATED_ROOT_OUTPUT_BUDGET_ERRORS.set(error, error.outputBudgetDisposition)
+      }
       if (error instanceof UsageBridgeError && error.code === "usage_broker_unavailable") await release(input).catch(() => undefined)
       throw error
     }
