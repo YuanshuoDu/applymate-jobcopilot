@@ -248,7 +248,7 @@ const testDb = new PrismaClient({ datasources: { db: { url: databaseUrl ?? DATAB
 const workerRequire = createRequire(new URL("../../../../../../worker/package.json", import.meta.url))
 const { Queue } = workerRequire("bullmq") as { Queue: new (name: string, options: { connection: { host: string; port: number; db: number } }) => {
   getJobs(states: readonly string[], start: number, end: number): Promise<Array<{ id?: string; data: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> }>>
-  getJob(id: string): Promise<{ id?: string; name: string; data: unknown; failedReason?: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> } | undefined>
+  getJob(id: string): Promise<{ id?: string; name: string; data: unknown; returnvalue?: unknown; failedReason?: unknown; attemptsMade: number; attemptsStarted: number; stalledCounter: number; getState(): Promise<string>; remove(): Promise<void> } | undefined>
   add(name: string, data: unknown, options: { jobId: string }): Promise<{ id?: string; getState(): Promise<string> }>
   pause(): Promise<void>
   resume(): Promise<void>
@@ -516,13 +516,13 @@ function settledTerminalDiagnostic(child: Child) {
 const SETTLED_TERMINAL_DIAGNOSTIC_ENUMS = {
   queue: ["waiting", "active", "completed", "failed", "delayed", "paused", "waiting-children", "absent", "unavailable"],
   turn: ["queued", "in_progress", "waiting_for_user", "waiting_for_approval", "completed", "failed", "cancelled", "interrupted"],
-  root: ["pending", "running", "waiting_for_dependency", "waiting_for_user", "completed", "failed", "cancelled"],
+  root: ["pending", "running", "waiting", "waiting_for_dependency", "waiting_for_user", "completed", "failed", "cancelled"],
   step: ["pending", "streaming", "completed", "failed", "interrupted", "cancelled"],
   task: ["pending", "filling", "waiting_for_authorization", "submitted", "failed", "cancelled", "submission_uncertain"],
   checkpoint: ["form_filled", "submission_request_started", "submission_verified", "submission_uncertain"],
   attempt: ["reserved", "started", "submitted", "failed", "cancelled", "uncertain"],
   approval: ["pending", "approved", "consumed", "revoked", "expired"],
-  result: ["completed", "waiting_for_user", "waiting_for_approval", "failed", "interrupted", "skipped", "requeued", "dead_lettered"],
+  result: ["completed", "waiting_for_dependency", "waiting_for_user", "waiting_for_approval", "failed", "interrupted", "skipped", "requeued", "dead_lettered"],
 } as const
 
 function settledTerminalRecord(value: unknown): Record<string, unknown> | undefined {
