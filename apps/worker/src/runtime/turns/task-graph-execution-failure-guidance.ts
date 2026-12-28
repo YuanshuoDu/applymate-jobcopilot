@@ -120,7 +120,8 @@ function currentCategories(context: StepContext): ReadonlySet<Category> | undefi
       || own(node, "resultSummary").value !== null || own(node, "native").present || own(node, "nativeResult").present) continue
     if (typeof category.value !== "string" || !CATEGORIES.has(category.value as Category)) continue
     const hasReport = own(node, "verificationReport").present
-    if (category.value === "resume_state_unavailable" ? !hasReport || !canonicalResumeReport(node)
+    if (category.value === "execution_setup_unavailable" ? hasReport && !canonicalResumeReport(node)
+      : category.value === "resume_state_unavailable" ? !hasReport || !canonicalResumeReport(node)
       : category.value === "execution_deadline_exceeded" ? !nonverifiedDeadlineReport(node) : hasReport) continue
     categories.add(category.value as Category)
   }

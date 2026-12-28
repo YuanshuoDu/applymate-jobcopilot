@@ -5,7 +5,7 @@ import { matchesAgentOutboxIdentity, type AgentOutboxIdentity, type AgentOutboxP
 import { TurnLeaseError, type TurnLease } from "../turns/lease.js"
 import { TurnEngineError, toRepositoryJson } from "../turns/turn-engine-output.js"
 import { estimateObjectivePlanningPersonaContextTokens } from "./objective-planning-persona-memory.js"
-import { projectObjectivePlanningPersonaSnapshot } from "@jobcopilot/shared"
+import { projectObjectivePlanningPersonaFacts, projectObjectivePlanningPersonaSnapshot } from "@jobcopilot/shared"
 import {
   OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT, OBJECTIVE_PLANNING_PERSONA_BYTE_LIMIT, parseObjectivePlanningPersonaOverflowPayload,
   parseObjectivePlanningPersonaSnapshotPayload, type ObjectivePlanningPersonaFactRow,
@@ -17,6 +17,7 @@ export const OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT = "agent.plan.objective_p
 const SNAPSHOT_KEY = (sessionId: string) => `objective-planning-persona-snapshot:${sessionId}:v1`
 const OVERFLOW_KEY = (sessionId: string, turnId: string) => `objective-planning-persona-overflow:${sessionId}:${turnId}:v1`
 const SAFE_STATE_ERROR = "Objective-planning memory could not be verified; start a new Turn."
+const ORIGIN_V2_WRITE_FLAG = "ENABLE_OBJECTIVE_PLANNING_PERSONA_ORIGIN_V2"
 type Row = Record<string, unknown>
 type EventRow = Row & { id: string; sessionId: string; turnId: string; taskId: string; sequence: string | number | bigint; type: string; payload: unknown }
 type OwnerInput = Readonly<{ scope: Pick<TenantScope, "userId">; lease: TurnLease; rootTaskId: string; rootAttemptCount: number }>
@@ -24,6 +25,12 @@ type Input = OwnerInput & Readonly<{ stepId: string }>
 export type ObjectivePlanningPersonaSnapshotResult =
   | { readonly kind: "accepted"; readonly projection: ObjectivePlanningPersonaProjection }
   | { readonly kind: "overflow"; readonly reason: "fact_limit" | "byte_limit"; readonly observedFactCount: number; readonly canonicalUtf8Bytes: number | null }
+
+function projectSnapshotForWrite(rows: readonly ObjectivePlanningPersonaFactRow[]) {
+  return process.env[ORIGIN_V2_WRITE_FLAG] === "1"
+    ? projectObjectivePlanningPersonaSnapshot(rows)
+    : projectObjectivePlanningPersonaFacts(rows)
+}
 
 function conflict(): TurnEngineError { return new TurnEngineError("persistence_conflict", SAFE_STATE_ERROR) }
 function idempotencyId(key: string): string { return `agent-objective-planning-persona-${createHash("sha256").update(key).digest("hex")}` }
@@ -159,7 +166,7 @@ export async function loadOrCreateObjectivePlanningPersonaSnapshot(pool: Pick<pg
       FROM "persona_facts" WHERE "userId"=$1 AND "status"='confirmed' AND "revoked_at" IS NULL
         AND ("expires_at" IS NULL OR "expires_at">clock_timestamp()) AND "allowedUses" @> ARRAY['objective_planning']::text[]
       ORDER BY "key","normalized_value","id" LIMIT $2`, [lease.userId, OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT + 1])
-    const projection = projectObjectivePlanningPersonaSnapshot(facts.rows)
+    const projection = projectSnapshotForWrite(facts.rows)
     const type = projection.kind === "accepted" ? OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT : OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT
     const key = projection.kind === "accepted" ? snapshotKey : overflowKey
     const payload = toRepositoryJson(projection.payload)

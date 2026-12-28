@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT } from '@jobcopilot/shared'
 
 const mocks = vi.hoisted(() => ({
   findMany: vi.fn(), findFirst: vi.fn(), txFindMany: vi.fn(), findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn(), upsert: vi.fn(),
@@ -167,6 +168,22 @@ describe('persona facts', () => {
     expect(mocks.upsert.mock.calls[0]?.[0].update.allowedUses).toEqual(['form_fill', 'discovery', 'objective_planning'])
   })
 
+  it('projects repeated same-key confirmation timestamps in sequential write order', async () => {
+    const existing = row({ allowedUses: ['form_fill', 'objective_planning'] })
+    mocks.txFindMany.mockReset().mockResolvedValueOnce([existing]).mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]).mockResolvedValueOnce([])
+    mocks.findUnique.mockResolvedValueOnce(existing).mockResolvedValueOnce({ ...existing, updatedAt: new Date(version.getTime() + 1) })
+    const field = { key: existing.key, label: 'Notice period', value: existing.value, category: existing.category,
+      confidence: 1, source: 'manual', updatedAt: '' }
+
+    await confirmPersonaFacts('user_1', [field, field])
+
+    expect(mocks.upsert).toHaveBeenCalledTimes(2)
+    expect(mocks.upsert.mock.calls.map(call => call[0].update.updatedAt)).toEqual([
+      new Date(version.getTime() + 1), new Date(version.getTime() + 2),
+    ])
+  })
+
   it('takes the shared source fence before the persona lock in every writer transaction', async () => {
     mocks.findUnique.mockResolvedValue(null)
     mocks.findFirst.mockResolvedValue(row({ allowedUses: ['form_fill'] }))
@@ -277,7 +294,7 @@ describe('persona facts', () => {
     expect(mocks.updateMany).not.toHaveBeenCalled()
   })
 
-  it('uses the database clock to avoid preserving an expired objective grant during confirmation', async () => {
+  it('uses database time for objective expiry and application time for generic confirmation timestamps', async () => {
     const expiresAt = new Date(version.getTime() + 1), databaseNow = new Date(version.getTime() + 2)
     mocks.lock.mockImplementation((strings: TemplateStringsArray) => Promise.resolve(
       strings.join('').includes('clock_timestamp') ? [{ now: databaseNow }] : [{ lock_acquired: '' }]))
@@ -285,25 +302,51 @@ describe('persona facts', () => {
       .mockResolvedValueOnce([]).mockResolvedValueOnce([])
     mocks.findUnique.mockResolvedValue(row({ expiresAt, allowedUses: ['form_fill', 'objective_planning'] }))
     await confirmPersonaFacts('user_1', [{ key: 'notice_period', label: 'Notice period', value: 'One month', category: 'work', confidence: 1, source: 'manual', updatedAt: '' }])
-    expect(mocks.upsert.mock.calls[0]?.[0].update.allowedUses).toEqual(['form_fill'])
-    expect(mocks.upsert.mock.calls[0]?.[0].update.updatedAt).toEqual(databaseNow)
+    const update = mocks.upsert.mock.calls[0]?.[0].update
+    expect(update.allowedUses).toEqual(['form_fill'])
+    expect(update.updatedAt).toEqual(new Date(version.getTime() + 1))
+    expect(update.consentAt).toEqual(version)
   })
 
   it.each([
     { appOffset: 0, databaseOffset: 2, expected: ['form_fill', 'discovery'] },
     { appOffset: 2, databaseOffset: 0, expected: ['form_fill', 'objective_planning'] },
   ])('keeps discovery and objective expiry checks on their respective clocks ($appOffset/$databaseOffset)', async ({ appOffset, databaseOffset, expected }) => {
-    vi.setSystemTime(new Date(version.getTime() + appOffset))
+    const applicationNow = new Date(version.getTime() + appOffset)
+    vi.setSystemTime(applicationNow)
     const expiresAt = new Date(version.getTime() + 1), databaseNow = new Date(version.getTime() + databaseOffset)
     mocks.lock.mockImplementation((strings: TemplateStringsArray) => Promise.resolve(
       strings.join('').includes('clock_timestamp') ? [{ now: databaseNow }] : [{ lock_acquired: '' }]))
     const previous = row({ expiresAt, allowedUses: ['form_fill', 'discovery', 'objective_planning'] })
-    mocks.txFindMany.mockReset().mockResolvedValueOnce([previous]).mockResolvedValueOnce([]).mockResolvedValueOnce([])
+    const superseded = row({ id: 'superseded-fact', normalizedValue: 'old value', value: 'Old value' })
+    mocks.txFindMany.mockReset().mockResolvedValueOnce([previous]).mockResolvedValueOnce([]).mockResolvedValueOnce([superseded])
     mocks.findUnique.mockResolvedValue(previous)
     await confirmPersonaFacts('user_1', [{ key: 'notice_period', label: 'Notice period', value: 'One month', category: 'work', confidence: 1, source: 'manual', updatedAt: '' }])
     const update = mocks.upsert.mock.calls[0]?.[0].update
     expect(update.allowedUses).toEqual(expected)
-    expect(update.consentAt).toEqual(databaseNow)
+    expect(update.consentAt).toEqual(applicationNow)
+    expect(update.updatedAt).toEqual(previous.updatedAt.getTime() >= applicationNow.getTime()
+      ? new Date(previous.updatedAt.getTime() + 1) : applicationNow)
+    expect(mocks.update.mock.calls[0]?.[0].data.updatedAt).toEqual(superseded.updatedAt.getTime() >= applicationNow.getTime()
+      ? new Date(superseded.updatedAt.getTime() + 1) : applicationNow)
+  })
+
+  it('keeps an existing identical objective grant idempotent without reading capacity facts under overflow', async () => {
+    const existing = row({ allowedUses: ['form_fill', 'objective_planning'] })
+    mocks.findFirst.mockResolvedValue(existing)
+    mocks.txFindMany.mockResolvedValue(Array.from({ length: OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT + 1 }, (_, index) => row({
+      id: `overflow-fact-${index}`, key: `overflow-key-${index}`, value: `value-${index}`, normalizedValue: `value-${index}`,
+      allowedUses: ['objective_planning'],
+    })))
+
+    const result = await setObjectivePlanningPersonaFactConsent('user_1', {
+      factId: existing.id, key: existing.key, expectedValue: existing.value, expectedNormalizedValue: existing.normalizedValue,
+      expectedUpdatedAt: existing.updatedAt.toISOString(), enabled: true,
+    })
+
+    expect(result).toMatchObject({ kind: 'updated', fact: { allowedUses: ['form_fill', 'objective_planning'] } })
+    expect(mocks.txFindMany).not.toHaveBeenCalled()
+    expect(mocks.updateMany).not.toHaveBeenCalled()
   })
 
   it('revokes objective-planning purpose independently while preserving discovery and other uses', async () => {

@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import { PrismaClient } from "@prisma/client"
 import { commandEventKey } from "@/lib/agent/control-plane/commands/transaction"
 import { TaskMessageService } from "@/lib/agent/control-plane/commands/task-message-service"
-import { OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT, projectObjectivePlanningPersonaFacts, redactSensitiveText } from "@jobcopilot/shared"
+import { buildAgentSourceMaterialFenceKey, OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT, projectObjectivePlanningPersonaFacts, redactSensitiveText } from "@jobcopilot/shared"
 import { listConfirmedPersonaFacts, listDiscoveryPersonaFacts, OBJECTIVE_PLANNING_INSTRUCTION_KEY_PREFIX,
   setDiscoveryPersonaFactConsent, setObjectivePlanningPersonaFactConsent } from "@/lib/persona-facts"
 import { objectivePlanningInstructionSourceRef } from "./objective-planning-instruction-source-binding"
@@ -29,6 +29,7 @@ function disposableUrl(): string | null {
 const databaseUrl = disposableUrl(), describePg = databaseUrl ? describe : describe.skip
 let prisma: PrismaClient | undefined
 const owners = new Set<string>()
+const mailboxSessions = new Set<string>()
 
 async function createOwner(client: PrismaClient): Promise<string> {
   const id = `planning-instruction-owner-${randomUUID()}`
@@ -63,6 +64,7 @@ async function createSource(client: PrismaClient, userId: string, parts: readonl
 async function createMailboxSource(client: PrismaClient, userId: string) {
   const id = randomUUID(), sessionId = `mailbox-session-${id}`, turnId = `mailbox-turn-${id}`
   const rootTaskId = `mailbox-root-${id}`, taskId = `mailbox-child-${id}`
+  mailboxSessions.add(sessionId)
   await client.agentSession.create({ data: { id: sessionId, userId, goal: "Plan a job search", status: "running", source: "user" } })
   await client.agentTurn.create({ data: { id: turnId, sessionId, userId, rootTaskId, status: "in_progress", source: "user",
     executionMode: "canonical_task_graph", input: { schemaVersion: "test" }, modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} } })
@@ -81,6 +83,11 @@ describePg("objective planning instruction source and consent", () => {
   beforeAll(async () => { prisma = new PrismaClient({ datasources: { db: { url: databaseUrl! } } }); await prisma.$connect() })
   afterEach(async () => {
     if (!prisma) return
+    // Outbox rows do not cascade with the session; the next suite drains the shared queue.
+    for (const sessionId of mailboxSessions) {
+      await prisma.agentOutbox.deleteMany({ where: { aggregateId: sessionId } })
+    }
+    mailboxSessions.clear()
     for (const id of owners) await prisma.user.delete({ where: { id } }).catch(() => undefined)
     owners.clear()
   })
@@ -226,16 +233,17 @@ describePg("objective planning instruction source and consent", () => {
     const revoked = await revokeObjectivePlanningInstruction(client, userId, { instructionId: original.id, expectedVersion: original.version })
     const baseIds: string[] = []
     for (let index = 0; index < OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT; index += 1) {
-      const id = `reauthorize-capacity-${randomUUID()}`, value = `capacity-${index}`
+      // Keep fixture keys compact so this case exercises the fact limit, not the byte limit.
+      const id = `base-${randomUUID()}`, value = `capacity-${index}`
       baseIds.push(id)
-      await client.personaFact.create({ data: { id, userId, key: id, category: "preference", value,
+      await client.personaFact.create({ data: { id, userId, key: value, category: "preference", value,
         normalizedValue: value, source: "manual", evidence: { label: value }, status: "confirmed", allowedUses: ["objective_planning"] } })
     }
     const requestId = randomUUID(), reauthorization = { sourceKind: "agent_input" as const, sourceId: source.inputId,
       text: "New instruction", requestId }
     await expect(saveObjectivePlanningInstruction(client, scope, reauthorization))
       .rejects.toMatchObject({ code: "planning_instruction_capacity_exceeded", status: 409 })
-    expect((await client.personaFact.findUniqueOrThrow({ where: { id: original.id } })).updatedAt).toEqual(revoked.updatedAt)
+    expect((await client.personaFact.findUniqueOrThrow({ where: { id: original.id } })).updatedAt.toISOString()).toBe(revoked.updatedAt)
     await client.personaFact.delete({ where: { id: baseIds[0]! } })
     const reauthorized = await saveObjectivePlanningInstruction(client, scope, reauthorization)
     expect(reauthorized).toMatchObject({ id: original.id, text: reauthorization.text, enabled: true })
@@ -293,7 +301,7 @@ describePg("objective planning instruction source and consent", () => {
     expect(shortened.enabled).toBe(true)
   })
 
-  it("serializes a fact grant against an instruction save under the shared capacity lock", async () => {
+  it("overlaps a fact grant with an instruction save before the shared capacity lock admits one", async () => {
     const client = prisma!, userId = await createOwner(client), source = await createSource(client, userId)
     for (let index = 0; index < OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT - 1; index += 1) {
       const value = `existing-${index}`
@@ -305,11 +313,53 @@ describePg("objective planning instruction source and consent", () => {
       category: "preferences", value: "Dublin", normalizedValue: "dublin", source: "manual", evidence: { label: "Candidate location" },
       status: "confirmed", allowedUses: ["form_fill"], consentAt: new Date() } })
     const request = { sourceKind: "agent_input" as const, sourceId: source.inputId, text: "Prefer concise plans", requestId: randomUUID() }
-    const [grant, instruction] = await Promise.allSettled([
+    let signalLockHeld!: (result: { pid: number } | { error: unknown }) => void
+    let releaseHeldLock!: () => void
+    const lockHeld = new Promise<{ pid: number } | { error: unknown }>(resolve => { signalLockHeld = resolve })
+    const hold = new Promise<void>(resolve => { releaseHeldLock = resolve })
+    const sourceFenceKey = buildAgentSourceMaterialFenceKey(userId)
+    const blocker = client.$transaction(async tx => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${sourceFenceKey}::text, 0))::text AS lock_acquired`
+      const rows = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid()::int AS "pid"`
+      const pid = rows[0]?.pid
+      if (typeof pid !== "number") throw new Error("Expected the source-fence barrier backend PID")
+      signalLockHeld({ pid })
+      await hold
+    }, { timeout: 30_000 }).catch(error => { signalLockHeld({ error }); throw error })
+    const held = await lockHeld
+    if ("error" in held) { await blocker; throw held.error }
+    const holderPid = held.pid
+    const race = Promise.allSettled([
       setObjectivePlanningPersonaFactConsent(userId, { factId: candidate.id, key: candidate.key, expectedValue: candidate.value,
         expectedNormalizedValue: candidate.normalizedValue, expectedUpdatedAt: candidate.updatedAt.toISOString(), enabled: true }, client),
       saveObjectivePlanningInstruction(client, { userId, sessionId: source.sessionId }, request),
     ])
+    let blockedByBarrier = 0, barrierError: unknown
+    const deadline = Date.now() + 10_000
+    try {
+      while (Date.now() < deadline) {
+        const rows = await client.$queryRaw<{ waiting: number }[]>`
+          SELECT COUNT(DISTINCT waiting.pid)::int AS "waiting"
+          FROM pg_locks AS held
+          JOIN pg_locks AS waiting
+            ON waiting.locktype = held.locktype
+            AND waiting.database IS NOT DISTINCT FROM held.database
+            AND waiting.classid IS NOT DISTINCT FROM held.classid
+            AND waiting.objid IS NOT DISTINCT FROM held.objid
+            AND waiting.objsubid IS NOT DISTINCT FROM held.objsubid
+          WHERE held.pid = ${holderPid} AND held.locktype = 'advisory' AND held.granted
+            AND waiting.pid <> held.pid AND NOT waiting.granted
+        `
+        blockedByBarrier = rows[0]?.waiting ?? 0
+        if (blockedByBarrier === 2) break
+        await new Promise<void>(resolve => setTimeout(resolve, 10))
+      }
+    } catch (error) { barrierError = error }
+    finally { releaseHeldLock() }
+    await blocker
+    const [grant, instruction] = await race
+    if (barrierError) throw barrierError
+    expect(blockedByBarrier).toBe(2)
     const grantAccepted = grant.status === "fulfilled" && grant.value.kind === "updated"
     const instructionAccepted = instruction.status === "fulfilled"
     expect(Number(grantAccepted) + Number(instructionAccepted)).toBe(1)
@@ -335,7 +385,7 @@ describePg("objective planning instruction source and consent", () => {
     if (projection.kind !== "accepted") throw new Error("Serialized writes must leave a bounded Worker projection")
     expect(projection.payload.projection.facts).toHaveLength(OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT)
     expect(projection.payload.projection.facts.map(fact => fact.key)).toEqual(active.map(fact => fact.key))
-  })
+  }, 30_000)
 
   it("keeps identical instruction saves and revoke available while a legacy projection is over capacity", async () => {
     const client = prisma!, userId = await createOwner(client), source = await createSource(client, userId)

@@ -118,18 +118,19 @@ export async function confirmPersonaFacts(userId: string, fields: PersonaField[]
   await client.$transaction(async tx => {
     await acquireSourceMaterialFence(tx, [userId])
     await lockPersonaFacts(tx, userId)
-    const capacity = await checkObjectivePlanningPersonaFactConfirmCapacity(tx, userId, fields)
+    const plannedWriteTimes = fields.map(() => new Date())
+    const capacity = await checkObjectivePlanningPersonaFactConfirmCapacity(tx, userId, fields, plannedWriteTimes)
     if (capacity.kind === 'capacity_exceeded') throw new ObjectivePlanningPersonaCapacityError('objective_planning_capacity_exceeded', 409)
     if (capacity.kind === 'stale' || capacity.kind === 'unavailable') throw new ObjectivePlanningPersonaCapacityError('objective_planning_capacity_unavailable', 503)
-    for (const field of fields) {
+    for (const [index, field] of fields.entries()) {
       const normalizedValue = normalizePersonaFactValue(field.value)
-      const applicationNow = new Date(), now = capacity.now ?? applicationNow
+      const applicationNow = plannedWriteTimes[index]!, objectivePlanningNow = capacity.now ?? applicationNow
       const superseded = await tx.personaFact.findMany({
         where: { userId, key: field.key, status: 'confirmed', normalizedValue: { not: normalizedValue } },
         select: { id: true, updatedAt: true },
       })
       for (const old of superseded) await tx.personaFact.update({
-        where: { id: old.id }, data: { status: 'superseded', updatedAt: nextPersonaFactVersion(old.updatedAt, now) },
+        where: { id: old.id }, data: { status: 'superseded', updatedAt: nextPersonaFactVersion(old.updatedAt, applicationNow) },
       })
 
       const where = { userId_key_normalizedValue: { userId, key: field.key, normalizedValue } }
@@ -140,20 +141,20 @@ export async function confirmPersonaFacts(userId: string, fields: PersonaField[]
         previous.value === field.value.trim() && previous.normalizedValue === normalizedValue
       const allowedUses = previous ? previous.allowedUses.filter(use =>
         (use !== 'discovery' || previousMatches && (!previous.expiresAt || previous.expiresAt > applicationNow)) &&
-        (use !== 'objective_planning' || previousMatches && (!previous.expiresAt || previous.expiresAt > now))) : undefined
+        (use !== 'objective_planning' || previousMatches && (!previous.expiresAt || previous.expiresAt > objectivePlanningNow))) : undefined
       await tx.personaFact.upsert({
         where,
         update: {
           category: field.category, value: field.value.trim(), source: field.source || 'manual',
           evidence: { label: field.label }, confidence: Number.isFinite(field.confidence) ? field.confidence : 1,
-          status: 'confirmed', consentAt: now, revokedAt: null,
-          allowedUses, updatedAt: nextPersonaFactVersion(previous?.updatedAt ?? null, now),
+          status: 'confirmed', consentAt: applicationNow, revokedAt: null,
+          allowedUses, updatedAt: nextPersonaFactVersion(previous?.updatedAt ?? null, applicationNow),
         },
         create: {
           userId, key: field.key, category: field.category, value: field.value.trim(), normalizedValue,
           source: field.source || 'manual', evidence: { label: field.label },
           confidence: Number.isFinite(field.confidence) ? field.confidence : 1,
-          status: 'confirmed', consentAt: now,
+          status: 'confirmed', consentAt: applicationNow,
         },
       })
     }

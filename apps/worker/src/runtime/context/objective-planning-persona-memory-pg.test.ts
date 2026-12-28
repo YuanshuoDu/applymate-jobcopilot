@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import type pg from "pg"
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { projectObjectivePlanningPersonaSnapshot } from "@jobcopilot/shared"
 import { TurnEngineError } from "../turns/turn-engine-output.js"
 import type { TurnLease } from "../turns/lease.js"
 import { OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT, loadOrCreateObjectivePlanningPersonaSnapshot,
@@ -13,6 +14,10 @@ const lease: TurnLease = { userId: "user-a", sessionId: "session-a", turnId: "tu
 const input = { scope: { userId: lease.userId }, lease, rootTaskId: "root-a", rootAttemptCount: 1, stepId: "step-a" }
 const fact: ObjectivePlanningPersonaFactRow = { id: "fact-secret-id", key: "preferred_location", category: "preferences", value: "Dublin",
   normalizedValue: "dublin", source: "manual", evidence: { label: "Preferred location" }, updatedAt: new Date("2026-10-24T12:00:00.000Z") }
+const originV2WriteFlag = "ENABLE_OBJECTIVE_PLANNING_PERSONA_ORIGIN_V2"
+
+beforeEach(() => vi.stubEnv(originV2WriteFlag, undefined))
+afterEach(() => vi.unstubAllEnvs())
 
 function fakePool(options: { failEventInsert?: boolean; failOutboxInsert?: boolean; emptyFacts?: boolean; facts?: readonly ObjectivePlanningPersonaFactRow[];
   retainedOverflow?: Record<string, unknown>; retainedSnapshot?: EventFixture; retainedSnapshotOutbox?: Record<string, unknown> } = {}) {
@@ -139,6 +144,29 @@ function noWritesOrFactReads(queries: readonly { sql: string }[]): void {
 }
 
 describe("objective-planning persona snapshot transaction boundary", () => {
+  it("keeps the original v1 instruction snapshot payload and key by default", async () => {
+    const sourceId = "123e4567-e89b-42d3-a456-426614174012"
+    const instruction: ObjectivePlanningPersonaFactRow = { ...fact, id: "default-v1-instruction", key: "objective_planning_instruction:default",
+      category: "planning_instruction", value: "Keep the plan concise", normalizedValue: "keep the plan concise",
+      sourceRef: `objective-planning-source:agent_input:${sourceId}`, evidence: { schemaVersion: "applymate.objective-planning-instruction.v2",
+        label: "Objective planning instruction", sourceKind: "agent_input", sourceId, sourceSessionId: "source-session",
+        sourceTurnId: "source-turn", delivery: "steer", acceptedSequence: "19",
+        requestId: "123e4567-e89b-42d3-a456-426614174013" } }
+    const expected = projectObjectivePlanningPersonaFacts([instruction])
+    if (expected.kind !== "accepted") throw new Error("Expected the fixture instruction to fit the v1 snapshot")
+    const fake = fakePool({ facts: [instruction] })
+    const result = await loadOrCreateObjectivePlanningPersonaSnapshot(fake.pool, input)
+    expect(result).toEqual({ kind: "accepted", projection: expected.payload.projection })
+    const eventInsert = fake.client.query.mock.calls.find(([statement]) => statement.includes('INSERT INTO "agent_events"'))
+    const eventId = `agent-objective-planning-persona-${createHash("sha256").update(snapshotKey).digest("hex")}`
+    expect(eventInsert?.[1]?.[0]).toBe(eventId)
+    expect(eventInsert?.[1]?.[6]).toBe(snapshotKey)
+    expect(JSON.parse(String(eventInsert?.[1]?.[7]))).toEqual(expected.payload)
+    const outboxInsert = fake.client.query.mock.calls.find(([statement]) => statement.includes('INSERT INTO "agent_outbox"'))
+    expect(outboxInsert?.[1]?.[0]).toBe(`agent-outbox-${eventId}`)
+    expect(outboxInsert?.[1]?.[3]).toBe(`agent-event:${eventId}`)
+  })
+
   it("captures only the independent purpose and atomically appends a private Session snapshot", async () => {
     const fake = fakePool()
     const result = await loadOrCreateObjectivePlanningPersonaSnapshot(fake.pool, input)
@@ -162,6 +190,7 @@ describe("objective-planning persona snapshot transaction boundary", () => {
   })
 
   it("persists only strict instruction selectors privately and returns projection-only Worker context", async () => {
+    vi.stubEnv(originV2WriteFlag, "1")
     const sourceId = "123e4567-e89b-42d3-a456-426614174002"
     const requestId = "123e4567-e89b-42d3-a456-426614174003"
     const instruction: ObjectivePlanningPersonaFactRow = { ...fact, id: "instruction-fact", key: "objective_planning_instruction:source",
@@ -197,6 +226,28 @@ describe("objective-planning persona snapshot transaction boundary", () => {
     expect(event.payload).toMatchObject({ schemaVersion: "applymate.objective-planning-persona.v1" })
     expect(JSON.stringify(legacy.payload.projection)).toContain("Saved before source tracking")
     expect(JSON.stringify(legacy.payload.projection)).not.toContain(sourceId)
+    expect(fake.statements.some(statement => statement.includes('FROM "persona_facts"'))).toBe(false)
+    expect(fake.statements.some(statement => statement.includes('INSERT INTO "agent_events"'))).toBe(false)
+    expect(fake.statements.some(statement => statement.includes('INSERT INTO "agent_outbox"'))).toBe(false)
+    expect(fake.statements.at(-1)).toBe("COMMIT")
+  })
+
+  it("replays a retained v2 origin snapshot when new origin writes are disabled", async () => {
+    const sourceId = "123e4567-e89b-42d3-a456-426614174022"
+    const instruction: ObjectivePlanningPersonaFactRow = { ...fact, id: "retained-v2-instruction", key: "objective_planning_instruction:retained",
+      category: "planning_instruction", value: "Prefer a concise review", normalizedValue: "prefer a concise review",
+      sourceRef: `objective-planning-source:agent_input:${sourceId}`, evidence: { schemaVersion: "applymate.objective-planning-instruction.v2",
+        label: "Objective planning instruction", sourceKind: "agent_input", sourceId, sourceSessionId: "source-session",
+        sourceTurnId: "source-turn", delivery: "steer", acceptedSequence: "23",
+        requestId: "123e4567-e89b-42d3-a456-426614174023" } }
+    const projected = projectObjectivePlanningPersonaSnapshot([instruction])
+    if (projected.kind !== "accepted") throw new Error("Expected the fixture instruction to fit a v2 snapshot")
+    expect(projected.payload.schemaVersion).toBe("applymate.objective-planning-persona-snapshot.v2")
+    const event = eventFixture(OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT, snapshotKey, projected.payload)
+    const fake = fakePool({ retainedSnapshot: event, retainedSnapshotOutbox: outboxFixture(event), emptyFacts: true })
+    await expect(loadOrCreateObjectivePlanningPersonaSnapshot(fake.pool, input)).resolves.toEqual({
+      kind: "accepted", projection: projected.payload.projection,
+    })
     expect(fake.statements.some(statement => statement.includes('FROM "persona_facts"'))).toBe(false)
     expect(fake.statements.some(statement => statement.includes('INSERT INTO "agent_events"'))).toBe(false)
     expect(fake.statements.some(statement => statement.includes('INSERT INTO "agent_outbox"'))).toBe(false)

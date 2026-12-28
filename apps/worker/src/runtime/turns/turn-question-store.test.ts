@@ -11,7 +11,8 @@ import { createPgTurnQuestionStore } from "./turn-question-store.js"
 import { questionId, questionItemId, type TurnQuestionPool } from "./turn-question-store-guards.js"
 import { appendTurnQuestionPlanningObservation, prepareTurnQuestionPlanningObservation } from "./turn-question-planning-store.js"
 import { retirePreparedQuestionForSteering } from "./turn-question-store-steering-refresh.js"
-import { readTurnQuestionPlanningWait } from "./turn-question-planning-history.js"
+import { readTurnQuestionPlanningRenewal, readTurnQuestionPlanningWait } from "./turn-question-planning-history.js"
+import type { LocationRenewalSource } from "./turn-question-objective-location-renewal.js"
 import { TURN_QUESTION_PLANNING_SCHEMA_VERSION, type TurnQuestionPlanningReceipt } from "./turn-question-planning-contract.js"
 import { issueNativeQuestionControlReceipt } from "./native-question-attestation.js"
 
@@ -19,7 +20,7 @@ vi.mock("./turn-question-planning-store.js", () => ({
   prepareTurnQuestionPlanningObservation: vi.fn(), appendTurnQuestionPlanningObservation: vi.fn(),
 }))
 vi.mock("./turn-question-store-steering-refresh.js", () => ({ retirePreparedQuestionForSteering: vi.fn() }))
-vi.mock("./turn-question-planning-history.js", () => ({ readTurnQuestionPlanningWait: vi.fn() }))
+vi.mock("./turn-question-planning-history.js", () => ({ readTurnQuestionPlanningRenewal: vi.fn(), readTurnQuestionPlanningWait: vi.fn() }))
 
 const now = new Date("2026-10-06T10:00:00.000Z")
 const owner: TurnExecutionOwnerFence = {
@@ -119,6 +120,7 @@ type FixtureOptions = {
   readonly resultContentPatch?: Record<string, unknown>
   readonly pauseAdmission?: boolean
   readonly pauseEvents?: boolean
+  readonly renewalPredecessor?: { stepId: string; toolCallId: string }
   readonly stepErrorCode?: string | null
   readonly failure?: { readonly includes: string; readonly error: Error }
 }
@@ -128,9 +130,12 @@ function fixture(options: FixtureOptions = {}): Fixture {
   vi.mocked(appendTurnQuestionPlanningObservation).mockReset().mockResolvedValue(undefined)
   vi.mocked(retirePreparedQuestionForSteering).mockReset().mockResolvedValue(undefined)
   vi.mocked(readTurnQuestionPlanningWait).mockReset().mockResolvedValue(null)
+  vi.mocked(readTurnQuestionPlanningRenewal).mockReset().mockResolvedValue({ summary: null })
   const calls: Array<{ sql: string; values?: readonly unknown[] }> = []
-  let sequence = 0
+  let sequence = options.renewalPredecessor ? 20 : 0
   let stepStatus = options.stepStatus ?? "streaming"
+  let turnStatus = options.turnStatus ?? "in_progress", revision = 7
+  let storedQuestion: Record<string, unknown> | undefined
   let stepFinishReason = options.stepFinishReason === undefined ? "tool_calls" : options.stepFinishReason
   let stepInputTokens: string | number = stepFinishReason === null ? 0 : 12, stepOutputTokens: string | number = stepFinishReason === null ? 0 : 4, stepCost: string | number = stepFinishReason === null ? 0 : 0.001
   const persistedCallContent: Record<string, unknown> = { ...callContent, input: options.callInput ?? callContent.input,
@@ -146,7 +151,16 @@ function fixture(options: FixtureOptions = {}): Fixture {
       if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql) || sql.includes("set_config")) return { rows: [], rowCount: 1 }
       if (sql.includes(SESSION_WORK_ADMISSION)) return options.pauseAdmission ? { rows: [], rowCount: 0 } : { rows: [{ id: owner.sessionId }], rowCount: 1 }
       if (sql.includes('SELECT session."id" FROM "agent_sessions" AS session')) return { rows: [{ id: owner.sessionId }], rowCount: 1 }
-      if (sql.includes('SELECT turn."id"')) return { rows: [{ id: owner.turnId, status: options.turnStatus ?? "in_progress", revision: 7 }], rowCount: 1 }
+      if (sql.includes('SELECT turn."id"')) return { rows: [{ id: owner.turnId, status: turnStatus, revision }], rowCount: 1 }
+      if (sql.includes('AS "planningSequence"')) {
+        const issued = calls.find(({ sql, values: saved }) => sql.includes('INSERT INTO "agent_events"') && saved?.[9] === values?.[4])?.values
+        const plan = vi.mocked(appendTurnQuestionPlanningObservation).mock.calls.at(-1)?.[1]
+        if (!issued || !plan) return { rows: [], rowCount: 0 }
+        const [id, sessionId, turnId, itemId, taskId, issuedAt, type, actor, causationId, idempotencyKey, payload] = issued
+        return { rows: [{ id, sessionId, turnId, itemId, taskId, sequence: issuedAt, type, actor, correlationId: turnId,
+          causationId, idempotencyKey, payload: JSON.parse(String(payload)), planning: plan, planningSequence: String(sequence), published: false }],
+          rowCount: 1 }
+      }
       if (sql.includes('SELECT turn."input", root."goal"')) return { rows: options.objectiveInput ? [{
         input: options.objectiveInput, goal: "Discover roles", successCriteria: [], attemptCount: 1, inputThroughSequence: "2",
       }] : [] }
@@ -159,6 +173,7 @@ function fixture(options: FixtureOptions = {}): Fixture {
         resultContent: options.hasResult === false ? null : { ...resultContent, output: options.resultOutput ?? intent, ...(options.resultContentPatch ?? {}) },
       }], rowCount: 1 }
       if (sql.includes('WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 FOR UPDATE')) {
+        if (storedQuestion && storedQuestion.id === values?.[0]) return { rows: [storedQuestion], rowCount: 1 }
         if (options.itemStatus === undefined || options.itemStatus === null) return { rows: [], rowCount: 0 }
         return { rows: [{ id: questionItemId(id), stepId, taskId: owner.taskId, type: "question", status: options.itemStatus,
           content: options.itemContent ?? { waitKind: "question", questionId: id, toolCallId, stage: "user_input", question: intent.question, options: intent.options, answer: null, answerAvailable: false } }], rowCount: 1 }
@@ -169,10 +184,16 @@ function fixture(options: FixtureOptions = {}): Fixture {
       if (sql.includes('FROM "agent_items"') && sql.includes("'tool_result'")) return options.hasResult === false
         ? { rows: [], rowCount: 0 }
         : { rows: [{ id: "result-item-1", status: options.resultStatus ?? "completed", content: { ...resultContent, output: options.resultOutput ?? intent, ...(options.resultContentPatch ?? {}) } }], rowCount: 1 }
+      if (sql.includes('JOIN "agent_steps" AS old')) return { rows: options.renewalPredecessor ? [options.renewalPredecessor] : [], rowCount: 0 }
       if (sql.includes('FROM "agent_steps"')) return { rows: [{ id: stepId, status: stepStatus, errorCode: stepErrorCode, taskId: owner.taskId, attempt: 1,
         finishReason: stepFinishReason, inputTokens: stepInputTokens, outputTokens: stepOutputTokens, estimatedCostUsd: stepCost }], rowCount: 1 }
       if (sql.includes('UPDATE "agent_steps" SET "finishReason"')) {
         stepFinishReason = String(values?.[0]); stepInputTokens = Number(values?.[1]); stepOutputTokens = Number(values?.[2]); stepCost = Number(values?.[3])
+        return { rows: [], rowCount: 1 }
+      }
+      if (sql.includes(`UPDATE "agent_steps" SET "status" = 'waiting_for_user'`)) {
+        stepStatus = "waiting_for_user"; stepFinishReason = String(values?.[0]); stepErrorCode = null
+        stepInputTokens = Number(values?.[1]); stepOutputTokens = Number(values?.[2]); stepCost = Number(values?.[3])
         return { rows: [], rowCount: 1 }
       }
       if (sql.includes('UPDATE "agent_steps" SET "status"')) {
@@ -181,11 +202,19 @@ function fixture(options: FixtureOptions = {}): Fixture {
         stepInputTokens = Number(values?.[2]); stepOutputTokens = Number(values?.[3]); stepCost = Number(values?.[4])
         return { rows: [], rowCount: 1 }
       }
-      if (sql.includes('UPDATE "agent_turns" SET "status"')) return { rows: [{ revision: 8 }], rowCount: 1 }
+      if (sql.includes('UPDATE "agent_turns" SET "status"')) {
+        if (options.renewalPredecessor) { turnStatus = "waiting_for_user"; revision = 8 }
+        return { rows: [{ revision: 8 }], rowCount: 1 }
+      }
       if (sql.includes('SELECT COUNT(*) AS "count"')) return { rows: [{ count: 1 }], rowCount: 1 }
       if (sql.includes('UPDATE "agent_sessions" SET "eventSequence"')) return { rows: [{ eventSequence: ++sequence }], rowCount: 1 }
       if (sql.includes('UPDATE "agent_sessions" AS session')) return { rows: [{ eventSequence: ++sequence }], rowCount: 1 }
-      if (sql.includes('INSERT INTO "agent_items"')) return { rows: [], rowCount: 1 }
+      if (sql.includes('INSERT INTO "agent_items"')) {
+        if (options.renewalPredecessor && sql.includes("'question', 'started'")) storedQuestion = {
+          id: values?.[0], stepId: values?.[3], taskId: values?.[4], type: "question", status: "started", content: JSON.parse(String(values?.[5])),
+        }
+        return { rows: [], rowCount: 1 }
+      }
       if (sql.includes('UPDATE "agent_items"')) return { rows: [], rowCount: 1 }
       if (sql.includes('FROM "agent_events"') && sql.includes('"idempotencyKey" = ANY')) {
         if (!options.pauseEvents) return { rows: [], rowCount: 0 }
@@ -249,6 +278,54 @@ describe("PostgreSQL native question store", () => {
     const outboxes = f.calls.filter(({ sql }) => sql.includes('INSERT INTO "agent_outbox"'))
     expect(outboxes).toHaveLength(rollback ? 0 : 2)
     expect(JSON.stringify(outboxes)).not.toMatch(/objective_location_question|objectiveScopeDigest|rootAttemptCount|resultItemId/)
+  })
+
+  it("registers one exact replacement and recovers the same durable wait through a fresh store", async () => {
+    const args = { purpose: OBJECTIVE_ANALYST_LOCATION_PURPOSE }, waitId = questionId(owner, stepId, toolCallId)
+    const oldStep = "earlier-step", oldCall = "earlier-call", oldWait = questionId(owner, oldStep, oldCall)
+    const graphRevision = 3, locations = ["berlin", "dublin"], goal = "Discover roles"
+    const attestation = issueNativeQuestionControlReceipt({ identity: { ...owner, stepId }, toolCallId, toolName: "agent.ask_user",
+      toolVersion: "1", actorRole: "orchestrator", capabilities: ["canManageChildren"], requestInput: args, effectiveInput: args,
+      toolOutput: parseTurnQuestionArguments(args) })!.attestation
+    const f = fixture({ callInput: args, resultOutput: { question: "[REDACTED]", choices: [] },
+      resultContentPatch: { nativeQuestionAttestation: attestation }, renewalPredecessor: { stepId: oldStep, toolCallId: oldCall },
+      objectiveInput: { goal, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+        verificationRequirements: { schemaVersion: "agent-harness.v2.objective-requirements.v2",
+          requirements: [{ id: "where", check: { kind: "candidate_location_in", locations } }] } } })
+    const summary = { observedPlanRevision: graphRevision, graphRevisionAtAsk: graphRevision,
+      pendingSteerCount: 0, unconsumedSteerCount: 0, inputThroughSequence: "2" }
+    vi.mocked(prepareTurnQuestionPlanningObservation).mockResolvedValue({
+      schemaVersion: TURN_QUESTION_PLANNING_SCHEMA_VERSION, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId,
+      stepId, toolCallId, waitId, questionItemId: questionItemId(waitId), observedPlanRevision: graphRevision,
+      graphRevisionAtAsk: graphRevision, pendingSteers: [], inputCheckpoint: { throughSequence: "2", consumedInputIds: [] },
+    })
+    const scopeJson = JSON.stringify({ criteria: [goal], goal, requirements: [{ id: "where", kind: "candidate_location_in", locations }] })
+    const source: LocationRenewalSource = { sourceStepId: oldStep, sourceStepOrdinal: 0, sourceCallId: oldCall, sourceWaitId: oldWait,
+      sourceQuestionItemId: questionItemId(oldWait), rootAttemptCount: 1, graphRevision, criterionId: "where",
+      objectiveScopeDigest: "sha256:" + createHash("sha256").update(scopeJson).digest("hex"),
+      answerEventId: "old-answer", sourceAnswerSequence: "9", wakeupEventId: "old-wake", resumeEventId: "old-resume",
+      scout: { nodeKey: "scout", taskId: "scout-task", attemptCount: 1, nodeDigest: "a".repeat(64), resultDigest: "b".repeat(64),
+        evidenceDigest: "c".repeat(64), reportDigest: "d".repeat(64) } }
+    vi.mocked(readTurnQuestionPlanningRenewal).mockResolvedValue({ summary: null, source })
+    vi.mocked(readTurnQuestionPlanningWait).mockResolvedValue(summary)
+    await expect(f.store.waitForQuestion({ owner, stepId, toolCallId, now })).resolves.toMatchObject({
+      status: "waiting_for_user", disposition: "created", turnId: owner.turnId, waitId, itemId: questionItemId(waitId), toolCallId,
+    })
+    const issueAndLink = f.calls.filter(({ sql, values }) => sql.includes('INSERT INTO "agent_events"') && values?.[6] === "agent.plan.objective_location_question")
+    expect(issueAndLink).toHaveLength(2)
+    const [issued, linked] = issueAndLink
+    expect(linked?.values?.[8]).toBe(issued?.values?.[0])
+    expect(linked?.values?.[9]).toBe(`turn:${owner.turnId}:event:objective-location-question-renewal:${owner.rootTaskId}`)
+    expect(JSON.parse(String(linked?.values?.[10]))).toMatchObject({ source, issuanceEventId: issued?.values?.[0], stepId, toolCallId })
+    expect(f.calls.indexOf(linked!)).toBeLessThan(f.calls.findIndex(({ sql }) => sql === "COMMIT"))
+    const writes = f.calls.filter(({ sql }) => sql.includes("INSERT INTO"))
+    const restart = createPgTurnQuestionStore({ connect: async () => f.client } as unknown as TurnQuestionPool)
+    const restartOwner = { ...owner, ownerId: "restart-lease", leaseVersion: owner.leaseVersion + 1 }
+    await expect(restart.waitForQuestion({ owner: restartOwner, stepId, toolCallId, now })).resolves.toMatchObject({
+      status: "waiting_for_user", disposition: "replayed", waitId, itemId: questionItemId(waitId), toolCallId, nextTurnRevision: 8,
+    })
+    expect(f.calls.filter(({ sql }) => sql.includes("INSERT INTO"))).toEqual(writes)
+    expect(f.calls.some(({ values }) => values?.includes(restartOwner.ownerId) && values.includes(restartOwner.leaseVersion))).toBe(true)
   })
 
   it("atomically writes the question, absolute Step usage, wait state, events, and outboxes", async () => {

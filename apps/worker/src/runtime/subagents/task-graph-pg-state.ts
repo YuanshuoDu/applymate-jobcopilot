@@ -30,6 +30,7 @@ export type LoadedGraph = Readonly<{
   sourceInputCheckpointByNodeKey?: ReadonlyMap<string, TaskGraphSourceCheckpoint | null>
   sourceInputRelationByNodeKey?: ReadonlyMap<string, TaskGraphInputRelation>
   currentInputCheckpoint?: TaskGraphSourceCheckpoint | null
+  currentAnalystRepairInputs?: Readonly<{ scope: GraphIdentityScope; inputThroughSequenceByNodeKey: ReadonlyMap<string, bigint> }>
 }>
 export type TaskGraphSourceOptions = TaskGraphSourceLoadOptions & Readonly<{
   includeSourceProvenance?: boolean; includeActiveChildDeadlines?: boolean
