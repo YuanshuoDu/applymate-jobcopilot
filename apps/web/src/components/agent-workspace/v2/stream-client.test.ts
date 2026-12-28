@@ -24,6 +24,12 @@ function streamFrom(text: string) {
   })
 }
 
+function openEventStreamResponse() {
+  return new Response(new ReadableStream<Uint8Array>({ start() {} }, { highWaterMark: 0 }), {
+    headers: { 'Content-Type': 'text/event-stream' },
+  })
+}
+
 function durableEvent(sequence: string, id = `event-${sequence}`) {
   return JSON.stringify({
     schemaVersion: 'agent-harness.v2', id, sessionId: 'session-1', turnId: 'turn-1', itemId: 'item-1', taskId: null,
@@ -196,17 +202,37 @@ async function runFinalItemStream(items: unknown[], requireSnapshot = false, fin
   let state: TimelineState = createTimelineState('session-1')
   let redactedContent: unknown
   let finalReplayCount = 0
+  let fallbackAbortTimer: ReturnType<typeof setTimeout> | null = null
   const dispatch = (action: TimelineAction) => {
     state = timelineReducer(state, action)
     if (action.type === 'replay' && action.items.some(value => isRecord(value) && value.id === FINAL_ITEM_ID)) finalReplayCount++
     if (action.type === 'event' && isRecord(action.event) && action.event.type === 'item.completed') redactedContent = state.itemsById[FINAL_ITEM_ID]?.content
-    if (action.type === 'replay' && state.itemsById[FINAL_ITEM_ID]?.source === 'replay') controller.abort()
-    if (action.type === 'disconnected' && state.events.some(event => event.type === 'turn.completed')) controller.abort()
+    if (action.type === 'replay' && state.itemsById[FINAL_ITEM_ID]?.source === 'replay') {
+      if (fallbackAbortTimer) clearTimeout(fallbackAbortTimer)
+      controller.abort()
+    }
   }
-  const fetcher = vi.fn<typeof fetch>()
-    .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
-    .mockResolvedValueOnce(new Response(streamFrom(finalCompletionFrames(requireSnapshot, finalContent)), { headers: { 'Content-Type': 'text/event-stream' } }))
-    .mockResolvedValueOnce(new Response(JSON.stringify({ items })))
+  let listRequests = 0
+  let eventRequests = 0
+  const fetcher = vi.fn<typeof fetch>(async input => {
+    const url = String(input)
+    if (url.includes('timeline?itemId=')) {
+      fallbackAbortTimer = setTimeout(() => controller.abort(), 50)
+      return new Response(JSON.stringify({ items }))
+    }
+    if (url.includes('timeline?limit=100')) {
+      listRequests += 1
+      if (listRequests === 1) return new Response(JSON.stringify({ items: [], page: { hasMore: false } }))
+      if (requireSnapshot) return new Response('', { status: 503, headers: { 'Retry-After': '60' } })
+      return new Response(JSON.stringify({ items: [], page: { hasMore: false } }))
+    }
+    if (url.includes('/events')) {
+      eventRequests += 1
+      if (eventRequests > 1) return openEventStreamResponse()
+      return new Response(streamFrom(finalCompletionFrames(requireSnapshot, finalContent)), { headers: { 'Content-Type': 'text/event-stream' } })
+    }
+    throw new Error('unexpected timeline request')
+  })
   await streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 })
   return { state, redactedContent, finalReplayCount, urls: fetcher.mock.calls.map(([url]) => String(url)) }
 }
@@ -359,18 +385,28 @@ describe('V2 timeline stream client', () => {
       state = timelineReducer(state, action)
       if (action.type === 'hydrate' && ++hydrateCount === 2) controller.abort()
     }
-    const fetcher = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
-      .mockResolvedValueOnce(new Response(streamFrom(sseEvent(questionStubEvent('10', 'question-1'))), { headers: { 'Content-Type': 'text/event-stream' } }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [questionCanonicalItem('question-1')], page: { hasMore: false } })))
+    let timelineCalls = 0
+    let eventCalls = 0
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      const url = String(input)
+      if (url.includes('/timeline?limit=100')) {
+        timelineCalls += 1
+        const items = timelineCalls === 1 ? [] : [questionCanonicalItem('question-1')]
+        return new Response(JSON.stringify({ items, page: { hasMore: false } }))
+      }
+      if (url.includes('/events')) {
+        eventCalls += 1
+        return eventCalls === 1
+          ? new Response(streamFrom(sseEvent(questionStubEvent('10', 'question-1'))), { headers: { 'Content-Type': 'text/event-stream' } })
+          : openEventStreamResponse()
+      }
+      throw new Error('unexpected timeline request')
+    })
 
     await streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 })
 
-    expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([
-      '/api/agent/sessions/session-1/timeline?limit=100',
-      '/api/agent/sessions/session-1/events',
-      '/api/agent/sessions/session-1/timeline?limit=100',
-    ])
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toContain('/api/agent/sessions/session-1/events?afterSequence=10')
+    expect(timelineCalls).toBe(2)
     expect(state.events.map(event => event.id)).toEqual(['question-started-10'])
     expect(state.itemsById['question-item-question-1']).toMatchObject({ type: 'question', status: 'started' })
     expect(state.fallbackItems).toEqual([])
@@ -388,15 +424,33 @@ describe('V2 timeline stream client', () => {
       items: [index === 8 ? questionCanonicalItem('long-session') : item(`history-${index}`)],
       page: { hasMore: index < 8, nextCursor: index < 8 ? `cursor-${index + 1}` : null },
     }))
-    const fetcher = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
-      .mockResolvedValueOnce(new Response(streamFrom(sseEvent(questionStubEvent('10', 'long-session'))), { headers: { 'Content-Type': 'text/event-stream' } }))
-    for (const page of pages) fetcher.mockResolvedValueOnce(new Response(JSON.stringify(page)))
+    let timelineCalls = 0
+    let eventCalls = 0
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      const url = String(input)
+      if (url.includes('/timeline?limit=100')) {
+        timelineCalls += 1
+        if (timelineCalls === 1) return new Response(JSON.stringify({ items: [], page: { hasMore: false } }))
+        const pageIndex = timelineCalls - 2
+        const page = pages[pageIndex]
+        if (!page) throw new Error('unexpected timeline page')
+        return new Response(JSON.stringify(page))
+      }
+      if (url.includes('/events')) {
+        eventCalls += 1
+        return eventCalls === 1
+          ? new Response(streamFrom(sseEvent(questionStubEvent('10', 'long-session'))), { headers: { 'Content-Type': 'text/event-stream' } })
+          : openEventStreamResponse()
+      }
+      throw new Error('unexpected timeline request')
+    })
 
     await streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 })
 
-    expect(fetcher).toHaveBeenCalledTimes(11)
-    expect(fetcher.mock.calls.slice(2).map(([url]) => String(url))).toEqual([
+    expect(timelineCalls).toBe(10)
+    expect(eventCalls).toBe(2)
+    expect(fetcher.mock.calls.map(([url]) => String(url)).filter(url => url.includes('/timeline?limit=100'))).toEqual([
+      '/api/agent/sessions/session-1/timeline?limit=100',
       '/api/agent/sessions/session-1/timeline?limit=100',
       ...Array.from({ length: 8 }, (_, index) => `/api/agent/sessions/session-1/timeline?limit=100&cursor=cursor-${index + 1}`),
     ])
@@ -412,11 +466,9 @@ describe('V2 timeline stream client', () => {
     expect(live.finalReplayCount).toBe(1)
     expect(live.state.itemsById[FINAL_ITEM_ID]).toEqual(replay.itemsById[FINAL_ITEM_ID])
     expect(live.state.itemsById[FINAL_ITEM_ID]?.content).toEqual({ text: 'The final response stays unchanged.', summary: 'A short supported summary.' })
-    expect(live.urls).toEqual([
-      '/api/agent/sessions/session-1/timeline?limit=100',
-      '/api/agent/sessions/session-1/events',
-      `/api/agent/sessions/session-1/timeline?itemId=${encodeURIComponent(FINAL_ITEM_ID)}`,
-    ])
+    expect(live.urls).toContain('/api/agent/sessions/session-1/timeline?limit=100')
+    expect(live.urls).toContain('/api/agent/sessions/session-1/events')
+    expect(live.urls).toContain(`/api/agent/sessions/session-1/timeline?itemId=${encodeURIComponent(FINAL_ITEM_ID)}`)
     expect(JSON.stringify(live.state.itemsById[FINAL_ITEM_ID]?.content)).not.toContain('PRIVATE')
   })
 
@@ -437,7 +489,7 @@ describe('V2 timeline stream client', () => {
     const controller = new AbortController()
     let state: TimelineState = createTimelineState('session-1')
     let targetedFinalHydrationCompleted = false
-    let disconnectedAfterTargetedHydration = false
+    let disconnectedBeforeTargetedHydration = false
     const diagnostics = {
       matchesTarget: vi.fn((sessionId: unknown, turnId: unknown) => sessionId === 'session-1' && turnId === 'turn-1'),
       recordTurnCompleted: vi.fn(), recordFinalItemTarget: vi.fn(), recordFinalItemHydration: vi.fn(),
@@ -445,23 +497,34 @@ describe('V2 timeline stream client', () => {
     vi.stubGlobal('window', { __applymateFinalDiagnostics: diagnostics })
     const dispatch = (action: TimelineAction) => {
       state = timelineReducer(state, action)
-      if (action.type === 'replay' && action.items.some(value => isRecord(value) && value.id === FINAL_ITEM_ID)) targetedFinalHydrationCompleted = true
-      if (action.type === 'disconnected' && state.events.some(event => event.type === 'turn.completed')) {
-        disconnectedAfterTargetedHydration = targetedFinalHydrationCompleted
+      if (action.type === 'replay' && action.items.some(value => isRecord(value) && value.id === FINAL_ITEM_ID)) {
+        targetedFinalHydrationCompleted = true
         controller.abort()
       }
+      if (action.type === 'disconnected' && state.events.some(event => event.type === 'turn.completed')) {
+        disconnectedBeforeTargetedHydration = !targetedFinalHydrationCompleted
+      }
     }
-    const fetcher = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
-      .mockResolvedValueOnce(new Response(streamFrom(sparseEvents.map(event => sseEvent(event, event.type)).join('')), { headers: { 'Content-Type': 'text/event-stream' } }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [finalMessageDto({ content: finalContent })] })))
+    let eventCalls = 0
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      const url = String(input)
+      if (url.includes('timeline?itemId=')) return new Response(JSON.stringify({ items: [finalMessageDto({ content: finalContent })] }))
+      if (url.includes('timeline?limit=100')) return new Response(JSON.stringify({ items: [], page: { hasMore: false } }))
+      if (url.includes('/events')) {
+        eventCalls += 1
+        return eventCalls === 1
+          ? new Response(streamFrom(sparseEvents.map(event => sseEvent(event, event.type)).join('')), { headers: { 'Content-Type': 'text/event-stream' } })
+          : openEventStreamResponse()
+      }
+      throw new Error('unexpected timeline request')
+    })
 
     try { await streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 }) }
     finally { vi.unstubAllGlobals() }
 
     const finalAnswers = selectTimelineItems(state).filter(value =>
       value.type === 'agent_message' && value.status === 'completed' && value.phase === 'final_answer')
-    expect(disconnectedAfterTargetedHydration).toBe(true)
+    expect(disconnectedBeforeTargetedHydration).toBe(true)
     expect(finalAnswers).toHaveLength(1)
     expect(finalAnswers[0]).toMatchObject({ id: FINAL_ITEM_ID, content: { text: syntheticDisplayText } })
     expect(diagnostics.recordTurnCompleted).toHaveBeenCalledWith(expect.objectContaining({
@@ -474,11 +537,7 @@ describe('V2 timeline stream client', () => {
       requestStarted: true, responseReceived: true, responseCategory: 'ok', jsonParsed: true, itemCountCategory: 'one',
       itemAccepted: true, projectionAccepted: true, replayDispatched: true,
     })
-    expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([
-      '/api/agent/sessions/session-1/timeline?limit=100',
-      '/api/agent/sessions/session-1/events',
-      `/api/agent/sessions/session-1/timeline?itemId=${encodeURIComponent(FINAL_ITEM_ID)}`,
-    ])
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toContain('/api/agent/sessions/session-1/events?afterSequence=3')
   })
 
   it('accepts safe answer evidence and keeps live completion identical to timeline replay', async () => {
@@ -534,11 +593,9 @@ describe('V2 timeline stream client', () => {
   ])('ignores a final-item response with invalid %s without paging', async (_reason, invalidItem) => {
     const live = await runFinalItemStream([invalidItem])
 
-    expect(live.urls).toEqual([
-      '/api/agent/sessions/session-1/timeline?limit=100',
-      '/api/agent/sessions/session-1/events',
-      `/api/agent/sessions/session-1/timeline?itemId=${encodeURIComponent(FINAL_ITEM_ID)}`,
-    ])
+    expect(live.urls).toContain('/api/agent/sessions/session-1/timeline?limit=100')
+    expect(live.urls).toContain('/api/agent/sessions/session-1/events')
+    expect(live.urls).toContain(`/api/agent/sessions/session-1/timeline?itemId=${encodeURIComponent(FINAL_ITEM_ID)}`)
     expect(live.finalReplayCount).toBe(0)
     expect(live.state.itemsById[FINAL_ITEM_ID]).toMatchObject({ type: 'agent_message', status: 'completed', source: 'durable' })
     expect(live.state.itemsById[FINAL_ITEM_ID]?.content).not.toHaveProperty('text')
@@ -575,17 +632,31 @@ describe('V2 timeline stream client', () => {
       state = timelineReducer(state, action)
       if (action.type === 'hydrate' && ++hydrateCount === 2) controller.abort()
     }
-    const fetcher = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
-      .mockResolvedValueOnce(new Response(streamFrom([
-        sseEvent(questionStubEvent('10', 'question-1')),
-        sseEvent(questionStubEvent('11', 'question-2')),
-      ].join('')), { headers: { 'Content-Type': 'text/event-stream' } }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [questionCanonicalItem('question-1'), questionCanonicalItem('question-2')], page: { hasMore: false } })))
+    let timelineCalls = 0
+    let eventCalls = 0
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      const url = String(input)
+      if (url.includes('/timeline?limit=100')) {
+        timelineCalls += 1
+        const items = timelineCalls === 1 ? [] : [questionCanonicalItem('question-1'), questionCanonicalItem('question-2')]
+        return new Response(JSON.stringify({ items, page: { hasMore: false } }))
+      }
+      if (url.includes('/events')) {
+        eventCalls += 1
+        return eventCalls === 1
+          ? new Response(streamFrom([
+            sseEvent(questionStubEvent('10', 'question-1')),
+            sseEvent(questionStubEvent('11', 'question-2')),
+          ].join('')), { headers: { 'Content-Type': 'text/event-stream' } })
+          : openEventStreamResponse()
+      }
+      throw new Error('unexpected timeline request')
+    })
 
     await streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 })
 
-    expect(fetcher).toHaveBeenCalledTimes(3)
+    expect(timelineCalls).toBe(2)
+    expect(eventCalls).toBe(2)
     expect(state.itemsById['question-item-question-1']).toMatchObject({ type: 'question', status: 'started' })
     expect(state.itemsById['question-item-question-2']).toMatchObject({ type: 'question', status: 'started' })
   })
@@ -683,10 +754,398 @@ describe('V2 timeline stream client', () => {
 
     expect(live.state.snapshotRequired).toBe(true)
     expect(live.finalReplayCount).toBe(1)
-    expect(live.urls).toEqual([
+    expect(live.urls).toContain('/api/agent/sessions/session-1/timeline?limit=100')
+    expect(live.urls).toContain('/api/agent/sessions/session-1/events')
+    expect(live.urls).toContain('/api/agent/sessions/session-1/timeline?itemId=' + encodeURIComponent(FINAL_ITEM_ID))
+  })
+
+  it('retries initial hydration network and HTTP failures before attaching the timeline stream', async () => {
+    const controller = new AbortController()
+    const actions: string[] = []
+    const dispatch = (action: TimelineAction) => {
+      actions.push(action.type)
+      if (action.type === 'connected') controller.abort()
+    }
+    const fetcher = vi.fn<typeof fetch>()
+      .mockRejectedValueOnce(new TypeError('network unavailable'))
+      .mockResolvedValueOnce(new Response('', { status: 503 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [item('item-1')], page: { hasMore: false } })))
+      .mockResolvedValueOnce(new Response(streamFrom(''), { headers: { 'Content-Type': 'text/event-stream' } }))
+
+    await streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 })
+
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+      '/api/agent/sessions/session-1/timeline?limit=100',
+      '/api/agent/sessions/session-1/timeline?limit=100',
       '/api/agent/sessions/session-1/timeline?limit=100',
       '/api/agent/sessions/session-1/events',
-      '/api/agent/sessions/session-1/timeline?itemId=' + encodeURIComponent(FINAL_ITEM_ID),
     ])
+    expect(actions).toEqual(['disconnected', 'disconnected', 'hydrate', 'connected'])
+  })
+
+  it('retries 408, 429 and 5xx with capped exponential delay', async () => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    const dispatch = (action: TimelineAction) => {
+      if (action.type === 'event' && (action.event as { id?: string }).id === 'event-1') controller.abort()
+    }
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
+      .mockResolvedValueOnce(new Response('', { status: 408 }))
+      .mockResolvedValueOnce(new Response('', { status: 429 }))
+      .mockResolvedValueOnce(new Response('', { status: 503 }))
+      .mockResolvedValueOnce(new Response(streamFrom(`event: item.completed\nid: 1\ndata: ${durableEvent('1', 'event-1')}\n\n`), { headers: { 'Content-Type': 'text/event-stream' } }))
+
+    try {
+      const pending = streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 10 })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetcher).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(9)
+      expect(fetcher).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(fetcher).toHaveBeenCalledTimes(3)
+      await vi.advanceTimersByTimeAsync(19)
+      expect(fetcher).toHaveBeenCalledTimes(3)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(fetcher).toHaveBeenCalledTimes(4)
+      await vi.advanceTimersByTimeAsync(39)
+      expect(fetcher).toHaveBeenCalledTimes(4)
+      await vi.advanceTimersByTimeAsync(1)
+      await pending
+      expect(fetcher).toHaveBeenCalledTimes(5)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('recovers after an SSE body break and a network reconnect failure without losing its sequence cursor', async () => {
+    const controller = new AbortController()
+    let state: TimelineState = createTimelineState('session-1')
+    let disconnects = 0
+    const dispatch = (action: TimelineAction) => {
+      state = timelineReducer(state, action)
+      if (action.type === 'disconnected') disconnects++
+      if (action.type === 'event' && (action.event as { id?: string }).id === 'event-5') controller.abort()
+    }
+    let interruptedReads = 0
+    const interruptedBody = new ReadableStream<Uint8Array>({
+      pull(stream) {
+        if (interruptedReads++ === 0) stream.enqueue(new TextEncoder().encode(`event: item.completed\nid: 4\ndata: ${durableEvent('4')}\n\n`))
+        else stream.error(new TypeError('connection reset'))
+      },
+    }, { highWaterMark: 0 })
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
+      .mockResolvedValueOnce(new Response(interruptedBody, { headers: { 'Content-Type': 'text/event-stream' } }))
+      .mockResolvedValueOnce(new Response('', { status: 503 }))
+      .mockRejectedValueOnce(new TypeError('network unavailable'))
+      .mockResolvedValueOnce(new Response(streamFrom(`event: item.completed\nid: 5\ndata: ${durableEvent('5', 'event-5')}\n\n`), { headers: { 'Content-Type': 'text/event-stream' } }))
+
+    await streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 })
+
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+      '/api/agent/sessions/session-1/timeline?limit=100',
+      '/api/agent/sessions/session-1/events',
+      '/api/agent/sessions/session-1/events?afterSequence=4',
+      '/api/agent/sessions/session-1/events?afterSequence=4',
+      '/api/agent/sessions/session-1/events?afterSequence=4',
+    ])
+    expect(state.lastSequence).toBe('5')
+    expect(disconnects).toBe(3)
+  })
+
+  it('does not advance the reconnect cursor when event dispatch fails', async () => {
+    const controller = new AbortController()
+    let state: TimelineState = createTimelineState('session-1')
+    const dispatch = (action: TimelineAction) => {
+      if (action.type === 'event') throw new TypeError('reducer failure')
+      state = timelineReducer(state, action)
+    }
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
+      .mockResolvedValueOnce(new Response(streamFrom(`event: item.completed\nid: 4\ndata: ${durableEvent('4')}\n\n`), { headers: { 'Content-Type': 'text/event-stream' } }))
+
+    await expect(streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 }))
+      .rejects.toThrow('reducer failure')
+
+    expect(state.lastSequence).toBeNull()
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  })
+
+  it('retries legacy response-body network interruption without changing the JSON fallback', async () => {
+    const controller = new AbortController()
+    let state: TimelineState = createTimelineState('session-1')
+    const dispatch = (action: TimelineAction) => { state = timelineReducer(state, action); if (action.type === 'legacy') controller.abort() }
+    const interruptedResponse = {
+      ok: true, headers: new Headers({ 'Content-Type': 'application/json' }),
+      json: vi.fn().mockRejectedValue(new TypeError('response stream terminated')),
+    } as unknown as Response
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
+      .mockResolvedValueOnce(interruptedResponse)
+      .mockResolvedValueOnce(new Response(JSON.stringify({ events: [{ id: 'legacy-1', type: 'job_results', speaker: 'Analyst', body: 'N26', createdAt: '2026-09-02T00:00:00.000Z' }] })))
+
+    await streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 })
+
+    expect(fetcher).toHaveBeenCalledTimes(3)
+    expect(state.itemsById['legacy:legacy-1']).toMatchObject({ type: 'job_results', status: 'completed' })
+  })
+
+  it('reconnects the main stream while targeted question hydration is backing off', async () => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    let state: TimelineState = createTimelineState('session-1')
+    const dispatch = (action: TimelineAction) => {
+      state = timelineReducer(state, action)
+      if (action.type === 'event' && (action.event as { id?: string }).id === 'event-2') controller.abort()
+    }
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
+      .mockResolvedValueOnce(new Response(streamFrom(sseEvent(questionStubEvent('1', 'question-1'))), { headers: { 'Content-Type': 'text/event-stream' } }))
+      .mockResolvedValueOnce(new Response('', { status: 429, headers: { 'Retry-After': '60' } }))
+      .mockResolvedValueOnce(new Response(streamFrom(`event: item.completed\nid: 2\ndata: ${durableEvent('2', 'event-2')}\n\n`), { headers: { 'Content-Type': 'text/event-stream' } }))
+
+    let pending: Promise<void> | null = null
+    try {
+      pending = streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+        '/api/agent/sessions/session-1/timeline?limit=100',
+        '/api/agent/sessions/session-1/events',
+        '/api/agent/sessions/session-1/timeline?limit=100',
+        '/api/agent/sessions/session-1/events?afterSequence=1',
+      ])
+      expect(state.lastSequence).toBe('2')
+      await pending
+    } finally {
+      controller.abort()
+      if (pending) await pending
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the main stream connected while a targeted question hydration retries', async () => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    let state: TimelineState = createTimelineState('session-1')
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
+    const dispatch = (action: TimelineAction) => { state = timelineReducer(state, action) }
+    const body = new ReadableStream<Uint8Array>({ start: value => { streamController = value } }, { highWaterMark: 0 })
+    let timelineCalls = 0
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      const url = String(input)
+      if (url.includes('/timeline?limit=100')) {
+        timelineCalls += 1
+        if (timelineCalls === 1) return new Response(JSON.stringify({ items: [], page: { hasMore: false } }))
+        if (timelineCalls === 2) return new Response('', { status: 503, headers: { 'Retry-After': '1' } })
+        return new Response(JSON.stringify({ items: [questionCanonicalItem('question-1')], page: { hasMore: false } }))
+      }
+      if (url.includes('/events')) return new Response(body, { headers: { 'Content-Type': 'text/event-stream' } })
+      throw new Error('unexpected timeline request')
+    })
+
+    let pending: Promise<void> | null = null
+    try {
+      pending = streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(state.connection).toBe('connected')
+      streamController?.enqueue(new TextEncoder().encode(sseEvent(questionStubEvent('1', 'question-1'))))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(timelineCalls).toBe(2)
+      expect(state.connection).toBe('connected')
+      await vi.advanceTimersByTimeAsync(999)
+      expect(timelineCalls).toBe(2)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(timelineCalls).toBe(3)
+      expect(state.itemsById['question-item-question-1']).toMatchObject({ type: 'question' })
+      expect(state.connection).toBe('connected')
+      controller.abort()
+      await pending
+    } finally {
+      controller.abort()
+      if (pending) await pending
+      vi.useRealTimers()
+    }
+  })
+
+  it('aborts an in-flight targeted retry when the main stream fails fatally', async () => {
+    const controller = new AbortController()
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
+    let timelineCalls = 0
+    let targetedSignal: AbortSignal | null = null
+    const body = new ReadableStream<Uint8Array>({ start: value => { streamController = value } }, { highWaterMark: 0 })
+    const dispatch = (action: TimelineAction) => {
+      if (action.type === 'event' && (action.event as { id?: string }).id === 'fatal-event') throw new Error('fatal reducer failure')
+    }
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input)
+      if (url.includes('/timeline?limit=100')) {
+        timelineCalls += 1
+        if (timelineCalls === 1) return new Response(JSON.stringify({ items: [], page: { hasMore: false } }))
+        targetedSignal = init?.signal as AbortSignal | null
+        return new Response('', { status: 429, headers: { 'Retry-After': '60' } })
+      }
+      if (url.includes('/events')) return new Response(body, { headers: { 'Content-Type': 'text/event-stream' } })
+      throw new Error('unexpected timeline request')
+    })
+
+    const pending = streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 })
+    await new Promise<void>(resolve => setTimeout(resolve, 0))
+    streamController?.enqueue(new TextEncoder().encode(sseEvent(questionStubEvent('1', 'question-1'))))
+    await new Promise<void>(resolve => setTimeout(resolve, 0))
+    expect(timelineCalls).toBe(2)
+    expect(targetedSignal?.aborted).toBe(false)
+    streamController?.enqueue(new TextEncoder().encode(`event: item.completed\ndata: ${durableEvent('2', 'fatal-event')}\n\n`))
+
+    await expect(pending).rejects.toThrow('fatal reducer failure')
+    expect(targetedSignal?.aborted).toBe(true)
+    controller.abort()
+  })
+
+  it('bounds targeted hydration queue growth and falls back to a full snapshot', async () => {
+    const controller = new AbortController()
+    let state: TimelineState = createTimelineState('session-1')
+    let hydrateCount = 0
+    const dispatch = (action: TimelineAction) => {
+      state = timelineReducer(state, action)
+      if (action.type === 'hydrate' && ++hydrateCount === 3) controller.abort()
+    }
+    const firstFrames = Array.from({ length: 65 }, (_, index) => sseEvent(questionStubEvent(String(index + 1), `question-${index + 1}`))).join('') +
+      sseEvent(questionStubEvent('66', 'question-66')).replace(/\n\n$/, '')
+    let timelineCalls = 0
+    let eventCalls = 0
+    let snapshotCalls = 0
+    const targetedSignals: AbortSignal[] = []
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input)
+      if (url.includes('/timeline?limit=100')) {
+        timelineCalls += 1
+        if (init?.signal !== controller.signal) {
+          targetedSignals.push(init?.signal as AbortSignal)
+          if (targetedSignals.length === 1) return new Response('', { status: 429, headers: { 'Retry-After': '60' } })
+          return new Response(JSON.stringify({ items: Array.from({ length: 130 }, (_, index) => questionCanonicalItem(`question-${index + 1}`)), page: { hasMore: false } }))
+        }
+        snapshotCalls += 1
+        if (snapshotCalls === 1) return new Response(JSON.stringify({ items: [], page: { hasMore: false } }))
+        const lastQuestion = snapshotCalls === 2 ? 65 : 130
+        const items = Array.from({ length: lastQuestion }, (_, index) => questionCanonicalItem(`question-${index + 1}`))
+        return new Response(JSON.stringify({ items, page: { hasMore: false } }))
+      }
+      if (url.includes('/events')) {
+        eventCalls += 1
+        const frames = eventCalls === 1
+          ? firstFrames
+          : Array.from({ length: 65 }, (_, index) => sseEvent(questionStubEvent(String(index + 66), `question-${index + 66}`))).join('')
+        return new Response(streamFrom(frames), { headers: { 'Content-Type': 'text/event-stream' } })
+      }
+      throw new Error('unexpected timeline request')
+    })
+
+    await streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 })
+
+    expect(timelineCalls).toBe(5)
+    expect(eventCalls).toBe(2)
+    expect(targetedSignals).toHaveLength(2)
+    expect(targetedSignals.every(signal => signal.aborted)).toBe(true)
+    expect(state.snapshotRequired).toBe(false)
+    expect(state.lastSequence).toBe('130')
+    expect(state.itemsById['question-item-question-1']).toMatchObject({ type: 'question' })
+    expect(state.itemsById['question-item-question-130']).toMatchObject({ type: 'question' })
+  })
+
+  it('stops automatic retries and reports a Retry-After beyond the recovery window', async () => {
+    const controller = new AbortController()
+    const actions: string[] = []
+    const dispatch = (action: TimelineAction) => actions.push(action.type)
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
+      .mockResolvedValueOnce(new Response('', { status: 429, headers: { 'Retry-After': '301' } }))
+
+    await expect(streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 }))
+      .rejects.toThrow('exceeds 5 minutes')
+
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(actions).toContain('disconnected')
+  })
+
+  it('fails and reports a non-retryable session response instead of reconnecting', async () => {
+    const controller = new AbortController()
+    const actions: string[] = []
+    const dispatch = (action: TimelineAction) => actions.push(action.type)
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
+      .mockResolvedValueOnce(new Response('', { status: 401 }))
+
+    await expect(streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 }))
+      .rejects.toThrow('Session stream failed (401)')
+
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(actions).toEqual(['hydrate', 'disconnected'])
+  })
+
+  it.each([501, 505])('does not retry unsupported HTTP %i responses', async status => {
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
+      .mockResolvedValueOnce(new Response('', { status }))
+
+    await expect(streamAgentTimeline({ sessionId: 'session-1', dispatch: () => undefined, fetcher, retryDelayMs: 0 }))
+      .rejects.toThrow(`Session stream failed (${status})`)
+
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  })
+
+  it('fails fast on an unknown fetch exception instead of treating it as a network outage', async () => {
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
+      .mockRejectedValueOnce(new Error('programming error'))
+
+    await expect(streamAgentTimeline({ sessionId: 'session-1', dispatch: () => undefined, fetcher, retryDelayMs: 0 }))
+      .rejects.toThrow('programming error')
+
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps overflow snapshot recovery pending until transient hydration failure clears', async () => {
+    const controller = new AbortController()
+    let state: TimelineState = createTimelineState('session-1')
+    let connected = 0
+    let pendingSnapshots = 0
+    const overflow = JSON.stringify({
+      schemaVersion: 'agent-harness.v2', id: 'overflow-1', sessionId: 'session-1', turnId: 'turn-1', itemId: null, taskId: null,
+      type: 'stream.overflow', actor: 'system', sequence: null, payload: { snapshotRequired: true },
+    })
+    const dispatch = (action: TimelineAction) => {
+      state = timelineReducer(state, action)
+      if (action.type === 'disconnected' && state.snapshotRequired) pendingSnapshots++
+      if (action.type === 'connected' && ++connected === 2) controller.abort()
+    }
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
+      .mockResolvedValueOnce(new Response(streamFrom(`event: stream.overflow\ndata: ${overflow}\n\n`), { headers: { 'Content-Type': 'text/event-stream' } }))
+      .mockResolvedValueOnce(new Response('', { status: 503 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [item('snapshot-item')], page: { hasMore: false } })))
+      .mockResolvedValueOnce(new Response(streamFrom(''), { headers: { 'Content-Type': 'text/event-stream' } }))
+
+    await streamAgentTimeline({ sessionId: 'session-1', dispatch, fetcher, signal: controller.signal, retryDelayMs: 0 })
+
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+      '/api/agent/sessions/session-1/timeline?limit=100', '/api/agent/sessions/session-1/events',
+      '/api/agent/sessions/session-1/timeline?limit=100', '/api/agent/sessions/session-1/timeline?limit=100',
+      '/api/agent/sessions/session-1/events?afterSequence=0',
+    ])
+    expect(pendingSnapshots).toBe(2)
+    expect(state.snapshotRequired).toBe(false)
+    expect(state.itemsById['snapshot-item']).toBeDefined()
+  })
+
+  it('keeps a selected V2 stream protocol failure fatal after a successful connection', async () => {
+    const controller = new AbortController()
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], page: { hasMore: false } })))
+      .mockResolvedValueOnce(new Response(streamFrom(''), { headers: { 'Content-Type': 'text/event-stream' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ events: [] })))
+
+    await expect(streamAgentTimeline({ sessionId: 'session-1', dispatch: () => undefined, fetcher, signal: controller.signal, retryDelayMs: 0 }))
+      .rejects.toThrow('Session stream protocol changed during reconnect')
+
+    expect(fetcher).toHaveBeenCalledTimes(3)
   })
 })

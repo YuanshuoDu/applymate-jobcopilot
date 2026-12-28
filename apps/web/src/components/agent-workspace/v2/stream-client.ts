@@ -4,33 +4,20 @@ import { normalizeTimelineEvent, type TimelineAction } from './timeline-reducer'
 import { createQuestionHydrationPump, filterQuestionHydrationValues, hydrateFinalItemFromResponse, type FinalItemHydrationTarget } from './question-hydration'
 import { hasAllTimelineTargetItems, sortTimelineTailEvents } from './timeline-hydration-order'
 import { getFinalAnswerDiagnostics, isRecord, observeFinalTurnCompleted, type FinalItemHydrationDiagnostic } from './timeline-reducer-utils'
+import { createReconnectState, fetchTimelineResponse, isNetworkFailure, parseTimelineResponse, readSseBody, responseFailure, SseReadNetworkFailure, TimelineRequestFailure, waitBeforeReconnect, type ReconnectState } from './stream-reconnect'
 
-interface TimelinePageResponse {
-  items?: unknown[]
-  page?: { hasMore?: boolean; nextCursor?: string | null }
-  agenda?: unknown
-  agendas?: unknown[]
-  steeringMarkers?: unknown[]
-  approvalEvents?: unknown[]
-}
+interface TimelinePageResponse { items?: unknown[]; page?: { hasMore?: boolean; nextCursor?: string | null }; agenda?: unknown; agendas?: unknown[]; steeringMarkers?: unknown[]; approvalEvents?: unknown[] }
 
 export interface TimelineStreamClientOptions {
-  sessionId: string
-  dispatch: (action: TimelineAction) => void
-  signal?: AbortSignal
-  fetcher?: typeof fetch
-  retryDelayMs?: number
-  pageSize?: number
-  onConnected?: () => void
-  onLegacyEvents?: (events: unknown[]) => void
+  sessionId: string; dispatch: (action: TimelineAction) => void; signal?: AbortSignal; fetcher?: typeof fetch
+  retryDelayMs?: number; pageSize?: number; onConnected?: () => void; onLegacyEvents?: (events: unknown[]) => void
 }
 
 const DEFAULT_RETRY_DELAY_MS = 250
 const DEFAULT_PAGE_SIZE = 100
-type TimelineHydrationOptions = Pick<TimelineStreamClientOptions, 'sessionId' | 'dispatch' | 'signal' | 'fetcher' | 'pageSize'> & {
-  targetItemIds?: readonly string[]
-  finalItemTarget?: FinalItemHydrationTarget
-}
+const MAX_TARGETED_HYDRATION_EVENTS_PER_STREAM = 64
+
+type TimelineHydrationOptions = Pick<TimelineStreamClientOptions, 'sessionId' | 'dispatch' | 'signal' | 'fetcher' | 'pageSize'> & { targetItemIds?: readonly string[]; finalItemTarget?: FinalItemHydrationTarget }
 
 /** Hydrates the canonical item projection before a live stream is attached. */
 export async function hydrateTimeline(options: TimelineHydrationOptions): Promise<void> {
@@ -41,19 +28,20 @@ export async function hydrateTimeline(options: TimelineHydrationOptions): Promis
       jsonParsed: false, itemCountCategory: 'unavailable', itemAccepted: false, projectionAccepted: false, replayDispatched: false }
     const query = new URLSearchParams({ itemId: options.finalItemTarget.itemId })
     let response: Response
-    try { response = await fetcher(`/api/agent/sessions/${encodeURIComponent(options.sessionId)}/timeline?${query}`, { signal: options.signal }) }
+    try { response = await fetchTimelineResponse(fetcher, `/api/agent/sessions/${encodeURIComponent(options.sessionId)}/timeline?${query}`, options.signal) }
     catch (error) { diagnostics?.recordFinalItemHydration(summary); throw error }
     summary.responseReceived = true
     summary.responseCategory = response.ok ? 'ok' : 'non_ok'
-    if (!response.ok) { diagnostics?.recordFinalItemHydration(summary); throw new Error(`Timeline restore failed (${response.status})`) }
+    if (!response.ok) { diagnostics?.recordFinalItemHydration(summary); throw responseFailure(response, 'Timeline restore failed') }
     let page: TimelinePageResponse
-    try { page = await response.json() as TimelinePageResponse }
+    try { page = await parseTimelineResponse<TimelinePageResponse>(response, options.signal) }
     catch (error) { diagnostics?.recordFinalItemHydration(summary); throw error }
     summary.jsonParsed = true
     summary.itemCountCategory = Array.isArray(page.items) ? page.items.length === 0 ? 'zero' : page.items.length === 1 ? 'one' : 'many' : 'unavailable'
     if (options.signal?.aborted) { diagnostics?.recordFinalItemHydration(summary); return }
     let projectionAccepted = false
     const item = await hydrateFinalItemFromResponse(page.items, options.finalItemTarget, options.sessionId, () => { projectionAccepted = true })
+    if (options.signal?.aborted) { diagnostics?.recordFinalItemHydration(summary); return }
     summary.itemAccepted = Boolean(item)
     summary.projectionAccepted = projectionAccepted
     if (item) { options.dispatch({ type: 'replay', items: [item] }); summary.replayDispatched = true }
@@ -70,9 +58,9 @@ export async function hydrateTimeline(options: TimelineHydrationOptions): Promis
   do {
     const query = new URLSearchParams({ limit: String(options.pageSize ?? DEFAULT_PAGE_SIZE) })
     if (cursor) query.set('cursor', cursor)
-    const response = await fetcher(`/api/agent/sessions/${encodeURIComponent(options.sessionId)}/timeline?${query}`, { signal: options.signal })
-    if (!response.ok) throw new Error(`Timeline restore failed (${response.status})`)
-    const page = await response.json() as TimelinePageResponse
+    const response = await fetchTimelineResponse(fetcher, `/api/agent/sessions/${encodeURIComponent(options.sessionId)}/timeline?${query}`, options.signal)
+    if (!response.ok) throw responseFailure(response, 'Timeline restore failed')
+    const page = await parseTimelineResponse<TimelinePageResponse>(response, options.signal)
     if (Array.isArray(page.items)) items.push(...page.items)
     if (cursor === null && page.agenda !== undefined && page.agenda !== null) agenda = page.agenda
     if (cursor === null && Array.isArray(page.agendas)) agendas = page.agendas
@@ -97,19 +85,26 @@ export async function hydrateTimeline(options: TimelineHydrationOptions): Promis
 export async function streamAgentTimeline(options: TimelineStreamClientOptions): Promise<void> {
   const fetcher = options.fetcher ?? fetch
   const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS
+  const reconnectState = createReconnectState()
+  const questionReconnectState = createReconnectState()
   let afterSequence = BigInt(0)
+  let targetedHydrationEvents = 0
   let selectedV2 = false
   let connected = false
+  let questionAbortController = new AbortController()
+  const abortQuestionHydration = () => questionAbortController.abort()
+  if (options.signal?.aborted) abortQuestionHydration()
+  else options.signal?.addEventListener('abort', abortQuestionHydration, { once: true })
   const questionHydration = createQuestionHydrationPump({
     sessionId: options.sessionId,
-    signal: options.signal,
-    hydrate: targetItemIds => hydrateTimeline({ ...options, targetItemIds }),
-    hydrateFinalItem: target => hydrateTimeline({ ...options, finalItemTarget: target }),
+    signal: questionAbortController.signal,
+    hydrate: targetItemIds => hydrateWithReconnect({ ...options, signal: questionAbortController.signal, targetItemIds }, retryDelayMs, questionReconnectState, false),
+    hydrateFinalItem: target => hydrateWithReconnect({ ...options, signal: questionAbortController.signal, finalItemTarget: target }, retryDelayMs, questionReconnectState, false),
   })
 
-  await hydrateTimeline(options)
-
-  while (!options.signal?.aborted) {
+  try {
+    await hydrateWithReconnect(options, retryDelayMs, reconnectState)
+    while (!options.signal?.aborted) {
     questionHydration.pump()
     const path = `/api/agent/sessions/${encodeURIComponent(options.sessionId)}/events`
     const url = selectedV2 ? `${path}?afterSequence=${afterSequence.toString()}` : path
@@ -120,18 +115,39 @@ export async function streamAgentTimeline(options: TimelineStreamClientOptions):
       if (options.signal?.aborted || isAbort(error)) return
       connected = false
       options.dispatch({ type: 'disconnected' })
-      await delay(retryDelayMs, options.signal)
+      if (!isNetworkFailure(error)) throw error
+      await waitBeforeReconnect(reconnectState, retryDelayMs, options.signal)
       continue
     }
-    if (!response.ok) throw new Error(`Session stream failed (${response.status})`)
+    if (!response.ok) {
+      const failure = responseFailure(response, 'Session stream failed')
+      connected = false
+      options.dispatch({ type: 'disconnected' })
+      if (!failure.retryable) throw failure
+      await waitBeforeReconnect(reconnectState, retryDelayMs, options.signal, failure.retryAfterMs)
+      continue
+    }
     if (!isEventStream(response)) {
-      if (selectedV2) throw new Error('Session stream protocol changed during reconnect')
+      if (selectedV2) {
+        connected = false
+        options.dispatch({ type: 'disconnected' })
+        throw new Error('Session stream protocol changed during reconnect')
+      }
       if (!connected) {
         connected = true
         options.dispatch({ type: 'connected' })
         options.onConnected?.()
       }
-      const body = await response.json() as { events?: unknown[] }
+      let body: { events?: unknown[] }
+      try { body = await response.json() as { events?: unknown[] } }
+      catch (error) {
+        if (options.signal?.aborted || isAbort(error)) return
+        connected = false
+        options.dispatch({ type: 'disconnected' })
+        if (!isNetworkFailure(error)) throw error
+        await waitBeforeReconnect(reconnectState, retryDelayMs, options.signal)
+        continue
+      }
       const events = Array.isArray(body.events) ? body.events : []
       for (const event of events) {
         options.dispatch({ type: 'legacy', event })
@@ -145,100 +161,83 @@ export async function streamAgentTimeline(options: TimelineStreamClientOptions):
       options.dispatch({ type: 'connected' })
       options.onConnected?.()
     }
-    if (!response.body) throw new Error('Session event stream has no body')
-
-    let ended = false
+    if (!response.body) {
+      connected = false
+      options.dispatch({ type: 'disconnected' })
+      throw new Error('Session event stream has no body')
+    }
+    const connectedAt = Date.now()
     let snapshotRequired = false
     try {
       await readSseBody(response.body, frame => {
         const event = normalizeTimelineEvent(frame.data)
         observeFinalTurnCompleted(frame.event, frame.data, event, options.sessionId)
         if (!event || event.sessionId !== options.sessionId) return
-        if (event.sequence !== null) {
-          const sequence = BigInt(event.sequence)
-          if (sequence <= afterSequence) return
-          afterSequence = sequence
-        }
+        const sequence = event.sequence === null ? null : BigInt(event.sequence)
+        if (sequence !== null && sequence <= afterSequence) return
         if (event.type === 'stream.overflow') {
           snapshotRequired = true
           options.dispatch({ type: 'snapshot-required' })
         } else {
           options.dispatch(event.kind ? { type: 'delta', delta: event } : { type: 'event', event })
+        }
+        if (sequence !== null) afterSequence = sequence
+        const questionCandidate = event.type === 'item.started' && event.actor === 'orchestrator' &&
+          isRecord(event.payload) && event.payload.waitKind === 'question'
+        const finalCandidate = event.type === 'turn.completed'
+        if (questionCandidate || finalCandidate) {
+          if (targetedHydrationEvents >= MAX_TARGETED_HYDRATION_EVENTS_PER_STREAM) {
+            snapshotRequired = true
+            options.dispatch({ type: 'snapshot-required' })
+            return false
+          }
+          targetedHydrationEvents += 1
           questionHydration.request(frame.data)
         }
+        return true
       }, options.signal)
-    } finally {
-      ended = true
+    } catch (error) {
+      if (options.signal?.aborted || isAbort(error)) return
+      if (!(error instanceof SseReadNetworkFailure)) {
+        connected = false
+        options.dispatch({ type: 'disconnected' })
+        throw error
+      }
     }
-    while (questionHydration.current()) await questionHydration.current()
-    if (snapshotRequired && !options.signal?.aborted) await hydrateTimeline(options)
-    if (ended && !options.signal?.aborted) {
+    if (!options.signal?.aborted) {
       connected = false
       options.dispatch({ type: 'disconnected' })
-      await delay(retryDelayMs, options.signal)
+      if (snapshotRequired) {
+        await hydrateWithReconnect(options, retryDelayMs, reconnectState)
+        if (!options.signal?.aborted) {
+          questionAbortController.abort()
+          questionAbortController = new AbortController()
+          if (options.signal?.aborted) questionAbortController.abort()
+          questionHydration.resetAfterSnapshot(questionAbortController.signal)
+          targetedHydrationEvents = 0
+        }
+      }
+      if (!options.signal?.aborted) await waitBeforeReconnect(reconnectState, retryDelayMs, options.signal, undefined, connectedAt)
     }
-  }
-}
-
-function isEventStream(response: Response): boolean {
-  return response.headers.get('content-type')?.toLowerCase().includes('text/event-stream') === true
-}
-
-interface SseFrame { event: string; id: string | null; data: unknown }
-
-async function readSseBody(body: ReadableStream<Uint8Array>, onFrame: (frame: SseFrame) => void, signal?: AbortSignal): Promise<void> {
-  const reader = body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let event = ''
-  let id: string | null = null
-  let data: string[] = []
-  const flush = () => {
-    if (!data.length) return
-    try { onFrame({ event, id, data: JSON.parse(data.join('\n')) as unknown }) } catch { /* Malformed frames are ignored. */ }
-    event = ''
-    id = null
-    data = []
-  }
-  const process = (raw: string) => {
-    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
-    if (!line) return flush()
-    if (line.startsWith(':')) return
-    const separator = line.indexOf(':')
-    const field = separator < 0 ? line : line.slice(0, separator)
-    const value = separator < 0 ? '' : line.slice(separator + 1).replace(/^ /, '')
-    if (field === 'event') event = value
-    else if (field === 'id') id = value
-    else if (field === 'data') data.push(value)
-  }
-  const cancel = () => { void reader.cancel().catch(() => undefined) }
-  signal?.addEventListener('abort', cancel, { once: true })
-  try {
-    while (!signal?.aborted) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split('\n')
-      buffer = lines.pop() ?? ''
-      lines.forEach(process)
     }
-    buffer += decoder.decode()
-    if (buffer) process(buffer)
-    flush()
   } finally {
-    signal?.removeEventListener('abort', cancel)
-    reader.releaseLock()
+    options.signal?.removeEventListener('abort', abortQuestionHydration)
+    questionAbortController.abort()
   }
 }
-
-function isAbort(value: unknown): boolean {
-  return value instanceof Error && value.name === 'AbortError'
+async function hydrateWithReconnect(options: TimelineHydrationOptions, retryDelayMs: number, state: ReconnectState,
+  reportConnection = true): Promise<void> {
+  while (!options.signal?.aborted) {
+    try { await hydrateTimeline(options); return }
+    catch (error) {
+      if (options.signal?.aborted || isAbort(error)) return
+      const failure = error instanceof TimelineRequestFailure ? error : null
+      if (reportConnection) options.dispatch({ type: 'disconnected' })
+      if (!failure?.retryable) throw error
+      await waitBeforeReconnect(state, retryDelayMs, options.signal, failure.retryAfterMs)
+    }
+  }
 }
+function isEventStream(response: Response): boolean { return response.headers.get('content-type')?.toLowerCase().includes('text/event-stream') === true }
 
-async function delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
-  if (milliseconds <= 0 || signal?.aborted) return
-  await new Promise<void>(resolve => {
-    const timer = setTimeout(resolve, milliseconds)
-    signal?.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
-  })
-}
+function isAbort(value: unknown): boolean { return value instanceof Error && value.name === 'AbortError' }

@@ -22,6 +22,7 @@ export interface QuestionHydrationPump {
   request(value: unknown): void
   pump(): void
   current(): Promise<void> | null
+  resetAfterSnapshot(signal?: AbortSignal): void
 }
 
 /** Queues strict live question stubs behind one targeted canonical snapshot request. */
@@ -30,53 +31,61 @@ export function createQuestionHydrationPump(options: QuestionHydrationPumpOption
   let scheduled = false
   let finalOnlyPending = false
   let resumeQuestionsAfterFinalOnly = false
+  let snapshotGeneration = 0
+  let activeSignal = options.signal
   const pending = new Set<string>()
   const pendingFinal = new Map<string, FinalItemHydrationTarget>()
   const seenFinalItemIds = new Set<string>()
 
-  const hydrateFinalBatch = async (batch: readonly FinalItemHydrationTarget[]): Promise<void> => {
+  const hydrateFinalBatch = async (batch: readonly FinalItemHydrationTarget[], generation: number): Promise<void> => {
     for (const target of batch) {
-      if (options.signal?.aborted) break
+      if (activeSignal?.aborted || generation !== snapshotGeneration) break
       try { await options.hydrateFinalItem?.(target) } catch { /* A final item is scheduled at most once. */ }
     }
   }
 
-  const drainFinalOnly = (): void => {
-    if (scheduled || current || pendingFinal.size === 0 || options.signal?.aborted) return
+  const drainFinalOnly = (generationToResume = snapshotGeneration): void => {
+    if (scheduled || current || pendingFinal.size === 0 || activeSignal?.aborted) return
     finalOnlyPending = true
     scheduled = true
     queueMicrotask(() => {
       scheduled = false
-      if (current || pendingFinal.size === 0 || options.signal?.aborted) {
+      if (current || pendingFinal.size === 0 || activeSignal?.aborted) {
         finalOnlyPending = false
+        if (generationToResume !== snapshotGeneration && !activeSignal?.aborted) {
+          resumeQuestionsAfterFinalOnly = false
+          pump()
+        }
         return
       }
       const batch = [...pendingFinal.values()]
       pendingFinal.clear()
+      const generation = snapshotGeneration
       current = (async () => {
-        await hydrateFinalBatch(batch)
+        await hydrateFinalBatch(batch, generation)
         current = null
-        if (pendingFinal.size > 0) drainFinalOnly()
+        if (pendingFinal.size > 0) drainFinalOnly(generationToResume)
         else {
           finalOnlyPending = false
-          const resumeQuestions = resumeQuestionsAfterFinalOnly && !options.signal?.aborted
+          const resumeQuestions = resumeQuestionsAfterFinalOnly && !activeSignal?.aborted
           resumeQuestionsAfterFinalOnly = false
-          if (resumeQuestions) pump()
+          if (resumeQuestions || generationToResume !== snapshotGeneration || generation !== snapshotGeneration) pump()
         }
       })()
     })
   }
 
   const pump = (): void => {
-    if (scheduled || current || (pending.size === 0 && pendingFinal.size === 0) || options.signal?.aborted) return
+    if (scheduled || current || (pending.size === 0 && pendingFinal.size === 0) || activeSignal?.aborted) return
     scheduled = true
     queueMicrotask(() => {
       scheduled = false
-      if (current || (pending.size === 0 && pendingFinal.size === 0) || options.signal?.aborted) return
+      if (current || (pending.size === 0 && pendingFinal.size === 0) || activeSignal?.aborted) return
       const batch = new Set(pending)
       pending.clear()
       const finalBatch = [...pendingFinal.values()]
       pendingFinal.clear()
+      const generation = snapshotGeneration
       let failed = false
       current = (async () => {
         if (batch.size > 0) {
@@ -84,13 +93,13 @@ export function createQuestionHydrationPump(options: QuestionHydrationPumpOption
             await options.hydrate([...batch].map(itemIdFromKey))
           } catch {
             failed = true
-            for (const key of batch) pending.add(key)
+            if (generation === snapshotGeneration) for (const key of batch) pending.add(key)
           }
         }
-        if (finalBatch.length > 0) await hydrateFinalBatch(finalBatch)
+        if (finalBatch.length > 0) await hydrateFinalBatch(finalBatch, generation)
         current = null
-        if (!failed) pump()
-        else if (pendingFinal.size > 0) drainFinalOnly()
+        if (!failed || generation !== snapshotGeneration) pump()
+        else if (pendingFinal.size > 0) drainFinalOnly(generation)
       })()
     })
   }
@@ -115,6 +124,15 @@ export function createQuestionHydrationPump(options: QuestionHydrationPumpOption
     },
     pump,
     current: () => current,
+    resetAfterSnapshot(signal?: AbortSignal): void {
+      activeSignal = signal ?? options.signal
+      snapshotGeneration += 1
+      pending.clear()
+      pendingFinal.clear()
+      seenFinalItemIds.clear()
+      finalOnlyPending = false
+      resumeQuestionsAfterFinalOnly = false
+    },
   }
 }
 

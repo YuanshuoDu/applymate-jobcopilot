@@ -69,6 +69,8 @@ export function useAgentTimeline(sessionId: string | null): AgentTimelineSnapsho
       if (!controller.signal.aborted) setRestoring(false)
     }).catch(reason => {
       if (controller.signal.aborted) return
+      controller.abort()
+      setState(current => timelineReducer(current, { type: 'disconnected' }))
       setRestoring(false)
       setError(reason instanceof Error ? reason.message : 'Timeline stream failed')
     })

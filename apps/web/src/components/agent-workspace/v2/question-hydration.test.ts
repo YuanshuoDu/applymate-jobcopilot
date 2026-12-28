@@ -102,6 +102,46 @@ describe('question hydration pump', () => {
     expect(hydrate.mock.calls[1]?.[0]).toEqual(['item-three'])
   })
 
+  it('resets queued and seen targets after a successful full snapshot without reviving stale work', async () => {
+    const first = deferred<void>()
+    const hydrate = vi.fn<(itemIds: readonly string[]) => Promise<void>>()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(undefined)
+    const pump = createQuestionHydrationPump({ sessionId: 'session-1', hydrate })
+
+    pump.request(questionStub('old'))
+    await Promise.resolve()
+    const firstRun = pump.current()
+    expect(hydrate).toHaveBeenCalledWith(['item-old'])
+
+    pump.resetAfterSnapshot()
+    pump.request(questionStub('new'))
+    first.reject(new Error('stale targeted request failed'))
+    if (firstRun) await firstRun
+    pump.pump()
+    await Promise.resolve()
+    const nextRun = pump.current()
+    if (nextRun) await nextRun
+
+    expect(hydrate.mock.calls.map(([ids]) => ids)).toEqual([['item-old'], ['item-new']])
+
+    const hydrateFinalItem = vi.fn<(target: FinalItemHydrationTarget) => Promise<void>>().mockResolvedValue(undefined)
+    const finalHydrate = vi.fn<(itemIds: readonly string[]) => Promise<void>>().mockResolvedValue(undefined)
+    const finalPump = createQuestionHydrationPump({ sessionId: 'session-1', hydrate: finalHydrate, hydrateFinalItem })
+    finalPump.request(finalStub())
+    await Promise.resolve()
+    const initialFinalRun = finalPump.current()
+    if (initialFinalRun) await initialFinalRun
+    expect(hydrateFinalItem).toHaveBeenCalledOnce()
+    finalPump.resetAfterSnapshot()
+    finalPump.request(finalStub({ sequence: '3' }))
+    await Promise.resolve()
+    const resetFinalRun = finalPump.current()
+    if (resetFinalRun) await resetFinalRun
+    expect(hydrateFinalItem).toHaveBeenCalledTimes(2)
+    expect(hydrateFinalItem).toHaveBeenCalledWith({ itemId: 'turn:turn-1:item:final:step-1', turnId: 'turn-1' })
+  })
+
   it('does not start or dispatch work after the stream signal is aborted', async () => {
     const controller = new AbortController()
     const hydrate = vi.fn<(itemIds: readonly string[]) => Promise<void>>().mockResolvedValue(undefined)
@@ -191,6 +231,78 @@ describe('question hydration pump', () => {
     expect(hydrate).toHaveBeenCalledTimes(1)
     expect(hydrateFinalItem).toHaveBeenCalledTimes(1)
     expect(hydrateFinalItem).toHaveBeenCalledWith({ itemId: 'turn:turn-1:item:final:step-1', turnId: 'turn-1' })
+  })
+
+  it('resumes new-generation questions when an old final-only drain settles', async () => {
+    const oldQuestion = deferred<void>()
+    const oldFinal = deferred<void>()
+    const finalStarted = deferred<void>()
+    const oldController = new AbortController()
+    const nextController = new AbortController()
+    const hydrate = vi.fn<(itemIds: readonly string[]) => Promise<void>>()
+      .mockReturnValueOnce(oldQuestion.promise)
+      .mockResolvedValueOnce(undefined)
+    const hydrateFinalItem = vi.fn<(target: FinalItemHydrationTarget) => Promise<void>>(() => {
+      finalStarted.resolve()
+      return oldFinal.promise
+    })
+    const pump = createQuestionHydrationPump({ sessionId: 'session-1', signal: oldController.signal, hydrate, hydrateFinalItem })
+
+    pump.request(questionStub('old'))
+    await Promise.resolve()
+    const questionRun = pump.current()
+    pump.request(finalStub())
+    oldQuestion.reject(new Error('old question hydration failed'))
+    if (questionRun) await questionRun
+    await finalStarted.promise
+    const finalRun = pump.current()
+
+    oldController.abort()
+    pump.resetAfterSnapshot(nextController.signal)
+    pump.request(questionStub('new'))
+    expect(hydrate).toHaveBeenCalledTimes(1)
+    oldFinal.resolve()
+    if (finalRun) await finalRun
+    await Promise.resolve()
+    const newRun = pump.current()
+    if (newRun) await newRun
+
+    expect(hydrate.mock.calls.map(([ids]) => ids)).toEqual([['item-old'], ['item-new']])
+    expect(hydrateFinalItem).toHaveBeenCalledOnce()
+  })
+
+  it('resumes a new-generation question when a scheduled final-only drain finds its queue reset', async () => {
+    const question = deferred<void>()
+    const hydrate = vi.fn<(itemIds: readonly string[]) => Promise<void>>()
+      .mockReturnValueOnce(question.promise)
+      .mockResolvedValueOnce(undefined)
+    const hydrateFinalItem = vi.fn<(target: FinalItemHydrationTarget) => Promise<void>>().mockResolvedValue(undefined)
+    const pump = createQuestionHydrationPump({ sessionId: 'session-1', hydrate, hydrateFinalItem })
+
+    pump.request(questionStub('old'))
+    await Promise.resolve()
+    const questionRun = pump.current()
+    pump.request(finalStub())
+    const queuedMicrotasks: Array<() => void> = []
+    vi.stubGlobal('queueMicrotask', (callback: () => void) => { queuedMicrotasks.push(callback) })
+    try {
+      question.reject(new Error('old question hydration failed'))
+      if (questionRun) await questionRun
+      expect(queuedMicrotasks).toHaveLength(1)
+
+      pump.resetAfterSnapshot(new AbortController().signal)
+      pump.request(questionStub('new'))
+      queuedMicrotasks.shift()?.()
+      expect(queuedMicrotasks).toHaveLength(1)
+      queuedMicrotasks.shift()?.()
+      const newRun = pump.current()
+      if (newRun) await newRun
+
+      expect(hydrate.mock.calls.map(([ids]) => ids)).toEqual([['item-old'], ['item-new']])
+      expect(hydrateFinalItem).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('resumes question batching after a new question arrives during a final-only drain', async () => {
