@@ -162,7 +162,7 @@ async function outboxCount(sessionId: string): Promise<number> {
   return Number(rows.rows[0]?.count ?? 0)
 }
 type RouteDiagnosticCase = "owner" | "foreign" | "damaged" | "instruction_origin"
-async function routeGet(userId: string, sessionId: string, caseName: RouteDiagnosticCase): Promise<Response> {
+async function routeGet(userId: string, sessionId: string, caseName: RouteDiagnosticCase, v2 = false): Promise<Response> {
   routeMocks.state.userId = userId
   routeMocks.state.requireAuth.mockResolvedValue({ userId })
   const { GET } = await import("../../../app/api/agent/sessions/[id]/persona-memory/route")
@@ -170,7 +170,7 @@ async function routeGet(userId: string, sessionId: string, caseName: RouteDiagno
     sharedDatabaseAssigned: routeMocks.state.database !== undefined && routeMocks.state.database !== null,
     proxyTransactionIsFunction: typeof Reflect.get(routeMocks.databaseProxy, "$transaction") === "function", prismaTransactionIsFunction: typeof prisma.$transaction === "function" }))
   try {
-    const response = await GET(new Request(`http://localhost/api/agent/sessions/${sessionId}/persona-memory`) as never,
+    const response = await GET(new Request(`http://localhost/api/agent/sessions/${sessionId}/persona-memory${v2 ? "?projection=v2" : ""}`) as never,
       { params: Promise.resolve({ id: sessionId }) })
     if (typeof Reflect.get(routeMocks.databaseProxy, "$transaction") !== "function") report(true)
     return response
@@ -267,7 +267,12 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
     const response = await routeGet(userId, sessionId, "owner")
     expect(response.status).toBe(200)
     expect(response.headers.get("Cache-Control")).toBe("private, no-store")
-    await expect(response.json()).resolves.toEqual({ snapshot: first })
+    expect(first.kind).toBe("captured")
+    if (first.kind !== "captured") throw new Error("Expected captured snapshot")
+    await expect(response.json()).resolves.toEqual({ snapshot: { kind: first.kind, capturedAt: first.capturedAt, facts: first.facts } })
+    const responseV2 = await routeGet(userId, sessionId, "owner", true)
+    expect(responseV2.status).toBe(200)
+    await expect(responseV2.json()).resolves.toEqual({ snapshot: first })
     const foreignResponse = await routeGet(foreignUserId, sessionId, "foreign")
     expect(foreignResponse.status).toBe(404)
     expect(foreignResponse.headers.get("Cache-Control")).toBe("private, no-store")
@@ -308,7 +313,10 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
     expect(JSON.stringify(written)).not.toContain(mailbox.messageId)
 
     const first = await readObjectivePlanningPersonaSnapshot(prisma, { userId, sessionId })
-    expect(first).toMatchObject({ kind: "captured", facts: [], instructions: [
+    expect(first).toMatchObject({ kind: "captured", facts: expect.arrayContaining([
+      expect.objectContaining({ category: "planning_instruction", value: "Keep the plan practical." }),
+      expect.objectContaining({ category: "planning_instruction", value: "Check the plan detail." }),
+    ]), instructions: [
       { text: "Keep the plan practical.", origin: { kind: "verified", sourceKind: "agent_input", sourceSession: "current",
         sourceText: input.text } },
       { text: "Check the plan detail.", origin: { kind: "verified", sourceKind: "task_mailbox", sourceSession: "current",
@@ -324,6 +332,22 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
     expect(JSON.stringify(body)).not.toContain(input.inputId)
     expect(JSON.stringify(body)).not.toContain(mailbox.messageId)
     expect(JSON.stringify(body)).not.toContain(inputInstruction.id)
+    expect(body.snapshot).toMatchObject({ kind: "captured", facts: expect.arrayContaining([
+      expect.objectContaining({ category: "planning_instruction", value: "Keep the plan practical." }),
+      expect.objectContaining({ category: "planning_instruction", value: "Check the plan detail." }),
+    ]) })
+    expect(body.snapshot).not.toHaveProperty("instructions")
+    const responseV2 = await routeGet(userId, sessionId, "instruction_origin", true)
+    expect(responseV2.status).toBe(200)
+    const bodyV2 = await responseV2.json() as { snapshot: unknown }
+    expect(bodyV2.snapshot).toMatchObject({ kind: "captured", facts: [], instructions: [
+      { text: "Keep the plan practical.", origin: { kind: "verified", sourceKind: "agent_input" } },
+      { text: "Check the plan detail.", origin: { kind: "verified", sourceKind: "task_mailbox" } },
+    ] })
+    expect(JSON.stringify(bodyV2)).not.toContain(input.inputId)
+    expect(JSON.stringify(bodyV2)).not.toContain(mailbox.messageId)
+    expect(JSON.stringify(bodyV2)).not.toContain(inputInstruction.id)
+    expect(JSON.stringify(bodyV2)).not.toContain(mailboxInstruction.id)
 
     const edited = await editObjectivePlanningInstruction(prisma, userId, { instructionId: inputInstruction.id,
       expectedVersion: inputInstruction.version, text: "Changed after this Session was captured" })
