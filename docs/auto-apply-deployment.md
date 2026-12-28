@@ -195,10 +195,10 @@ Roll out the writer in stages.
    environment-variable view and check that the existing Worker `/healthz`
    endpoint remains healthy. Do not expose the flag value in logs or require a
    real-user Session to verify activation.
-5. Keep the protected disposable PostgreSQL Worker-to-Web snapshot test as
-   final release-verification evidence. It exercises the gate-on v2 source path
-   and Web readback with synthetic test data. This larger database/hand-off
-   validation can follow the rollout and does not add a staging approval-flow
+5. Before enabling the v2 writer, require the protected disposable PostgreSQL
+   Worker-to-Web snapshot test to pass on the exact candidate head. It exercises
+   the gate-on v2 source path and Web readback with synthetic test data. This
+   automated database/hand-off acceptance does not add a staging approval-flow
    rehearsal.
 
 To stop creating new v2 snapshots, unset the flag or set it to a value other
