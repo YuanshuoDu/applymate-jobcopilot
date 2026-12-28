@@ -77,7 +77,44 @@ describe("settled multipart test-only fixture barrier", () => {
     await expect(pending).resolves.toBe(result)
     expect(emit.mock.calls.map(call => call[0])).toEqual([
       "REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED", "REVIEWED_MULTIPART_TERMINAL_BARRIER_ARMED",
+      "REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED", "REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_COMPLETED",
       "REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD", "REVIEWED_MULTIPART_TERMINAL_ACK_RELEASED",
+    ])
+  })
+
+  it("reports only bounded runtime outcome categories without changing result or thrown error", async () => {
+    const emit = vi.fn(), fixture = createSettledMultipartFixtureSupport(emit), result = { status: "waiting_for_user" }
+    fixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify(scope)])
+    fixture.armTerminalFromCommands(["arm-reviewed-settled-terminal " + scope.fillTurnId])
+    const runtime = await fixture.wrapRuntimeFactory(async () => ({ execute: vi.fn(async () => result) }))({}, {})
+    await expect(runtime.execute({ lease: { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId } })).resolves.toBe(result)
+    expect(emit.mock.calls.map(call => call[0])).toEqual([
+      "REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED", "REVIEWED_MULTIPART_TERMINAL_BARRIER_ARMED",
+      "REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED", "REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_OTHER",
+    ])
+
+    const thrownEmit = vi.fn(), thrownFixture = createSettledMultipartFixtureSupport(thrownEmit), error = new Error("private runtime detail")
+    thrownFixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify(scope)])
+    thrownFixture.armTerminalFromCommands(["arm-reviewed-settled-terminal " + scope.fillTurnId])
+    const throwingRuntime = await thrownFixture.wrapRuntimeFactory(async () => ({ execute: vi.fn(async () => { throw error }) }))({}, {})
+    await expect(throwingRuntime.execute({ lease: { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId } })).rejects.toBe(error)
+    expect(thrownEmit.mock.calls.map(call => call[0])).toEqual([
+      "REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED", "REVIEWED_MULTIPART_TERMINAL_BARRIER_ARMED",
+      "REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED", "REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN",
+    ])
+  })
+
+  it("does not hold a completed result for a foreign lease and ignores diagnostic sink failures", async () => {
+    const emit = vi.fn((_code: string) => { throw new Error("diagnostic sink failure") }), fixture = createSettledMultipartFixtureSupport(emit)
+    expect(fixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify(scope)])).toBe(true)
+    expect(fixture.armTerminalFromCommands(["arm-reviewed-settled-terminal " + scope.fillTurnId])).toBe(true)
+    const result = { status: "completed" }, execute = vi.fn(async () => result)
+    const runtime = await fixture.wrapRuntimeFactory(async () => ({ execute }))({}, {})
+    await expect(runtime.execute({ lease: { userId: scope.userId, sessionId: scope.sessionId, turnId: "foreign-turn" } })).resolves.toBe(result)
+    expect(execute).toHaveBeenCalledOnce()
+    expect(emit.mock.calls.map(call => call[0])).toEqual([
+      "REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED", "REVIEWED_MULTIPART_TERMINAL_BARRIER_ARMED",
+      "REVIEWED_MULTIPART_TERMINAL_RUNTIME_SCOPE_MISMATCH",
     ])
   })
 })

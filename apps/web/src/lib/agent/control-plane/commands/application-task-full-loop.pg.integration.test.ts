@@ -503,6 +503,30 @@ async function waitLine(child: Child, expected: string, timeoutMs = 30_000): Pro
   throw new Error(`Fixture line ${expected} missing; child=${JSON.stringify(childSummary(child))}`)
 }
 
+const SETTLED_TERMINAL_DIAGNOSTIC_MARKERS = [
+  "REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED", "REVIEWED_MULTIPART_TERMINAL_RUNTIME_SCOPE_MISMATCH",
+  "REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_COMPLETED", "REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_OTHER",
+  "REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN", "REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD",
+] as const
+
+function settledTerminalDiagnostic(child: Child) {
+  return Object.fromEntries(SETTLED_TERMINAL_DIAGNOSTIC_MARKERS.map(marker => [marker, child.lines.filter(line => line === marker).length]))
+}
+
+describe("settled terminal acknowledgement diagnostics", () => {
+  it("counts only fixed marker lines", () => {
+    const child = { lines: [SETTLED_TERMINAL_DIAGNOSTIC_MARKERS[0], SETTLED_TERMINAL_DIAGNOSTIC_MARKERS[0], "raw fixture detail"] } as unknown as Child
+    expect(settledTerminalDiagnostic(child)).toEqual({
+      REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED: 2,
+      REVIEWED_MULTIPART_TERMINAL_RUNTIME_SCOPE_MISMATCH: 0,
+      REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_COMPLETED: 0,
+      REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_OTHER: 0,
+      REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN: 0,
+      REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD: 0,
+    })
+  })
+})
+
 async function waitExit(child: Child, timeoutMs: number): Promise<boolean> {
   if (exited(child)) return true
   return new Promise(resolveExit => {
@@ -3900,7 +3924,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
       await turns.resume()
       turnQueuePaused = false
       await waitLine(submitWorker, `TURN_JOB_ACTIVE ${resumedJobId} turnId=${fillTurnId}`, 30_000)
-      await waitLine(submitWorker, "REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD", 60_000)
+      try { await waitLine(submitWorker, "REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD", 60_000) }
+      catch {
+        throw new Error(`reviewed_settled_terminal_ack_timeout; markers=${JSON.stringify(settledTerminalDiagnostic(submitWorker))}; child=${JSON.stringify(childSummary(submitWorker))}`)
+      }
       await assertReviewedApprovedFillTerminal({ userId, sessionId, jobId, applicationTaskId, fillTurnId, approvalId, artifactHash,
         fillerTaskId, fillerAttemptCount }, rootTaskId, pendingFill.leaseVersion, before, "settled")
       const settledSnapshot = await readSettledSnapshot()

@@ -37,6 +37,7 @@ function exactScope(value) {
 /** Test-only transport window and post-terminal/pre-Bull-ack barrier for the exact synthetic Fill. */
 export function createSettledMultipartFixtureSupport(emit) {
   let scope, boundExecutionId, terminalArmed = false, releaseTerminal
+  const notify = code => { try { emit(code) } catch { /* Test-only diagnostics must not affect the Worker. */ } }
   const matchesScope = (userId, sessionId, fillTurnId) => scope?.userId === userId && scope?.sessionId === sessionId && scope?.fillTurnId === fillTurnId
   const matchesSubmitScope = candidate => {
     if (!scope || !exactSubmitStart(candidate) || !SUBMIT_IDENTITY_FIELDS.every(key => candidate[key] === scope[key])
@@ -53,7 +54,7 @@ export function createSettledMultipartFixtureSupport(emit) {
     }
     catch { return false }
     if (!scope) return false
-    emit("REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED")
+    notify("REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED")
     return true
   }
   const armTerminalFromCommands = commands => {
@@ -62,7 +63,7 @@ export function createSettledMultipartFixtureSupport(emit) {
     const fillTurnId = command.slice("arm-reviewed-settled-terminal ".length)
     if (fillTurnId !== scope?.fillTurnId || !fillTurnId || fillTurnId.trim() !== fillTurnId) return false
     terminalArmed = true
-    emit("REVIEWED_MULTIPART_TERMINAL_BARRIER_ARMED")
+    notify("REVIEWED_MULTIPART_TERMINAL_BARRIER_ARMED")
     return true
   }
   const release = () => { const resolve = releaseTerminal; releaseTerminal = undefined; resolve?.() }
@@ -74,14 +75,27 @@ export function createSettledMultipartFixtureSupport(emit) {
   const wrapRuntimeFactory = createRuntime => async (pool, options) => {
     const runtime = await createRuntime(pool, options)
     return { ...runtime, execute: async input => {
-      const result = await runtime.execute(input)
-      if (!terminalArmed || result?.status !== "completed" || !matchesScope(input?.lease?.userId, input?.lease?.sessionId, input?.lease?.turnId)) return result
+      if (!terminalArmed) return runtime.execute(input)
+      const exactLease = matchesScope(input?.lease?.userId, input?.lease?.sessionId, input?.lease?.turnId)
+      notify(exactLease ? "REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED" : "REVIEWED_MULTIPART_TERMINAL_RUNTIME_SCOPE_MISMATCH")
+      let result
+      try { result = await runtime.execute(input) }
+      catch (error) {
+        notify("REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN")
+        throw error
+      }
+      if (!exactLease) return result
+      if (result?.status !== "completed") {
+        notify("REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_OTHER")
+        return result
+      }
       terminalArmed = false
       await new Promise(resolve => {
         releaseTerminal = resolve
-        emit("REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD")
+        notify("REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_COMPLETED")
+        notify("REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD")
       })
-      emit("REVIEWED_MULTIPART_TERMINAL_ACK_RELEASED")
+      notify("REVIEWED_MULTIPART_TERMINAL_ACK_RELEASED")
       return result
     } }
   }
