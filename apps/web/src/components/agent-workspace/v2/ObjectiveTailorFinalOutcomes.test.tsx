@@ -128,7 +128,7 @@ describe('ObjectiveTailorFinalOutcomes', () => {
       loading: false, error: null, refetch: vi.fn() }
     const html = renderToStaticMarkup(<ObjectiveTailorFinalOutcomes content={{ objectiveTailorFinalOutcomes: v3,
       taskGraphSources: manifest }} lang="en" {...reviewProps} finalItemId="final-item" />)
-    expect(html).toContain('Analyst-reported score floor')
+    expect(html).toContain('Report score threshold')
     expect(html).toContain('Not requested')
     expect(html).toContain('Job 2: Needs revision')
   })
