@@ -612,7 +612,14 @@ describe("settled terminal acknowledgement diagnostics", () => {
       },
     })
     expect(projection).toEqual({
-      markers: { REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED: 1 },
+      markers: {
+        REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED: 1,
+        REVIEWED_MULTIPART_TERMINAL_RUNTIME_SCOPE_MISMATCH: 0,
+        REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_COMPLETED: 0,
+        REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_OTHER: 0,
+        REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN: 0,
+        REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD: 0,
+      },
       queue: { state: "active", attemptsMade: 2, attemptsStarted: 3, stalledCount: 1, returnStatus: "failed" },
       snapshot: {
         turnStatus: "failed", turnLeased: true, turnRevision: 6, rootStatus: "failed", rootResultStatus: "failed", stepCount: 2,
