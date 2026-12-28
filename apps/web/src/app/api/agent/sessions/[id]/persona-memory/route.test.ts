@@ -24,7 +24,7 @@ describe('Session Persona memory API', () => {
     mocks.readSnapshot.mockReset()
   })
 
-  it('keeps the default response compatible with old clients and excludes separated instructions', async () => {
+  it('keeps the default response compatible with old clients, including generic instructions', async () => {
     const snapshot = { kind: 'captured', capturedAt: '2026-10-15T10:00:00.000Z', facts: [
       { key: 'target_location', label: 'Preferred city', category: 'preferences', source: 'confirmed', value: 'Dublin', updatedAt: '2026-10-14T09:00:00.000Z' },
       { key: 'planning_instruction', label: 'Planning instruction', category: 'planning_instruction', source: 'confirmed', value: 'Prefer accessibility roles.', updatedAt: '2026-10-14T10:00:00.000Z' },
@@ -36,7 +36,7 @@ describe('Session Persona memory API', () => {
     expect(response.headers.get('Cache-Control')).toBe('private, no-store')
     const body = await response.json()
     expect(body).toEqual({ snapshot: {
-      kind: 'captured', capturedAt: snapshot.capturedAt, facts: [snapshot.facts[0]],
+      kind: 'captured', capturedAt: snapshot.capturedAt, facts: snapshot.facts,
     } })
     expect(body).not.toHaveProperty('snapshot.instructions')
     expect(mocks.readSnapshot).toHaveBeenCalledWith(expect.anything(), { userId: 'owner-1', sessionId: 'session-1' })

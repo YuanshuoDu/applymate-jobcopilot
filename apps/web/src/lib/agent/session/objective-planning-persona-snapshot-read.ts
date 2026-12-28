@@ -79,7 +79,7 @@ async function readInTransaction(tx: Client, input: Input): Promise<ObjectivePla
     const capturedAt = iso(snapshot.event.createdAt)
     if (!payload || !capturedAt) return { kind: "unavailable" }
     return { kind: "captured", capturedAt,
-      facts: payload.projection.facts.filter(fact => fact.category !== "planning_instruction").map(fact => ({ key: fact.key,
+      facts: payload.projection.facts.map(fact => ({ key: fact.key,
         label: fact.label, category: fact.category, source: fact.source, value: fact.value, updatedAt: fact.updatedAt })),
       instructions: await capturedInstructions(tx, input.userId, input.sessionId, payload) }
   }

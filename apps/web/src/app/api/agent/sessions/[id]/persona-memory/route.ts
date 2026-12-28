@@ -24,5 +24,5 @@ export async function GET(request: NextRequest, context: RouteContext): Promise<
   if (new URL(request.url).searchParams.get('projection') === 'v2') {
     return noStore(ok({ snapshot: { ...snapshot, facts } }))
   }
-  return noStore(ok({ snapshot: { kind: snapshot.kind, capturedAt: snapshot.capturedAt, facts } }))
+  return noStore(ok({ snapshot: { kind: snapshot.kind, capturedAt: snapshot.capturedAt, facts: snapshot.facts } }))
 }

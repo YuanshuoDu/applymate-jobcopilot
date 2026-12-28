@@ -122,7 +122,10 @@ describe("owner-scoped objective-planning Persona snapshot reader", () => {
       text: `original-${selector.sourceKind}`, createdAt: "2026-10-24T11:00:00.000Z", ...(selector.sourceKind === "task_mailbox" ? { taskId: "child-task", attempt: 2 } : {}),
     }) : null)
     const result = await readObjectivePlanningPersonaSnapshot(f.database, input)
-    expect(result).toMatchObject({ kind: "captured", facts: [], instructions: [
+    expect(result).toMatchObject({ kind: "captured", facts: [
+      { category: "planning_instruction", value: "captured-instruction-input" },
+      { category: "planning_instruction", value: "captured-instruction-mailbox" },
+    ], instructions: [
       { text: "captured-instruction-input", origin: { kind: "verified", sourceKind: "agent_input", sourceSession: "other", sourceText: "original-agent_input" } },
       { text: "captured-instruction-mailbox", origin: { kind: "verified", sourceKind: "task_mailbox", sourceSession: "other", sourceText: "original-task_mailbox" } },
     ] })
@@ -146,7 +149,9 @@ describe("owner-scoped objective-planning Persona snapshot reader", () => {
     sourceMocks.read.mockResolvedValueOnce({ sourceKind: "agent_input", sourceId: inputId, sourceSessionId: "source-session",
       turnId: "changed-turn", delivery: "steer", acceptedSequence: "4", text: "Do not reveal", createdAt: "2026-10-24T11:00:00.000Z" })
     const result = await readObjectivePlanningPersonaSnapshot(f.database, input)
-    expect(result).toMatchObject({ kind: "captured", facts: [], instructions: [
+    expect(result).toMatchObject({ kind: "captured", facts: [
+      { category: "planning_instruction", value: "Saved text" },
+    ], instructions: [
       { text: "Saved text", origin: { kind: "legacy_unavailable" } },
     ] })
     expect(sourceMocks.read).not.toHaveBeenCalled()
@@ -173,7 +178,9 @@ describe("owner-scoped objective-planning Persona snapshot reader", () => {
       sourceSessionId: "source-session", turnId: "source-turn", delivery: "follow_up", acceptedSequence: "9",
       taskId: "child-task", attempt: 3, text: "Do not leak", createdAt: "2026-10-24T11:00:00.000Z" })
     const result = await readObjectivePlanningPersonaSnapshot(f.database, input)
-    expect(result).toMatchObject({ kind: "captured", facts: [], instructions: [
+    expect(result).toMatchObject({ kind: "captured", facts: [
+      { category: "planning_instruction", value: "Captured A" }, { category: "planning_instruction", value: "Captured B" },
+    ], instructions: [
       { text: "Captured A", origin: { kind: "unavailable" } }, { text: "Captured B", origin: { kind: "unavailable" } },
     ] })
     expect(JSON.stringify(result)).not.toContain("Do not leak")
