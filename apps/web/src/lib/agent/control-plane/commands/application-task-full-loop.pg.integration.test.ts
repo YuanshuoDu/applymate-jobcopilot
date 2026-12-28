@@ -533,6 +533,10 @@ function settledTerminalEnum(value: unknown, allowed: readonly string[], fallbac
   return typeof value === "string" && allowed.includes(value) ? value : fallback
 }
 
+function settledTerminalFieldEnum(record: Record<string, unknown> | undefined, field: string, allowed: readonly string[]): string {
+  return record && field in record ? settledTerminalEnum(record[field], allowed) : "unavailable"
+}
+
 function settledTerminalCount(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? Math.min(value, 999) : null
 }
@@ -554,19 +558,19 @@ function settledTerminalFailureProjection(input: Readonly<{ markers: unknown; qu
   return {
     markers: Object.fromEntries(SETTLED_TERMINAL_DIAGNOSTIC_MARKERS.map(marker => [marker, settledTerminalCount(markerCounts?.[marker]) ?? 0])),
     queue: {
-      state: settledTerminalEnum(queue?.state, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.queue, "unavailable"),
+      state: settledTerminalFieldEnum(queue, "state", SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.queue),
       attemptsMade: settledTerminalCount(queue?.attemptsMade),
       attemptsStarted: settledTerminalCount(queue?.attemptsStarted),
       stalledCount: settledTerminalCount(queue?.stalledCounter),
-      returnStatus: settledTerminalEnum(returned?.status, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.result, "unavailable"),
+      returnStatus: settledTerminalFieldEnum(returned, "status", SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.result),
     },
     snapshot: snapshot ? {
-      turnStatus: settledTerminalEnum(turn?.status, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.turn, "unavailable"),
+      turnStatus: settledTerminalFieldEnum(turn, "status", SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.turn),
       turnLeased: Boolean(turn && (("leaseOwnerId" in turn && turn.leaseOwnerId !== null)
         || ("leaseExpiresAt" in turn && turn.leaseExpiresAt !== null))),
       turnRevision: settledTerminalCount(turn?.revision),
-      rootStatus: settledTerminalEnum(root?.status, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.root, "unavailable"),
-      rootResultStatus: settledTerminalEnum(rootResult?.status, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.result, "unavailable"),
+      rootStatus: settledTerminalFieldEnum(root, "status", SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.root),
+      rootResultStatus: settledTerminalFieldEnum(rootResult, "status", SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.result),
       stepCount: settledTerminalCount(steps.length),
       streamingStepCount: statuses.filter(status => status === "streaming").length,
       completedStepCount: statuses.filter(status => status === "completed").length,
@@ -575,10 +579,10 @@ function settledTerminalFailureProjection(input: Readonly<{ markers: unknown; qu
       finalItemCount: settledTerminalCount(settledTerminalRows(snapshot.items).length),
       submissionStartCount: receiptCount("submission_execution_started"),
       submissionTerminalCount: receiptCount("submission_terminal_observed"),
-      taskStatus: settledTerminalEnum(task?.status, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.task, "unavailable"),
-      taskCheckpoint: settledTerminalEnum(task?.checkpoint, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.checkpoint, "unavailable"),
-      attemptState: settledTerminalEnum(attempt?.state, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.attempt, "unavailable"),
-      approvalStatus: settledTerminalEnum(approval?.status, SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.approval, "unavailable"),
+      taskStatus: settledTerminalFieldEnum(task, "status", SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.task),
+      taskCheckpoint: settledTerminalFieldEnum(task, "checkpoint", SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.checkpoint),
+      attemptState: settledTerminalFieldEnum(attempt, "state", SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.attempt),
+      approvalStatus: settledTerminalFieldEnum(approval, "status", SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.approval),
     } : { state: "unavailable" },
   }
 }
@@ -637,6 +641,9 @@ describe("settled terminal acknowledgement diagnostics", () => {
     expect(capped.markers.REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED).toBe(999)
     expect(capped.queue).toMatchObject({ state: "other", attemptsMade: 999 })
     expect(capped.snapshot).toMatchObject({ stepCount: 999, failedStepCount: 999 })
+    expect(settledTerminalFailureProjection({ markers: {}, queue: undefined, snapshot: undefined }).queue.state).toBe("unavailable")
+    expect(settledTerminalFailureProjection({ markers: {}, queue: { state: "unknown" }, snapshot: { turn: { status: "unknown" } } }))
+      .toMatchObject({ queue: { state: "other" }, snapshot: { turnStatus: "other" } })
   })
 })
 
