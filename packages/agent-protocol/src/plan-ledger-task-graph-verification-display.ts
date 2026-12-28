@@ -9,9 +9,8 @@ export type TaskGraphVerificationDisplayVersion = typeof TASK_GRAPH_VERIFICATION
 type DisplayVersion = TaskGraphVerificationDisplayVersion
 type VerificationStatus = "passed" | "failed" | "unverified"
 type CheckStatus = VerificationStatus
-export type TaskGraphVerificationDisplayReason = "criterion_unmet" | "score_below_minimum" | "verification_contract_invalid"
-  | "evidence_projection_invalid" | "verification_role_mismatch" | "required_evidence_missing" | "evidence_invalid"
-  | "evidence_ambiguous" | "task_result_invalid" | "task_result_ambiguous" | "result_not_evidence_bound"
+export type TaskGraphVerificationDisplayReason = "criterion_unmet" | "score_below_minimum" | "verification_contract_invalid" | "evidence_projection_invalid" | "verification_role_mismatch"
+  | "required_evidence_missing" | "evidence_invalid" | "evidence_ambiguous" | "task_result_invalid" | "task_result_ambiguous" | "result_not_evidence_bound"
 type DisplayReasonCheck = Readonly<{ displayReason?: TaskGraphVerificationDisplayReason }>
 type CountCheck = Readonly<{ kind: "candidate_count_gte" | "finding_count_gte" | "evidence_count_gte"; minimum: number; status: CheckStatus }> & DisplayReasonCheck
 type EvidenceCheck = Readonly<{ kind: "all_candidates_have_evidence" | "all_findings_have_evidence"; minimumItems: number; status: CheckStatus }> & DisplayReasonCheck
@@ -33,8 +32,7 @@ export type TaskGraphVerificationSummary = Readonly<{
 }>
 
 type RawNode = Record<string, unknown>
-type Scope = Readonly<{ sessionId: string; turnId: string; rootTaskId: string; revision: number; graph: unknown; tasks: readonly unknown[];
-  digestCanonicalJson?: (canonicalJson: string) => string | null }>
+type Scope = Readonly<{ sessionId: string; turnId: string; rootTaskId: string; revision: number; graph: unknown; tasks: readonly unknown[]; digestCanonicalJson?: (canonicalJson: string) => string | null }>
 
 /** Projects current owner-scoped rows into a display-only, identifier-free positional summary. */
 export function projectTaskGraphVerificationSummary(input: Scope, projection: PlanLedger,
@@ -44,11 +42,10 @@ export function projectTaskGraphVerificationSummary(input: Scope, projection: Pl
     if (!id(input.sessionId) || !id(input.turnId) || !id(input.rootTaskId) || !Number.isSafeInteger(input.revision) || input.revision < 1) return null
     const plan = parsePlanLedger(projection)
     const graph = record(parseJsonValue(input.graph))
-    if (!plan || plan.sessionId !== input.sessionId || plan.revision !== input.revision || !graph || !exact(graph, "nodes,schemaVersion")
-      || graph.schemaVersion !== "agent-harness.v2.task-graph" || !dense(graph.nodes, 1, PLAN_LEDGER_MAX_PERSISTED_NODES)) return null
-    const snapshot = parseTaskGraphSnapshot(graph, options.workbench)
-    if (!snapshot || snapshot.nodes.length !== plan.nodes.length || snapshot.nodes.some((node, index) => node.key !== plan.nodes[index]?.key)) return null
-    const rawNodes = graph.nodes.map(record)
+    if (!plan || plan.sessionId !== input.sessionId || plan.revision !== input.revision || !graph) return null
+    const graphNodes = graph.nodes, snapshot = parseTaskGraphSnapshot(graph, options.workbench)
+    if (!Array.isArray(graphNodes) || !snapshot || snapshot.nodes.length !== plan.nodes.length || snapshot.nodes.some((node, index) => node.key !== plan.nodes[index]?.key)) return null
+    const rawNodes = graphNodes.map((rawNode: unknown) => record(rawNode))
     if (rawNodes.some(node => !node)) return null
     const rows = taskRows(input.tasks, input, snapshot.nodes.map(node => node.taskId))
     if (!rows) return null
@@ -101,8 +98,7 @@ export function parseTaskGraphVerificationSummary(value: unknown, expectedNodeCo
 
 function projectNode(raw: RawNode, node: NonNullable<ReturnType<typeof parsePersistedTaskGraphNode>>, row: RawNode,
   graphNodes: readonly (RawNode | null)[], taskIds: readonly string[], rows: Map<string, RawNode>, rootTaskId: string,
-  digestCanonicalJson: ((canonicalJson: string) => string | null) | undefined, displayVersion: DisplayVersion,
-  workbench?: WorkbenchTaskGraphReadOptions): TaskGraphVerificationDisplayNode {
+  digestCanonicalJson: ((canonicalJson: string) => string | null) | undefined, displayVersion: DisplayVersion, workbench?: WorkbenchTaskGraphReadOptions): TaskGraphVerificationDisplayNode {
   const contract = record(raw.verification)
   if (!contract || row.role !== contract.role) return { status: "unavailable" }
   const result = parseJsonRecord(row.result)
@@ -140,6 +136,12 @@ function displayCheck(check: RawNode | null, status: unknown, reason?: TaskGraph
   if (check.kind === "findings_cover_scout_candidates_gte" && exact(check, "dependencyNodeKey,kind,minimumPercent")
     && id(check.dependencyNodeKey) && integer(check.minimumPercent, 100, 1)) {
     return withDisplayReason({ kind: "findings_cover_scout_candidates_gte", minimumPercent: check.minimumPercent, status }, reason)
+  }
+  if (check.kind === "findings_cover_each_scout_candidates_gte" && status === "passed"
+    && exact(check, "dependencyNodeKeys,kind,minimumPercent") && dense(check.dependencyNodeKeys, 2, 8)
+    && check.dependencyNodeKeys.every(id) && new Set(check.dependencyNodeKeys).size === check.dependencyNodeKeys.length
+    && integer(check.minimumPercent, 100, 1)) {
+    return { kind: "findings_cover_scout_candidates_gte", minimumPercent: check.minimumPercent, status }
   }
   return check.kind === "findings_from_scout_dependency" && exact(check, "dependencyNodeKey,kind")
     && id(check.dependencyNodeKey) ? withDisplayReason({ kind: "findings_from_scout_dependency", status }, reason) : null

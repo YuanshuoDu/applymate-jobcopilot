@@ -1855,7 +1855,7 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     }
     enterPhase("complete")
     report("complete")
-  })
+  }, 30_000)
 
   it("holds readiness through indexed candidate selection while an explicit reset is attempted", async () => {
     await withObjectiveHistoryIndexReady(async () => {

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 
 const setupMocks = vi.hoisted(() => ({
-  prepareBatch: vi.fn(), failBatch: vi.fn(), graph: vi.fn(), registerPlanning: vi.fn(), ensure: vi.fn(),
+  prepareBatch: vi.fn(), failBatch: vi.fn(), graph: vi.fn(), registerPlanning: vi.fn(), ensure: vi.fn(), takeRepairPrior: vi.fn(),
 }))
 vi.mock("./canonical-selected-job-batch-setup.js", () => ({
   canonicalSelectedJobBatchRuntimeAvailable: () => true,
@@ -24,6 +24,7 @@ vi.mock("./turns/canonical-runtime-tool-recovery.js", () => ({
   assertCanonicalCoordinationSurface: vi.fn(), assertCanonicalQuestionSurface: vi.fn(), isNativeQuestionWaitEnabled: () => false,
 }))
 vi.mock("./tools/planning-executors.js", () => ({ registerTaskGraphPlanningTool: setupMocks.registerPlanning }))
+vi.mock("./turns/task-graph-repair-repetition-resume.js", () => ({ takeRepairRepetitionPrior: setupMocks.takeRepairPrior }))
 
 import type { TurnEngineStore } from "./turns/turn-engine-types.js"
 import { addScheduledPrepareActions, prepareCanonicalTurnSetup, taskGraphDenialCheckpointReader, taskGraphTemplateRoleView, turnStoreForInteractiveDiscovery } from "./canonical-turn-runtime-turn-setup.js"
@@ -34,6 +35,8 @@ import type { TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
 import type { AgentTreeManager } from "./subagents/manager.js"
 import type { TaskGraphCommandPort } from "./subagents/task-graph-command-port.js"
 import { registerTaskGraphSupersededScoutRetirementTool } from "./tools/task-graph-retire-superseded-scout.js"
+import { sealRepairRepetitionPrior } from "./subagents/task-graph-repair-restart.js"
+import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION as REPAIR_VERIFICATION_SCHEMA } from "./planning/task-graph-verification.js"
 
 const owner = {
   kind: "turn" as const, userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1",
@@ -133,9 +136,10 @@ const batchReady = {
     cover_letter_reviewer_slot_1: { role: "reviewer", allowedActions: ["artifact.version.read", "artifact.review"] } } as never,
 }
 
-function setupState(intent: unknown = batchIntent) {
+function setupState(intent: unknown = batchIntent, overrides: Record<string, unknown> = {}) {
   return { scope: { userId: owner.userId }, source: "user", intent, goal: "Prepare reviewed materials", turnInput: { intent },
-    modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {}, snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] } } as never
+    modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {}, snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
+    ...overrides } as never
 }
 
 function setupInput(state = setupState(), batchGate?: () => unknown, commandPort: unknown = {}, objectiveTailorEnabled = false) {
@@ -177,6 +181,7 @@ describe("canonical batch production setup", () => {
     expect(setupMocks.registerPlanning).toHaveBeenCalledWith(expect.anything(), true, expect.objectContaining({
       templates: batchReady.templates, selectedJobBatchSlots: batchReady.slots,
     }))
+    expect(setupMocks.registerPlanning.mock.calls.at(-1)?.[2]).not.toHaveProperty("allowIndependentWaves")
     const toolNames = setup.rootTools.map(tool => (tool as { name: string }).name)
     expect(toolNames).toEqual(["agent.plan", "agent.ask_user", "agent.wait", "agent.list", "agent.reconcile"])
     expect(setupMocks.ensure.mock.calls[0]?.[0].allowedActions).toEqual([...toolNames, "artifact.version.read", "cover_letter.draft", "artifact.review"])
@@ -216,6 +221,7 @@ describe("canonical batch production setup", () => {
     expect(setup.selectedJobBatch).toBeUndefined()
     expect(setupMocks.graph).toHaveBeenCalledOnce()
     expect(setupMocks.registerPlanning.mock.calls.at(-1)?.[2]).not.toHaveProperty("selectedJobBatchSlots")
+    expect(setupMocks.registerPlanning.mock.calls.at(-1)?.[2]).not.toHaveProperty("allowIndependentWaves")
   })
 
   it("registers tailoring only for an ordinary user Objective root with both command seams", async () => {
@@ -257,5 +263,70 @@ describe("canonical batch production setup", () => {
     if ("earlyResult" in setup) return
     expect(setup.rootTools.map(tool => (tool as { name: string }).name)).not.toContain("agent.tailor")
     expect(setupMocks.ensure.mock.calls.at(-1)?.[0].allowedActions).not.toContain("agent.tailor")
+  })
+})
+
+describe("canonical Objective repair-repetition setup", () => {
+  it("consumes the exact recovered opaque prior once and forwards it only to planner registration", async () => {
+    const state = setupState(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
+    const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
+    const prior = sealRepairRepetitionPrior({ scope, stepId: "prior-step", inputThroughSequence: 9n,
+      proposal: { expectedRevision: 3, nodes: [{ key: "repair", templateId: "analyst", goal: "Repair evidence",
+        successCriteria: ["Find evidence another way"], dependsOn: [], verification: { schemaVersion: REPAIR_VERIFICATION_SCHEMA,
+          role: "analyst", criteria: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }] },
+        repairOf: { graphRootTaskId: "root-1", nodeKey: "target", taskId: "target-1", criterionIds: ["finding-count"] } }] },
+      blocks: [{ nodeIndex: 0, criterionIndexes: [0] }] })
+    if (!prior) throw new Error("fixture prior should seal")
+    setupMocks.takeRepairPrior.mockReset().mockReturnValueOnce(prior).mockReturnValue(undefined)
+    setupMocks.prepareBatch.mockResolvedValue({ status: "not_batch" })
+    setupMocks.graph.mockResolvedValue({ enabled: true, selectedJobMode: false, selectedJobPreparation: undefined,
+      scheduledDraftMode: false, templates: { analyst: { role: "analyst", taskType: "research", allowedActions: [] } } })
+    const setup = await prepareCanonicalTurnSetup(setupInput(state, undefined, {}, false) as never)
+
+    expect("earlyResult" in setup).toBe(false)
+    expect(setupMocks.takeRepairPrior).toHaveBeenCalledOnce()
+    expect(setupMocks.takeRepairPrior.mock.calls[0]?.[0]).toBe(state)
+    expect(setupMocks.registerPlanning).toHaveBeenCalledOnce()
+    expect(setupMocks.registerPlanning.mock.calls[0]?.[2].repairRepetitionPrior).toBe(prior)
+    expect(state).not.toHaveProperty("repairRepetitionPrior")
+    expect((state as { snapshot: Record<string, unknown> }).snapshot).not.toHaveProperty("repairRepetitionPrior")
+  })
+})
+
+describe("canonical independent-wave setup", () => {
+  const graph = { enabled: true, selectedJobMode: false, selectedJobPreparation: undefined, scheduledDraftMode: false,
+    templates: { scout: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.search"] } } }
+
+  it("enables the private option only for an ordinary user Objective TaskGraph Root", async () => {
+    setupMocks.prepareBatch.mockResolvedValue({ status: "not_batch" })
+    setupMocks.graph.mockResolvedValue(graph)
+    const state = setupState(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, { ordinaryObjectiveContextBinding: true })
+    const result = await prepareCanonicalTurnSetup(setupInput(state) as never)
+
+    expect("earlyResult" in result).toBe(false)
+    expect(setupMocks.registerPlanning.mock.calls.at(-1)?.[2]).toMatchObject({ allowIndependentWaves: true })
+  })
+
+  it.each([
+    ["missing ordinary objective binding", OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, {}],
+    ["automation source", OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, { ordinaryObjectiveContextBinding: true, source: "automation" }],
+    ["scheduled run", OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, { ordinaryObjectiveContextBinding: true, automationRunMode: "scheduled" }],
+    ["other intent", batchIntent, { ordinaryObjectiveContextBinding: true }],
+  ] as const)("withholds the private option for %s", async (_name, intent, overrides) => {
+    setupMocks.prepareBatch.mockResolvedValue({ status: "not_batch" })
+    setupMocks.graph.mockResolvedValue(graph)
+    await prepareCanonicalTurnSetup(setupInput(setupState(intent, overrides)) as never)
+    expect(setupMocks.registerPlanning.mock.calls.at(-1)?.[2]).not.toHaveProperty("allowIndependentWaves")
+  })
+
+  it.each([
+    ["selected-job graph", { ...graph, selectedJobMode: true }],
+    ["scheduled graph", { ...graph, scheduledDraftMode: true }],
+  ] as const)("withholds the private option for a %s", async (_name, currentGraph) => {
+    setupMocks.prepareBatch.mockResolvedValue({ status: "not_batch" })
+    setupMocks.graph.mockResolvedValue(currentGraph)
+    await prepareCanonicalTurnSetup(setupInput(setupState(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      { ordinaryObjectiveContextBinding: true })) as never)
+    expect(setupMocks.registerPlanning.mock.calls.at(-1)?.[2]).not.toHaveProperty("allowIndependentWaves")
   })
 })

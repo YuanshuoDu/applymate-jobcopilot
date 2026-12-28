@@ -9,6 +9,7 @@ import {
 } from '@jobcopilot/agent-protocol'
 import { projectRepairTargetCheckIndexes } from './task-graph-repair-criteria'
 import { readWorkbenchTaskGraphSnapshot, WORKBENCH_TASK_GRAPH_READ_OPTIONS } from './task-graph-workbench-snapshot'
+import { objectiveTailorProgressHint, parseObjectiveTailorProgressSnapshot } from './agent/session/objective-tailor-progress-snapshot'
 
 export { WORKBENCH_TASK_GRAPH_READ_OPTIONS }
 
@@ -198,6 +199,8 @@ export function redactTaskGraphTimelineContent(
   existingRedactor: (value: unknown) => unknown,
 ): unknown {
   if (itemType !== 'task_graph') return existingRedactor(content)
+  const objectiveProgress = parseObjectiveTailorProgressSnapshot(content)
+  if (objectiveProgress) return { objectiveTailorProgressHint: objectiveTailorProgressHint(objectiveProgress) }
   const snapshot = readWorkbenchTaskGraphSnapshot(content)?.snapshot
   if (!snapshot) return null
   const normalized = {

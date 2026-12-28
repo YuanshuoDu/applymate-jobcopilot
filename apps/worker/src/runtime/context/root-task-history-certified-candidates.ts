@@ -16,6 +16,7 @@ import {
   rootTaskHistoryEligibleScopeKey, sameRootTaskHistoryEligibleCoverageProof,
 } from "./root-task-history-eligible-window.js"
 import { text } from "./root-task-history-eligible-window-scope.js"
+import { withBoundCertifiedSourceLock } from "./root-task-history-certified-read-transaction.js"
 import { readRootTaskHistoryEligibleSource } from "./root-task-history-eligible-window-source.js"
 import { terminalHistorySourcePreservesLocationScope } from "./root-task-history-terminal-location-evidence.js"
 import { readRootTaskHistoryFence, validateRootTaskHistoryFenceInput,
@@ -72,9 +73,10 @@ async function readCrossSession(client: pg.PoolClient, input: RootTaskHistoryFen
       || (previous && compareRootTaskHistoryEligibleCursors(order, previous) >= 0)) return undefined
     previous = order
 
-    const proof = await readRootTaskHistoryEligibleSource(client,
-      { userId, sessionId: tuple.sessionId, turnId: tuple.turnId, rootTaskId: tuple.rootTaskId }, lock, semanticsVersion)
-    if (proof.status !== "proved") return undefined
+    const sourceRead = await withBoundCertifiedSourceLock(client, () => readRootTaskHistoryEligibleSource(client,
+      { userId, sessionId: tuple.sessionId, turnId: tuple.turnId, rootTaskId: tuple.rootTaskId }, lock, semanticsVersion))
+    if (sourceRead.status === "lock_timeout" || sourceRead.value.status !== "proved") return undefined
+    const proof = sourceRead.value
     const source = proof.source
     if (source.userId !== userId || source.sessionId !== tuple.sessionId || source.turnId !== tuple.turnId
       || source.rootTaskId !== tuple.rootTaskId || source.terminalEventId !== tuple.terminalEventId

@@ -10,7 +10,7 @@ type Snapshot =
   | { kind: 'captured'; capturedAt: string; facts: readonly Fact[] }
   | { kind: 'overflow'; reason: 'fact_limit' | 'byte_limit'; observedFactCount: number }
   | { kind: 'unavailable' }
-type BoundState = { kind: 'idle' } | { kind: 'loading'; sessionId: string } | { kind: 'not_found'; sessionId: string }
+type BoundState = { kind: 'idle' } | { kind: 'unloaded'; sessionId: string } | { kind: 'loading'; sessionId: string } | { kind: 'not_found'; sessionId: string }
   | (Snapshot & { sessionId: string })
 type Ticket = Readonly<{ sessionId: string; generation: number }>
 
@@ -91,9 +91,10 @@ export function createSessionObjectivePersonaMemoryRequestFence() {
   }
 }
 
-export function sessionObjectivePersonaMemoryStateForSelection(state: BoundState, sessionId: string | null): BoundState {
+export function sessionObjectivePersonaMemoryStateForSelection(state: BoundState, sessionId: string | null, open: boolean): BoundState {
   if (!sessionId) return { kind: 'idle' }
-  return state.kind !== 'idle' && state.sessionId === sessionId ? state : { kind: 'loading', sessionId }
+  if (state.kind !== 'idle' && state.sessionId === sessionId) return state
+  return open ? { kind: 'loading', sessionId } : { kind: 'unloaded', sessionId }
 }
 
 function stamp(value: string, lang: Lang): string { return new Intl.DateTimeFormat(lang, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value)) }
@@ -101,17 +102,17 @@ function capturedAt(state: Extract<Snapshot, { kind: 'captured' }>, lang: Lang):
   return <p><strong>{msg(lang, 'capturedAt')}:</strong> <time dateTime={state.capturedAt}>{stamp(state.capturedAt, lang)}</time></p>
 }
 
-export function SessionObjectivePersonaMemoryDisclosureView({ state, lang, onRetry }: {
-  state: BoundState; lang: Lang; onRetry: () => void
+export function SessionObjectivePersonaMemoryDisclosureView({ state, lang, open, onOpenChange, onRetry }: {
+  state: BoundState; lang: Lang; open: boolean; onOpenChange: (open: boolean) => void; onRetry: () => void
 }) {
   if (state.kind === 'idle') return null
-  const status = state.kind === 'loading' ? msg(lang, 'loading') : state.kind === 'not_found' ? msg(lang, 'notFound')
+  const status = state.kind === 'unloaded' ? null : state.kind === 'loading' ? msg(lang, 'loading') : state.kind === 'not_found' ? msg(lang, 'notFound')
     : state.kind === 'not_captured' ? msg(lang, 'notCaptured') : state.kind === 'captured' ? msg(lang, 'saved')
       : state.kind === 'overflow' ? msg(lang, state.reason === 'fact_limit' ? 'overflowFact' : 'overflowBytes') : msg(lang, 'unavailable')
   return <section data-session-objective-persona-memory="true" aria-live="polite" style={sectionStyle}>
-    <details>
+    <details open={open} onToggle={event => onOpenChange(event.currentTarget.open)}>
       <summary style={summaryStyle}>{msg(lang, 'title')}</summary>
-      {state.kind === 'captured' ? <div>
+      {state.kind === 'unloaded' ? null : state.kind === 'captured' ? <div>
         {capturedAt(state, lang)}
         <p>{msg(lang, 'revocation')}</p>
         {state.facts.length === 0 ? <p>{msg(lang, 'empty')}</p> : <>
@@ -122,18 +123,21 @@ export function SessionObjectivePersonaMemoryDisclosureView({ state, lang, onRet
           </li>)}</ul>
         </>}
       </div> : <p role={state.kind === 'unavailable' || state.kind === 'not_found' ? 'alert' : 'status'}>{status}</p>}
-      {state.kind !== 'loading' && state.kind !== 'not_found' && <button type="button" onClick={onRetry}>{msg(lang, 'refresh')}</button>}
+      {state.kind !== 'unloaded' && state.kind !== 'loading' && state.kind !== 'not_found' && <button type="button" onClick={onRetry}>{msg(lang, 'refresh')}</button>}
     </details>
   </section>
 }
 
-export function SessionObjectivePersonaMemoryDisclosure({ sessionId }: { sessionId: string | null }) {
-  const { lang } = useI18n()
+export function useSessionObjectivePersonaMemoryDisclosure(sessionId: string | null) {
   const fence = React.useMemo(() => createSessionObjectivePersonaMemoryRequestFence(), [])
   const [attempt, setAttempt] = React.useState(0)
   const [state, setState] = React.useState<BoundState>({ kind: 'idle' })
+  const [openedSessionId, setOpenedSessionId] = React.useState<string | null>(null)
+  const open = sessionId !== null && openedSessionId === sessionId
+  React.useEffect(() => { setOpenedSessionId(null) }, [sessionId])
   React.useEffect(() => {
     if (!sessionId) { fence.cancel(); setState({ kind: 'idle' }); return }
+    if (!open) { fence.cancel(); return }
     const ticket = fence.begin(sessionId)
     setState({ kind: 'loading', sessionId })
     void fetch(`/api/agent/sessions/${encodeURIComponent(sessionId)}/persona-memory`, { cache: 'no-store' }).then(async response => {
@@ -145,9 +149,20 @@ export function SessionObjectivePersonaMemoryDisclosure({ sessionId }: { session
       setState(parsed ? { ...parsed, sessionId } : { kind: 'unavailable', sessionId })
     }).catch(() => { if (fence.isCurrent(ticket, sessionId)) setState({ kind: 'unavailable', sessionId }) })
     return () => fence.cancel(ticket)
-  }, [sessionId, attempt, fence])
-  const visible = sessionObjectivePersonaMemoryStateForSelection(state, sessionId)
-  return <SessionObjectivePersonaMemoryDisclosureView state={visible} lang={lang} onRetry={() => setAttempt(value => value + 1)} />
+  }, [sessionId, attempt, open, fence])
+  return {
+    state: sessionObjectivePersonaMemoryStateForSelection(state, sessionId, open),
+    open,
+    onOpenChange: (nextOpen: boolean) => setOpenedSessionId(nextOpen ? sessionId : null),
+    onRetry: () => setAttempt(value => value + 1),
+  }
+}
+
+export function SessionObjectivePersonaMemoryDisclosure({ sessionId }: { sessionId: string | null }) {
+  const { lang } = useI18n()
+  const disclosure = useSessionObjectivePersonaMemoryDisclosure(sessionId)
+  return <SessionObjectivePersonaMemoryDisclosureView state={disclosure.state} lang={lang} open={disclosure.open}
+    onOpenChange={disclosure.onOpenChange} onRetry={disclosure.onRetry} />
 }
 
 const sectionStyle: React.CSSProperties = { margin: '8px 10px', padding: 8, border: '1px solid var(--border)', borderRadius: 8, color: 'var(--text)', fontSize: 11 }

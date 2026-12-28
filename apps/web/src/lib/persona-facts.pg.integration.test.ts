@@ -82,6 +82,11 @@ describePg("PersonaFact PostgreSQL consent serialization", () => {
       expect(granted.fact.allowedUses).toContain("discovery")
       expect(new Date(granted.fact.updatedAt).getTime()).toBe(fixed.getTime() + 1)
 
+      const databaseClock = await client.$queryRaw<{ now: Date }[]>`SELECT clock_timestamp() AS "now"`
+      const databaseNow = databaseClock[0]?.now
+      if (!(databaseNow instanceof Date) || !Number.isFinite(databaseNow.getTime())) {
+        throw new Error("Expected the disposable PostgreSQL clock")
+      }
       const objectiveGranted = await setObjectivePlanningPersonaFactConsent(userId, consentInput({
         ...row, updatedAt: new Date(granted.fact.updatedAt),
       }, true), client)
@@ -89,7 +94,9 @@ describePg("PersonaFact PostgreSQL consent serialization", () => {
       if (objectiveGranted.kind !== "updated") throw new Error("Expected objective-planning grant")
       expect(objectiveGranted.fact.allowedUses).toContain("discovery")
       expect(objectiveGranted.fact.allowedUses).toContain("objective_planning")
-      expect(new Date(objectiveGranted.fact.updatedAt).getTime()).toBe(fixed.getTime() + 2)
+      const objectiveGrantVersion = new Date(objectiveGranted.fact.updatedAt).getTime()
+      expect(objectiveGrantVersion).toBeGreaterThanOrEqual(databaseNow.getTime())
+      expect(objectiveGrantVersion).toBeGreaterThan(new Date(granted.fact.updatedAt).getTime())
 
       const revoked = await setObjectivePlanningPersonaFactConsent(userId, {
         ...consentInput({ ...row, updatedAt: new Date(objectiveGranted.fact.updatedAt) }, false),
@@ -98,7 +105,8 @@ describePg("PersonaFact PostgreSQL consent serialization", () => {
       if (revoked.kind !== "updated") throw new Error("Expected objective-planning revoke")
       expect(revoked.fact.allowedUses).not.toContain("objective_planning")
       expect(revoked.fact.allowedUses).toContain("discovery")
-      expect(new Date(revoked.fact.updatedAt).getTime()).toBe(fixed.getTime() + 3)
+      const objectiveRevokeVersion = new Date(revoked.fact.updatedAt).getTime()
+      expect(objectiveRevokeVersion).toBe(objectiveGrantVersion + 1)
 
       const staleObjectiveGrant = await setObjectivePlanningPersonaFactConsent(userId, consentInput({
         ...row, updatedAt: new Date(objectiveGranted.fact.updatedAt),
@@ -112,7 +120,7 @@ describePg("PersonaFact PostgreSQL consent serialization", () => {
       if (discoveryRevoked.kind !== "updated") throw new Error("Expected discovery revoke")
       expect(discoveryRevoked.fact.allowedUses).not.toContain("discovery")
       expect(discoveryRevoked.fact.allowedUses).not.toContain("objective_planning")
-      expect(new Date(discoveryRevoked.fact.updatedAt).getTime()).toBe(fixed.getTime() + 4)
+      expect(new Date(discoveryRevoked.fact.updatedAt).getTime()).toBe(objectiveRevokeVersion + 1)
 
       const staleGrant = await setDiscoveryPersonaFactConsent(userId, {
         ...consentInput({ ...row, updatedAt: new Date(granted.fact.updatedAt) }, false),

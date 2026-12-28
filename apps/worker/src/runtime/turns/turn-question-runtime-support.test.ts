@@ -1,9 +1,29 @@
-import { describe, expect, it } from "vitest"
-
-import { reconcileRecoveredQuestionHistory } from "./turn-question-runtime-support.js"
+import { describe, expect, it, vi } from "vitest"
+import type pg from "pg"
+import * as recovery from "../question-answer-recovery.js"
+import { reconcileRecoveredQuestionHistory, recoverCanonicalTurnQuestionContext } from "./turn-question-runtime-support.js"
 
 const question = { id: "agent-question:item:question", content: { role: "assistant", type: "question", question: "Where?", options: [] } }
 const answer = { id: "agent-question:item:answer", content: { role: "user", type: "answer", questionId: "wait-1", text: "Dublin" } }
+
+describe("canonical question renewal projection", () => {
+  it.each([[], [question, answer]])("omits a qualified old Q/A pair on cold reconstruction and snapshot replay", async (...history) => {
+    const saved = history.flat()
+    const old = { id: "history:ordinary", content: { role: "user", text: "Keep my original task" } }
+    const spy = vi.spyOn(recovery, "recoverAnsweredQuestionContext").mockResolvedValue({
+      history: [question, answer], planningClarifications: [], unverifiedLocationQuestionItemId: "item",
+    })
+    try {
+      const snapshot = { system: [], profile: [], businessRefs: [], toolObservations: [], steerHistory: [old, ...saved] }
+      const result = await recoverCanonicalTurnQuestionContext({ client: {} as pg.PoolClient,
+        lease: { userId: "owner", sessionId: "session", turnId: "turn" }, rootTaskId: "root", steps: [], toolItems: [],
+        locationRenewalLease: { ownerId: "worker", leaseVersion: 4 }, snapshot, priorHistory: [] })
+      expect(result.steerHistory).toEqual([old])
+      expect(result.planningClarifications).toEqual([])
+      expect(snapshot.steerHistory).toEqual([old, ...saved])
+    } finally { spy.mockRestore() }
+  })
+})
 
 describe("reconcileRecoveredQuestionHistory", () => {
   it("re-appends a validated pair after ordinary snapshot history without mutating the snapshot", () => {

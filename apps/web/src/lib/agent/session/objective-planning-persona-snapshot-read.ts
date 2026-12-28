@@ -84,15 +84,17 @@ async function readInTransaction(tx: Client, input: Input): Promise<ObjectivePla
 function candidate(event: EventRow, sessionId: string): { kind: "snapshot" | "overflow"; candidate: Candidate } | null {
   if (event.sessionId !== sessionId || !id(event.id) || !id(event.turnId) || !id(event.taskId)
     || event.itemId !== null || event.actor !== "orchestrator" || event.correlationId !== event.taskId || event.causationId !== null
-    || !positiveSequence(event.sequence) || !id(event.idempotencyKey) || event.id !== eventId(event.idempotencyKey)) return null
+    || !positiveSequence(event.sequence)) return null
   const snapshotKey = SNAPSHOT_PREFIX + sessionId + ":v1"
-  if (event.type === OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT && event.idempotencyKey === snapshotKey) {
+  if (event.type === OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT && event.idempotencyKey === snapshotKey
+    && event.id === eventId(snapshotKey)) {
     const payload = parseJson(event.payload)
     if (!parseObjectivePlanningPersonaSnapshotPayload(payload)) return null
     return { kind: "snapshot", candidate: { event, key: event.idempotencyKey, payload, sequence: event.sequence } }
   }
   const overflowKey = OVERFLOW_PREFIX + sessionId + ":" + event.turnId + ":v1"
-  if (event.type === OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT && event.idempotencyKey === overflowKey) {
+  if (event.type === OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT && event.idempotencyKey === overflowKey
+    && event.id === eventId(overflowKey)) {
     const payload = parseJson(event.payload)
     if (!parseObjectivePlanningPersonaOverflowPayload(payload)) return null
     return { kind: "overflow", candidate: { event, key: event.idempotencyKey, payload, sequence: event.sequence } }
