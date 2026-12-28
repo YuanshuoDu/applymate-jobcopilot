@@ -152,7 +152,7 @@ describe('SessionObjectivePersonaMemoryDisclosure', () => {
     const state = { ...captured, instructions: [capturedInstruction,
       { text: 'Older saved instruction.', updatedAt: captured.capturedAt, origin: { kind: 'legacy_unavailable' as const } },
       { text: 'Source deleted.', updatedAt: captured.capturedAt, origin: { kind: 'unavailable' as const } }] }
-    const html = renderToStaticMarkup(<SessionObjectivePersonaMemoryDisclosureView state={state} lang="en" onRetry={vi.fn()} />)
+    const html = renderToStaticMarkup(<SessionObjectivePersonaMemoryDisclosureView state={state} lang="en" open onOpenChange={vi.fn()} onRetry={vi.fn()} />)
     expect(html).toContain('Captured Persona facts')
     expect(html).toContain('Captured planning instructions')
     expect(html).toContain(capturedInstruction.text)
