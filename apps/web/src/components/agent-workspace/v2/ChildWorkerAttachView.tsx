@@ -1,12 +1,13 @@
 'use client'
 
-import React, { useRef, useState } from 'react'
+import React from 'react'
 
 import { redactSensitiveText } from '@jobcopilot/shared/agent-redaction'
 import { useI18n } from '@/lib/i18n'
 
 import { HarnessTimeline } from './HarnessTimeline'
 import { childWorkerFailureText, projectChildWorkerFailure } from './child-worker-failure'
+import { ChildFollowUpComposer } from './ChildFollowUpComposer'
 import { projectDurableChildFollowUp, type ChildFollowUpProjection } from './timeline-reducer-utils'
 import type { SupervisorTaskSummary } from './task-tree-projection'
 import type { TimelineItem } from './timeline-reducer'
@@ -15,7 +16,7 @@ export interface ChildWorkerTask extends SupervisorTaskSummary {
   readonly attemptCount?: number | null
 }
 interface FollowUpTarget { readonly taskId: string; readonly turnId: string; readonly attemptCount: number }
-interface FollowUpRequest extends FollowUpTarget { readonly sessionId: string; readonly clientMessageId: string; readonly text: string }
+export { postChildTaskFollowUp } from './child-follow-up-request-client'
 const SAFE_CHILD_TIMELINE_TYPES = new Set(['agent_message', 'user_message', 'tool_call', 'tool_result', 'approval_request', 'question', 'task_graph'])
 const SAFE_CHILD_TOOL_NAMES = new Set(['jobs.search', 'jobs.get', 'jobs.discover', 'scout.delegate', 'scout.results', 'agent.wait'])
 
@@ -26,11 +27,14 @@ export function childFollowUpTarget(task: ChildWorkerTask | null, sessionId: str
 }
 export function taskTimelineItems(items: readonly TimelineItem[], task: ChildWorkerTask | null, sessionId: string): TimelineItem[] {
   if (!task || !sessionId || task.sessionId !== sessionId || !task.id || typeof task.turnId !== 'string' || !task.turnId) return []
-  const scoped = items.filter(item => item.sessionId === sessionId && item.turnId === task.turnId
-    && item.taskId === task.id && SAFE_CHILD_TIMELINE_TYPES.has(item.type))
+  const taskSessionId = task.sessionId
+  const taskTurnId = task.turnId
+  const taskId = task.id
+  const scoped = items.filter(item => item.sessionId === sessionId && item.turnId === taskTurnId
+    && item.taskId === taskId && SAFE_CHILD_TIMELINE_TYPES.has(item.type))
   const toolCalls = childToolCallMatches(scoped)
   return scoped.flatMap(item => { const followUp = item.type === 'user_message'
-    ? projectDurableChildFollowUp(item, { sessionId: task.sessionId, turnId: task.turnId, taskId: task.id, currentAttemptCount: task.attemptCount }) : null
+    ? projectDurableChildFollowUp(item, { sessionId: taskSessionId, turnId: taskTurnId, taskId, currentAttemptCount: task.attemptCount }) : null
     return item.type === 'user_message' && !followUp ? [] : [projectChildTimelineItem(item, toolCalls, followUp)] })
 }
 interface ChildToolCallMatch { readonly toolName: string | null; count: number }
@@ -85,22 +89,6 @@ function childToolCallKey(stepId: string | null, toolCallId: string): string | n
 }
 function persisted(source: TimelineItem['source']): boolean { return source === 'durable' || source === 'replay' }
 function record(value: unknown): Record<string, unknown> | null { return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null }
-export async function postChildTaskFollowUp(request: FollowUpRequest, refreshTasks: () => void | Promise<void>, fetcher: typeof fetch = fetch): Promise<'accepted' | 'conflict'> {
-  const response = await fetcher(`/api/agent/sessions/${encodeURIComponent(request.sessionId)}/tasks/${encodeURIComponent(request.taskId)}/messages`, {
-    method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': request.clientMessageId },
-    body: JSON.stringify({ clientMessageId: request.clientMessageId, expectedAttemptCount: request.attemptCount, text: request.text }),
-  })
-  if (response.status === 409) {
-    try { await refreshTasks() } catch { /* Keep the rejected attempt locked if refresh fails. */ }
-    return 'conflict'
-  }
-  if (!response.ok) throw new Error('Could not send worker follow-up')
-  const body = await response.json().catch(() => null) as unknown
-  const result = typeof body === 'object' && body !== null && !Array.isArray(body) ? body as Record<string, unknown> : {}
-  if (result.taskId !== request.taskId || result.turnId !== request.turnId || result.targetAttemptCount !== request.attemptCount
-    || typeof result.messageId !== 'string' || !result.messageId) throw new Error('Worker follow-up acceptance did not match its target')
-  return 'accepted'
-}
 export function ChildWorkerAttachView({ sessionId, task, items, onClose, onConflict }: {
   readonly sessionId: string; readonly task: ChildWorkerTask; readonly items: readonly TimelineItem[]
   readonly onClose: () => void; readonly onConflict: () => void | Promise<void>
@@ -114,12 +102,6 @@ export function ChildWorkerAttachView({ sessionId, task, items, onClose, onConfl
     return projection ? [{ id: item.id, ...projection }] : []
   })
   const activityItems = taskItems.filter(item => item.type !== 'user_message')
-  const [text, setText] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [feedback, setFeedback] = useState<'accepted' | 'conflict' | 'failed' | null>(null)
-  const [feedbackAttempt, setFeedbackAttempt] = useState<number | null>(null)
-  const requestKey = useRef<{ text: string; attemptCount: number; id: string } | null>(null)
-  const locked = feedback === 'conflict' && feedbackAttempt === target?.attemptCount
   const copy = localizedCopy(lang === 'zh')
   const createdAt = displayTimestamp(task.createdAt)
   const updatedAt = displayTimestamp(task.updatedAt)
@@ -129,20 +111,6 @@ export function ChildWorkerAttachView({ sessionId, task, items, onClose, onConfl
   const failureSummary = failure
     ? childWorkerFailureText(failure, lang)
     : hasFailureReason ? copy.failureUnavailable : null
-  const submit = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (!target || locked || busy || !text.trim()) return
-    const message = text.trim()
-    const previous = requestKey.current
-    const clientMessageId = previous?.text === message && previous.attemptCount === target.attemptCount ? previous.id : crypto.randomUUID()
-    requestKey.current = { text: message, attemptCount: target.attemptCount, id: clientMessageId }
-    setBusy(true); setFeedback(null); setFeedbackAttempt(target.attemptCount)
-    try {
-      const result = await postChildTaskFollowUp({ ...target, sessionId, clientMessageId, text: message }, onConflict)
-      if (result === 'conflict') setFeedback('conflict')
-      else { requestKey.current = null; setText(''); setFeedback('accepted') }
-    } catch { setFeedback('failed') } finally { setBusy(false) }
-  }
   return <section aria-label={copy.activity} data-child-worker-attach="true" data-child-worker-task-id={task.id} style={workerViewStyle}>
     <div style={workerHeadingStyle}><strong>{task.role} · {displayAttempt(task.attemptCount, copy)}</strong><button type="button" onClick={onClose}>{copy.close}</button></div>
     <div role="group" aria-label={copy.details} data-worker-details-task-id={task.id} style={workerDetailsStyle}>
@@ -166,13 +134,7 @@ export function ChildWorkerAttachView({ sessionId, task, items, onClose, onConfl
       </article>)}
     </section>}
     {activityItems.length ? <HarnessTimeline items={activityItems} /> : taskItems.length === 0 ? <p role="status">{copy.noActivity}</p> : null}
-    <form onSubmit={event => void submit(event)} style={{ display: 'grid', gap: 6 }}>
-      <label>{copy.label}<textarea aria-label={copy.label} placeholder={copy.placeholder} maxLength={20_000} value={text} onChange={event => setText(event.target.value)} disabled={!target || locked || busy} /></label>
-      <button type="submit" disabled={!target || locked || busy || !text.trim()}>{busy ? copy.sending : copy.send}</button>
-    </form>
-    {feedback === 'accepted' && feedbackAttempt === target?.attemptCount && <p role="status">{copy.accepted(feedbackAttempt)}</p>}
-    {feedback === 'conflict' && <p role="status">{locked ? copy.conflictLocked : target ? copy.refreshed(target.attemptCount) : copy.noLongerEligible}</p>}
-    {feedback === 'failed' && feedbackAttempt === target?.attemptCount && <p role="alert">{copy.failed}</p>}
+    <ChildFollowUpComposer sessionId={sessionId} target={target} onConflict={onConflict} />
   </section>
 }
 function localizedCopy(chinese: boolean) {
@@ -182,20 +144,14 @@ function localizedCopy(chinese: boolean) {
     available: '可用', unavailable: '不可用', created: '创建时间', updated: '最近更新', failureSummary: '失败摘要', failureUnavailable: '暂无可显示的失败详情', unknownStatus: '未知',
     queuedStatus: '排队中', runningStatus: '运行中', retryingStatus: '重试中', waitingStatus: '等待中', completedStatus: '已完成', failedStatus: '失败', interruptedStatus: '已中断', skippedStatus: '已跳过',
     followUps: '跟进消息记录', followUpAttempt: (count: number, historical: boolean) => `${historical ? '历史尝试' : '当前尝试'} ${count} 的跟进消息`,
-    noActivity: '此工作线程尚无活动记录。', label: '跟进消息', placeholder: '向当前显示的尝试发送跟进消息', sending: '正在发送…', send: '发送跟进消息',
-    accepted: (count: number) => `已接受发送给第 ${count} 次尝试的跟进消息。`, conflictLocked: '此尝试已被拒绝，无法继续发送跟进消息。',
-    refreshed: (count: number) => `任务已刷新。当前尝试为 ${count}。`, noLongerEligible: '任务已刷新。此工作线程已不符合发送条件。',
-    failed: '无法确认跟进消息是否已发送。可以安全地重试此消息。',
+    noActivity: '此工作线程尚无活动记录。',
   } : {
     activity: 'Selected worker activity', attempt: (count: number) => `Attempt ${count}`, attemptUnavailable: 'Attempt unavailable', close: 'Close view',
     details: 'Worker details', goal: 'Goal', goalUnavailable: 'Goal unavailable', status: 'Status', result: 'Result', artifact: 'Artifact',
     available: 'Available', unavailable: 'Unavailable', created: 'Created', updated: 'Updated', failureSummary: 'Failure summary', failureUnavailable: 'Failure details are unavailable', unknownStatus: 'Unknown',
     queuedStatus: 'Queued', runningStatus: 'Running', retryingStatus: 'Retrying', waitingStatus: 'Waiting', completedStatus: 'Completed', failedStatus: 'Failed', interruptedStatus: 'Interrupted', skippedStatus: 'Skipped',
     followUps: 'Follow-up history', followUpAttempt: (count: number, historical: boolean) => `Follow-up for ${historical ? 'past' : 'current'} attempt ${count}`,
-    noActivity: 'No activity recorded for this worker yet.', label: 'Follow-up message', placeholder: 'Send a follow-up to the displayed attempt', sending: 'Sending…', send: 'Send follow-up',
-    accepted: (count: number) => `Follow-up accepted for attempt ${count}.`, conflictLocked: 'This attempt was rejected and is locked for follow-ups.',
-    refreshed: (count: number) => `Task refreshed. Attempt ${count} is current.`, noLongerEligible: 'Task refreshed. This worker is no longer eligible.',
-    failed: 'Could not confirm the follow-up. Retrying this message is safe.',
+    noActivity: 'No activity recorded for this worker yet.',
   }
 }
 type WorkerCopy = ReturnType<typeof localizedCopy>

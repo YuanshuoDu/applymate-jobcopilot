@@ -47,7 +47,7 @@ describe('ChildWorkerAttachView', () => {
   })
 
   it('posts the displayed task, turn, and attempt using the durable follow-up contract', async () => {
-    const fetcher = vi.fn(async () => new Response(JSON.stringify({ taskId: 'child/one', turnId: 'turn-2', targetAttemptCount: 3, messageId: 'message-9' }), { status: 200 }))
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ taskId: 'child/one', turnId: 'turn-2', targetAttemptCount: 3, messageId: 'message-9', disposition: 'duplicate' }), { status: 200 }))
     await expect(postChildTaskFollowUp({ ...childFollowUpTarget(child, 'session-1')!, sessionId: 'session-1', clientMessageId: 'client-1', text: 'Please continue' }, vi.fn(), fetcher)).resolves.toBe('accepted')
     expect(fetcher).toHaveBeenCalledWith('/api/agent/sessions/session-1/tasks/child%2Fone/messages', expect.objectContaining({
       method: 'POST', headers: expect.objectContaining({ 'idempotency-key': 'client-1' }),
