@@ -3,12 +3,15 @@ import { createRequire } from "node:module"
 import { existsSync } from "node:fs"
 import { PrismaClient } from "@prisma/client"
 import { fileURLToPath } from "node:url"
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { setObjectivePlanningPersonaFactConsent } from "@/lib/persona-facts"
+import { commandEventKey } from "@/lib/agent/control-plane/commands/transaction"
+import { TaskMessageService } from "@/lib/agent/control-plane/commands/task-message-service"
 import {
-  OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT, canonicalJson,
+  OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT, canonicalJson, redactSensitiveText,
   parseObjectivePlanningPersonaOverflowPayload, parseObjectivePlanningPersonaSnapshotPayload,
 } from "@jobcopilot/shared"
+import { editObjectivePlanningInstruction, revokeObjectivePlanningInstruction, saveObjectivePlanningInstruction } from "./objective-planning-instruction"
 import { readObjectivePlanningPersonaSnapshot } from "./objective-planning-persona-snapshot-read"
 
 declare global {
@@ -33,6 +36,7 @@ vi.mock("@/lib/api-helpers", () => ({
 vi.mock("@/lib/db", () => ({ db: routeMocks.databaseProxy }))
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
+const ORIGIN_V2_WRITE_FLAG = "ENABLE_OBJECTIVE_PLANNING_PERSONA_ORIGIN_V2"
 function disposableUrl(): string | null {
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
   if (!value) {
@@ -103,6 +107,31 @@ async function seedFact(userId: string, key: string, value: string, allowedUses 
     value, normalizedValue: value.trim().toLowerCase(), source: "manual", evidence: { label: key }, status: "confirmed",
     allowedUses, consentAt: new Date(), updatedAt: new Date() } })
 }
+async function seedPlanningInputSource(fixture: Fixture, text: string) {
+  const inputId = randomUUID(), itemId = `persona-read-input-item-${randomUUID()}`, clientMessageId = randomUUID()
+  const content = [{ type: "text", text }], disposition = "steered"
+  await prisma.agentInput.create({ data: { id: inputId, sessionId: fixture.sessionId, targetTurnId: fixture.turnId,
+    userId: fixture.userId, clientMessageId, delivery: "steer", status: "accepted", content: content as never, acceptedSequence: BigInt(1) } })
+  await prisma.agentItem.create({ data: { id: itemId, sessionId: fixture.sessionId, turnId: fixture.turnId, type: "user_message",
+    status: "completed", phase: "commentary", revision: 0, content: { clientMessageId, source: "user", disposition, parts: content } as never } })
+  await prisma.agentEvent.create({ data: { id: randomUUID(), sessionId: fixture.sessionId, turnId: fixture.turnId, itemId, taskId: null,
+    sequence: BigInt(1), type: "input.accepted", actor: "user", correlationId: fixture.turnId, causationId: null,
+    idempotencyKey: commandEventKey(clientMessageId), payload: { clientMessageId: redactSensitiveText(clientMessageId), delivery: "steer",
+      disposition, inputId: redactSensitiveText(inputId), source: "user" } } })
+  await pool!.query(`UPDATE "agent_sessions" SET "eventSequence"=1 WHERE "id"=$1`, [fixture.sessionId])
+  return { inputId, clientMessageId, itemId, text }
+}
+async function seedPlanningMailboxSource(fixture: Fixture) {
+  const taskId = `persona-read-child-${randomUUID()}`, now = new Date()
+  await prisma.subAgentTask.create({ data: { id: taskId, sessionId: fixture.sessionId, turnId: fixture.turnId,
+    rootTaskId: fixture.rootTaskId, parentTaskId: fixture.rootTaskId, path: `/${fixture.rootTaskId}/${taskId}`, depth: 1,
+    role: "researcher", taskType: "research", status: "running", goal: "Review a plan detail", constraints: [],
+    successCriteria: [], allowedActions: [], context: {}, expectedOutputSchema: {}, attemptCount: 2, maxAttempts: 3,
+    leaseOwner: `persona-read-owner-${randomUUID()}`, leaseExpiresAt: new Date(now.getTime() + 60_000) } })
+  const accepted = await new TaskMessageService(prisma).send({ sessionId: fixture.sessionId, taskId, userId: fixture.userId,
+    clientMessageId: `persona-read-mailbox-${randomUUID()}`, text: "Check the plan detail", expectedAttemptCount: 2 })
+  return { taskId, messageId: accepted.messageId, acceptedSequence: accepted.sequence, text: "Check the plan detail" }
+}
 async function consent(userId: string, row: Awaited<ReturnType<typeof seedFact>>, enabled: boolean) {
   return setObjectivePlanningPersonaFactConsent(userId, { factId: row.id, key: row.key, expectedValue: row.value,
     expectedNormalizedValue: row.normalizedValue, expectedUpdatedAt: row.updatedAt.toISOString(), enabled }, prisma)
@@ -122,13 +151,18 @@ async function eventCount(sessionId: string, type?: string): Promise<number> {
     [sessionId, type ?? null])
   return Number(rows.rows[0]?.count ?? 0)
 }
+async function snapshotPayload(sessionId: string): Promise<Record<string, unknown> | null> {
+  const rows = await pool!.query<{ payload: Record<string, unknown> }>(`SELECT "payload" FROM "agent_events"
+    WHERE "sessionId"=$1 AND "type"=$2 ORDER BY "sequence" LIMIT 2`, [sessionId, OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT])
+  return rows.rows.length === 1 ? rows.rows[0]!.payload : null
+}
 async function outboxCount(sessionId: string): Promise<number> {
   const rows = await pool!.query<{ count: string }>(`SELECT COUNT(*)::text AS count FROM "agent_outbox" WHERE "aggregateId"=$1
     AND "idempotencyKey" LIKE 'agent-event:agent-objective-planning-persona-%'`, [sessionId])
   return Number(rows.rows[0]?.count ?? 0)
 }
-type RouteDiagnosticCase = "owner" | "foreign" | "damaged"
-async function routeGet(userId: string, sessionId: string, caseName: RouteDiagnosticCase): Promise<Response> {
+type RouteDiagnosticCase = "owner" | "foreign" | "damaged" | "instruction_origin"
+async function routeGet(userId: string, sessionId: string, caseName: RouteDiagnosticCase, v2 = false): Promise<Response> {
   routeMocks.state.userId = userId
   routeMocks.state.requireAuth.mockResolvedValue({ userId })
   const { GET } = await import("../../../app/api/agent/sessions/[id]/persona-memory/route")
@@ -136,7 +170,7 @@ async function routeGet(userId: string, sessionId: string, caseName: RouteDiagno
     sharedDatabaseAssigned: routeMocks.state.database !== undefined && routeMocks.state.database !== null,
     proxyTransactionIsFunction: typeof Reflect.get(routeMocks.databaseProxy, "$transaction") === "function", prismaTransactionIsFunction: typeof prisma.$transaction === "function" }))
   try {
-    const response = await GET(new Request(`http://localhost/api/agent/sessions/${sessionId}/persona-memory`) as never,
+    const response = await GET(new Request(`http://localhost/api/agent/sessions/${sessionId}/persona-memory${v2 ? "?projection=v2" : ""}`) as never,
       { params: Promise.resolve({ id: sessionId }) })
     if (typeof Reflect.get(routeMocks.databaseProxy, "$transaction") !== "function") report(true)
     return response
@@ -200,6 +234,7 @@ describe("Web-to-Worker snapshot writer build handoff", () => {
 })
 
 describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", () => {
+  beforeEach(() => vi.stubEnv(ORIGIN_V2_WRITE_FLAG, undefined))
   beforeAll(async () => {
     await prisma.$connect()
     await pool!.query("SELECT 1")
@@ -209,6 +244,7 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
     for (const sessionId of sessions) await pool!.query(`DELETE FROM "agent_outbox" WHERE "aggregateId"=$1`, [sessionId]).catch(() => undefined)
     for (const userId of owners) await pool!.query(`DELETE FROM "User" WHERE "id"=$1`, [userId]).catch(() => undefined)
     owners.clear(); sessions.clear(); routeMocks.state.requireAuth.mockReset()
+    vi.unstubAllEnvs()
   })
   afterAll(async () => { await prisma.$disconnect(); await pool?.end() })
 
@@ -231,7 +267,12 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
     const response = await routeGet(userId, sessionId, "owner")
     expect(response.status).toBe(200)
     expect(response.headers.get("Cache-Control")).toBe("private, no-store")
-    await expect(response.json()).resolves.toEqual({ snapshot: first })
+    expect(first.kind).toBe("captured")
+    if (first.kind !== "captured") throw new Error("Expected captured snapshot")
+    await expect(response.json()).resolves.toEqual({ snapshot: { kind: first.kind, capturedAt: first.capturedAt, facts: first.facts } })
+    const responseV2 = await routeGet(userId, sessionId, "owner", true)
+    expect(responseV2.status).toBe(200)
+    await expect(responseV2.json()).resolves.toEqual({ snapshot: first })
     const foreignResponse = await routeGet(foreignUserId, sessionId, "foreign")
     expect(foreignResponse.status).toBe(404)
     expect(foreignResponse.headers.get("Cache-Control")).toBe("private, no-store")
@@ -242,6 +283,91 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
     expect(await readObjectivePlanningPersonaSnapshot(prisma, { userId, sessionId })).toEqual(first)
     expect(await eventCount(sessionId, OBJECTIVE_PLANNING_PERSONA_SNAPSHOT_EVENT)).toBe(1)
     expect(await outboxCount(sessionId)).toBe(1)
+  })
+
+  it("captures exact AgentInput and mailbox origins privately, then reports a deleted source as unavailable", async () => {
+    vi.stubEnv(ORIGIN_V2_WRITE_FLAG, "1")
+    const userId = await createOwner("instruction-origin"), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    const input = await seedPlanningInputSource(fixture, "Please keep the plan practical")
+    const mailbox = await seedPlanningMailboxSource(fixture)
+    const inputInstruction = await saveObjectivePlanningInstruction(prisma, { userId, sessionId }, {
+      sourceKind: "agent_input", sourceId: input.inputId, text: "Keep the plan practical.", requestId: randomUUID(),
+    })
+    const mailboxInstruction = await saveObjectivePlanningInstruction(prisma, { userId, sessionId }, {
+      sourceKind: "task_mailbox", sourceId: mailbox.messageId, text: "Check the plan detail.", requestId: randomUUID(),
+    })
+    const written = await writeWorkerSnapshot(fixture)
+    expect(written).toMatchObject({ kind: "accepted", projection: { facts: expect.arrayContaining([
+      expect.objectContaining({ factId: inputInstruction.id, value: "Keep the plan practical." }),
+      expect.objectContaining({ factId: mailboxInstruction.id, value: "Check the plan detail." }),
+    ]) } })
+    const payload = await snapshotPayload(sessionId)
+    expect(payload).toMatchObject({ schemaVersion: "applymate.objective-planning-persona-snapshot.v2", instructionOrigins: {
+      entries: expect.arrayContaining([
+        expect.objectContaining({ factId: inputInstruction.id, selector: { sourceKind: "agent_input", sourceId: input.inputId } }),
+        expect.objectContaining({ factId: mailboxInstruction.id, selector: { sourceKind: "task_mailbox", sourceId: mailbox.messageId },
+          sourceTaskId: mailbox.taskId, sourceAttempt: 2 }),
+      ]),
+    } })
+    expect(JSON.stringify(written)).not.toContain(input.inputId)
+    expect(JSON.stringify(written)).not.toContain(mailbox.messageId)
+
+    const first = await readObjectivePlanningPersonaSnapshot(prisma, { userId, sessionId })
+    expect(first).toMatchObject({ kind: "captured", facts: expect.arrayContaining([
+      expect.objectContaining({ category: "planning_instruction", value: "Keep the plan practical." }),
+      expect.objectContaining({ category: "planning_instruction", value: "Check the plan detail." }),
+    ]), instructions: expect.arrayContaining([
+      expect.objectContaining({ text: "Keep the plan practical.", origin: expect.objectContaining({ kind: "verified", sourceKind: "agent_input", sourceSession: "current",
+        sourceText: input.text }) }),
+      expect.objectContaining({ text: "Check the plan detail.", origin: expect.objectContaining({ kind: "verified", sourceKind: "task_mailbox", sourceSession: "current",
+        sourceText: mailbox.text }) }),
+    ]) })
+    expect(first.kind === "captured" && first.instructions).toHaveLength(2)
+    expect(JSON.stringify(first)).not.toContain(input.inputId)
+    expect(JSON.stringify(first)).not.toContain(mailbox.messageId)
+    expect(JSON.stringify(first)).not.toContain(inputInstruction.id)
+    expect(JSON.stringify(first)).not.toContain(mailboxInstruction.id)
+    const response = await routeGet(userId, sessionId, "instruction_origin")
+    expect(response.status).toBe(200)
+    const body = await response.json() as { snapshot: unknown }
+    expect(JSON.stringify(body)).not.toContain(input.inputId)
+    expect(JSON.stringify(body)).not.toContain(mailbox.messageId)
+    expect(JSON.stringify(body)).not.toContain(inputInstruction.id)
+    expect(body.snapshot).toMatchObject({ kind: "captured", facts: expect.arrayContaining([
+      expect.objectContaining({ category: "planning_instruction", value: "Keep the plan practical." }),
+      expect.objectContaining({ category: "planning_instruction", value: "Check the plan detail." }),
+    ]) })
+    expect(body.snapshot).not.toHaveProperty("instructions")
+    const responseV2 = await routeGet(userId, sessionId, "instruction_origin", true)
+    expect(responseV2.status).toBe(200)
+    const bodyV2 = await responseV2.json() as { snapshot: unknown }
+    expect(bodyV2.snapshot).toMatchObject({ kind: "captured", facts: [], instructions: expect.arrayContaining([
+      expect.objectContaining({ text: "Keep the plan practical.", origin: expect.objectContaining({ kind: "verified", sourceKind: "agent_input" }) }),
+      expect.objectContaining({ text: "Check the plan detail.", origin: expect.objectContaining({ kind: "verified", sourceKind: "task_mailbox" }) }),
+    ]) })
+    expect((bodyV2.snapshot as { instructions: unknown[] }).instructions).toHaveLength(2)
+    expect(JSON.stringify(bodyV2)).not.toContain(input.inputId)
+    expect(JSON.stringify(bodyV2)).not.toContain(mailbox.messageId)
+    expect(JSON.stringify(bodyV2)).not.toContain(inputInstruction.id)
+    expect(JSON.stringify(bodyV2)).not.toContain(mailboxInstruction.id)
+    expect(JSON.stringify(bodyV2)).not.toContain(mailbox.taskId)
+    expect(JSON.stringify(bodyV2)).not.toContain("sourceTaskId")
+    expect(JSON.stringify(bodyV2)).not.toContain("sourceAttempt")
+
+    const edited = await editObjectivePlanningInstruction(prisma, userId, { instructionId: inputInstruction.id,
+      expectedVersion: inputInstruction.version, text: "Changed after this Session was captured" })
+    await revokeObjectivePlanningInstruction(prisma, userId, { instructionId: edited.id, expectedVersion: edited.version })
+    expect(await writeWorkerSnapshot(fixture)).toEqual(written)
+    expect(await readObjectivePlanningPersonaSnapshot(prisma, { userId, sessionId })).toEqual(first)
+
+    await prisma.agentInput.delete({ where: { id: input.inputId } })
+    const afterSourceDeletion = await readObjectivePlanningPersonaSnapshot(prisma, { userId, sessionId })
+    expect(afterSourceDeletion).toMatchObject({ kind: "captured", instructions: expect.arrayContaining([
+      expect.objectContaining({ text: "Keep the plan practical.", origin: expect.objectContaining({ kind: "unavailable" }) }),
+      expect.objectContaining({ text: "Check the plan detail.", origin: expect.objectContaining({ kind: "verified", sourceText: mailbox.text }) }),
+    ]) })
+    expect(afterSourceDeletion.kind === "captured" && afterSourceDeletion.instructions).toHaveLength(2)
+    expect(JSON.stringify(afterSourceDeletion)).not.toContain(input.text)
   })
 
   it("keeps an empty captured snapshot after later opt-in", async () => {
