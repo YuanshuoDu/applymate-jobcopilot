@@ -60,7 +60,7 @@ describe("persistedFinalCandidate", () => {
 describe("atomic TaskGraph finalization recovery", () => {
   it.each([
     { label: "historical binding", reportedScoreFloor: undefined, schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA },
-    { label: "current binding", reportedScoreFloor: { status: "complete" as const, minimumScore: 8, minimumFindings: 1,
+    { label: "current binding", reportedScoreFloor: { status: "complete" as const, source: "analyst_verification" as const, minimumScore: 8, minimumFindings: 1,
       aggregation: "any" as const, qualifyingJobCount: 1 }, schemaVersion: OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V3_SCHEMA },
   ])("recovers the exact Objective Tailor sidecar for a $label", async ({ reportedScoreFloor, schemaVersion }) => {
     const binding = objectiveWaveBinding(reportedScoreFloor), saved: unknown[] = []
