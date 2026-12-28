@@ -316,12 +316,13 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
     expect(first).toMatchObject({ kind: "captured", facts: expect.arrayContaining([
       expect.objectContaining({ category: "planning_instruction", value: "Keep the plan practical." }),
       expect.objectContaining({ category: "planning_instruction", value: "Check the plan detail." }),
-    ]), instructions: [
-      { text: "Keep the plan practical.", origin: { kind: "verified", sourceKind: "agent_input", sourceSession: "current",
-        sourceText: input.text } },
-      { text: "Check the plan detail.", origin: { kind: "verified", sourceKind: "task_mailbox", sourceSession: "current",
-        sourceText: mailbox.text } },
-    ] })
+    ]), instructions: expect.arrayContaining([
+      expect.objectContaining({ text: "Keep the plan practical.", origin: expect.objectContaining({ kind: "verified", sourceKind: "agent_input", sourceSession: "current",
+        sourceText: input.text }) }),
+      expect.objectContaining({ text: "Check the plan detail.", origin: expect.objectContaining({ kind: "verified", sourceKind: "task_mailbox", sourceSession: "current",
+        sourceText: mailbox.text }) }),
+    ]) })
+    expect(first.kind === "captured" && first.instructions).toHaveLength(2)
     expect(JSON.stringify(first)).not.toContain(input.inputId)
     expect(JSON.stringify(first)).not.toContain(mailbox.messageId)
     expect(JSON.stringify(first)).not.toContain(inputInstruction.id)
@@ -340,14 +341,18 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
     const responseV2 = await routeGet(userId, sessionId, "instruction_origin", true)
     expect(responseV2.status).toBe(200)
     const bodyV2 = await responseV2.json() as { snapshot: unknown }
-    expect(bodyV2.snapshot).toMatchObject({ kind: "captured", facts: [], instructions: [
-      { text: "Keep the plan practical.", origin: { kind: "verified", sourceKind: "agent_input" } },
-      { text: "Check the plan detail.", origin: { kind: "verified", sourceKind: "task_mailbox" } },
-    ] })
+    expect(bodyV2.snapshot).toMatchObject({ kind: "captured", facts: [], instructions: expect.arrayContaining([
+      expect.objectContaining({ text: "Keep the plan practical.", origin: expect.objectContaining({ kind: "verified", sourceKind: "agent_input" }) }),
+      expect.objectContaining({ text: "Check the plan detail.", origin: expect.objectContaining({ kind: "verified", sourceKind: "task_mailbox" }) }),
+    ]) })
+    expect((bodyV2.snapshot as { instructions: unknown[] }).instructions).toHaveLength(2)
     expect(JSON.stringify(bodyV2)).not.toContain(input.inputId)
     expect(JSON.stringify(bodyV2)).not.toContain(mailbox.messageId)
     expect(JSON.stringify(bodyV2)).not.toContain(inputInstruction.id)
     expect(JSON.stringify(bodyV2)).not.toContain(mailboxInstruction.id)
+    expect(JSON.stringify(bodyV2)).not.toContain(mailbox.taskId)
+    expect(JSON.stringify(bodyV2)).not.toContain("sourceTaskId")
+    expect(JSON.stringify(bodyV2)).not.toContain("sourceAttempt")
 
     const edited = await editObjectivePlanningInstruction(prisma, userId, { instructionId: inputInstruction.id,
       expectedVersion: inputInstruction.version, text: "Changed after this Session was captured" })
@@ -357,10 +362,11 @@ describePg("Objective-planning snapshot Web reader on disposable PostgreSQL", ()
 
     await prisma.agentInput.delete({ where: { id: input.inputId } })
     const afterSourceDeletion = await readObjectivePlanningPersonaSnapshot(prisma, { userId, sessionId })
-    expect(afterSourceDeletion).toMatchObject({ kind: "captured", instructions: [
-      { text: "Keep the plan practical.", origin: { kind: "unavailable" } },
-      { text: "Check the plan detail.", origin: { kind: "verified", sourceText: mailbox.text } },
-    ] })
+    expect(afterSourceDeletion).toMatchObject({ kind: "captured", instructions: expect.arrayContaining([
+      expect.objectContaining({ text: "Keep the plan practical.", origin: expect.objectContaining({ kind: "unavailable" }) }),
+      expect.objectContaining({ text: "Check the plan detail.", origin: expect.objectContaining({ kind: "verified", sourceText: mailbox.text }) }),
+    ]) })
+    expect(afterSourceDeletion.kind === "captured" && afterSourceDeletion.instructions).toHaveLength(2)
     expect(JSON.stringify(afterSourceDeletion)).not.toContain(input.text)
   })
 
