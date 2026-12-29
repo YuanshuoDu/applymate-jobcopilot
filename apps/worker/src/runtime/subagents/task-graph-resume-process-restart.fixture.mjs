@@ -26,11 +26,19 @@ import { parsePlanLedger, projectPlanLedger } from "@jobcopilot/agent-protocol"
 
 const [, , mode, rawIds] = process.argv, ids = JSON.parse(rawIds)
 const SCOUT_POOL_NONCE_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_NONCE"
+const SCOUT_POOL_INSTANCE_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_INSTANCE"
 const SCOUT_POOL_NONCE_PATTERN = /^[a-f0-9]{12}$/
 const SCOUT_POOL_ROLES = Object.freeze({ parent: "fixture_parent", worker: "fixture_worker", diagnostic: "fixture_diagnostic" })
-function scoutPoolApplicationName(role) {
+const SCOUT_POOL_WORKER_INSTANCES = Object.freeze({
+  worker_one: "fixture_worker_one", worker_two: "fixture_worker_two", worker_three: "fixture_worker_three",
+})
+function scoutPoolApplicationName(role, instance = undefined) {
   const nonce = process.env[SCOUT_POOL_NONCE_ENV]
   if (!Object.hasOwn(SCOUT_POOL_ROLES, role) || typeof nonce !== "string" || !SCOUT_POOL_NONCE_PATTERN.test(nonce)) return null
+  if (instance !== undefined) {
+    if (role !== "worker" || !Object.hasOwn(SCOUT_POOL_WORKER_INSTANCES, instance)) return null
+    return `applymate-p3-worker-${instance}-${nonce}`
+  }
   return `applymate-p3-${role}-${nonce}`
 }
 function scoutBlockerPoolOrigin(applicationName, nonce = process.env[SCOUT_POOL_NONCE_ENV]) {
@@ -38,6 +46,9 @@ function scoutBlockerPoolOrigin(applicationName, nonce = process.env[SCOUT_POOL_
     || typeof nonce !== "string" || !SCOUT_POOL_NONCE_PATTERN.test(nonce)) return "unattributed"
   for (const [role, origin] of Object.entries(SCOUT_POOL_ROLES)) {
     if (applicationName === `applymate-p3-${role}-${nonce}`) return origin
+  }
+  for (const [instance, origin] of Object.entries(SCOUT_POOL_WORKER_INSTANCES)) {
+    if (applicationName === `applymate-p3-worker-${instance}-${nonce}`) return origin
   }
   return "unattributed"
 }
@@ -47,10 +58,15 @@ function scoutClaimPoolOriginSelfTest() {
   const foreignNonce = nonce === "aaaaaaaaaaaa" ? "bbbbbbbbbbbb" : "aaaaaaaaaaaa"
   return scoutBlockerPoolOrigin(scoutPoolApplicationName("parent"), nonce) === "fixture_parent"
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker"), nonce) === "fixture_worker"
+    && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker", "worker_one"), nonce) === "fixture_worker_one"
+    && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker", "worker_two"), nonce) === "fixture_worker_two"
+    && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker", "worker_three"), nonce) === "fixture_worker_three"
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("diagnostic"), nonce) === "fixture_diagnostic"
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker"), foreignNonce) === "unattributed"
+    && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker", "worker_two"), foreignNonce) === "unattributed"
     && scoutBlockerPoolOrigin("unrecognized-application", nonce) === "unattributed"
     && scoutPoolApplicationName("foreign") === null
+    && scoutPoolApplicationName("worker", "foreign") === null
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("parent"), "invalid") === "unattributed"
 }
 const sourceGoal = "Read the durable TaskGraph source", dependentGoal = "Summarize the restored TaskGraph source"
@@ -115,10 +131,39 @@ const SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS = Object.freeze({
   round2Entered: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_ROUND_2_ENTERED",
   readyEmissionReached: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_READY_EMISSION_REACHED",
 })
-const workerPoolApplicationName = scoutPoolApplicationName("worker")
+const workerPoolInstance = process.env[SCOUT_POOL_INSTANCE_ENV]
+const workerPoolApplicationName = workerPoolInstance === undefined
+  ? scoutPoolApplicationName("worker") : scoutPoolApplicationName("worker", workerPoolInstance)
 const pool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 5,
   ...(workerPoolApplicationName ? { application_name: workerPoolApplicationName } : {}) })
 const scoutClaimObservationContext = new AsyncLocalStorage()
+const scoutPoolOperationContext = new AsyncLocalStorage()
+const scoutPoolBackendOperations = new Map()
+const SCOUT_POOL_OPERATIONS = new Set(["subagent_create", "subagent_spawn", "subagent_claim", "subagent_dispatch_check",
+  "subagent_heartbeat", "subagent_finish", "subagent_release", "subagent_close", "subagent_interrupt",
+  "subagent_recovery", "subagent_lookup"])
+const SCOUT_STORE_OPERATION_BY_METHOD = Object.freeze({
+  get: "subagent_lookup", create: "subagent_create", createWithSpawn: "subagent_spawn",
+  createWithSpawnFromLease: "subagent_spawn", claim: "subagent_claim",
+  matchesPublishedDispatch: "subagent_dispatch_check", heartbeat: "subagent_heartbeat",
+  finish: "subagent_finish", release: "subagent_release", close: "subagent_close",
+  interruptTree: "subagent_interrupt", interruptTurn: "subagent_interrupt",
+  interruptSubtree: "subagent_interrupt", recoverExpired: "subagent_recovery",
+})
+function installScoutStoreOperationContext() {
+  const instance = process.env[SCOUT_POOL_INSTANCE_ENV]
+  if (!Object.hasOwn(SCOUT_POOL_WORKER_INSTANCES, instance)) return
+  for (const [methodName, operation] of Object.entries(SCOUT_STORE_OPERATION_BY_METHOD)) {
+    const original = PgSubagentTaskStore.prototype[methodName]
+    if (!SCOUT_POOL_OPERATIONS.has(operation) || typeof original !== "function") continue
+    try {
+      PgSubagentTaskStore.prototype[methodName] = function (...args) {
+        return scoutPoolOperationContext.run(operation, () => Reflect.apply(original, this, args))
+      }
+    } catch { /* Unavailable operation instrumentation stays diagnostic-only. */ }
+  }
+}
+installScoutStoreOperationContext()
 let bootstrap
 let selectedJobWorker
 let sharedRedisModule
@@ -298,6 +343,7 @@ async function scoutClaimBlockerDiagnostic(observation) {
         transactionAge: scoutBlockerTransactionAge(row.blockerXactStart),
         statementClass: scoutBlockerStatementClass(row.blockerQuery),
         poolOrigin: scoutBlockerPoolOrigin(row.blockerApplicationName),
+        operation: scoutPoolBackendOperations.get(row.blockerPid) ?? "unobserved",
       })
     }
     const projectedBlockers = blockers.sort((left, right) =>
@@ -438,6 +484,67 @@ function observeScoutClaimClient(client, observation) {
     observation.instrumentation = "unavailable"
   }
   return client
+}
+function observeScoutPoolOperationClient(client, operation, callbackArgs = undefined) {
+  if (!SCOUT_POOL_OPERATIONS.has(operation) || !Number.isSafeInteger(client?.processID) || client.processID <= 0
+    || typeof client?.release !== "function") return client
+  const backendPid = client.processID, originalRelease = client.release
+  const releaseDescriptor = Object.getOwnPropertyDescriptor(client, "release")
+  let active = true
+  const restore = () => {
+    if (releaseDescriptor) Object.defineProperty(client, "release", releaseDescriptor)
+    else delete client.release
+  }
+  const cleanup = () => {
+    if (active) {
+      active = false
+      if (scoutPoolBackendOperations.get(backendPid) === operation) scoutPoolBackendOperations.delete(backendPid)
+      try { restore() } catch { /* Operation attribution cannot affect pool release. */ }
+    }
+  }
+  const observedRelease = function (...args) {
+    cleanup()
+    return Reflect.apply(originalRelease, client, args)
+  }
+  try {
+    Object.defineProperty(client, "release", { value: observedRelease, configurable: true, writable: true })
+    scoutPoolBackendOperations.set(backendPid, operation)
+    const release = callbackArgs?.[2]
+    if (typeof release === "function") {
+      callbackArgs[2] = release === originalRelease ? observedRelease : function (...args) {
+        cleanup()
+        return Reflect.apply(release, this, args)
+      }
+    }
+  } catch { /* Unavailable client instrumentation remains diagnostic-only. */ }
+  return client
+}
+const originalScoutPoolConnect = pool.connect.bind(pool)
+if (Object.hasOwn(SCOUT_POOL_WORKER_INSTANCES, workerPoolInstance)) {
+  try {
+    pool.connect = function (...args) {
+      const operation = scoutPoolOperationContext.getStore()
+      if (!operation) return Reflect.apply(originalScoutPoolConnect, pool, args)
+      if (args.length === 1 && typeof args[0] === "function") {
+        const callback = args[0]
+        const observedCallback = function (...callbackArgs) {
+          if (!callbackArgs[0]) {
+            try { observeScoutPoolOperationClient(callbackArgs[1], operation, callbackArgs) } catch { /* Attribution cannot change checkout behavior. */ }
+          }
+          return Reflect.apply(callback, this, callbackArgs)
+        }
+        return Reflect.apply(originalScoutPoolConnect, pool, [observedCallback])
+      }
+      const checkout = Reflect.apply(originalScoutPoolConnect, pool, args)
+      if (args.length !== 0) return checkout
+      if (!checkout || typeof checkout.then !== "function") return observeScoutPoolOperationClient(checkout, operation)
+      // Keep the caller's original checkout promise and only attach synchronous attribution bookkeeping.
+      void checkout.then(client => {
+        try { observeScoutPoolOperationClient(client, operation) } catch { /* Attribution cannot change checkout behavior. */ }
+      }, () => undefined)
+      return checkout
+    }
+  } catch { /* Unavailable pool instrumentation stays diagnostic-only. */ }
 }
 const scoutClaimObservedPool = new Proxy(pool, {
   get(target, property) {
@@ -709,10 +816,10 @@ function scoutRestartWaitObservation(request, callId, taskId, role) {
 }
 let observedScoutClaimOwner
 function scoutRestartTaskStore() {
-  const observationEnabled = mode === "resume-discovery" && ids.scoutHistoryWitness === true
-    && Boolean(subagentRecoveryTrace?.scoutRestartOperations?.claimObservation)
-  const store = new PgSubagentTaskStore(observationEnabled ? scoutClaimObservedPool : pool, 12_000)
-  if (!hasScoutRestartScope() || !record(ids.historyReference)) return store
+  const scoped = hasScoutRestartScope()
+  const store = new PgSubagentTaskStore(scoped ? scoutClaimObservedPool : pool, 12_000)
+  if (!scoped) return store
+  if (!record(ids.historyReference)) return store
   const recover = store.recoverExpired.bind(store), claim = store.claim.bind(store), finish = store.finish.bind(store)
   store.recoverExpired = async input => {
     const trace = subagentRecoveryTrace?.scoutRestartOperations
