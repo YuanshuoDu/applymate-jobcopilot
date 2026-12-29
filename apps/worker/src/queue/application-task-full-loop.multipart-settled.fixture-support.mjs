@@ -8,6 +8,27 @@ const ADMISSION_PHASES = ["special_owner", "special_hint", "special_source_fence
   "special_root_bind", "special_proof_read", "special_wake_item", "special_wake_events", "special_dispatch_read", "special_dispatch_write",
   "special_commit", "special_rollback", "special_other", "candidate_owner", "candidate_task_link", "candidate_commit", "candidate_rollback",
   "candidate_other", "ordinary_session_lock", "ordinary_turn_update", "ordinary_commit", "ordinary_rollback", "ordinary_other"]
+const RUNTIME_ERROR_CODES = new Map([["persistence_conflict", "persistence_conflict"], ["turn_execution_failed", "turn_execution_failed"],
+  ["lease_lost", "lease_lost"], ["session_pause_requested", "session_pause_requested"], ["40001", "database_serialization"],
+  ["40P01", "database_deadlock"], ["08006", "database_connection"], ["23505", "database_unique_conflict"], ["42501", "database_permission"]])
+const RUNTIME_ERROR_NAMES = new Map([["TurnEnginePersistenceConflict", "persistence_conflict"], ["TurnLeaseError", "turn_lease"],
+  ["SessionPauseRequestedError", "session_pause_requested"], ["TaskGraphVerificationRecovery", "task_graph_verification"]])
+const RUNTIME_FAILURE_MODULES = new Set(["canonical-approved-application-submit-settled-resume", "approved-fill-resume-terminal-step",
+  "turn-engine-terminal-commit", "session-gate", "approved-fill-settled-terminal-claim", "approved-fill-settled-terminal-proof",
+  "turn-queue-admission", "turn-queue", "canonical-turn-runtime", "turn-engine", "turn-execution-loop"])
+
+function safeRuntimeThrowDiagnostic(error) {
+  try {
+    const value = error && typeof error === "object" ? error : {}
+    const code = typeof value.code === "string" ? RUNTIME_ERROR_CODES.get(value.code) : undefined
+    const cause = code ?? RUNTIME_ERROR_NAMES.get(typeof value.name === "string" ? value.name : "") ?? "other"
+    const stack = typeof value.stack === "string" ? value.stack : ""
+    const frame = stack.split(/\r?\n/).find(line => /[/\\]src[/\\]runtime[/\\]/.test(line) && !line.includes(".test."))
+    const module = frame && /[/\\]([a-z0-9-]+)\.(?:ts|js)(?::\d+)?/i.exec(frame)?.[1]
+    const stage = module && RUNTIME_FAILURE_MODULES.has(module) ? module : frame ? "other" : "missing"
+    return `stage=${stage} cause=${cause}`
+  } catch { return "stage=other cause=other" }
+}
 
 function exactKeys(value, fields) {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -188,7 +209,7 @@ export function createSettledMultipartFixtureSupport(emit) {
       let result
       try { result = await runtime.execute(input) }
       catch (error) {
-        notify("REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN")
+        notify(`REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN ${safeRuntimeThrowDiagnostic(error)}`)
         throw error
       }
       if (!exactLease) return result

@@ -139,15 +139,31 @@ describe("settled multipart test-only fixture barrier", () => {
       "REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED", "REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_OTHER",
     ])
 
-    const thrownEmit = vi.fn(), thrownFixture = createSettledMultipartFixtureSupport(thrownEmit), error = new Error("private runtime detail")
+    const thrownEmit = vi.fn(), thrownFixture = createSettledMultipartFixtureSupport(thrownEmit)
+    const error = Object.assign(new Error("private runtime detail"), { code: "lease_lost",
+      stack: "Error: private runtime detail\n    at execute (C:\\repo\\apps\\worker\\src\\runtime\\turn-queue-admission.ts:104:1)" })
     thrownFixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify(scope)])
     thrownFixture.armTerminalFromCommands(["arm-reviewed-settled-terminal " + scope.fillTurnId])
     const throwingRuntime = await thrownFixture.wrapRuntimeFactory(async () => ({ execute: vi.fn(async () => { throw error }) }))({}, {})
     await expect(throwingRuntime.execute({ lease: { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId } })).rejects.toBe(error)
     expect(thrownEmit.mock.calls.map(call => call[0])).toEqual([
       "REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED", "REVIEWED_MULTIPART_TERMINAL_BARRIER_ARMED",
-      "REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED", "REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN",
+      "REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED",
+      "REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN stage=turn-queue-admission cause=lease_lost",
     ])
+    const unknownEmit = vi.fn(), unknownFixture = createSettledMultipartFixtureSupport(unknownEmit)
+    const unknownError = Object.assign(new Error("private runtime detail"), { code: "private-provider-code",
+      stack: "Error: private runtime detail\n    at execute (C:\\repo\\apps\\worker\\src\\runtime\\unlisted-module.ts:8:1)" })
+    unknownFixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify(scope)])
+    unknownFixture.armTerminalFromCommands(["arm-reviewed-settled-terminal " + scope.fillTurnId])
+    const unknownRuntime = await unknownFixture.wrapRuntimeFactory(async () => ({ execute: vi.fn(async () => { throw unknownError }) }))({}, {})
+    await expect(unknownRuntime.execute({ lease: { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId } })).rejects.toBe(unknownError)
+    expect(unknownEmit.mock.calls.at(-1)?.[0]).toBe("REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN stage=other cause=other")
+    const emitted = unknownEmit.mock.calls.map(call => String(call[0])).join(" ")
+    expect(emitted).not.toContain("private runtime detail")
+    expect(emitted).not.toContain("private-provider-code")
+    expect(emitted).not.toContain(scope.sessionId)
+    expect(emitted).not.toContain(scope.fillTurnId)
   })
 
   it("does not hold a completed result for a foreign lease and ignores diagnostic sink failures", async () => {
