@@ -209,7 +209,8 @@ export function createSettledMultipartFixtureSupport(emit) {
       let result
       try { result = await runtime.execute(input) }
       catch (error) {
-        notify(`REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN ${safeRuntimeThrowDiagnostic(error)}`)
+        notify("REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN")
+        notify(`REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROW_DIAGNOSTIC ${safeRuntimeThrowDiagnostic(error)}`)
         throw error
       }
       if (!exactLease) return result

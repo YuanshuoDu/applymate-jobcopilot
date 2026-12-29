@@ -149,7 +149,8 @@ describe("settled multipart test-only fixture barrier", () => {
     expect(thrownEmit.mock.calls.map(call => call[0])).toEqual([
       "REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED", "REVIEWED_MULTIPART_TERMINAL_BARRIER_ARMED",
       "REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED",
-      "REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN stage=turn-queue-admission cause=lease_lost",
+      "REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN",
+      "REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROW_DIAGNOSTIC stage=turn-queue-admission cause=lease_lost",
     ])
     const unknownEmit = vi.fn(), unknownFixture = createSettledMultipartFixtureSupport(unknownEmit)
     const unknownError = Object.assign(new Error("private runtime detail"), { code: "private-provider-code",
@@ -158,7 +159,8 @@ describe("settled multipart test-only fixture barrier", () => {
     unknownFixture.armTerminalFromCommands(["arm-reviewed-settled-terminal " + scope.fillTurnId])
     const unknownRuntime = await unknownFixture.wrapRuntimeFactory(async () => ({ execute: vi.fn(async () => { throw unknownError }) }))({}, {})
     await expect(unknownRuntime.execute({ lease: { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId } })).rejects.toBe(unknownError)
-    expect(unknownEmit.mock.calls.at(-1)?.[0]).toBe("REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN stage=other cause=other")
+    expect(unknownEmit.mock.calls.at(-2)?.[0]).toBe("REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN")
+    expect(unknownEmit.mock.calls.at(-1)?.[0]).toBe("REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROW_DIAGNOSTIC stage=other cause=other")
     const emitted = unknownEmit.mock.calls.map(call => String(call[0])).join(" ")
     expect(emitted).not.toContain("private runtime detail")
     expect(emitted).not.toContain("private-provider-code")
