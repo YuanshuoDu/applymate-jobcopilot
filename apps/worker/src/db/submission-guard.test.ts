@@ -89,6 +89,39 @@ describe("submission guard", () => {
     expect(acquireSourceMaterialFence).toHaveBeenCalledOnce();
   });
 
+  it("acquires the source fence before the exact attempt fence and paired claim writes", async () => {
+    const order: string[] = [];
+    const { pool, client, query } = poolWith();
+    query.mockImplementation(async (sql: string) => {
+      if (sql === "BEGIN") { order.push("begin"); return { rows: [], rowCount: 1 }; }
+      if (sql.includes("set_config")) { order.push("tenant-context"); return { rows: [], rowCount: 1 }; }
+      if (sql.includes('FROM "agent_approvals"')) { order.push("approval"); return { rows: [{ id: identity.approvalId }], rowCount: 1 }; }
+      if (sql.includes('UPDATE "application_tasks"')) { order.push("task-write"); return { rows: [{ id: identity.applicationTaskId }], rowCount: 1 }; }
+      if (sql.includes('UPDATE "Job" SET "workflowState"')) { order.push("job-write"); return { rows: [{ id: identity.jobId }], rowCount: 1 }; }
+      if (sql === "COMMIT") { order.push("commit"); return { rows: [], rowCount: 1 }; }
+      return { rows: [], rowCount: 1 };
+    });
+    acquireSourceMaterialFence.mockImplementationOnce(async (fencedClient: unknown, userIds: readonly string[]) => {
+      expect(fencedClient).toBe(client);
+      expect(userIds).toEqual([identity.userId]);
+      order.push("source-fence");
+    });
+    withExactAttemptFence.mockImplementationOnce(async (
+      fencedClient: unknown, attempt: ApplicationSubmitIdentity, write: () => Promise<unknown>,
+    ) => {
+      expect(fencedClient).toBe(client);
+      expect(attempt).toEqual(identity);
+      order.push("attempt-fence");
+      return { kind: "current", value: await write() };
+    });
+
+    await expect(claimUnattendedSubmission(pool, identity, "bull-1")).resolves.toBe("claimed");
+
+    expect(order).toEqual(["begin", "tenant-context", "source-fence", "attempt-fence", "approval", "task-write", "job-write", "commit"]);
+    expect(acquireSourceMaterialFence).toHaveBeenCalledOnce();
+    expect(withExactAttemptFence).toHaveBeenCalledOnce();
+  });
+
   it("rolls back before attempt locks or Job writes when the source fence fails", async () => {
     const fenceError = new Error("source material fence failed");
     const { pool, query } = poolWith();
@@ -268,14 +301,15 @@ describe("submission guard", () => {
     await expect(updateJobForSubmission(
       pool,
       identity,
-      { status: "submitted", workflowState: "submitted", applied: true, expectedWorkflowStates: ["submitting", "submitted"] },
+      { status: "submitted", workflowState: "submitted", applied: true, expectedStatuses: ["saved"], expectedWorkflowStates: ["submitting", "submitted"] },
       "late_submit_result",
     )).resolves.toEqual({ kind: "current", value: true });
 
     const jobUpdate = query.mock.calls.find(([sql]) => String(sql).includes('UPDATE "Job" SET status'));
     expect(jobUpdate?.[0]).toContain('"workflowState"::text = ANY($6::text[])');
+    expect(jobUpdate?.[0]).toContain('status::text = ANY($7::text[])');
     expect(jobUpdate?.[1]).toEqual([
-      "submitted", "submitted", true, "job-1", "user-1", ["submitting", "submitted"],
+      "submitted", "submitted", true, "job-1", "user-1", ["submitting", "submitted"], ["saved"],
     ]);
   });
 });

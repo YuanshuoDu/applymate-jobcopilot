@@ -58,10 +58,10 @@ export function withExactSubmissionWrite<T>(
 }
 
 /**
- * The only source-changing submission wrapper: acquire the shared user fence
- * before any attempt/owner lock, and use only for Job status writes.
+ * Source-changing submission wrapper: acquire the shared user fence before
+ * attempt/owner locks for one atomic Task/Job outcome transaction.
  */
-async function withExactSubmissionSourceWrite<T>(
+export async function withExactSubmissionSourceWrite<T>(
   pool: Pool,
   identity: ApplicationSubmitIdentity,
   phase: string,
@@ -95,7 +95,7 @@ export async function claimUnattendedSubmission(
   workerTaskId: string,
 ): Promise<SubmissionClaim> {
   if (!workerTaskId.trim()) return "unavailable";
-  const outcome = await withExactSubmissionWrite(pool, identity, "claim_unattended_submission", async client => {
+  const outcome = await withExactSubmissionSourceWrite(pool, identity, "claim_unattended_submission", async client => {
     const approval = await client.query(
       `SELECT 1 FROM "agent_approvals"
        WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4 AND "taskId" = $5
@@ -193,7 +193,7 @@ async function releaseUncertainSubmissionWithClient(
 export async function updateJobForSubmission(
   pool: Pool,
   identity: ApplicationSubmitIdentity,
-  input: { readonly status: string; readonly workflowState: string; readonly applied?: boolean; readonly expectedWorkflowStates?: readonly string[] },
+  input: { readonly status: string; readonly workflowState: string; readonly applied?: boolean; readonly expectedStatuses?: readonly string[]; readonly expectedWorkflowStates?: readonly string[] },
   phase: string,
 ): Promise<ExactSubmissionWrite<boolean>> {
   const outcome = await withExactSubmissionSourceWrite(pool, identity, phase, async client => {
@@ -201,8 +201,9 @@ export async function updateJobForSubmission(
       `UPDATE "Job" SET status = $1, "workflowState" = $2,
          "appliedAt" = CASE WHEN $3 THEN NOW() ELSE "appliedAt" END, "updatedAt" = NOW()
        WHERE id = $4 AND "userId" = $5
-         AND ($6::text[] IS NULL OR "workflowState"::text = ANY($6::text[]))`,
-      [input.status, input.workflowState, input.applied === true, identity.jobId, identity.userId, input.expectedWorkflowStates ?? null],
+         AND ($6::text[] IS NULL OR "workflowState"::text = ANY($6::text[]))
+         AND ($7::text[] IS NULL OR status::text = ANY($7::text[]))`,
+      [input.status, input.workflowState, input.applied === true, identity.jobId, identity.userId, input.expectedWorkflowStates ?? null, input.expectedStatuses ?? null],
     );
     return result.rowCount === 1;
   });

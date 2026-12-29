@@ -148,6 +148,112 @@ function diagnosticSubmissionAttemptErrorCode(value: unknown): null | "other" | 
     : "other"
 }
 
+const SAFE_SUBMISSION_FAILURE_PHASES = [
+  "start_fence", "route_continuation", "confirmation", "request_failure", "browser_result", "stop", "outcome_persistence", "unavailable",
+] as const
+type SafeSubmissionFailurePhase = typeof SAFE_SUBMISSION_FAILURE_PHASES[number]
+const SAFE_BROWSER_SUBMIT_RESULTS = new Set(["browser_412", "browser_manual", "browser_failed"])
+const STOPPED_SUBMISSION_MESSAGE = "Agent turn was stopped before the application submission request started."
+const UNCONFIRMED_STOPPED_SUBMISSION_MESSAGE = "Stopped submit outcome was not confirmed."
+
+function exactApplyJobLogScope(stdoutLines: readonly string[], workerTaskId: string | null | undefined): boolean {
+  if (!workerTaskId?.trim()) return false
+  const lifecycleLines = stdoutLines.filter(line => line.startsWith("APPLY_JOB_ACTIVE ") || line.startsWith("APPLY_JOB_FAILED "))
+  const lifecycle = lifecycleLines.map(line => line.match(/^APPLY_JOB_(?:ACTIVE|FAILED)\s+(\S+)(?:\s.*)?$/))
+  const activeIds = lifecycle.flatMap(match => match?.[0]?.startsWith("APPLY_JOB_ACTIVE ") ? [match[1]] : [])
+  return lifecycleLines.length > 0 && lifecycle.every(Boolean) && activeIds.length === 1 && activeIds[0] === workerTaskId &&
+    lifecycle.every(match => match?.[1] === workerTaskId)
+}
+
+function diagnosticSubmissionFailurePhases(input: {
+  readonly stdoutLines: readonly string[]
+  readonly stderrLines: readonly string[]
+  readonly workerTaskId: string | null | undefined
+}): SafeSubmissionFailurePhase[] {
+  if (!exactApplyJobLogScope(input.stdoutLines, input.workerTaskId)) return ["unavailable"]
+  const found = new Set<SafeSubmissionFailurePhase>()
+  const exactFailurePrefix = `APPLY_JOB_FAILED ${input.workerTaskId} `
+  const exactFailureMessages = input.stdoutLines.flatMap(line => line.startsWith(exactFailurePrefix) ? [line.slice(exactFailurePrefix.length)] : [])
+  const workerLogs = input.stderrLines.filter(line => line.startsWith("[apply-worker] "))
+  for (const line of workerLogs) {
+    if (line.startsWith("[apply-worker] Could not arm exact submission request gate:") ||
+      line.startsWith("[apply-worker] Could not establish submission request fence:")) found.add("start_fence")
+    if (line.startsWith("[apply-worker] Submission continuation outcome is uncertain:") ||
+      line.startsWith("[apply-worker] Submission route failed:")) found.add("route_continuation")
+    if (line.startsWith("[apply-worker] Could not release ambiguous submission start fence:") ||
+      line.startsWith("[apply-worker] Could not release submission request fence:") ||
+      line.startsWith("[apply-worker] Could not finalize submission request fence:") ||
+      line.startsWith("[apply-worker] Could not confirm submission browser context closure:") ||
+      line.startsWith("[apply-worker] Cannot confirm submission browser context closure")) found.add("confirmation")
+    if (line.startsWith("[apply-worker] Could not persist ambiguous submission start state:") ||
+      line.startsWith("[apply-worker] Ambiguous submission start remains pending exact attempt recovery.") ||
+      line.startsWith("[apply-worker] Could not persist uncertain task state:") ||
+      line.startsWith("[apply-worker] Could not persist task failure:")) found.add("outcome_persistence")
+    if (line.startsWith("[apply-worker] Browser submit execution failed after timeout:")) found.add("browser_result")
+  }
+  if (exactFailureMessages.some(message => SAFE_BROWSER_SUBMIT_RESULTS.has(message))) found.add("browser_result")
+  if (exactFailureMessages.includes(STOPPED_SUBMISSION_MESSAGE)) found.add("stop")
+  if (exactFailureMessages.includes(UNCONFIRMED_STOPPED_SUBMISSION_MESSAGE)) {
+    found.add("stop")
+    found.add("outcome_persistence")
+  }
+  const phases = SAFE_SUBMISSION_FAILURE_PHASES.filter(phase => phase !== "unavailable" && found.has(phase))
+  return phases.length ? phases : ["unavailable"]
+}
+
+type SubmissionExecutionMarker = "present" | "absent" | "unavailable"
+type SubmissionExecutionMarkerProjection = {
+  readonly startMarker: SubmissionExecutionMarker
+  readonly settlementMarker: SubmissionExecutionMarker
+}
+type DiagnosticSubmissionTask = Pick<ApplicationTaskRow, "id" | "userId" | "jobId" | "sessionId" | "fillTurnId" | "workerTaskId">
+type DiagnosticSubmitOutbox = { readonly aggregateId: string; readonly payload: unknown }
+type DiagnosticTaskEvent = { readonly taskId: string; readonly type: string; readonly actor: string; readonly data: unknown }
+
+function diagnosticSubmissionExecutionMarkers(
+  task: DiagnosticSubmissionTask | null,
+  outboxRows: readonly DiagnosticSubmitOutbox[] | null,
+  events: readonly DiagnosticTaskEvent[] | null,
+): SubmissionExecutionMarkerProjection {
+  const unavailable = { startMarker: "unavailable", settlementMarker: "unavailable" } as const
+  if (!task?.sessionId || !task.fillTurnId || !task.workerTaskId || !outboxRows || !events) return unavailable
+  const intents = outboxRows.filter(row => {
+    const payload = jsonRecord(row.payload)
+    return row.aggregateId === task.sessionId && payload?.applicationTaskId === task.id &&
+      payload.userId === task.userId && payload.jobId === task.jobId && payload.sessionId === task.sessionId &&
+      payload.fillTurnId === task.fillTurnId && payload.workerTaskId === task.workerTaskId
+  })
+  if (intents.length !== 1) return unavailable
+  const intent = jsonRecord(intents[0]!.payload)
+  const receiptId = intent?.receiptId
+  const constraintHash = intent?.constraintHash
+  if (typeof receiptId !== "string" || !receiptId || typeof constraintHash !== "string" || !/^[a-f0-9]{64}$/.test(constraintHash)) {
+    return unavailable
+  }
+  const markerEvents = events.filter(event =>
+    event.type === "submission_execution_started" || event.type === "submission_execution_settled")
+  if (markerEvents.some(event => event.taskId !== task.id || event.actor !== "worker" ||
+    jsonString(event.data, "workerTaskId") !== task.workerTaskId)) return unavailable
+  if (markerEvents.some(event => {
+    const data = jsonRecord(event.data)
+    return data?.applicationTaskId !== task.id || data.userId !== task.userId || data.jobId !== task.jobId ||
+      data.sessionId !== task.sessionId || data.fillTurnId !== task.fillTurnId || data.approvalId !== receiptId ||
+      data.constraintHash !== constraintHash || typeof data.executionId !== "string" || !data.executionId.trim()
+  })) return unavailable
+  const starts = markerEvents.filter(event => event.type === "submission_execution_started")
+  const settlements = markerEvents.filter(event => event.type === "submission_execution_settled")
+  if (starts.length === 0) return settlements.length ? unavailable : { startMarker: "absent", settlementMarker: "unavailable" }
+  if (starts.length !== 1) return unavailable
+  const executionId = jsonString(starts[0]!.data, "executionId")
+  if (!executionId) return unavailable
+  const exactSettlements = settlements.filter(event => jsonString(event.data, "executionId") === executionId)
+  if (exactSettlements.length === 1 && settlements.length === 1) {
+    return { startMarker: "present", settlementMarker: "present" }
+  }
+  if (settlements.length === 0) return { startMarker: "present", settlementMarker: "absent" }
+  return unavailable
+}
+
 function serviceUrl(value: string | undefined, kind: "postgres" | "redis"): string | null {
   const required = process.env.AGENT_RUNTIME_PG_TEST_REQUIRED === "true"
   if (!value) {
@@ -426,6 +532,120 @@ describe("ApplicationTask submission attempt diagnostic classifier", () => {
   })
 })
 
+describe("ApplicationTask submit failure projection", () => {
+  it("maps exact-job Worker evidence to closed phases and keeps browser results distinct from request failures", () => {
+    expect(diagnosticSubmissionFailurePhases({
+      stdoutLines: ["APPLY_JOB_ACTIVE worker-task attemptsMade=0 attemptsStarted=1 stalledCounter=0", "APPLY_JOB_FAILED worker-task browser_manual"],
+      stderrLines: [
+        "[apply-worker] Could not arm exact submission request gate: unavailable",
+        "[apply-worker] Submission continuation outcome is uncertain: Submission route acknowledgement timed out.",
+        "[apply-worker] Cannot confirm submission browser context closure because no active context is available.",
+        "[apply-worker] Agent turn state probe failed: unavailable",
+        "[apply-worker] Could not persist uncertain task state: unavailable",
+      ],
+      workerTaskId: "worker-task",
+    })).toEqual(["start_fence", "route_continuation", "confirmation", "browser_result", "outcome_persistence"])
+    expect(diagnosticSubmissionFailurePhases({
+      stdoutLines: ["APPLY_JOB_ACTIVE worker-task attemptsMade=0 attemptsStarted=1 stalledCounter=0",
+        `APPLY_JOB_FAILED worker-task ${STOPPED_SUBMISSION_MESSAGE}`],
+      stderrLines: [],
+      workerTaskId: "worker-task",
+    })).toEqual(["stop"])
+    expect(diagnosticSubmissionFailurePhases({
+      stdoutLines: ["APPLY_JOB_ACTIVE worker-task attemptsMade=0 attemptsStarted=1 stalledCounter=0",
+        `APPLY_JOB_FAILED worker-task ${UNCONFIRMED_STOPPED_SUBMISSION_MESSAGE}`],
+      stderrLines: [], workerTaskId: "worker-task",
+    })).toEqual(["stop", "outcome_persistence"])
+    expect(diagnosticSubmissionFailurePhases({
+      stdoutLines: ["APPLY_JOB_ACTIVE worker-task attemptsMade=0 attemptsStarted=1 stalledCounter=0", "APPLY_JOB_FAILED worker-task private error"],
+      stderrLines: [], workerTaskId: "worker-task",
+    })).toEqual(["unavailable"])
+  })
+
+  it("rejects Worker text when another Job is present and never echoes private or unknown values", () => {
+    const privateValues = [
+      "application-id-private", "Bearer synthetic-secret", "A private application answer",
+      "https://private.example/path", "Error: private stack at private-file.ts:1",
+    ]
+    const projection = diagnosticSubmissionFailurePhases({
+      stdoutLines: [
+        "APPLY_JOB_ACTIVE worker-task attemptsMade=0 attemptsStarted=1 stalledCounter=0",
+        "APPLY_JOB_ACTIVE another-worker attemptsMade=0 attemptsStarted=1 stalledCounter=0",
+        `APPLY_JOB_FAILED another-worker ${STOPPED_SUBMISSION_MESSAGE}`,
+      ],
+      stderrLines: [
+        `[apply-worker] Cannot confirm submission browser context closure because ${privateValues.join(" ")}`,
+        `unrecognized diagnostic ${privateValues.join(" ")}`,
+      ],
+      workerTaskId: "worker-task",
+    })
+    expect(projection).toEqual(["unavailable"])
+    const serialized = JSON.stringify(projection)
+    for (const value of privateValues) expect(serialized).not.toContain(value)
+  })
+})
+
+describe("ApplicationTask exact submission execution diagnostic", () => {
+  const task: DiagnosticSubmissionTask = {
+    id: "application-task-private", userId: "user-private", jobId: "job-private", sessionId: "session-private",
+    fillTurnId: "turn-private", workerTaskId: "worker-task-private",
+  }
+  const constraintHash = "a".repeat(64)
+  const scope = {
+    applicationTaskId: task.id, userId: task.userId, jobId: task.jobId, sessionId: task.sessionId!,
+    fillTurnId: task.fillTurnId!, workerTaskId: task.workerTaskId!, approvalId: "approval-private", constraintHash,
+    executionId: "execution-private",
+  }
+  const outbox: DiagnosticSubmitOutbox[] = [{
+    aggregateId: task.sessionId!,
+    payload: { ...scope, receiptId: scope.approvalId },
+  }]
+
+  it("requires exact current outbox, start, and settlement binding but returns only marker states", () => {
+    const events: DiagnosticTaskEvent[] = [
+      { taskId: task.id, type: "submission_execution_started", actor: "worker", data: scope },
+      { taskId: task.id, type: "submission_execution_settled", actor: "worker", data: scope },
+    ]
+    const projection = diagnosticSubmissionExecutionMarkers(task, outbox, events)
+    expect(projection).toEqual({ startMarker: "present", settlementMarker: "present" })
+    const serialized = JSON.stringify(projection)
+    for (const value of [task.id, task.userId, task.jobId, task.sessionId!, task.fillTurnId!, task.workerTaskId!,
+      scope.approvalId, scope.executionId, constraintHash]) expect(serialized).not.toContain(value)
+  })
+
+  it("reports missing or mismatched attempt evidence as absent or unavailable, never as a guessed success", () => {
+    expect(diagnosticSubmissionExecutionMarkers(task, [], [])).toEqual({ startMarker: "unavailable", settlementMarker: "unavailable" })
+    expect(diagnosticSubmissionExecutionMarkers(task, null, [])).toEqual({ startMarker: "unavailable", settlementMarker: "unavailable" })
+    expect(diagnosticSubmissionExecutionMarkers(task, outbox, null)).toEqual({ startMarker: "unavailable", settlementMarker: "unavailable" })
+    expect(diagnosticSubmissionExecutionMarkers(task, outbox, [])).toEqual({ startMarker: "absent", settlementMarker: "unavailable" })
+    expect(diagnosticSubmissionExecutionMarkers(task, outbox, [
+      { taskId: task.id, type: "submission_execution_started", actor: "worker", data: scope },
+    ])).toEqual({ startMarker: "present", settlementMarker: "absent" })
+    expect(diagnosticSubmissionExecutionMarkers(task, outbox, [
+      { taskId: task.id, type: "submission_execution_started", actor: "worker", data: { ...scope, approvalId: "other-approval" } },
+    ])).toEqual({ startMarker: "unavailable", settlementMarker: "unavailable" })
+    expect(diagnosticSubmissionExecutionMarkers(task, outbox, [
+      { taskId: task.id, type: "submission_execution_started", actor: "worker", data: scope },
+      { taskId: task.id, type: "submission_execution_settled", actor: "worker", data: { ...scope, executionId: "other-execution" } },
+    ])).toEqual({ startMarker: "unavailable", settlementMarker: "unavailable" })
+    expect(diagnosticSubmissionExecutionMarkers(task, outbox, [
+      { taskId: task.id, type: "submission_execution_settled", actor: "worker", data: scope },
+    ])).toEqual({ startMarker: "unavailable", settlementMarker: "unavailable" })
+    expect(diagnosticSubmissionExecutionMarkers(task, outbox, [
+      { taskId: task.id, type: "submission_execution_started", actor: "worker", data: scope },
+      { taskId: task.id, type: "submission_execution_started", actor: "worker", data: scope },
+    ])).toEqual({ startMarker: "unavailable", settlementMarker: "unavailable" })
+    expect(diagnosticSubmissionExecutionMarkers(task, outbox, [
+      { taskId: task.id, type: "submission_execution_started", actor: "worker", data: scope },
+      { taskId: task.id, type: "submission_execution_settled", actor: "worker", data: scope },
+      { taskId: task.id, type: "submission_execution_settled", actor: "worker", data: scope },
+    ])).toEqual({ startMarker: "unavailable", settlementMarker: "unavailable" })
+    expect(diagnosticSubmissionExecutionMarkers(task, outbox, [
+      { taskId: "other-task", type: "submission_execution_started", actor: "worker", data: scope },
+    ])).toEqual({ startMarker: "unavailable", settlementMarker: "unavailable" })
+  })
+})
+
 async function waitLine(child: Child, expected: string, timeoutMs = 30_000): Promise<string> {
   const until = Date.now() + timeoutMs
   while (Date.now() < until) {
@@ -612,11 +832,11 @@ async function taskRuntimeDiagnostics(task: ApplicationTaskRow | null) {
       idempotencyKey: true, publishedAt: true, attemptCount: true, lastError: true,
     } }),
     taskId ? testDb.applicationTaskEvent.findMany({ where: { taskId }, orderBy: { createdAt: "asc" }, select: {
-      id: true, type: true, actor: true, createdAt: true, data: true,
-    } }) : [],
+      id: true, taskId: true, type: true, actor: true, createdAt: true, data: true,
+    } }).catch(() => null) : [],
     testDb.agentOutbox.findMany({ where: { aggregateId: ids.session, topic: "application.submit.dispatch" }, orderBy: { createdAt: "asc" }, select: {
       idempotencyKey: true, aggregateId: true, payload: true, publishedAt: true, attemptCount: true, lastError: true,
-    } }),
+    } }).catch(() => null),
     applyQueue ? applyQueue.getJobs(["waiting", "active", "delayed", "completed", "failed", "paused", "waiting-children", "prioritized"], 0, -1) : [],
     testDb.agentTurn.findMany({ where: { sessionId: ids.session }, select: { id: true } }),
     testDb.subAgentTask.findMany({ where: { sessionId: ids.session }, select: { id: true } }),
@@ -629,7 +849,9 @@ async function taskRuntimeDiagnostics(task: ApplicationTaskRow | null) {
     Promise.all(sessionTurns.map(turnRow => matchingQueueJobs(turnQueue, "turnId", turnRow.id))),
     Promise.all(sessionSubagents.map(taskRow => matchingQueueJobs(subagentQueue, "taskId", taskRow.id))),
   ])
-  const ownedApplyJobIds = new Set(submitOutbox.map(row => jsonString(row.payload, "workerTaskId")).filter((id): id is string => Boolean(id)))
+  const safeSubmitOutbox = submitOutbox ?? []
+  const safeApplicationTaskEvents = applicationTaskEvents ?? []
+  const ownedApplyJobIds = new Set(safeSubmitOutbox.map(row => jsonString(row.payload, "workerTaskId")).filter((id): id is string => Boolean(id)))
   if (task?.workerTaskId) ownedApplyJobIds.add(task.workerTaskId)
   const applyQueueJobs = await Promise.all(applyJobs.filter(job => {
     const applicationTaskId = jsonString(job.data, "applicationTaskId")
@@ -639,6 +861,10 @@ async function taskRuntimeDiagnostics(task: ApplicationTaskRow | null) {
     attemptsStarted: job.attemptsStarted, stalledCounter: job.stalledCounter,
   })))
   const fixtureStats = await requestFixtureStats().then(fixtureStatsSummary).catch(() => ({ errorPresent: true }))
+  const submissionExecutionMarkers = diagnosticSubmissionExecutionMarkers(task, submitOutbox, applicationTaskEvents)
+  const submissionFailurePhases = diagnosticSubmissionFailurePhases({
+    stdoutLines: worker?.lines ?? [], stderrLines: worker?.errors ?? [], workerTaskId: task?.workerTaskId,
+  })
   return {
     task: task ? {
       id: task.id, userId: task.userId, jobId: task.jobId, sessionId: task.sessionId, fillTurnId: turnId,
@@ -669,11 +895,13 @@ async function taskRuntimeDiagnostics(task: ApplicationTaskRow | null) {
       id: step.id, ordinal: step.ordinal, status: step.status, errorCode: diagnosticMachineErrorCode(step.errorCode),
       createdAt: step.createdAt, completedAt: step.completedAt,
     })),
-    applicationTaskEvents: applicationTaskEvents.map(({ data, ...event }) => {
+    applicationTaskEventsReadUnavailable: applicationTaskEvents === null,
+    applicationTaskEvents: safeApplicationTaskEvents.map(({ id, type, actor, createdAt, data }) => {
       const safeData = jsonRecord(data)
-      return { ...event, dataKeys: Object.keys(safeData ?? {}).sort(), waitIdPresent: typeof safeData?.waitId === "string" }
+      return { id, type, actor, createdAt, dataKeys: Object.keys(safeData ?? {}).sort(), waitIdPresent: typeof safeData?.waitId === "string" }
     }),
-    submitOutbox: submitOutbox.map(({ idempotencyKey, aggregateId, payload, publishedAt, attemptCount, lastError }) => ({
+    submitOutboxReadUnavailable: submitOutbox === null,
+    submitOutbox: safeSubmitOutbox.map(({ idempotencyKey, aggregateId, payload, publishedAt, attemptCount, lastError }) => ({
       idempotencyKey, aggregateId, publishedAt, attemptCount,
       workerTaskId: jsonString(payload, "workerTaskId") ?? null,
       payloadKeys: Object.keys(jsonRecord(payload) ?? {}).sort(), lastErrorPresent: Boolean(lastError),
@@ -682,6 +910,8 @@ async function taskRuntimeDiagnostics(task: ApplicationTaskRow | null) {
     submissionAttempts: submissionAttempts.map(({ state, errorCode }) => ({
       state, errorCode: diagnosticSubmissionAttemptErrorCode(errorCode),
     })),
+    submissionExecutionMarkers,
+    submissionFailurePhases,
     applyQueueJobs,
     sessionTurnIds: sessionTurns.map(turnRow => turnRow.id), sessionSubagentTaskIds: sessionSubagents.map(taskRow => taskRow.id),
     recentEvents: recentEvents.map(event => ({ ...event, sequence: event.sequence.toString() })),
@@ -949,6 +1179,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             fixtureStats: await requestFixtureStats().then(fixtureStatsSummary).catch(() => ({ errorPresent: true })),
             applicationFillExecutorTraces: applicationFillExecutorTraces(worker),
             applicationFillStageTraces: applicationFillStageTraces(worker),
+            submissionExecutionMarkers: diagnosticSubmissionExecutionMarkers(null, null, null),
+            submissionFailurePhases: diagnosticSubmissionFailurePhases({
+              stdoutLines: worker?.lines ?? [], stderrLines: worker?.errors ?? [], workerTaskId: null,
+            }),
             workerExited: worker ? exited(worker) : null,
             worker: worker ? childSummary(worker) : null,
             site: site ? childSummary(site) : null,

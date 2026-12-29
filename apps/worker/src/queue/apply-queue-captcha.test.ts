@@ -17,6 +17,38 @@ const mocks = vi.hoisted(() => {
   };
   fakePage.context.mockReturnValue(fakeContext);
   fakePage.mainFrame.mockReturnValue({ page: () => fakePage });
+  const outcomeTransaction = { nextId: 1000, currentId: null as string | null };
+  const outcomeQuery = vi.fn(async (sql: string, _values?: readonly unknown[]) => {
+    if (sql === "BEGIN") {
+      outcomeTransaction.currentId = String(outcomeTransaction.nextId++);
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes("pg_current_xact_id()::text AS transaction_id")) {
+      return { rows: outcomeTransaction.currentId ? [{ transaction_id: outcomeTransaction.currentId }] : [], rowCount: 1 };
+    }
+    if (sql === "COMMIT" || sql === "ROLLBACK") {
+      outcomeTransaction.currentId = null;
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes('FROM "agent_sessions"')) return _values?.[0] === "agent-session-1" && _values[1] === "user-1"
+      ? { rows: [{ id: "agent-session-1" }], rowCount: 1 } : { rows: [], rowCount: 0 };
+    if (sql.includes('FROM "agent_turns"')) return _values?.[0] === "agent-turn-1" && _values[1] === "agent-session-1" && _values[2] === "user-1"
+      ? { rows: [{ id: "agent-turn-1" }], rowCount: 1 } : { rows: [], rowCount: 0 };
+    if (sql.includes('FROM "sub_agent_tasks"')) return _values?.[0] === "agent-session-1" && _values[1] === "agent-turn-1" && _values[2] === "user-1"
+      ? { rows: [{ id: "filler-1" }], rowCount: 1 } : { rows: [], rowCount: 0 };
+    if (sql.includes('SELECT "sessionId", "fillTurnId", "fillTurnSessionId", "fillTurnUserId"')) {
+      return _values?.[0] === "application-task-1" && _values[1] === "user-1" && _values[2] === "job-1"
+        ? { rows: [{ sessionId: "agent-session-1", fillTurnId: "agent-turn-1", fillTurnSessionId: "agent-session-1", fillTurnUserId: "user-1" }], rowCount: 1 }
+        : { rows: [], rowCount: 0 };
+    }
+    if (sql.includes('FROM "Job"')) return _values?.[0] === "job-1" && _values[1] === "user-1"
+      ? { rows: [{ id: "job-1" }], rowCount: 1 } : { rows: [], rowCount: 0 };
+    if (sql.startsWith("UPDATE application_tasks SET status =")) return { rows: [{ sessionId: "agent-session-1" }], rowCount: 1 };
+    if (sql.startsWith('UPDATE "Job" SET status =')) return { rows: [{ id: "job-1" }], rowCount: 1 };
+    if (sql.includes("INSERT INTO apply_results")) return { rows: [{ id: 1 }], rowCount: 1 };
+    return { rows: [], rowCount: 1 };
+  });
+  const outcomeClient = { query: outcomeQuery, release: vi.fn() };
 
   return {
     workerHandler: undefined as undefined | ((job: { id: string; data: Record<string, unknown> }) => Promise<void>),
@@ -26,6 +58,10 @@ const mocks = vi.hoisted(() => {
     withCloakContext: vi.fn(),
     insertApplyResult: vi.fn().mockResolvedValue(1),
     query: vi.fn().mockResolvedValue({ rowCount: 1 }),
+    outcomeTransaction,
+    outcomeQuery,
+    outcomeClient,
+    stopProbePollNow: vi.fn().mockResolvedValue(undefined),
     loadTaskContext: vi.fn(),
     detectCaptcha: vi.fn(),
     detectFlow: vi.fn(),
@@ -34,7 +70,7 @@ const mocks = vi.hoisted(() => {
     claimApplicationTask: vi.fn().mockResolvedValue(true),
     isUserActive: vi.fn().mockResolvedValue(true),
     completeFillForReview: vi.fn().mockResolvedValue(true),
-    finishApplicationTask: vi.fn().mockResolvedValue(undefined),
+    finishApplicationTask: vi.fn().mockResolvedValue("current"),
     pauseForFormInput: vi.fn().mockResolvedValue(undefined),
     applicationTaskStillActive: vi.fn().mockResolvedValue(true),
     createNotification: vi.fn().mockResolvedValue(undefined),
@@ -88,7 +124,7 @@ vi.mock("../cloak/captcha.js", () => ({
 }));
 vi.mock("../db/apply-results.js", () => ({
   insertApplyResult: mocks.insertApplyResult,
-  getPool: vi.fn(() => ({ query: mocks.query })),
+  getPool: vi.fn(() => ({ query: mocks.query, connect: vi.fn().mockResolvedValue(mocks.outcomeClient) })),
 }));
 vi.mock("../db/budget.js", () => ({
   checkBudget: vi.fn().mockResolvedValue({ allowed: true, used: 0, limit: 10 }),
@@ -143,22 +179,26 @@ vi.mock("../db/application-task-state.js", () => ({
   applicationTaskStillActive: mocks.applicationTaskStillActive,
   needsUserTakeover: vi.fn(() => false),
 }));
-vi.mock("../db/submission-guard.js", () => ({
-  claimUnattendedSubmission: mocks.claimUnattendedSubmission,
-  releaseUncertainSubmission: mocks.releaseUncertainSubmission,
-  updateJobForSubmission: mocks.updateJobForSubmission,
-  UNCONFIRMED_SUBMISSION_MESSAGE: "The previous background attempt was interrupted after it started. ApplyMate did not retry it to avoid sending a duplicate application.",
-}));
-vi.mock("./application-submit-fence.js", () => ({
-  recordSubmissionExecutionSettled: mocks.recordSubmissionExecutionSettled,
-}));
+vi.mock("../db/submission-guard.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../db/submission-guard.js")>();
+  return {
+    ...actual,
+    claimUnattendedSubmission: mocks.claimUnattendedSubmission,
+    releaseUncertainSubmission: mocks.releaseUncertainSubmission,
+    updateJobForSubmission: mocks.updateJobForSubmission,
+  };
+});
+vi.mock("./application-submit-fence.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./application-submit-fence.js")>();
+  return { ...actual, recordSubmissionExecutionSettled: mocks.recordSubmissionExecutionSettled };
+});
 vi.mock("../runtime/approval/pg-store.js", () => ({
   createPgApprovalStore: vi.fn(() => ({ inspectSubmission: approvalMocks.inspectSubmission })),
 }));
 vi.mock("../runtime/interrupt/application-submission-probe.js", () => ({
   acquireApplicationSubmissionStartFence: vi.fn(),
   isApplicationSubmissionStopped: vi.fn().mockResolvedValue(false),
-  startApplicationSubmissionStopProbe: vi.fn(() => ({ stop: vi.fn() })),
+  startApplicationSubmissionStopProbe: vi.fn(() => ({ pollNow: mocks.stopProbePollNow, stop: vi.fn() })),
 }));
 vi.mock("../runtime/tools/application-submit-tool.js", () => ({
   createPgApplicationSubmitTool: submitToolMocks.create.mockImplementation((
@@ -204,12 +244,48 @@ const submissionIdentity = {
   constraintHash: "c".repeat(64),
 };
 
+function outcomeValues(fragment: string): readonly unknown[] | undefined {
+  return mocks.outcomeQuery.mock.calls.find(([sql]) => sql.includes(fragment))?.[1];
+}
+
+function expectTaskOutcome(status: string, checkpoint: string, error: string | null): void {
+  expect(outcomeValues("UPDATE application_tasks SET status = $2")).toEqual([
+    payload.applicationTaskId, status, checkpoint, error, payload.userId, payload.jobId, payload.sessionId, payload.fillTurnId,
+  ]);
+}
+
+function expectJobOutcome(status: string, workflowState: string, applied: boolean): void {
+  expect(outcomeValues('UPDATE "Job" SET status = $1::"JobStatus"')).toEqual([
+    status, workflowState, applied, payload.jobId, payload.userId, ["submitting"], ["saved"],
+  ]);
+}
+
+function expectApplyResult(status: string, error: string | null, atsType: string | null, flowUsed: string | null): void {
+  expect(outcomeValues("INSERT INTO apply_results")).toEqual([
+    payload.userId, payload.jobId, "unattended", atsType, flowUsed, status, error, expect.any(Number),
+  ]);
+}
+
+function expectExactSubmitClaim(): void {
+  expect(mocks.claimUnattendedSubmission).toHaveBeenCalledWith(expect.anything(), submissionIdentity, "captcha-worker-task-1");
+  const claimOrder = mocks.claimUnattendedSubmission.mock.invocationCallOrder[0];
+  const contextOrder = mocks.loadTaskContext.mock.invocationCallOrder[0];
+  expect(claimOrder).toBeDefined();
+  expect(contextOrder).toBeDefined();
+  expect(claimOrder).toBeLessThan(contextOrder!);
+}
+
 describe("apply-queue CAPTCHA handling", () => {
   beforeEach(async () => {
     vi.resetModules();
     vi.clearAllMocks();
     mocks.workerHandler = undefined;
     mocks.fakePage.goto.mockResolvedValue(undefined);
+    mocks.outcomeTransaction.nextId = 1000;
+    mocks.outcomeTransaction.currentId = null;
+    mocks.outcomeQuery.mockClear();
+    mocks.outcomeClient.release.mockClear();
+    mocks.stopProbePollNow.mockReset().mockResolvedValue(undefined);
     mocks.fakePage.url.mockReturnValue(payload.applyUrl);
     mocks.withCloakContext.mockImplementation(async (_userId: string, fn: (page: typeof mocks.fakePage) => Promise<void>) => {
       await fn(mocks.fakePage);
@@ -254,14 +330,10 @@ describe("apply-queue CAPTCHA handling", () => {
 
     await expect(mocks.workerHandler?.({ id: "captcha-worker-task-1", data: payload })).resolves.toBeUndefined();
 
-    expect(mocks.insertApplyResult).toHaveBeenCalledWith(
-      expect.objectContaining({
-        userId: "user-1",
-        jobId: "job-1",
-        status: "manual",
-        error: "CAPTCHA detected. User takeover is required; no bypass was attempted.",
-      })
-    );
+    expectExactSubmitClaim();
+    expectTaskOutcome("waiting_for_user", "user_takeover", "CAPTCHA detected. User takeover is required; no bypass was attempted.");
+    expectJobOutcome("saved", "submitting", false);
+    expectApplyResult("manual", "CAPTCHA detected. User takeover is required; no bypass was attempted.", "unknown", null);
     expect(mocks.createNotification).toHaveBeenCalledWith("user-1", {
       type: "apply_manual",
       title: "Example ⚠️",
@@ -269,10 +341,7 @@ describe("apply-queue CAPTCHA handling", () => {
       jobId: "job-1",
     });
     expect(mocks.runGreenhouseFlow).not.toHaveBeenCalled();
-    expect(mocks.finishApplicationTask).toHaveBeenCalledWith(
-      expect.anything(), "application-task-1", "waiting_for_user", "user_takeover",
-      "CAPTCHA detected. User takeover is required; no bypass was attempted.", "submit", submissionIdentity,
-    );
+    expect(mocks.finishApplicationTask).not.toHaveBeenCalled();
   });
 
   it("uses the Greenhouse flow when no human-handoff condition is found", async () => {
@@ -281,23 +350,19 @@ describe("apply-queue CAPTCHA handling", () => {
 
     await expect(mocks.workerHandler?.({ id: "captcha-worker-task-1", data: payload })).resolves.toBeUndefined();
 
+    expectExactSubmitClaim();
     expect(mocks.fakePage.goto).toHaveBeenCalledTimes(1);
     expect(mocks.runGreenhouseFlow).toHaveBeenCalled();
-    expect(mocks.insertApplyResult).toHaveBeenCalledWith(
-      expect.objectContaining({ status: "submitted" })
-    );
+    expectTaskOutcome("submitted", "submission_verified", null);
+    expectJobOutcome("applied", "submitted", true);
+    expectApplyResult("submitted", null, "greenhouse", "application.submit");
     expect(mocks.createNotification).toHaveBeenCalledWith("user-1", {
       type: "apply_submitted",
       title: "Example ✅",
       body: "Engineer",
       jobId: "job-1",
     });
-    expect(mocks.updateJobForSubmission).toHaveBeenCalledWith(
-      expect.anything(),
-      submissionIdentity,
-      { status: "applied", workflowState: "submitted", applied: true },
-      "finish_apply_job_state",
-    );
+    expect(mocks.updateJobForSubmission).not.toHaveBeenCalled();
   });
 
   it("fails closed when challenge detection is unavailable", async () => {
@@ -305,15 +370,12 @@ describe("apply-queue CAPTCHA handling", () => {
 
     await expect(mocks.workerHandler?.({ id: "captcha-worker-task-1", data: payload })).resolves.toBeUndefined();
 
+    expectExactSubmitClaim();
     expect(mocks.runGreenhouseFlow).not.toHaveBeenCalled();
-    expect(mocks.insertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
-      status: "manual",
-      error: "Challenge detection failed. User takeover is required; no bypass was attempted.",
-    }));
-    expect(mocks.finishApplicationTask).toHaveBeenCalledWith(
-      expect.anything(), "application-task-1", "waiting_for_user", "user_takeover",
-      "Challenge detection failed. User takeover is required; no bypass was attempted.", "submit", submissionIdentity,
-    );
+    expectTaskOutcome("waiting_for_user", "user_takeover", "Challenge detection failed. User takeover is required; no bypass was attempted.");
+    expectJobOutcome("saved", "submitting", false);
+    expectApplyResult("manual", "Challenge detection failed. User takeover is required; no bypass was attempted.", "unknown", null);
+    expect(mocks.finishApplicationTask).not.toHaveBeenCalled();
   });
 
   it("stops before submit when a challenge appears during the browser pass", async () => {
@@ -327,14 +389,11 @@ describe("apply-queue CAPTCHA handling", () => {
 
     await expect(mocks.workerHandler?.({ id: "captcha-worker-task-1", data: payload })).resolves.toBeUndefined();
 
-    expect(mocks.insertApplyResult).toHaveBeenCalledWith(expect.objectContaining({
-      status: "manual",
-      error: "CAPTCHA detected. User takeover is required; no bypass was attempted.",
-    }));
-    expect(mocks.finishApplicationTask).toHaveBeenCalledWith(
-      expect.anything(), "application-task-1", "waiting_for_user", "user_takeover",
-      "CAPTCHA detected. User takeover is required; no bypass was attempted.", "submit", submissionIdentity,
-    );
+    expectExactSubmitClaim();
+    expectTaskOutcome("waiting_for_user", "user_takeover", "CAPTCHA detected. User takeover is required; no bypass was attempted.");
+    expectJobOutcome("saved", "submitting", false);
+    expectApplyResult("manual", "CAPTCHA detected. User takeover is required; no bypass was attempted.", "unknown", null);
+    expect(mocks.finishApplicationTask).not.toHaveBeenCalled();
   });
 
   it("uses the SmartRecruiters flow instead of the generic fallback", async () => {
@@ -343,12 +402,13 @@ describe("apply-queue CAPTCHA handling", () => {
 
     await expect(mocks.workerHandler?.({ id: "captcha-worker-task-1", data: payload })).resolves.toBeUndefined();
 
+    expectExactSubmitClaim();
     expect(mocks.runSmartRecruitersFlow).toHaveBeenCalledWith(
       mocks.fakePage,
       expect.objectContaining({ jobId: "job-1" })
     );
-    expect(mocks.insertApplyResult).toHaveBeenCalledWith(
-      expect.objectContaining({ atsType: "smartrecruiters", flowUsed: "application.submit" })
-    );
+    expectTaskOutcome("submitted", "submission_verified", null);
+    expectJobOutcome("applied", "submitted", true);
+    expectApplyResult("submitted", null, "smartrecruiters", "application.submit");
   });
 });

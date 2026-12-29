@@ -1,4 +1,3 @@
-import type { Pool, PoolClient } from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ApplicationSubmitIdentity } from "../queue/application-submit-fence.js";
 
@@ -13,63 +12,54 @@ const identity: ApplicationSubmitIdentity = {
   constraintHash: "c".repeat(64),
 };
 
-async function loadMockedApplyResults(fenceOutcome: "current" | "superseded" = "current") {
+async function loadMockedApplyResults() {
   vi.resetModules();
   const query = vi.fn().mockResolvedValue({ rows: [{ id: 19 }], rowCount: 1 });
   const release = vi.fn();
   const client = { query, release };
   const pool = { connect: vi.fn().mockResolvedValue(client), end: vi.fn() };
-  const fence = vi.fn(async (
-    _pool: Pool,
-    _attempt: ApplicationSubmitIdentity,
-    _phase: string,
-    write: (transactionClient: PoolClient) => Promise<number>,
-  ) => fenceOutcome === "current"
-    ? { kind: "current" as const, value: await write(client as unknown as PoolClient) }
-    : { kind: "superseded" as const });
   vi.doMock("pg", () => ({ default: { Pool: vi.fn(() => pool) } }));
-  vi.doMock("./submission-guard.js", () => ({ withExactSubmissionWrite: fence }));
-  return { module: await import("./apply-results.js"), query, release, pool, fence };
+  return { module: await import("./apply-results.js"), query, release, pool, client };
 }
 
 afterEach(() => {
   vi.doUnmock("pg");
-  vi.doUnmock("./submission-guard.js");
   vi.resetModules();
 });
 
 describe("apply-results exact-attempt writes", () => {
-  it("rejects canonical submit results without attempt identity", async () => {
+  it("rejects canonical submit results without a paired Task and Job transaction", async () => {
     const { module } = await loadMockedApplyResults();
 
     await expect(module.insertApplyResult({
       userId: "user-1", jobId: "job-1", flowUsed: "application.submit", status: "submitted",
-    })).rejects.toThrow("Canonical submit results require an exact application attempt identity.");
+    })).rejects.toThrow("Canonical submit results require a confirmed Task and Job outcome transaction.");
   });
 
-  it("inserts a submit result only inside its exact attempt fence", async () => {
-    const { module, query, fence } = await loadMockedApplyResults();
+  it("rejects submit results from the public writer even when an attempt identity is supplied", async () => {
+    const { module, query, pool } = await loadMockedApplyResults();
 
     await expect(module.insertApplyResult({
-      userId: "user-1", jobId: "job-1", flowUsed: "application.submit", status: "submitted",
+      userId: "user-1", jobId: "job-1", flowUsed: null, status: "submitted",
       submissionIdentity: identity,
+    })).rejects.toThrow("Canonical submit results require a confirmed Task and Job outcome transaction.");
+
+    expect(pool.connect).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it("keeps fill-only result insertion behavior unchanged", async () => {
+    const { module, query, pool, client } = await loadMockedApplyResults();
+
+    await expect(module.insertApplyResult({
+      userId: "user-1", jobId: "job-1", flowUsed: "greenhouse", status: "filled",
     })).resolves.toBe(19);
 
-    expect(fence).toHaveBeenCalledWith(expect.anything(), identity, "insert_apply_result", expect.any(Function));
-    expect(query).toHaveBeenCalledWith(expect.stringContaining("INSERT INTO apply_results"), expect.arrayContaining([
-      "user-1", "job-1", "unattended", null, "application.submit", "submitted",
-    ]));
-  });
-
-  it("does not insert or return a success result when the identity was superseded", async () => {
-    const { module, query } = await loadMockedApplyResults("superseded");
-
-    await expect(module.insertApplyResult({
-      userId: "user-1", jobId: "job-1", flowUsed: "application.submit", status: "submitted",
-      submissionIdentity: identity,
-    })).resolves.toBeNull();
-
-    expect(query).not.toHaveBeenCalledWith(expect.stringContaining("INSERT INTO apply_results"), expect.anything());
+    expect(pool.connect).toHaveBeenCalledOnce();
+    expect(client.release).toHaveBeenCalledOnce();
+    expect(query).toHaveBeenCalledWith(expect.stringContaining("INSERT INTO apply_results"), [
+      "user-1", "job-1", "unattended", null, "greenhouse", "filled", null, null,
+    ]);
   });
 });
 
