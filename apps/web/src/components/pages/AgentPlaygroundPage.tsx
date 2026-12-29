@@ -6,6 +6,7 @@ import { useApi }   from '@/lib/hooks'
 import type { AgentConfig } from '@/lib/types'
 import { AgentUnifiedStream } from '@/components/agent-workspace/AgentUnifiedStream'
 import { AgentCurrentObjective } from '@/components/agent-workspace/AgentCurrentObjective'
+import { ScheduledSourceChangeRecoveryNotice } from '@/components/agent-workspace/ScheduledSourceChangeRecoveryNotice'
 import type { ApplyReadyJob } from '@/components/agent-workspace/ApplyJobCard'
 import { AgentSessionConsole } from '@/components/agent-workspace/AgentSessionConsole'
 import { useApplicationOutcomeReconnect } from '@/components/agent-workspace/SessionFocusPanel'
@@ -17,7 +18,7 @@ import { AgentSessionPauseResumeControl, parseAgentSessionControlStatus, postAge
 import { sessionHeaderSubtitle, type AgentSessionsResponse } from '@/components/agent-workspace/session-view-model'
 import type { LogEntry, QuestionOption } from '@/components/agent-workspace/live-run-types'
 import type { SubmissionPolicySettings } from '@/components/agent-workspace/automation-policy'
-import { selectedSessionControlStatusValue, useAgentSessionState, useAgentSessionUrl, type ActiveTurnStatus } from '@/components/agent-workspace/agent-session-state'
+import { selectedSessionControlStatusValue, shouldRefetchTurnStateAfterAutomationRun, useAgentSessionState, useAgentSessionUrl, type ActiveTurnStatus } from '@/components/agent-workspace/agent-session-state'
 import { AgentTurnComposerProvider, useAgentTurnComposer } from '@/components/agent-workspace/agent-turn-commands'
 import { useAgentTimeline } from '@/components/agent-workspace/v2/use-agent-timeline'
 import { useI18n } from '@/lib/i18n'
@@ -59,7 +60,7 @@ export function AgentPlaygroundPage({ seedApplicationReviewQueue = false }: { se
   const selectedSessionId = sessionId
   const timeline = useAgentTimeline(selectedSessionId)
   useApplicationOutcomeReconnect(timeline.sessionId === selectedSessionId ? selectedSessionId : null, timeline.connection)
-  const { activeTurn, turnStateReadiness, refetch: refetchTurnState } = useAgentSessionState(sessionId)
+  const { activeTurn, scheduledPipelineRecoveryReason, turnStateReadiness, refetch: refetchTurnState } = useAgentSessionState(sessionId)
   const { data: controlSessionData, refetch: refetchControlSession } = useApi<{ session?: { id?: string; status?: unknown } }>(selectedSessionId ? `/api/agent/sessions/${encodeURIComponent(selectedSessionId)}` : '', { cache: false, enabled: Boolean(selectedSessionId) })
   const controlStatus = parseAgentSessionControlStatus(selectedSessionControlStatusValue(selectedSessionId, controlSessionData?.session))
   useAgentSessionControlRefresh(selectedSessionId, controlStatus, refetchControlSession, refetchTurnState)
@@ -105,7 +106,6 @@ export function AgentPlaygroundPage({ seedApplicationReviewQueue = false }: { se
     setWaitingQuestion,
     setApplyQueue,
   })
-
   useEffect(() => {
     if (!mobileSessionDrawerOpen) return
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -136,7 +136,8 @@ export function AgentPlaygroundPage({ seedApplicationReviewQueue = false }: { se
     // Attach the UI to that durable session instead of starting a legacy SSE run.
     selectSession(sessionId)
     setActiveRunPolicy(policy)
-  }, [selectSession])
+    if (shouldRefetchTurnStateAfterAutomationRun(selectedSessionId, sessionId)) refetchTurnState()
+  }, [refetchTurnState, selectSession, selectedSessionId])
   const sendSessionControl = useCallback(async (action: AgentSessionControlAction, command: AgentSessionControlCommand) => {
     if (!selectedSessionId) throw new Error('No session is selected')
     await postAgentSessionControl(selectedSessionId, action, command)
@@ -210,6 +211,7 @@ export function AgentPlaygroundPage({ seedApplicationReviewQueue = false }: { se
           t={t}
         />}>
         <div className="agent-chat-column" style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+          <ScheduledSourceChangeRecoveryNotice reason={scheduledPipelineRecoveryReason} turnStatus={activeTurn?.status} />
           <div className="agent-context-bar">
           <AgentCurrentObjective goal={activeTurn?.goal} />
           <AgentSessionPauseResumeControl sessionId={selectedSessionId ?? ''} sessionStatus={controlStatus} activeTurn={activeTurn} pauseBlocker={timeline.pauseBlocker} onPause={command => sendSessionControl('pause', command)} onResume={command => sendSessionControl('resume', command)} />

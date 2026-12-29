@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useSyncExternalStore, useState } from 'react'
 import { normalizeAgentLocationAllowlist } from '@jobcopilot/shared/agent-location-normalization'
+import { parseScheduledPipelineRecoveryReason, stateForSelectedAgentSession, type ScheduledPipelineRecoveryReason } from './scheduled-source-recovery'
 
 export const AGENT_SESSION_QUERY_PARAM = 'sessionId'
 
@@ -33,13 +34,20 @@ export interface AgentTurnsResponse {
     activeTurnId?: string | null
     activeTurn?: unknown
     queuedInputCount?: number
+    scheduledPipelineRecoveryReason?: unknown
   }
 }
 
 export interface AgentSessionState {
   activeTurn: ActiveTurnDto | null
   queuedInputCount: number
+  scheduledPipelineRecoveryReason: ScheduledPipelineRecoveryReason | null
 }
+
+const EMPTY_AGENT_SESSION_STATE: AgentSessionState = {
+  activeTurn: null, queuedInputCount: 0, scheduledPipelineRecoveryReason: null,
+}
+
 
 export type AgentTurnStateReadiness = 'loading' | 'ready' | 'error'
 
@@ -91,7 +99,7 @@ export function parseActiveTurn(value: unknown): ActiveTurnDto | null {
 }
 
 export function parseAgentTurnsResponse(value: unknown): AgentSessionState {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return { activeTurn: null, queuedInputCount: 0 }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return EMPTY_AGENT_SESSION_STATE
   const response = value as AgentTurnsResponse
   const projection = response.projection
   const activeTurnId = nonEmptyString(projection?.activeTurnId)
@@ -110,6 +118,7 @@ export function parseAgentTurnsResponse(value: unknown): AgentSessionState {
     queuedInputCount: typeof projection?.queuedInputCount === 'number' && Number.isSafeInteger(projection.queuedInputCount) && projection.queuedInputCount >= 0
       ? Math.floor(projection.queuedInputCount)
       : 0,
+    scheduledPipelineRecoveryReason: parseScheduledPipelineRecoveryReason(projection?.scheduledPipelineRecoveryReason),
   }
 }
 
@@ -143,6 +152,10 @@ export function selectedSessionControlStatusValue(
   session: { id?: string; status?: unknown } | null | undefined,
 ): unknown | null {
   return selectedSessionId && session?.id === selectedSessionId ? session.status ?? null : null
+}
+
+export function shouldRefetchTurnStateAfterAutomationRun(selectedSessionId: string | null, runSessionId: string): boolean {
+  return selectedSessionId === runSessionId
 }
 
 export function readAgentSessionId(href: string): string | null {
@@ -189,7 +202,7 @@ export function useAgentSessionUrl() {
 }
 
 export function useAgentSessionState(sessionId: string | null) {
-  const [state, setState] = useState<AgentSessionState>({ activeTurn: null, queuedInputCount: 0 })
+  const [state, setState] = useState<AgentSessionState>(EMPTY_AGENT_SESSION_STATE)
   const [stateSessionId, setStateSessionId] = useState<string | null>(sessionId)
   const [loading, setLoading] = useState(Boolean(sessionId))
   const [error, setError] = useState<string | null>(null)
@@ -200,14 +213,14 @@ export function useAgentSessionState(sessionId: string | null) {
   useEffect(() => {
     if (!sessionId) {
       setStateSessionId(null)
-      setState({ activeTurn: null, queuedInputCount: 0 })
+      setState(EMPTY_AGENT_SESSION_STATE)
       setLoading(false)
       setError(null)
       return
     }
     const controller = new AbortController()
     setStateSessionId(sessionId)
-    setState({ activeTurn: null, queuedInputCount: 0 })
+    setState(EMPTY_AGENT_SESSION_STATE)
     setLoading(true)
     setError(null)
     void fetch(`/api/agent/sessions/${encodeURIComponent(sessionId)}/turns?limit=1`, { signal: controller.signal })
@@ -226,7 +239,7 @@ export function useAgentSessionState(sessionId: string | null) {
     return () => controller.abort()
   }, [sessionId, refreshVersion])
 
-  const visibleState = stateSessionId === sessionId ? state : { activeTurn: null, queuedInputCount: 0 }
+  const visibleState = stateForSelectedAgentSession(sessionId, stateSessionId, state, EMPTY_AGENT_SESSION_STATE)
   const turnStateReadiness = resolveAgentTurnStateReadiness(sessionId, stateSessionId, loading, error)
   return { ...visibleState, loading, error, turnStateReadiness, refetch }
 }

@@ -7,7 +7,10 @@ import {
   readAgentSessionId,
   resolveAgentTurnStateReadiness,
   selectedSessionControlStatusValue,
+  shouldRefetchTurnStateAfterAutomationRun,
+  type AgentSessionState,
 } from './agent-session-state'
+import { stateForSelectedAgentSession } from './scheduled-source-recovery'
 
 describe('agent session URL and active Turn DTO', () => {
   it('uses sessionId as the URL source and preserves the workspace page query', () => {
@@ -35,7 +38,44 @@ describe('agent session URL and active Turn DTO', () => {
     })).toEqual({
       activeTurn: { id: 'turn_1', status: 'in_progress', revision: 3, goal: 'Current objective' },
       queuedInputCount: 2,
+      scheduledPipelineRecoveryReason: null,
     })
+  })
+
+  it('keeps the fixed recovery reason for waiting and stopped Turn projections only', () => {
+    const waiting = parseAgentTurnsResponse({ turns: [], projection: {
+      activeTurnId: 'turn_1', activeTurn: { id: 'turn_1', status: 'waiting_for_dependency', revision: 3 },
+      scheduledPipelineRecoveryReason: 'scheduled_pipeline_source_changed',
+    } })
+    expect(waiting).toMatchObject({
+      activeTurn: { id: 'turn_1', status: 'waiting_for_dependency' },
+      scheduledPipelineRecoveryReason: 'scheduled_pipeline_source_changed',
+    })
+
+    const stopped = parseAgentTurnsResponse({ turns: [{ id: 'turn_1', status: 'interrupted', revision: 4 }], projection: {
+      activeTurnId: null, activeTurn: null, scheduledPipelineRecoveryReason: 'scheduled_pipeline_source_changed',
+    } })
+    expect(stopped).toEqual({
+      activeTurn: null, queuedInputCount: 0, scheduledPipelineRecoveryReason: 'scheduled_pipeline_source_changed',
+    })
+    expect(parseAgentTurnsResponse({ projection: {
+      activeTurnId: 'turn_2', activeTurn: { id: 'turn_2', status: 'in_progress', revision: 1 },
+      scheduledPipelineRecoveryReason: 'private_or_unknown_reason',
+    } }).scheduledPipelineRecoveryReason).toBeNull()
+    expect(parseAgentTurnsResponse({ projection: { activeTurnId: null, activeTurn: null } }).scheduledPipelineRecoveryReason).toBeNull()
+  })
+
+  it('hides prior Session recovery state synchronously when the selected Session changes', () => {
+    const priorState: AgentSessionState = {
+      activeTurn: null, queuedInputCount: 0,
+      scheduledPipelineRecoveryReason: 'scheduled_pipeline_source_changed',
+    }
+    expect(stateForSelectedAgentSession('session-b', 'session-a', priorState, {
+      activeTurn: null, queuedInputCount: 0, scheduledPipelineRecoveryReason: null,
+    })).toEqual({
+      activeTurn: null, queuedInputCount: 0, scheduledPipelineRecoveryReason: null,
+    })
+    expect(stateForSelectedAgentSession('session-a', 'session-a', priorState, priorState)).toBe(priorState)
   })
 
   it('accepts only a canonical, owner-selected confirmed/applied scope projection', () => {
@@ -100,10 +140,17 @@ describe('agent session URL and active Turn DTO', () => {
     expect(selectedSessionControlStatusValue('session-b', undefined)).toBeNull()
   })
 
+  it('refetches after Run Now only when it refreshes the selected Session in place', () => {
+    expect(shouldRefetchTurnStateAfterAutomationRun('session-a', 'session-a')).toBe(true)
+    expect(shouldRefetchTurnStateAfterAutomationRun('session-a', 'session-b')).toBe(false)
+    expect(shouldRefetchTurnStateAfterAutomationRun(null, 'session-a')).toBe(false)
+  })
+
   it('keeps active controls for older projections without a goal', () => {
     expect(parseAgentTurnsResponse({
       projection: { activeTurnId: 'turn_1', activeTurn: { id: 'turn_1', status: 'in_progress', revision: 4 } },
-    })).toEqual({ activeTurn: { id: 'turn_1', status: 'in_progress', revision: 4 }, queuedInputCount: 0 })
+    })).toEqual({ activeTurn: { id: 'turn_1', status: 'in_progress', revision: 4 }, queuedInputCount: 0,
+      scheduledPipelineRecoveryReason: null })
     expect(parseActiveTurn({ id: 'turn_1', status: 'in_progress', revision: 4, goal: { private: 'not text' } }))
       .toEqual({ id: 'turn_1', status: 'in_progress', revision: 4 })
   })

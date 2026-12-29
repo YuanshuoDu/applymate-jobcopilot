@@ -1896,3 +1896,138 @@ test('mounted Workbench opens the exact historical cover-letter version only aft
   expect(fixture.forbiddenApiRequests).toEqual([])
   expect(fixture.externalRequests).toEqual([])
 })
+
+type ScheduledRecoveryPhase = 'waiting' | 'stopped' | 'new-turn' | 'clear'
+
+function scheduledRecoveryTurnResponse(sessionId: string, phase: ScheduledRecoveryPhase) {
+  const active = phase === 'waiting' || phase === 'new-turn'
+  const turn = active ? {
+    id: phase === 'new-turn' ? 'scheduled-source-recovery-successor' : 'scheduled-source-recovery-waiting',
+    sessionId,
+    goal: 'Synthetic scheduled objective',
+    status: phase === 'waiting' ? 'waiting_for_dependency' : 'in_progress',
+    revision: phase === 'new-turn' ? 2 : 1,
+  } : null
+  return {
+    turns: turn ? [turn] : [],
+    projection: {
+      activeTurnId: turn?.id ?? null,
+      activeTurn: turn ? { id: turn.id, status: turn.status, revision: turn.revision } : null,
+      queuedInputCount: 0,
+      scheduledPipelineRecoveryReason: phase === 'waiting' || phase === 'stopped'
+        ? 'scheduled_pipeline_source_changed'
+        : null,
+    },
+  }
+}
+
+async function installScheduledSourceRecoveryFixture(page: Page) {
+  const base = await installTaskGraphFixture(page, persistedTraceParserFixture())
+  let phase: ScheduledRecoveryPhase = 'waiting'
+  let holdSessionB = false
+  let signalSessionBRead!: () => void
+  let releaseSessionBGate!: () => void
+  let sessionBReadSignaled = false
+  const sessionBReadStarted = new Promise<void>(resolve => { signalSessionBRead = resolve })
+  const sessionBGate = new Promise<void>(resolve => { releaseSessionBGate = resolve })
+  const turnReads = new Map<string, number>()
+  const lastTurnResponses = new Map<string, ReturnType<typeof scheduledRecoveryTurnResponse>>()
+  const apiWrites: string[] = []
+
+  page.on('request', request => {
+    const url = new URL(request.url())
+    if (url.pathname.startsWith('/api/') && request.method() !== 'GET') {
+      apiWrites.push(`${request.method()} ${url.pathname}`)
+    }
+  })
+  await page.route(url => /^\/api\/agent\/sessions\/[^/]+\/turns$/.test(url.pathname), async route => {
+    const request = route.request()
+    if (request.method() !== 'GET') return route.fallback()
+    const segments = new URL(request.url()).pathname.split('/')
+    const sessionId = decodeURIComponent(segments.at(-2) ?? '')
+    if (sessionId !== base.sessionA && sessionId !== SESSION_B) return route.fallback()
+    if (sessionId === SESSION_B && holdSessionB) {
+      if (!sessionBReadSignaled) {
+        sessionBReadSignaled = true
+        signalSessionBRead()
+      }
+      await sessionBGate
+    }
+    const response = scheduledRecoveryTurnResponse(sessionId, sessionId === base.sessionA ? phase : 'clear')
+    turnReads.set(sessionId, (turnReads.get(sessionId) ?? 0) + 1)
+    lastTurnResponses.set(sessionId, response)
+    return json(route, response)
+  })
+
+  return {
+    ...base,
+    apiWrites,
+    lastTurnResponse(sessionId: string) { return lastTurnResponses.get(sessionId) ?? null },
+    holdSessionBReads() { holdSessionB = true },
+    releaseSessionBReads() { releaseSessionBGate() },
+    sessionBReadStarted,
+    setPhase(next: ScheduledRecoveryPhase) { phase = next },
+    turnReadCount(sessionId: string) { return turnReads.get(sessionId) ?? 0 },
+  }
+}
+
+test('mounted Workbench shows scheduled source recovery and clears it after a refreshed Turn', async ({ page }) => {
+  const fixture = await installScheduledSourceRecoveryFixture(page)
+  await page.goto(`/agent-preview?supervisor=1&locale=en&sessionId=${encodeURIComponent(fixture.sessionA)}`)
+  const notice = page.getByTestId('source-change-recovery-notice')
+  await expect.poll(() => fixture.turnReadCount(fixture.sessionA)).toBeGreaterThan(0)
+  await expect(notice).toContainText('This scheduled run cannot continue')
+  await expect(notice).toContainText('Stop this run')
+  await expect(notice).toContainText('Run Now')
+  await expect(notice).toContainText('current settings')
+  await expect(notice.locator('button, a, form')).toHaveCount(0)
+
+  fixture.setPhase('stopped')
+  let previousReads = fixture.turnReadCount(fixture.sessionA)
+  await page.reload()
+  await expect.poll(() => fixture.turnReadCount(fixture.sessionA)).toBeGreaterThan(previousReads)
+  await expect(notice).toContainText('This scheduled run stopped')
+  await expect(notice).not.toContainText('Stop this run')
+  await expect(notice).toContainText('Run Now')
+
+  fixture.setPhase('new-turn')
+  previousReads = fixture.turnReadCount(fixture.sessionA)
+  await page.reload()
+  await expect.poll(() => fixture.turnReadCount(fixture.sessionA)).toBeGreaterThan(previousReads)
+  expect(fixture.lastTurnResponse(fixture.sessionA)?.projection).toMatchObject({
+    activeTurnId: 'scheduled-source-recovery-successor',
+    scheduledPipelineRecoveryReason: null,
+  })
+  await expect(notice).toHaveCount(0)
+  expect(fixture.apiWrites).toEqual([])
+  expect(fixture.forbiddenApiRequests).toEqual([])
+  expect(fixture.externalRequests).toEqual([])
+})
+
+test('mounted Workbench hides the previous Session notice while the new Session read is pending', async ({ page }) => {
+  const fixture = await installScheduledSourceRecoveryFixture(page)
+  fixture.holdSessionBReads()
+  await page.goto(`/agent-preview?supervisor=1&locale=en&sessionId=${encodeURIComponent(fixture.sessionA)}`)
+  const notice = page.getByTestId('source-change-recovery-notice')
+  await expect(notice).toContainText('Stop this run')
+
+  const mobile = await page.evaluate(() => window.innerWidth <= 900)
+  if (mobile) await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+  await page.locator('.agent-session-console').getByRole('button').filter({ hasText: GOAL_B }).first().click()
+  try {
+    await fixture.sessionBReadStarted
+    await expect(notice).toHaveCount(0)
+  } finally {
+    fixture.releaseSessionBReads()
+  }
+
+  await expect.poll(() => fixture.turnReadCount(SESSION_B)).toBeGreaterThan(0)
+  expect(fixture.lastTurnResponse(SESSION_B)?.projection).toMatchObject({
+    activeTurnId: null,
+    scheduledPipelineRecoveryReason: null,
+  })
+  await expect(notice).toHaveCount(0)
+  expect(fixture.apiWrites).toEqual([`PATCH /api/agent/sessions/${SESSION_B}`])
+  expect(fixture.forbiddenApiRequests).toEqual([])
+  expect(fixture.externalRequests).toEqual([])
+})

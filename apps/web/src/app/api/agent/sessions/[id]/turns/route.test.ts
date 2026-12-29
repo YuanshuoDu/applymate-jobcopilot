@@ -8,7 +8,7 @@ import { GET } from "./route"
 const mocks = vi.hoisted(() => ({
   requireAuth: vi.fn(), sessionFindFirst: vi.fn(), turnFindMany: vi.fn(), turnFindFirst: vi.fn(), dbTurnFindFirst: vi.fn(), inputCount: vi.fn(),
   transaction: vi.fn(), queryRaw: vi.fn(), locationScope: vi.fn(), rootFindMany: vi.fn(), stepFindMany: vi.fn(),
-  eventFindMany: vi.fn(), outboxFindMany: vi.fn(), realLocationScope: vi.fn(), pausedSessionFindFirst: vi.fn(),
+  eventFindMany: vi.fn(), outboxFindMany: vi.fn(), realLocationScope: vi.fn(), pausedSessionFindFirst: vi.fn(), sourceRecovery: vi.fn(),
 }))
 
 vi.mock("@/lib/api-helpers", () => ({
@@ -24,6 +24,7 @@ vi.mock("@/lib/agent/session/active-turn-location-scope", async importOriginal =
 })
 
 vi.mock("@/lib/db", () => ({ db: { agentSession: { findFirst: mocks.sessionFindFirst }, agentTurn: { findFirst: mocks.dbTurnFindFirst }, agentInput: { count: mocks.inputCount }, $transaction: mocks.transaction } }))
+vi.mock("./scheduled-source-recovery", () => ({ readScheduledSourceRecoveryReason: mocks.sourceRecovery }))
 
 const params = { params: Promise.resolve({ id: "session_1" }) }
 
@@ -387,6 +388,7 @@ describe("agent turns query API", () => {
     mocks.stepFindMany.mockReset().mockResolvedValue([])
     mocks.eventFindMany.mockReset().mockResolvedValue([])
     mocks.outboxFindMany.mockReset().mockResolvedValue([])
+    mocks.sourceRecovery.mockReset().mockResolvedValue(null)
     mocks.queryRaw.mockReset().mockResolvedValue([])
     mocks.locationScope.mockReset().mockResolvedValue(null)
     mocks.pausedSessionFindFirst.mockReset().mockResolvedValue(null)
@@ -416,6 +418,29 @@ describe("agent turns query API", () => {
       select: expect.objectContaining({ input: true, executionMode: true, rootTaskId: true }),
     }))
     expect(mocks.inputCount).toHaveBeenCalledWith({ where: { sessionId: "session_1", userId: "user_1", status: "accepted", delivery: "follow_up" } })
+  })
+
+  it("keeps the existing turns response and active projection when optional recovery read fails", async () => {
+    mocks.sourceRecovery.mockRejectedValue(new Error("private recovery query detail"))
+    const response = await GET(request() as never, params)
+    const body = await response.json()
+
+    expect(response.status).toBe(200)
+    expect(body.projection.activeTurn).toMatchObject({ id: "turn_2", status: "in_progress", revision: 3 })
+    expect(body.projection.scheduledPipelineRecoveryReason).toBeNull()
+    expect(JSON.stringify(body)).not.toContain("private recovery query detail")
+    expect(mocks.sourceRecovery).toHaveBeenCalledWith({ userId: "user_1", sessionId: "session_1", activeTurnId: "turn_2" })
+  })
+
+  it("projects only the fixed #1176 recovery field", async () => {
+    mocks.sourceRecovery.mockResolvedValue("scheduled_pipeline_source_changed")
+    const response = await GET(request() as never, params)
+    const body = await response.json()
+
+    expect(response.status).toBe(200)
+    expect(body.projection.scheduledPipelineRecoveryReason).toBe("scheduled_pipeline_source_changed")
+    expect(body.projection).not.toHaveProperty("scheduledSourceRecovery")
+    expect(JSON.stringify(body)).not.toMatch(/executionId|rootTaskId|terminalMarker|PRIVATE_CONTEXT/)
   })
 
   it("reprojects both exact recovery reasons on a fresh GET using one bounded Root query per page", async () => {
