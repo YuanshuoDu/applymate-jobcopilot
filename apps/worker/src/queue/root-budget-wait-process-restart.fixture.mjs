@@ -35,6 +35,7 @@ const SAFE_RESUME_FAILURES = new Map([
   ["turn_not_owned", "turn_not_owned"], ["lease_lost", "lease_lost"], ["lease_not_available", "lease_not_available"],
   ["root_budget_wait_context_invalid", "context_invalid"], ["root_budget_wait_binding_scope_invalid", "binding_scope"],
   ["root_budget_wait_candidate_fence_invalid", "candidate_fence"], ["root_budget_wait_binding_outcome_invalid", "binding_outcome"],
+  ["root_budget_wait_candidate_root_invalid", "candidate_root_invalid"],
   ["root_budget_wait_context_mismatch", "context_mismatch"], ["root_budget_wait_binding_replay_mismatch", "binding_replay"],
   ["root_budget_wait_binding_already_consumed", "binding_consumed"], ["root_budget_wait_binding_insert_conflict", "binding_insert"],
   ["root_budget_wait_consume_conflict", "consume_conflict"], ["root_budget_wait_step_complete_conflict", "wait_step_complete"],

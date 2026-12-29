@@ -239,6 +239,7 @@ const SAFE_ROOT_WAIT_POST_PROOF_FAILURES = new Set([
   "wait_ambiguous", "wait_invalid", "step_start_missing", "candidate_input", "candidate_identity", "candidate_wait", "candidate_step",
   "candidate_consumed", "candidate_ordinal", "candidate_insert", "candidate_outcome", "candidate_cause", "remaining_steps",
   "context_invalid", "binding_scope", "candidate_fence", "binding_outcome", "context_mismatch", "binding_replay", "binding_consumed",
+  "candidate_root_invalid",
   "binding_insert", "consume_conflict", "wait_step_complete", "candidate_start", "step_intent", "session_fenced", "step_corrupt",
   "wait_stopped", "deadline_scope", "deadline_invalid", "target_deadline", "target_limit", "step_replay", "step_ordinal", "cause_missing",
   "step_insert", "manifest_invalid", "wait_insert", "terminal_projection", "terminal_step_insert", "terminal_step_start",
@@ -987,6 +988,9 @@ describe("Root budget disposable queue pause ownership", () => {
     })
     expect(leaseFailure).toContain("postProofStages=state_load_entered>state_load_failed")
     expect(leaseFailure).toContain("postProofFailure=lease_lost")
+    const candidateRootFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_POST_PROOF_STAGE state_load_entered",
+      "ROOT_WAIT_POST_PROOF_STAGE state_load_failed", "ROOT_WAIT_POST_PROOF_FAILURE candidate_root_invalid"], errors: [] })
+    expect(candidateRootFailure).toContain("postProofFailure=candidate_root_invalid")
     const unknownPostProofFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_POST_PROOF_FAILURE private-error-id"], errors: [] })
     expect(unknownPostProofFailure).toContain("postProofFailure=unavailable")
     expect(unknownPostProofFailure).not.toContain("private-error-id")
