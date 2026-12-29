@@ -87,11 +87,31 @@ describe("owner build v2 native-start anchor", () => {
     const [sql, values] = explicit.query.mock.calls[0] ?? []
     expect(anchor).toBeDefined()
     expect(sql).toContain(rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6"))
-    expect(sql).toContain(`turn."input"->'intent'=$5::jsonb`)
+    expect(sql).not.toContain(`turn."input"->'intent'=$5::jsonb`)
+    expect(sql).toContain(`((turn."input" ? 'intent') <> COALESCE((turn."input"->'input') ? 'intent', FALSE))`)
     expect(values).toEqual([source.sessionId, scope.userId, source.turnId, source.rootTaskId,
       JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS])
     expect(isTrustedExplicitObjectiveV3RootTaskHistoryOwnerBuildStartAnchorFor(explicit.client, scope.userId, anchor, lock)).toBe(true)
     expect(isTrustedExplicitObjectiveV3RootTaskHistoryOwnerBuildStartAnchorFor(legacy.client, scope.userId, legacyAnchor, lock)).toBe(false)
+  })
+
+  it("admits nested-only Objective input for v3 and keeps the compatibility anchor top-level-only", async () => {
+    const nestedV3 = fixture({ ...row, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT })
+    const v3Anchor = await readRootTaskHistoryOwnerBuildStartAnchor(nestedV3.client, scope, source, lock, "explicit-objective-v3")
+    const [v3Sql] = nestedV3.query.mock.calls[0] ?? []
+    expect(v3Anchor).toBeDefined()
+    expect(v3Sql).toContain(`CASE WHEN turn."input" ? 'intent' THEN turn."input"->'intent' ELSE turn."input"->'input'->'intent' END`)
+    expect(v3Sql).toContain(rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6"))
+    expect(v3Sql).not.toContain(`turn."input"->'intent'=$5::jsonb`)
+
+    readWitness.mockClear()
+    const nestedLegacy = fixture({ ...row, intent: undefined })
+    const legacyAnchor = await readRootTaskHistoryOwnerBuildStartAnchor(nestedLegacy.client, scope, source, lock)
+    const [legacySql] = nestedLegacy.query.mock.calls[0] ?? []
+    expect(legacyAnchor).toBeUndefined()
+    expect(legacySql).toContain(`turn."input"->'intent'=$5::jsonb`)
+    expect(legacySql).not.toContain(rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6"))
+    expect(readWitness).not.toHaveBeenCalled()
   })
 
   it.each([

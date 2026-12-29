@@ -1219,8 +1219,10 @@ describePg("root task history objective snapshot PostgreSQL durability", () => {
     const fixture = await createScenario(pool!, false); scenarios.push(fixture)
     const intent = OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT
     const valid = { goal: OBJECTIVE, successCriteria: CRITERIA, intent }
+    const nestedValid = { goal: OBJECTIVE, successCriteria: CRITERIA, input: { intent } }
     const invalid = [
       { ...valid, input: { intent } },
+      { goal: OBJECTIVE, successCriteria: CRITERIA, input: { intent: { ...intent, version: 2 } } },
       { ...valid, input: { intent: { ...intent, version: 2 } } },
       { ...valid, input: [] },
       ...EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS.map(key => ({ ...valid, [key]: null })),
@@ -1237,6 +1239,7 @@ describePg("root task history objective snapshot PostgreSQL durability", () => {
       })
     }
     expect(await read(valid)).toBe(true)
+    expect(await read(nestedValid)).toBe(true)
     for (const candidate of invalid) expect(await read(candidate)).toBe(false)
   }, 30_000)
 })

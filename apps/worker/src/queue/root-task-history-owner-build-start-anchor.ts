@@ -171,11 +171,14 @@ export async function readRootTaskHistoryOwnerBuildStartAnchor(
   if (!userId || !source || eligibility !== undefined && eligibility !== "explicit-objective-v3") return
   await assertRootTaskHistoryChronologyTransaction(client, userId, lock)
   const explicitObjectiveV3 = eligibility === "explicit-objective-v3"
-  const explicitObjectivePredicate = explicitObjectiveV3
-    ? `\n      AND ${rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6")}` : ""
+  const startIntentPredicate = explicitObjectiveV3
+    ? rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6") : `turn."input"->'intent'=$5::jsonb`
+  const startIntentValue = explicitObjectiveV3
+    ? `CASE WHEN turn."input" ? 'intent' THEN turn."input"->'intent' ELSE turn."input"->'input'->'intent' END`
+    : `turn."input"->'intent'`
   const result = await client.query<Row>(`SELECT session."id" AS "sessionId",session."userId",session."status" AS "sessionStatus",
       turn."id" AS "turnId",turn."userId" AS "turnUserId",turn."source" AS "turnSource",
-      turn."executionMode",turn."input"->'intent' AS "intent",turn."rootTaskId",
+      turn."executionMode",${startIntentValue} AS "intent",turn."rootTaskId",
       root."id" AS "rootTaskId",root."sessionId" AS "rootSessionId",root."turnId" AS "rootTurnId",
       root."rootTaskId" AS "rootRootTaskId",root."parentTaskId",root."role",root."taskType"
     FROM "agent_sessions" AS session
@@ -185,7 +188,7 @@ export async function readRootTaskHistoryOwnerBuildStartAnchor(
     WHERE session."id"=$1 AND session."userId"=$2 AND session."userId"=NULLIF(current_setting('app.user_id',true),'')
       AND current_setting('transaction_isolation')='read committed' AND session."status" NOT IN ('aborted','archived')
       AND turn."id"=$3 AND turn."rootTaskId"=$4 AND turn."source"='user'
-      AND turn."executionMode"='canonical_task_graph' AND turn."input"->'intent'=$5::jsonb${explicitObjectivePredicate}
+      AND turn."executionMode"='canonical_task_graph' AND ${startIntentPredicate}
       AND root."id"=$4 AND root."role"='orchestrator' AND root."taskType"='root'
     FOR SHARE OF session,turn,root`, explicitObjectiveV3
     ? [source.sessionId, userId, source.turnId, source.rootTaskId, START_INTENT, EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS]
