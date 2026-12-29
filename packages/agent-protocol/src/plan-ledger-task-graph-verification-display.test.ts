@@ -34,7 +34,10 @@ function report(criteria: readonly { id: string }[], status: "passed" | "failed"
     criteria: criteria.map(item => ({ criterionId: item.id, status: criterionStatus, reasonCode })),
     evidenceDigest: status === "unverified" ? null : digest, resultDigest: status === "unverified" ? null : "b".repeat(64) }
 }
-function result(taskGraphVerificationReport?: ReturnType<typeof report>, extra: Record<string, unknown> = {}) {
+type VerificationDependencyBinding = Readonly<{
+  nodeKey: string; taskId: string; attemptCount: number; nodeDigest: string; resultDigest: string; evidenceDigest: string; reportDigest: string
+}>
+function result(taskGraphVerificationReport?: ReturnType<typeof report> & { dependencyBindings?: readonly VerificationDependencyBinding[] }, extra: Record<string, unknown> = {}) {
   return { finalItemId: null, finalText: "PRIVATE_RESULT_TEXT", status: taskGraphVerificationReport?.status === "failed" ? "failed" : "completed",
     stepCount: 2, toolCallCount: 1, structuredResult: { private: "PRIVATE_STRUCTURED_RESULT" },
     ...(taskGraphVerificationReport ? { taskGraphVerificationReport } : {}), ...extra }
@@ -83,12 +86,42 @@ function scoutResult(candidateCount = 4) {
 }
 
 describe("TaskGraph verification display projection", () => {
+  it.each([
+    { shape: "legacy", pin: {} },
+    { shape: "pinned", pin: { rootSuccessCriteria: ["PRIVATE_PINNED_OBJECTIVE", "PRIVATE_PINNED_CRITERION"] } },
+  ])("shows grouped coverage only when both current Scout bindings match for a $shape graph", ({ pin }) => {
+    const scouts = ["a", "b"].map(key => typedNode(key, "task-" + key, "scout", scoutCriteria))
+    const criteria = [{ id: "grouped", check: {
+      kind: "findings_cover_each_scout_candidates_gte", dependencyNodeKeys: ["a", "b"], minimumPercent: 25,
+    } }]
+    const analyst = typedNode("current", "task-current", "analyst", criteria, ["a", "b"])
+    const scoutReport = report(scoutCriteria)
+    const bindings = scouts.map(node => ({ nodeKey: node.key, taskId: node.taskId, attemptCount: 1, nodeDigest: workerDigest(node),
+      resultDigest: scoutReport.resultDigest!, evidenceDigest: scoutReport.evidenceDigest!, reportDigest: workerDigest(publicReport(scoutReport)) }))
+    const peers = [row(rootTaskId, "orchestrator", "completed"), ...scouts.map(node =>
+      row(node.taskId, "scout", "completed", passedResult(scoutCriteria, { structuredResult: scoutResult() })))]
+    const nodes = [...scouts, analyst]
+    const display = (dependencyBindings: unknown) => {
+      const tasks = [...peers, row(analyst.taskId, "analyst", "completed",
+        passedResult(criteria, { taskGraphVerificationReport: { ...report(criteria), dependencyBindings } }))]
+      return projectTaskGraphVerificationSummary({ sessionId, turnId, rootTaskId, revision: 3, graph: { ...graph(nodes), ...pin }, tasks,
+        digestCanonicalJson: canonicalJson => createHash("sha256").update(canonicalJson).digest("hex"),
+      }, projection(nodes, tasks))?.nodes[2]
+    }
+    expect(display(bindings)).toMatchObject({ status: "passed", totalCount: 1, checks: [{
+      kind: "findings_cover_scout_candidates_gte", minimumPercent: 25, status: "passed",
+    }] })
+    expect(display(bindings.slice(0, 1))).toEqual({ status: "unavailable" })
+    expect(display([bindings[0], { ...bindings[1], attemptCount: 2 }])).toEqual({ status: "unavailable" })
+    expect(JSON.stringify(display(bindings))).not.toMatch(/task-|PRIVATE_PINNED_/)
+  })
+
   it("projects the closed check kinds in snapshot order and omits private identities and evidence", () => {
     const scout = typedNode("scout", "task-scout", "scout", scoutCriteria)
     const analyst = typedNode("analyst", "task-analyst", "analyst", analystCriteria, ["scout"])
     const scoutReport = report(scoutCriteria)
     const bindings = [{ nodeKey: "scout", taskId: "task-scout", attemptCount: 1, nodeDigest: workerDigest(scout),
-      resultDigest: scoutReport.resultDigest, evidenceDigest: scoutReport.evidenceDigest, reportDigest: workerDigest(publicReport(scoutReport)) }]
+      resultDigest: scoutReport.resultDigest!, evidenceDigest: scoutReport.evidenceDigest!, reportDigest: workerDigest(publicReport(scoutReport)) }]
     const rows = [row(rootTaskId, "orchestrator", "running"), row("task-scout", "scout", "completed", passedResult(scoutCriteria, { structuredResult: scoutResult() })),
       row("task-analyst", "analyst", "completed", passedResult(analystCriteria, { taskGraphVerificationReport: { ...report(analystCriteria), dependencyBindings: bindings } }))]
     const value = summary([scout, analyst], rows)
@@ -146,7 +179,7 @@ describe("TaskGraph verification display projection", () => {
       repairOf: { graphRootTaskId: rootTaskId, nodeKey: "target", taskId: "task-target", criterionIds: ["scout-coverage"] } }
     const scoutReport = report(scoutCriteria)
     const bindings = [{ nodeKey: "scout", taskId: "task-scout", attemptCount: 1, nodeDigest: workerDigest(scout),
-      resultDigest: scoutReport.resultDigest, evidenceDigest: scoutReport.evidenceDigest, reportDigest: workerDigest(publicReport(scoutReport)) }]
+      resultDigest: scoutReport.resultDigest!, evidenceDigest: scoutReport.evidenceDigest!, reportDigest: workerDigest(publicReport(scoutReport)) }]
     const scoutRow = row("task-scout", "scout", "completed", passedResult(scoutCriteria, { structuredResult: scoutResult() }))
     const failedReport = { ...report(coverageCriteria, "failed"), dependencyBindings: bindings }
     const targetRow = { ...row("task-target", "analyst", "failed", result(failedReport)), failureReason: "task_graph_verification_failed" }
@@ -241,8 +274,8 @@ describe("TaskGraph verification display projection", () => {
     } }
     const failedTargetReport = report(criteria, "failed")
     const targetRow = { ...row("task-target", "scout", "failed", result(failedTargetReport)), failureReason: "task_graph_verification_failed" }
-    const unresolvedRepairReport = { verifierVersion: "agent-harness.v2.task-graph-verifier.v1", status: "unverified", reasonCode: "repair_target_unresolved",
-      criteria: [{ criterionId: "candidate-count", status: "passed", reasonCode: "criteria_met" }], evidenceDigest: null, resultDigest: "c".repeat(64) }
+    const unresolvedRepairReport = { verifierVersion: "agent-harness.v2.task-graph-verifier.v1", status: "unverified" as const, reasonCode: "repair_target_unresolved",
+      criteria: [{ criterionId: "candidate-count", status: "passed" as const, reasonCode: "criteria_met" }], evidenceDigest: null, resultDigest: "c".repeat(64) }
     const repairRow = { ...row("task-repair", "scout", "failed", result(unresolvedRepairReport)), failureReason: "task_graph_verification_unverified" }
     const rows = [row(rootTaskId, "orchestrator", "running"), targetRow, repairRow]
     const value = summary([target, repair], rows, 3, projection([target, repair], rows), 2)

@@ -1,6 +1,7 @@
 import { OUTPUT_BUDGET_CLASSIFICATION_VERSION, postWorkerUsageRequest, UsageBridgeError, type WorkerUsageBridgeOptions } from "./ai-usage-bridge-http.js"
 export { carryTrustedWorkerBudgetDenial, isTrustedWorkerBudgetDenial, UsageBridgeError } from "./ai-usage-bridge-http.js"
 export type { WorkerOutputBudgetDisposition, WorkerUsageBridgeOptions } from "./ai-usage-bridge-http.js"
+export const FITTED_OUTPUT_START_PROTOCOL_VERSION = 2 as const
 
 export type WorkerUsageExecutionOwner =
   | { kind: "turn"; leaseOwnerId: string; leaseVersion: number }
@@ -16,7 +17,8 @@ type WorkerUsageCommon = {
   sessionId: string
   attemptId?: string
   requestedOutputTokens?: number
-  startProtocolVersion?: 1
+  startProtocolVersion?: 1 | 2
+  modelSettingsVersion?: string
 }
 
 type WorkerLegacyTurnOwner = { executionOwner?: never; leaseOwnerId: string; leaseVersion: number }
@@ -86,8 +88,9 @@ function endpointFromEnvironment(): string | undefined {
 }
 
 function protocolInput(input: WorkerUsageAuthorizationInput): WorkerUsageAuthorizationInput & { startProtocolVersion: 1 } {
-  const { outputBudgetClassificationVersion: ignored, ...identity } = input as WorkerUsageAuthorizationInput & { outputBudgetClassificationVersion?: unknown }
-  void ignored
+  const { outputBudgetClassificationVersion: ignored, modelSettingsVersion, ...identity } =
+    input as WorkerUsageAuthorizationInput & { outputBudgetClassificationVersion?: unknown }
+  void ignored; void modelSettingsVersion
   return { ...identity, startProtocolVersion: 1 }
 }
 
@@ -146,9 +149,20 @@ export function createWorkerUsageAuthorizer(options: WorkerUsageBridgeOptions = 
     requiredContext(input)
     if (!endpoint || !secret || typeof fetcher !== "function") throw new UsageBridgeError("usage_authorization_unavailable")
     const baseProtocolInput = protocolInput(input)
-    const authorizationInput = outputBudgetClassificationVersion === OUTPUT_BUDGET_CLASSIFICATION_VERSION
-      ? { ...baseProtocolInput, outputBudgetClassificationVersion }
-      : baseProtocolInput
+    const fitted = input.startProtocolVersion === FITTED_OUTPUT_START_PROTOCOL_VERSION
+    const startProtocolVersion = fitted ? FITTED_OUTPUT_START_PROTOCOL_VERSION : 1
+    const requested = input.requestedOutputTokens
+    if (fitted && (input.executionOwner !== undefined || input.featureKey !== "autoApply" || input.attemptId !== "route-1" ||
+        typeof input.modelSettingsVersion !== "string" || !/^[1-9][0-9]{0,9}$/.test(input.modelSettingsVersion) ||
+        typeof requested !== "number" || !Number.isSafeInteger(requested) || requested < 1 || requested > 2_147_483_647)) {
+      throw new UsageBridgeError("usage_context_unavailable")
+    }
+    const authorizationInput = {
+      ...baseProtocolInput,
+      startProtocolVersion,
+      ...(input.modelSettingsVersion === undefined ? {} : { modelSettingsVersion: input.modelSettingsVersion }),
+      ...(outputBudgetClassificationVersion === OUTPUT_BUDGET_CLASSIFICATION_VERSION ? { outputBudgetClassificationVersion } : {}),
+    }
     let response: Record<string, unknown>
     try {
       response = await postWorkerUsageRequest(endpoint, secret, { operation: "authorize", input: authorizationInput }, fetcher, timeoutMs,
@@ -157,13 +171,18 @@ export function createWorkerUsageAuthorizer(options: WorkerUsageBridgeOptions = 
       if (error instanceof UsageBridgeError && error.code === "usage_broker_unavailable") await release(input).catch(() => undefined)
       throw error
     }
+    if (input.modelSettingsVersion !== undefined && response.modelSettingsVersion !== input.modelSettingsVersion) {
+      await release(input).catch(() => undefined)
+      throw new UsageBridgeError("usage_model_settings_unconfirmed")
+    }
     const operationId = response.operationId
     if (typeof operationId !== "string" || operationId.length < 1) {
       await release(input).catch(() => undefined)
       throw new UsageBridgeError("usage_broker_unavailable")
     }
     if (typeof response.outputReservationRequired !== "boolean" ||
-        response.startProtocolVersion !== 1 ||
+        response.startProtocolVersion !== startProtocolVersion ||
+        (fitted && response.status !== "authorized") ||
         !(response.maxOutputTokens === null || (Number.isSafeInteger(response.maxOutputTokens) && Number(response.maxOutputTokens) > 0)) ||
         (response.outputReservationRequired && response.maxOutputTokens === null) ||
         (!response.outputReservationRequired && response.maxOutputTokens !== null)) {
@@ -172,6 +191,10 @@ export function createWorkerUsageAuthorizer(options: WorkerUsageBridgeOptions = 
     }
     const outputReservationRequired = response.outputReservationRequired
     const maxOutputTokens = response.maxOutputTokens === null ? null : Number(response.maxOutputTokens)
+    if (fitted && (maxOutputTokens === null || maxOutputTokens > (requested ?? 0))) {
+      await release(input).catch(() => undefined)
+      throw new UsageBridgeError(maxOutputTokens === null ? "output_reservation_unknown" : "usage_start_conflict")
+    }
     let startCalled = false
     const settle = async (settlement: WorkerUsageSettlementInput): Promise<void> => {
       await postWorkerUsageRequest(endpoint, secret, {
@@ -188,9 +211,9 @@ export function createWorkerUsageAuthorizer(options: WorkerUsageBridgeOptions = 
         if (startCalled) throw new UsageBridgeError("usage_start_replayed")
         startCalled = true
         const started = await postWorkerUsageRequest(endpoint, secret, {
-          operation: "start", input: { ...baseProtocolInput, operationId },
+          operation: "start", input: { ...baseProtocolInput, operationId, startProtocolVersion },
         }, fetcher, timeoutMs)
-        if (started.status !== "started" || started.startProtocolVersion !== 1 || started.outputReservationRequired !== outputReservationRequired ||
+        if (started.status !== "started" || started.startProtocolVersion !== startProtocolVersion || started.outputReservationRequired !== outputReservationRequired ||
             started.maxOutputTokens !== maxOutputTokens) throw new UsageBridgeError("usage_start_conflict")
         if (outputReservationRequired && maxOutputTokens === null) throw new UsageBridgeError("output_reservation_unknown")
         return maxOutputTokens

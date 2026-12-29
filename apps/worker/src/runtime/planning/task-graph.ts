@@ -15,12 +15,16 @@ export type TaskGraphRepairOf = Readonly<{ graphRootTaskId: string; nodeKey: str
 export type TaskGraphNodeProposal = Readonly<{
   key: string; templateId: string; goal: string
   /** Explanatory instructions only; these strings are never treated as verification proof. */
-  successCriteria: readonly string[]; dependsOn: readonly string[]
-  verification?: TaskGraphVerificationContract; repairOf?: TaskGraphRepairOf; nativeDelegation?: TaskGraphNativeDelegationMetadata; packageRefs?: readonly string[]
+  successCriteria: readonly string[]; dependsOn: readonly string[]; verification?: TaskGraphVerificationContract; repairOf?: TaskGraphRepairOf; nativeDelegation?: TaskGraphNativeDelegationMetadata; packageRefs?: readonly string[]
 }>
 export type TaskGraphProposal = Readonly<{ expectedRevision: number; nodes: readonly TaskGraphNodeProposal[] }>
 export type TaskGraphNode = TaskGraphNodeProposal & Readonly<{ depth: number; status: TaskGraphNodeStatus; taskId?: string; failureReason?: string; verificationDisposition?: TaskGraphVerificationDisposition }>
-export type TaskGraphState = Readonly<{ revision: number; nodes: readonly TaskGraphNode[]; appliedEvents: readonly TaskGraphEvent[]; repairSatisfiedNodeKeys?: readonly string[]; repairPendingNodeKeys?: readonly string[]; objectiveTailor?: ObjectiveTailorGraph }>
+export type TaskGraphState = Readonly<{
+  revision: number; nodes: readonly TaskGraphNode[]; appliedEvents: readonly TaskGraphEvent[]
+  repairSatisfiedNodeKeys?: readonly string[]; repairPendingNodeKeys?: readonly string[]; objectiveTailor?: ObjectiveTailorGraph
+  /** Transaction-derived result exclusions. Stored node statuses and receipts stay authoritative history. */
+  unavailableResultNodeKeys?: ReadonlySet<string>
+}>
 export type TaskGraphValidationOptions = Readonly<{ registeredTemplateIds: ReadonlySet<string>; maxNodes: number; maxDepth: number }>
 /** Generic proposal limits stay separate from the larger persisted scheduled graph limit. */
 export const TASK_GRAPH_LIMITS = {
@@ -43,7 +47,6 @@ export type TaskGraphEvent = TaskGraphEventBase & (
   | Readonly<{ type: "task.failed"; failureReason: string }>
   | Readonly<{ type: "task.gate_choice_resumed"; gateTaskId: string; requestAttemptCount: number; resumedAttemptCount: number }>
 )
-
 export type TaskGraphErrorCode = "invalid_shape" | "invalid_options" | "invalid_state" | "revision_mismatch" | "empty_proposal" | "duplicate_key" | "unknown_template" | "missing_dependency" | "dependency_cycle" | "node_limit" | "depth_limit" | "node_not_found" | "invalid_transition" | "dependencies_incomplete" | "blocked_dependency" | "idempotency_conflict" | "verification_required" | "verification_invalid" | "unsupported_verification_template" | "repair_invalid"
 export type TaskGraphError = Readonly<{ code: TaskGraphErrorCode; path: string; message: string }>
 export type TaskGraphFailure = Readonly<{ ok: false; error: TaskGraphError }>
@@ -52,7 +55,6 @@ export type TaskGraphAppendResult = TaskGraphFailure | Readonly<{ ok: true; stat
 export type TaskGraphTransitionResult = TaskGraphFailure | Readonly<{ ok: true; state: TaskGraphState; duplicate: boolean }>
 export type TaskGraphReadiness = "ready" | "waiting_for_dependencies" | "blocked_dependency" | "active" | "terminal"
 export type TaskGraphReadNode = TaskGraphNode & Readonly<{ readiness: TaskGraphReadiness }>
-
 const NODE_KEYS = "dependsOn,goal,key,successCriteria,templateId"
 const NODE_KEYS_WITH_VERIFICATION = `${NODE_KEYS},verification`
 const NODE_KEYS_WITH_REPAIR = "dependsOn,goal,key,repairOf,successCriteria,templateId,verification"
@@ -103,13 +105,10 @@ function validateNodeVerification(node: TaskGraphNodeProposal, index: number, st
   if (node.repairOf) { const target = state.nodes.find(item => item.key === node.repairOf!.nodeKey); if (!target || !isValidTaskGraphRepairRelation(node, target)) return fail("repair_invalid", `nodes[${index}].repairOf`, "Repair must match criteria on an existing typed node without adding a dependency edge") }
   return { ...node, verification: result.contract }
 }
-
 export function createInitialTaskGraphState(): TaskGraphState {
   return { revision: 0, nodes: [], appliedEvents: [] }
 }
-
 export function validateTaskGraphProposal(value: unknown, state: TaskGraphState, options: TaskGraphValidationOptions): TaskGraphValidationResult { return validateTaskGraphProposalWithinLimit(value, state, options, TASK_GRAPH_LIMITS.maxNodes, TASK_GRAPH_LIMITS.maxNodes) }
-
 function validateTaskGraphProposalWithinLimit(
   value: unknown, state: TaskGraphState, options: TaskGraphValidationOptions, hardMaxNodes: number, maxAddedNodes: number, allowObjectiveTailorState = false,
 ): TaskGraphValidationResult {
@@ -161,30 +160,26 @@ function validateTaskGraphProposalWithinLimit(
   }))
   return { ok: true, proposal, addedNodes }
 }
-
 export function appendTaskGraphProposal(state: TaskGraphState, value: unknown, options: TaskGraphValidationOptions): TaskGraphAppendResult {
   const validation = validateTaskGraphProposal(value, state, options)
   if (!validation.ok) return validation
-  return { ok: true, state: { revision: state.revision + 1, nodes: [...state.nodes, ...validation.addedNodes], appliedEvents: state.appliedEvents, repairSatisfiedNodeKeys: state.repairSatisfiedNodeKeys, repairPendingNodeKeys: state.repairPendingNodeKeys }, addedNodes: validation.addedNodes }
+  return { ok: true, state: { revision: state.revision + 1, nodes: [...state.nodes, ...validation.addedNodes], appliedEvents: state.appliedEvents, repairSatisfiedNodeKeys: state.repairSatisfiedNodeKeys, repairPendingNodeKeys: state.repairPendingNodeKeys,
+    ...(state.unavailableResultNodeKeys ? { unavailableResultNodeKeys: state.unavailableResultNodeKeys } : {}) }, addedNodes: validation.addedNodes }
 }
-
 export function appendObjectiveTailorTaskGraphProposal(state: TaskGraphState, value: unknown, options: TaskGraphValidationOptions, nextMarker: unknown): TaskGraphAppendResult {
   return appendObjectiveTailorTaskGraphProposalWithValidator(state, value, options, nextMarker,
-    (proposal, current, limits, hardMaxNodes, maxAddedNodes) =>
-      validateTaskGraphProposalWithinLimit(proposal, current, limits, hardMaxNodes, maxAddedNodes, true))
+    (proposal, current, limits, hardMaxNodes, maxAddedNodes) => validateTaskGraphProposalWithinLimit(proposal, current, limits, hardMaxNodes, maxAddedNodes, true))
 }
-
 /** Appends the bounded server-owned suffix after a scheduled Gate, up to the persisted graph ceiling. */
 const appendScheduledPostGate = createScheduledPostGateTaskGraphAppender(validateTaskGraphProposalWithinLimit, TASK_GRAPH_LIMITS)
 export function appendScheduledPostGateTaskGraphProposal(state: TaskGraphState, value: unknown, options: TaskGraphValidationOptions): TaskGraphAppendResult { return appendScheduledPostGate(state, value, options) }
-
-function blockedByDependency(node: TaskGraphNode, byKey: ReadonlyMap<string, TaskGraphNode>, memo: Map<string, boolean>, repaired: ReadonlySet<string>, pending: ReadonlySet<string>): boolean {
+function blockedByDependency(node: TaskGraphNode, byKey: ReadonlyMap<string, TaskGraphNode>, memo: Map<string, boolean>, repaired: ReadonlySet<string>, pending: ReadonlySet<string>, unavailable?: ReadonlySet<string>): boolean {
   const known = memo.get(node.key)
   if (known !== undefined) return known
-  const blocked = node.dependsOn.some(key => {
+  const blocked = unavailable?.has(node.key) === true || node.dependsOn.some(key => {
     const dependency = byKey.get(key)
     return !dependency || ((isTaskGraphBlocking(dependency.status) && !repaired.has(key) && !pending.has(key))
-      || blockedByDependency(dependency, byKey, memo, repaired, pending))
+      || blockedByDependency(dependency, byKey, memo, repaired, pending, unavailable))
   })
   memo.set(node.key, blocked); return blocked
 }
@@ -193,7 +188,7 @@ export function deriveTaskGraphReadModel(state: TaskGraphState): readonly TaskGr
   return state.nodes.map(node => {
     let readiness: TaskGraphReadiness
     if (node.status === "queued" || node.status === "waiting") {
-      if (blockedByDependency(node, byKey, blocked, repaired, pending)) readiness = "blocked_dependency"
+      if (blockedByDependency(node, byKey, blocked, repaired, pending, state.unavailableResultNodeKeys)) readiness = "blocked_dependency"
       else readiness = node.dependsOn.every(key => byKey.get(key)?.status === "completed" || repaired.has(key)) ? "ready" : "waiting_for_dependencies"
     }
     else readiness = isTaskGraphTerminal(node.status) ? "terminal" : "active"
@@ -225,6 +220,8 @@ function parseEvent(value: unknown): TaskGraphEvent | TaskGraphFailure {
     : { type, idempotencyKey: row.idempotencyKey as string, expectedRevision: row.expectedRevision as number, nodeKey: row.nodeKey as string }
 }
 export function reduceTaskGraphEvent(state: TaskGraphState, value: unknown): TaskGraphTransitionResult {
+  const objectiveTailor = Object.getOwnPropertyDescriptor(state, "objectiveTailor")
+  if (objectiveTailor && (!objectiveTailor.enumerable || !Object.hasOwn(objectiveTailor, "value"))) return fail("invalid_state", "state.objectiveTailor", "Objective Tailor state must be an enumerable data property")
   const event = parseEvent(value)
   if ("ok" in event) return event
   const previous = state.appliedEvents.find(applied => applied.idempotencyKey === event.idempotencyKey)
@@ -240,11 +237,13 @@ export function reduceTaskGraphEvent(state: TaskGraphState, value: unknown): Tas
   }
   if (event.type === "task.started" || event.type === "task.queued" || event.type === "task.gate_choice_resumed") {
     const byKey = new Map<string, TaskGraphNode>(state.nodes.map(item => [item.key, item] as const)), repaired = new Set(state.repairSatisfiedNodeKeys ?? []), pending = new Set(state.repairPendingNodeKeys ?? [])
-    if (blockedByDependency(node, byKey, new Map(), repaired, pending)) return fail("blocked_dependency", "event.nodeKey", "A blocking dependency prevents this node from becoming ready")
+    if (blockedByDependency(node, byKey, new Map(), repaired, pending, state.unavailableResultNodeKeys)) return fail("blocked_dependency", "event.nodeKey", "A blocking dependency prevents this node from becoming ready")
     if (!node.dependsOn.every(key => byKey.get(key)?.status === "completed" || repaired.has(key))) return fail("dependencies_incomplete", "event.nodeKey", "All dependencies must be completed before a node can be queued or started")
   }
   const updated = state.nodes.map(item => item.key !== node.key ? item : {
     ...item, status: taskGraphNextStatus(event.type), ...(event.type === "task.failed" ? { failureReason: event.failureReason } : {}),
   })
-  return { ok: true, state: { revision: state.revision + 1, nodes: updated, appliedEvents: [...state.appliedEvents, event], repairSatisfiedNodeKeys: state.repairSatisfiedNodeKeys, repairPendingNodeKeys: state.repairPendingNodeKeys }, duplicate: false }
+  return { ok: true, state: { revision: state.revision + 1, nodes: updated, appliedEvents: [...state.appliedEvents, event], repairSatisfiedNodeKeys: state.repairSatisfiedNodeKeys, repairPendingNodeKeys: state.repairPendingNodeKeys,
+    ...(state.unavailableResultNodeKeys ? { unavailableResultNodeKeys: state.unavailableResultNodeKeys } : {}),
+    ...(objectiveTailor ? { objectiveTailor: objectiveTailor.value as ObjectiveTailorGraph } : {}) }, duplicate: false }
 }

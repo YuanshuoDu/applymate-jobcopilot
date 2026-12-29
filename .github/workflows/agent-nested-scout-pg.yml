@@ -121,15 +121,16 @@ jobs:
             ]],
             ['/src/runtime/subagents/root-output-budget-worker-http-pg.integration.test.ts', [
               'denies a first-level Scout over HTTP while its Root holds all output tokens',
+              'fails closed across versionless Worker and older broker HTTP boundaries',
             ]],
           ])
           const files = report.testResults
           const cases = files?.flatMap(file => file.assertionResults ?? []) ?? []
-          if (!report.success || report.numTotalTests !== 15 || report.numPassedTests !== 15 ||
+          if (!report.success || report.numTotalTests !== 16 || report.numPassedTests !== 16 ||
               report.numFailedTests !== 0 || report.numPendingTests !== 0 || report.numTodoTests !== 0 ||
-              files?.length !== expected.size || cases.length !== 15 ||
+              files?.length !== expected.size || cases.length !== 16 ||
               cases.some(test => test.status !== 'passed')) {
-            throw new Error('Expected all fifteen PostgreSQL cases to pass with no failed, skipped, pending or todo tests')
+            throw new Error('Expected all sixteen PostgreSQL cases to pass with no failed, skipped, pending or todo tests')
           }
           for (const result of files) {
             const name = result.name.replaceAll('\\', '/')

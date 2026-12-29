@@ -4,6 +4,8 @@ import { parseTaskGraphRepairReceipt, parseTaskGraphVerificationReport, taskGrap
   type TaskGraphCurrentNode, type TaskGraphCurrentState, type TaskGraphReadScope } from "./task-graph-command-port.js"
 import { classifyTaskGraphStructuredOutputFailure } from "./task-graph-structured-failure-category.js"
 import { taskGraphNativeCurrentView } from "./task-graph-native-result.js"
+import { taskGraphNativeNodeView } from "./task-graph-native-state.js"
+import { attachTaskGraphResultApplicability } from "./task-graph-repair-applicability.js"
 import { projectTaskGraphResult, taskGraphResultProjectionBytes, taskGraphResultProjectionItemCount,
   TASK_GRAPH_RESULT_PROJECTION_ITEMS_TOTAL, TASK_GRAPH_RESULT_PROJECTION_TOTAL_BYTE_LIMIT } from "./task-graph-result-projection.js"
 import type { GraphTaskRow, LoadedGraph } from "./task-graph-pg-state.js"
@@ -30,6 +32,7 @@ export function currentTaskGraph(loaded: LoadedGraph, scope?: TaskGraphReadScope
   const nodes: TaskGraphCurrentNode[] = read.map(node => {
     const task = taskByKey.get(node.key)!
     const stored = loaded.snapshot!.nodes.find(candidate => candidate.key === node.key)!
+    const unavailable = loaded.state?.unavailableResultNodeKeys?.has(node.key)
     const verification = stored.verificationDisposition === "typed" ? stored.verification : undefined,
       verificationCriterionIds = verification?.criteria.map(criterion => criterion.id), taskResult = parseObject(task.result)
     const hasReport = Boolean(taskResult && Object.hasOwn(taskResult, "taskGraphVerificationReport")), verificationReport = verificationCriterionIds
@@ -54,7 +57,7 @@ export function currentTaskGraph(loaded: LoadedGraph, scope?: TaskGraphReadScope
       || stored.repairOf && task.status === "completed" && verificationReport?.status === "passed" && !repairReceipt) throw new Error("task_graph_verification_report_invalid")
     const ordinaryGenericScout = isOrdinaryGenericScout(stored, task)
     const structuredOutputFailureCategory = classifyTaskGraphStructuredOutputFailure({ snapshotNode: stored, task, verificationReport, hasRepairReceipt: Boolean(repairReceipt) })
-    const discoveryAttemptHealth = projectTaskGraphDiscoveryAttemptHealth(stored, task, taskResult)
+    const discoveryAttemptHealth = unavailable ? undefined : projectTaskGraphDiscoveryAttemptHealth(stored, task, taskResult)
     const attemptProperty = dataProperty(taskResult, "discoveryAttempt")
     const ordinaryDiscoveryAttemptValidated = Boolean(discoveryAttemptHealth && ordinaryGenericScout && attemptProperty.present
       && validDiscoveryAttemptFootprint(attemptProperty.value))
@@ -64,9 +67,11 @@ export function currentTaskGraph(loaded: LoadedGraph, scope?: TaskGraphReadScope
       && validDiscoveryAttemptFootprint(attemptProperty.value))
     const discoveryAttemptValidated = ordinaryDiscoveryAttemptValidated || repairDiscoveryAttemptValidated
     let discoveryQueryFootprint: DiscoveryQueryFootprint | undefined
-    try { discoveryQueryFootprint = projectTaskGraphDiscoveryAttemptQueryFootprint(stored, task, task.result, turn) } catch { discoveryQueryFootprint = undefined }
+    if (!unavailable) {
+      try { discoveryQueryFootprint = projectTaskGraphDiscoveryAttemptQueryFootprint(stored, task, task.result, turn) } catch { discoveryQueryFootprint = undefined }
+    }
     if (discoveryQueryFootprint) hasOrdinaryQueryFootprint = true
-    const projectionSource = taskGraphProjectionSource(task.result, taskResult, Boolean(verificationReport), Boolean(repairReceipt),
+    const projectionSource = unavailable ? null : taskGraphProjectionSource(task.result, taskResult, Boolean(verificationReport), Boolean(repairReceipt),
       discoveryAttemptValidated)
     const proposedProjection = projectTaskGraphResult(task.role, task.status, projectionSource)
     const bytes = taskGraphResultProjectionBytes(proposedProjection)
@@ -78,23 +83,26 @@ export function currentTaskGraph(loaded: LoadedGraph, scope?: TaskGraphReadScope
       projectionBytes += bytes
       projectionItems += items
     }
-    const setupCue = currentSetupFailureCue({ loaded, scope, stored, task, taskResult, verificationReport, specializedEnvelope })
+    const setupCue = unavailable ? undefined : currentSetupFailureCue({ loaded, scope, stored, task, taskResult, verificationReport, specializedEnvelope })
     const currentNode: TaskGraphCurrentNode = {
       key: node.key, templateId: node.templateId, goal: node.goal, successCriteria: node.successCriteria,
       dependsOn: node.dependsOn, taskId: stored.taskId,
-      status: task.status, readiness: node.readiness, resultSummary: resultSummary(task.result),
+      status: task.status, readiness: node.readiness, resultSummary: unavailable ? null : resultSummary(task.result),
       resultProjection, ...(discoveryAttemptHealth ? { discoveryAttemptHealth } : {}),
       ...(discoveryQueryFootprint ? { discoveryQueryFootprint } : {}),
       ...(verification ? { verification } : {}), ...(verificationCriterionIds ? { verificationCriterionIds } : {}),
-      ...(verificationReport ? { verificationReport } : {}),
-      ...(repairOf ? { repairOf } : {}), ...(repairReceipt ? { repairReceipt } : {}),
-      ...(stored.nativeDelegation ? taskGraphNativeCurrentView(stored.nativeDelegation, task) : {}),
+      ...(!unavailable && verificationReport ? { verificationReport } : {}),
+      ...(repairOf ? { repairOf } : {}), ...(!unavailable && repairReceipt ? { repairReceipt } : {}),
+      ...(stored.nativeDelegation ? unavailable ? { native: taskGraphNativeNodeView(stored.nativeDelegation) }
+        : taskGraphNativeCurrentView(stored.nativeDelegation, task) : {}),
+      failureReason: unavailable ? null : safeText(task.failureReason, 500),
       ...(setupCue ? { executionFailureCategory: setupCue.category } : {}),
-      failureReason: safeText(task.failureReason, 500), ...(structuredOutputFailureCategory ? { structuredOutputFailureCategory } : {}),
+      ...(!unavailable && structuredOutputFailureCategory ? { structuredOutputFailureCategory } : {}),
     }
     if (setupCue) bindTaskGraphTerminalFailureCueProjection(currentNode, setupCue)
     return currentNode
   })
+  attachTaskGraphResultApplicability(nodes, loaded)
   const objectiveTailor = objectiveTailorCurrentMarker(loaded, read)
   const activeChildDeadlines = currentActiveChildDeadlines(loaded)
   return { revision: loaded.state.revision, nodes, ...(objectiveTailor ? { objectiveTailor } : {}),

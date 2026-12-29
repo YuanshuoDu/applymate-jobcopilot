@@ -15,7 +15,7 @@ import { createMiniMaxM3Adapter, type MiniMaxAdapterOptions } from "@jobcopilot/
 import { createOpenAiCompatibleAdapter, type OpenAiCompatibleAdapterOptions } from "@jobcopilot/agent-model/adapters/openai-compatible"
 import { estimateSharedAiCost } from "@jobcopilot/shared"
 import { APPLYMATE_BACKING, type AiConfig, type Provider } from "@jobcopilot/shared/llm"
-import { preflightHarnessModelRequest, type HarnessRequestAdmissionDiagnostic } from "./harness-model-admission.js"
+import { preflightHarnessModelRequest, takeRefreshedRootOutputFit, type HarnessRequestAdmissionDiagnostic } from "./harness-model-admission.js"
 
 const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5"
 const DEFAULT_OPENAI_MODEL = "gpt-5.5"
@@ -99,15 +99,19 @@ async function* routeStream(
   credentialSources: ReadonlyMap<string, "platform" | "user">,
   options: HarnessModelRuntimeOptions,
 ): AsyncIterable<ModelStreamEvent> {
+  const firstRefreshedRequest = takeRefreshedRootOutputFit(request)
   let anyCandidateStreamInvoked = false
   let preProviderHookFailed = false
   const result = await executeWithModelFallback(registry, candidates, async (candidate, attempt) => {
     const adaptedRequest = requestForAdapter(request, candidate)
+    const fitDefaultOutput = firstRefreshedRequest && attempt === 1
     preflightHarnessModelRequest(adaptedRequest, candidate.profile, {
       guaranteedNoProviderAttempt: !anyCandidateStreamInvoked,
+      fitDefaultOutput,
       onRequestAdmission: options.onRequestAdmission,
     })
-    const observeUsage = await runHarnessPreProviderHooks(adaptedRequest, candidate.profile, () => { preProviderHookFailed = true })
+    const fittedOutputTokens = fitDefaultOutput && request.maxOutputTokens === undefined ? adaptedRequest.maxOutputTokens : undefined
+    const observeUsage = await runHarnessPreProviderHooks(adaptedRequest, candidate.profile, () => { preProviderHookFailed = true }, fittedOutputTokens)
     const events: ModelStreamEvent[] = []
     anyCandidateStreamInvoked = true
     for await (const event of candidate.stream(adaptedRequest)) {
