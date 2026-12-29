@@ -60,6 +60,52 @@ describe("settled multipart test-only fixture barrier", () => {
     expect(emit).toHaveBeenCalledExactlyOnceWith("REVIEWED_MULTIPART_SETTLED_TRANSPORT_ARMED")
   })
 
+  it("reports fixed special-claim, candidate-guard, and ordinary-fallback phases without SQL or identities", async () => {
+    const emit = vi.fn(), fixture = createSettledMultipartFixtureSupport(emit)
+    const client = { query: vi.fn(async (...args: unknown[]) => {
+      const sql = String(args[0] ?? "")
+      if (sql.includes('SELECT session."userId" FROM "agent_sessions" AS session\n      JOIN')) return { rows: [{ userId: "private-user" }], rowCount: 1 }
+      if (sql.includes('EXISTS (SELECT 1 FROM "agent_turns" AS turn')) return { rows: [{ userId: "private-user" }], rowCount: 1 }
+      if (sql.includes('SELECT "id" FROM "application_tasks"')) return { rows: [{ id: "private-task" }], rowCount: 1 }
+      if (sql.startsWith('UPDATE "agent_turns"')) return { rows: [], rowCount: 0 }
+      return { rows: [], rowCount: 0 }
+    }) }
+    const pool = { connect: vi.fn(async () => client) }
+    await fixture.wrapRuntimeFactory(async () => ({ execute: vi.fn() }))(pool, {})
+    expect(fixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify(scope)])).toBe(true)
+    expect(fixture.armTerminalFromCommands(["arm-reviewed-settled-terminal " + scope.fillTurnId])).toBe(true)
+    const connected = await pool.connect()
+    await connected.query("BEGIN")
+    await connected.query(`SELECT session."userId", turn."rootTaskId" FROM "agent_sessions" AS session
+      JOIN "agent_turns" AS turn ON turn."sessionId"=session."id" WHERE session."id"=$1 AND turn."id"=$2`, [scope.sessionId, scope.fillTurnId])
+    await connected.query("ROLLBACK")
+    await connected.query("BEGIN")
+    await connected.query(`SELECT session."userId" FROM "agent_sessions" AS session
+      JOIN "agent_turns" AS turn ON turn."sessionId"=session."id" WHERE session."id"=$1 AND turn."id"=$2`, [scope.sessionId, scope.fillTurnId])
+    await connected.query(`SELECT "id" FROM "application_tasks" WHERE "fillTurnId"=$1 LIMIT 2`, [scope.fillTurnId])
+    await connected.query("COMMIT")
+    await connected.query("BEGIN")
+    await connected.query(`SELECT session."userId" FROM "agent_sessions" AS session
+      WHERE session."id"=$1 AND EXISTS (SELECT 1 FROM "agent_turns" AS turn
+        WHERE turn."id"=$2 AND turn."sessionId"=session."id") FOR UPDATE`, [scope.sessionId, scope.fillTurnId])
+    await connected.query(`UPDATE "agent_turns" SET "status" = 'in_progress' WHERE "id"=$1 AND "sessionId"=$2`, [scope.fillTurnId, scope.sessionId])
+    await connected.query("COMMIT")
+    expect(fixture.releaseFromCommands(["report-reviewed-settled-admission"])).toBe(true)
+    const line = emit.mock.calls.map(call => call[0]).find(value => value.startsWith("REVIEWED_MULTIPART_ADMISSION_TRACE "))
+    expect(line).toContain("special_owner=zero,1")
+    expect(line).toContain("special_rollback=ok,1")
+    expect(line).toContain("candidate_owner=one,1")
+    expect(line).toContain("candidate_task_link=one,1")
+    expect(line).toContain("candidate_commit=ok,1")
+    expect(line).toContain("ordinary_session_lock=one,1")
+    expect(line).toContain("ordinary_turn_update=zero,1")
+    expect(line).toContain("ordinary_commit=ok,1")
+    expect(line).not.toContain(scope.sessionId)
+    expect(line).not.toContain(scope.fillTurnId)
+    expect(line).not.toContain("private-user")
+    expect(line).not.toContain("SELECT")
+  })
+
   it("holds the Worker result only after the runtime returned a committed terminal result", async () => {
     const emit = vi.fn(), fixture = createSettledMultipartFixtureSupport(emit), result = { status: "completed", finalItemId: "final" }
     fixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify(scope)])

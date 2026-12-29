@@ -4,6 +4,10 @@ const ARM_SCOPE_FIELDS = [...SUBMIT_IDENTITY_FIELDS, ...LINEAGE_FIELDS, "workerT
 const SUBMIT_START_FIELDS = [...SUBMIT_IDENTITY_FIELDS, "turnId", "workerTaskId", "executionId"]
 const CONSTRAINT_HASH = /^[a-f0-9]{64}$/
 const EXECUTION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+const ADMISSION_PHASES = ["special_owner", "special_hint", "special_source_fence", "special_session_lock", "special_turn_update",
+  "special_root_bind", "special_proof_read", "special_wake_item", "special_wake_events", "special_dispatch_read", "special_dispatch_write",
+  "special_commit", "special_rollback", "special_other", "candidate_owner", "candidate_task_link", "candidate_commit", "candidate_rollback",
+  "candidate_other", "ordinary_session_lock", "ordinary_turn_update", "ordinary_commit", "ordinary_rollback", "ordinary_other"]
 
 function exactKeys(value, fields) {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -37,7 +41,107 @@ function exactScope(value) {
 /** Test-only transport window and post-terminal/pre-Bull-ack barrier for the exact synthetic Fill. */
 export function createSettledMultipartFixtureSupport(emit) {
   let scope, boundExecutionId, terminalArmed = false, releaseTerminal
+  const admissionTrace = new Map(), instrumentedPools = new WeakSet(), instrumentedClients = new WeakSet(), clientTraces = new WeakMap()
   const notify = code => { try { emit(code) } catch { /* Test-only diagnostics must not affect the Worker. */ } }
+  const recordAdmission = (phase, outcome) => {
+    if (!ADMISSION_PHASES.includes(phase)) return
+    const previous = admissionTrace.get(phase)
+    admissionTrace.set(phase, { outcome, count: Math.min(99, (previous?.count ?? 0) + 1) })
+  }
+  const reportAdmission = commands => {
+    if (!commands.includes("report-reviewed-settled-admission")) return false
+    const fields = ADMISSION_PHASES.map(phase => {
+      const observed = admissionTrace.get(phase)
+      return `${phase}=${observed?.outcome ?? "none"},${observed?.count ?? 0}`
+    })
+    notify(`REVIEWED_MULTIPART_ADMISSION_TRACE ${fields.join(" ")}`)
+    return true
+  }
+  const instrumentClient = client => {
+    if (!client || typeof client !== "object" || instrumentedClients.has(client) || typeof client.query !== "function") return
+    instrumentedClients.add(client)
+    const originalQuery = client.query
+    client.query = function (...args) {
+      if (!terminalArmed || !scope) return originalQuery.apply(this, args)
+      const config = args[0] && typeof args[0] === "object" ? args[0] : undefined
+      const sql = typeof args[0] === "string" ? args[0] : typeof config?.text === "string" ? config.text : ""
+      const values = Array.isArray(args[1]) ? args[1] : Array.isArray(config?.values) ? config.values : []
+      const statement = sql.replace(/\s+/g, " ").trim().toLowerCase()
+      const exactScope = values.includes(scope.sessionId) && values.includes(scope.fillTurnId)
+      let trace = clientTraces.get(this)
+      if (statement === "begin") { trace = { kind: undefined }; clientTraces.set(this, trace) }
+      let phase
+      if (trace && !trace.kind && exactScope) {
+        if (statement.includes('join "agent_turns" as turn') && statement.includes('turn."roottaskid"')) {
+          trace.kind = "special"
+          phase = "special_owner"
+        } else if (statement.includes('join "agent_turns" as turn')) {
+          trace.kind = "candidate"
+          phase = "candidate_owner"
+        } else if (statement.includes('exists (select 1 from "agent_turns" as turn') && statement.includes("for update")) {
+          trace.kind = "ordinary"
+          phase = "ordinary_session_lock"
+        }
+      } else if (trace?.kind === "special") {
+        if (statement === "commit") phase = "special_commit"
+        else if (statement === "rollback") phase = "special_rollback"
+        else if (statement.includes('select "id","status","checkpoint","workertaskid" from "application_tasks"')) phase = "special_hint"
+        else if (statement.includes("pg_advisory_xact_lock") || statement.includes("pg_current_xact_id()")) phase = "special_source_fence"
+        else if (statement.includes('from "agent_sessions"') && statement.includes("for update") && statement.includes('"userid"') && statement.includes('"status"')) phase = "special_session_lock"
+        else if (statement.includes('update "agent_turns" as turn')) phase = "special_turn_update"
+        else if (statement.includes('update "sub_agent_tasks" as root')) phase = "special_root_bind"
+        else if (statement.includes('from "agent_items"')) phase = "special_wake_item"
+        else if (statement.includes('from "agent_events"') && statement.includes('"itemid"=$3')) phase = "special_wake_events"
+        else if (statement.includes('from "agent_outbox" as dispatch')) phase = "special_dispatch_read"
+        else if (statement.startsWith('update "agent_outbox"')) phase = "special_dispatch_write"
+        else phase = "special_proof_read"
+      } else if (trace?.kind === "candidate") {
+        if (statement === "commit") phase = "candidate_commit"
+        else if (statement === "rollback") phase = "candidate_rollback"
+        else if (statement.includes('select "id" from "application_tasks" where "fillturnid"=$1')) phase = "candidate_task_link"
+        else phase = "candidate_other"
+      } else if (trace?.kind === "ordinary") {
+        if (statement === "commit") phase = "ordinary_commit"
+        else if (statement === "rollback") phase = "ordinary_rollback"
+        else if (statement.startsWith('update "agent_turns"')) phase = "ordinary_turn_update"
+        else phase = "ordinary_other"
+      }
+      const callbackIndex = args.findIndex((value, index) => index > 0 && index === args.length - 1 && typeof value === "function")
+      if (callbackIndex >= 0) {
+        const callback = args[callbackIndex]
+        args[callbackIndex] = (error, result) => {
+          if (phase) recordAdmission(phase, error ? "query_error" : queryOutcome(result, phase))
+          callback(error, result)
+        }
+        const result = originalQuery.apply(this, args)
+        if (phase === "special_commit" || phase === "special_rollback" || phase === "candidate_commit" || phase === "candidate_rollback"
+          || phase === "ordinary_commit" || phase === "ordinary_rollback") clientTraces.delete(this)
+        return result
+      }
+      const result = originalQuery.apply(this, args)
+      if (phase) void Promise.resolve(result).then(value => recordAdmission(phase, queryOutcome(value, phase)), () => recordAdmission(phase, "query_error"))
+      if (phase === "special_commit" || phase === "special_rollback" || phase === "candidate_commit" || phase === "candidate_rollback"
+        || phase === "ordinary_commit" || phase === "ordinary_rollback") clientTraces.delete(this)
+      return result
+    }
+  }
+  const instrumentPool = pool => {
+    if (!pool || typeof pool !== "object" || instrumentedPools.has(pool) || typeof pool.connect !== "function") return
+    instrumentedPools.add(pool)
+    const originalConnect = pool.connect
+    pool.connect = function (...args) {
+      const callbackIndex = args.findIndex((value, index) => index === 0 && typeof value === "function")
+      if (callbackIndex >= 0) {
+        const callback = args[callbackIndex]
+        args[callbackIndex] = (error, client, release) => {
+          if (!error) instrumentClient(client)
+          callback(error, client, release)
+        }
+        return originalConnect.apply(this, args)
+      }
+      return originalConnect.apply(this, args).then(client => { instrumentClient(client); return client })
+    }
+  }
   const matchesScope = (userId, sessionId, fillTurnId) => scope?.userId === userId && scope?.sessionId === sessionId && scope?.fillTurnId === fillTurnId
   const matchesSubmitScope = candidate => {
     if (!scope || !exactSubmitStart(candidate) || !SUBMIT_IDENTITY_FIELDS.every(key => candidate[key] === scope[key])
@@ -63,16 +167,19 @@ export function createSettledMultipartFixtureSupport(emit) {
     const fillTurnId = command.slice("arm-reviewed-settled-terminal ".length)
     if (fillTurnId !== scope?.fillTurnId || !fillTurnId || fillTurnId.trim() !== fillTurnId) return false
     terminalArmed = true
+    admissionTrace.clear()
     notify("REVIEWED_MULTIPART_TERMINAL_BARRIER_ARMED")
     return true
   }
   const release = () => { const resolve = releaseTerminal; releaseTerminal = undefined; resolve?.() }
   const releaseFromCommands = commands => {
-    if (!commands.includes("release-reviewed-settled-terminal") || !releaseTerminal) return false
+    const reported = reportAdmission(commands)
+    if (!commands.includes("release-reviewed-settled-terminal") || !releaseTerminal) return reported
     release()
     return true
   }
   const wrapRuntimeFactory = createRuntime => async (pool, options) => {
+    instrumentPool(pool)
     const runtime = await createRuntime(pool, options)
     return { ...runtime, execute: async input => {
       if (!terminalArmed) return runtime.execute(input)
@@ -101,4 +208,11 @@ export function createSettledMultipartFixtureSupport(emit) {
   }
   return { armFromCommands, armTerminalFromCommands, releaseFromCommands, release, matchesScope,
     matchesSubmitScope, get transportArmed() { return scope !== undefined }, wrapRuntimeFactory }
+}
+
+function queryOutcome(result, phase) {
+  if (["special_commit", "special_rollback", "candidate_commit", "candidate_rollback", "ordinary_commit", "ordinary_rollback"].includes(phase)) return "ok"
+  const count = Array.isArray(result?.rows) ? result.rows.length : result?.rowCount
+  if (!Number.isSafeInteger(count) || count < 0) return "other"
+  return count === 0 ? "zero" : count === 1 ? "one" : "multiple"
 }

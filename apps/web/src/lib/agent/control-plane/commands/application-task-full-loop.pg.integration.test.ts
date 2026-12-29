@@ -508,13 +508,40 @@ const SETTLED_TERMINAL_DIAGNOSTIC_MARKERS = [
   "REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_COMPLETED", "REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_OTHER",
   "REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN", "REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD",
 ] as const
+const SETTLED_TERMINAL_ADMISSION_PHASES = ["special_owner", "special_hint", "special_source_fence", "special_session_lock", "special_turn_update",
+  "special_root_bind", "special_proof_read", "special_wake_item", "special_wake_events", "special_dispatch_read", "special_dispatch_write",
+  "special_commit", "special_rollback", "special_other", "candidate_owner", "candidate_task_link", "candidate_commit", "candidate_rollback",
+  "candidate_other", "ordinary_session_lock", "ordinary_turn_update", "ordinary_commit", "ordinary_rollback", "ordinary_other"] as const
+const SETTLED_TERMINAL_ADMISSION_OUTCOMES = ["none", "ok", "zero", "one", "multiple", "other", "query_error"] as const
 
 function settledTerminalDiagnostic(child: Child) {
   return Object.fromEntries(SETTLED_TERMINAL_DIAGNOSTIC_MARKERS.map(marker => [marker, child.lines.filter(line => line === marker).length]))
 }
 
+function settledTerminalAdmissionDiagnostic(child: Child) {
+  const prefix = "REVIEWED_MULTIPART_ADMISSION_TRACE "
+  const line = child.lines.find(value => value.startsWith(prefix))
+  const phases = Object.fromEntries(SETTLED_TERMINAL_ADMISSION_PHASES.map(phase => [phase, { outcome: "none", count: 0 }]))
+  if (!line) return { state: "unavailable", phases }
+  for (const token of line.slice(prefix.length).split(" ").slice(0, SETTLED_TERMINAL_ADMISSION_PHASES.length)) {
+    const match = /^([a-z_]+)=([a-z_]+),(\d{1,2})$/.exec(token)
+    if (!match) continue
+    const phase = match[1], outcome = match[2], countText = match[3]
+    if (!phase || !outcome || !countText) continue
+    const count = Number(countText)
+    if (SETTLED_TERMINAL_ADMISSION_PHASES.includes(phase as typeof SETTLED_TERMINAL_ADMISSION_PHASES[number])
+      && SETTLED_TERMINAL_ADMISSION_OUTCOMES.includes(outcome as typeof SETTLED_TERMINAL_ADMISSION_OUTCOMES[number])
+      && Number.isSafeInteger(count) && count >= 0 && count <= 99) {
+      phases[phase as keyof typeof phases] = { outcome, count }
+    }
+  }
+  return { state: "observed", phases }
+}
+
 const SETTLED_TERMINAL_DIAGNOSTIC_ENUMS = {
   queue: ["waiting", "active", "completed", "failed", "delayed", "paused", "waiting-children", "absent", "unavailable"],
+  reasonCode: ["lease_not_available", "lease_lost", "approved_fill_completion_fenced", "session_pause_requested"],
+  session: ["queued", "running", "waiting_for_user", "paused", "completed", "failed", "cancelled"],
   turn: ["queued", "in_progress", "waiting_for_user", "waiting_for_approval", "completed", "failed", "cancelled", "interrupted"],
   root: ["pending", "running", "waiting", "waiting_for_dependency", "waiting_for_user", "completed", "failed", "cancelled"],
   step: ["pending", "streaming", "completed", "failed", "interrupted", "cancelled"],
@@ -563,8 +590,10 @@ function settledTerminalFailureProjection(input: Readonly<{ markers: unknown; qu
       attemptsStarted: settledTerminalCount(queue?.attemptsStarted),
       stalledCount: settledTerminalCount(queue?.stalledCounter),
       returnStatus: settledTerminalFieldEnum(returned, "status", SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.result),
+      reasonCode: settledTerminalFieldEnum(returned, "reasonCode", SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.reasonCode),
     },
     snapshot: snapshot ? {
+      sessionStatus: settledTerminalFieldEnum(settledTerminalRecord(snapshot.session), "status", SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.session),
       turnStatus: settledTerminalFieldEnum(turn, "status", SETTLED_TERMINAL_DIAGNOSTIC_ENUMS.turn),
       turnLeased: Boolean(turn && (("leaseOwnerId" in turn && turn.leaseOwnerId !== null)
         || ("leaseExpiresAt" in turn && turn.leaseExpiresAt !== null))),
@@ -600,12 +629,27 @@ describe("settled terminal acknowledgement diagnostics", () => {
     })
   })
 
+  it("parses only fixed settled-claim phases and outcomes", () => {
+    const child = { lines: ["REVIEWED_MULTIPART_ADMISSION_TRACE special_owner=zero,1 candidate_owner=one,1 privateSession=private-value"] } as unknown as Child
+    const projection = settledTerminalAdmissionDiagnostic(child)
+    expect(projection.state).toBe("observed")
+    expect(projection.phases.special_owner).toEqual({ outcome: "zero", count: 1 })
+    expect(projection.phases.candidate_owner).toEqual({ outcome: "one", count: 1 })
+    expect(projection.phases.ordinary_session_lock).toEqual({ outcome: "none", count: 0 })
+    expect(JSON.stringify(projection)).not.toContain("private")
+    const malformed = settledTerminalAdmissionDiagnostic({ lines: ["REVIEWED_MULTIPART_ADMISSION_TRACE special_owner=other,100 secret=raw"] } as unknown as Child)
+    expect(malformed.phases.special_owner).toEqual({ outcome: "none", count: 0 })
+    expect(JSON.stringify(malformed)).not.toContain("secret")
+  })
+
   it("projects only allowlisted queue and durable states, bounded counts, and booleans", () => {
     const projection = settledTerminalFailureProjection({
       markers: { REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED: 1, privateMarker: "private" },
-      queue: { state: "active", attemptsMade: 2, attemptsStarted: 3, stalledCounter: 1, returnValue: { status: "failed", summary: "private result" },
+      queue: { state: "active", attemptsMade: 2, attemptsStarted: 3, stalledCounter: 1,
+        returnValue: { status: "failed", reasonCode: "lease_not_available", summary: "private result" },
         id: "private-queue-id", failedReason: "private queue error" },
       snapshot: {
+        session: { status: "completed", userId: "private-session-owner" },
         turn: { status: "failed", revision: 6, leaseOwnerId: "private-owner", leaseExpiresAt: new Date(), error: "private turn error" },
         root: { status: "failed", result: { status: "failed", summary: "private root result" }, leaseOwner: "private-root-owner" },
         history: { steps: [{ status: "streaming", id: "private-step-id" }, { status: "completed", consumedInputIds: ["private-id"] }], executionStarts: 4 },
@@ -624,8 +668,9 @@ describe("settled terminal acknowledgement diagnostics", () => {
         REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN: 0,
         REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD: 0,
       },
-      queue: { state: "active", attemptsMade: 2, attemptsStarted: 3, stalledCount: 1, returnStatus: "failed" },
+      queue: { state: "active", attemptsMade: 2, attemptsStarted: 3, stalledCount: 1, returnStatus: "failed", reasonCode: "lease_not_available" },
       snapshot: {
+        sessionStatus: "completed",
         turnStatus: "failed", turnLeased: true, turnRevision: 6, rootStatus: "failed", rootResultStatus: "failed", stepCount: 2,
         streamingStepCount: 1, completedStepCount: 1, failedStepCount: 0, modelOrToolStartCount: 4, finalItemCount: 1,
         submissionStartCount: 1, submissionTerminalCount: 1, taskStatus: "submitted", taskCheckpoint: "submission_verified",
@@ -637,9 +682,11 @@ describe("settled terminal acknowledgement diagnostics", () => {
       expect(serialized).not.toContain(privateValue)
     }
     const capped = settledTerminalFailureProjection({ markers: { REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED: 2_000 },
-      queue: { state: "unknown", attemptsMade: 2_000 }, snapshot: { history: { steps: Array.from({ length: 1_200 }, () => ({ status: "failed" })) } } })
+      queue: { state: "unknown", attemptsMade: 2_000, returnValue: { status: "skipped", reasonCode: "private_reason" } },
+      snapshot: { session: { status: "private_session_status" }, history: { steps: Array.from({ length: 1_200 }, () => ({ status: "failed" })) } } })
     expect(capped.markers.REVIEWED_MULTIPART_TERMINAL_RUNTIME_EXECUTE_ENTERED).toBe(999)
-    expect(capped.queue).toMatchObject({ state: "other", attemptsMade: 999 })
+    expect(capped.queue).toMatchObject({ state: "other", attemptsMade: 999, returnStatus: "skipped", reasonCode: "other" })
+    expect(capped.snapshot).toMatchObject({ sessionStatus: "other" })
     expect(capped.snapshot).toMatchObject({ stepCount: 999, failedStepCount: 999 })
     expect(settledTerminalFailureProjection({ markers: {}, queue: undefined, snapshot: undefined }).queue.state).toBe("unavailable")
     expect(settledTerminalFailureProjection({ markers: {}, queue: { state: "unknown" }, snapshot: { turn: { status: "unknown" } } }))
@@ -4022,7 +4069,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         reviewedReceiverReceiptCount: 1, reviewedSubmitCount: 0, blocked: [] })
 
       const readSettledSnapshot = async () => {
-        const [turn, root, history, items, receipts, task, attemptRow, approvalRow] = await Promise.all([
+        const [session, turn, root, history, items, receipts, task, attemptRow, approvalRow] = await Promise.all([
+          testDb.agentSession.findUniqueOrThrow({ where: { id: sessionId }, select: { status: true } }),
           testDb.agentTurn.findUniqueOrThrow({ where: { id: fillTurnId }, select: { status: true, revision: true, leaseVersion: true,
             leaseOwnerId: true, leaseExpiresAt: true, rootTaskId: true, finalResponse: true, completedAt: true } }),
           testDb.subAgentTask.findUniqueOrThrow({ where: { id: rootTaskId }, select: { status: true, result: true, completedAt: true,
@@ -4037,7 +4085,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           testDb.submissionAttempt.findUniqueOrThrow({ where: { receiptId: approvalId } }),
           testDb.agentApproval.findUniqueOrThrow({ where: { id: approvalId }, select: { status: true, consumedAt: true, resourceHash: true } }),
         ])
-        return { turn, root, history, items, receipts, task, attemptRow, approvalRow }
+        return { session, turn, root, history, items, receipts, task, attemptRow, approvalRow }
       }
       const readSettledTerminalAckFailureProjection = async () => {
         let queue: unknown = { state: "unavailable" }, snapshot: unknown
@@ -4047,7 +4095,12 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             stalledCounter: job.stalledCounter, returnValue: job.returnvalue } : { state: "absent" }
         } catch { queue = { state: "unavailable" } }
         try { snapshot = await readSettledSnapshot() } catch { snapshot = undefined }
-        return settledTerminalFailureProjection({ markers: settledTerminalDiagnostic(submitWorker), queue, snapshot })
+        try {
+          submitWorkerCommands.write("report-reviewed-settled-admission\n")
+          await waitLine(submitWorker, "REVIEWED_MULTIPART_ADMISSION_TRACE", 5_000)
+        } catch { /* Optional failure-only fixture diagnostics must not hide the first timeout. */ }
+        return { ...settledTerminalFailureProjection({ markers: settledTerminalDiagnostic(submitWorker), queue, snapshot }),
+          admission: settledTerminalAdmissionDiagnostic(submitWorker) }
       }
       submitWorkerCommands.write(`arm-reviewed-settled-terminal ${fillTurnId}\n`)
       await waitLine(submitWorker, "REVIEWED_MULTIPART_TERMINAL_BARRIER_ARMED")
