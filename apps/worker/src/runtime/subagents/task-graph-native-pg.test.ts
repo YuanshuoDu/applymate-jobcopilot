@@ -333,6 +333,18 @@ describe("native TaskGraph role admission", () => {
     ])
   })
 
+  it("blocks a superseded verified Analyst repair before reading it as native follow-up context", async () => {
+    const node = { key: "coverage-repair", taskId: "repair-task", templateId: "analyst" }
+    const loaded = { snapshot: { nodes: [node] }, state: { unavailableResultNodeKeys: new Set([node.key]) } } as unknown as LoadedGraph
+    const input: TaskGraphNativeCommandInput = {
+      scope, request: { kind: "followup", idempotencyKey: "after-steer", sourceTaskId: node.taskId, goal: "Use new evidence" },
+    }
+    const fake = followupQueryFor(terminalSource(node.taskId))
+    await expect(appendNativeGraphCommand(fake.client, input, normalizeNativeCommand(input), {} as GraphParent, loaded))
+      .rejects.toMatchObject({ code: "native_source_superseded" })
+    expect(fake.query).not.toHaveBeenCalled()
+  })
+
   it("blocks any source in a scoped v3 branch receipt only after validating its full history", async () => {
     reconciliationMocks.assertBranchHistory.mockClear()
     const taskId = "analyst-old-task", event = branchRepairReceiptEvent(taskId)
