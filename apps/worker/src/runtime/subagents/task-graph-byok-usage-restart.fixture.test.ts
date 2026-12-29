@@ -3,7 +3,8 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 import type { Pool } from "pg"
 import { describe, expect, it, vi } from "vitest"
 import { redactSensitiveText } from "@jobcopilot/shared"
-import { createByokUsageFixtureHandler, createPgByokUsageDatabase, isByokRecoveredTarget, readRestoredByokSearch } from "./task-graph-byok-usage-restart.fixture.js"
+import { parseWorkerRouteSettingsVersion } from "@jobcopilot/shared/llm"
+import { BYOK_FIXTURE_SETTINGS_VERSION, createByokUsageFixtureHandler, createPgByokUsageDatabase, isByokRecoveredTarget, readRestoredByokSearch } from "./task-graph-byok-usage-restart.fixture.js"
 import { buildChildResumeObservations } from "./child-resume-observations.js"
 import { contextToModelMessages } from "../turns/turn-engine-messages.js"
 import type { StepContext } from "../context/step-context-builder.js"
@@ -21,6 +22,12 @@ function outgoing() {
   }
   return { response: response as unknown as ServerResponse, result }
 }
+
+describe("BYOK fixture settings version", () => {
+  it("uses a version accepted by the shared strict parser", () => {
+    expect(parseWorkerRouteSettingsVersion(BYOK_FIXTURE_SETTINGS_VERSION)).toBe(BYOK_FIXTURE_SETTINGS_VERSION)
+  })
+})
 
 describe("bounded BYOK usage HTTP adapter", () => {
   it("forwards the exact route, body and authentication to the supplied real handler", async () => {

@@ -4,6 +4,8 @@ import type { Pool } from "pg"
 import { isDeepStrictEqual } from "node:util"
 import type { ModelMessage } from "@jobcopilot/agent-model"
 
+export const BYOK_FIXTURE_SETTINGS_VERSION = "1"
+
 export function isByokRecoveredTarget(input: {
   enabled: unknown; mode: unknown; taskId: unknown; expectedTaskId: unknown; attempt: unknown; previousAttempt: unknown
 }): boolean {

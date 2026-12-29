@@ -24,7 +24,7 @@ import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, TASK_GRAPH_VERIFICATION_SCHEMA_
 import { TASK_GRAPH_VERIFIER_VERSION } from "./task-graph-pg-verification.ts"
 import { taskGraphItemId, taskGraphLifecycleKey } from "./task-graph-snapshot.ts"
 import { parseTaskGraphSupersededScoutRetirementReceipt, TASK_GRAPH_SUPERSEDED_SCOUT_RETIREMENT_EVENT_TYPE } from "./task-graph-scout-retirement-contract.ts"
-import { isByokRecoveredTarget, readRestoredByokSearch } from "./task-graph-byok-usage-restart.fixture.ts"
+import { BYOK_FIXTURE_SETTINGS_VERSION, isByokRecoveredTarget, readRestoredByokSearch } from "./task-graph-byok-usage-restart.fixture.ts"
 import { parsePlanLedger, projectPlanLedger } from "@jobcopilot/agent-protocol"
 import { redactSensitiveText } from "@jobcopilot/shared"
 
@@ -3633,7 +3633,7 @@ function byokSuccessiveRouting(adapter) {
   return createCanonicalAgentModelRouting({
     async loadAgentRoute(userId) {
       if (userId !== ids.userId) throw new Error("p3_byok_owner_mismatch")
-      return { source: "agent", config }
+      return { source: "agent", config, settingsVersion: BYOK_FIXTURE_SETTINGS_VERSION }
     },
     async loadAutoApplyRoute() { throw new Error("p3_byok_scheduled_route_forbidden") },
     createRuntime({ primary, fallbacks, allowEnvironmentFallbacks }) {
