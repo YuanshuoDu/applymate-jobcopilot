@@ -516,7 +516,7 @@ describe("completion-only approved Fill transaction", () => {
     expect(rebind.sql).toContain('"leaseExpiresAt"=turn."leaseExpiresAt"')
     expect(rebind.sql).toContain('root."attemptCount"=1')
     expect(rebind.sql).toContain('root."leaseOwner" IS NOT DISTINCT FROM $10 AND root."leaseExpiresAt" IS NOT DISTINCT FROM $11')
-    expect(rebind.values?.slice(8)).toEqual([original.status, original.leaseOwner, original.leaseExpiresAt, proof.turnRevision])
+    expect(rebind.values?.slice(8)).toEqual([original.status, original.leaseOwner, original.leaseExpiresAt, proof.turnRevision, false])
     expect(fake.calls.some(({ sql }) => sql.includes('INSERT INTO "sub_agent_tasks"'))).toBe(false)
     expect(readApprovedProof).toHaveBeenCalledTimes(2)
     expect(readApprovedProof).toHaveBeenLastCalledWith(fake.client, { lease: approvedLease, rootTaskId: owner.rootTaskId, now })
@@ -591,7 +591,7 @@ describe("completion-only approved Fill transaction", () => {
       expect(admission.sql).toContain(`pause_request."type" = 'session.pause_requested'`)
       expect(admission.sql).toContain(`stopped."type"='turn.interrupted'`)
       expect(admission.sql).toContain('root."leaseExpiresAt" <= wall_clock."at"')
-      expect(admission.values?.at(-1)).toBe(`agent-task-graph-stop:${owner.sessionId}:${owner.turnId}`)
+      expect(admission.values?.slice(7)).toEqual([`agent-task-graph-stop:${owner.sessionId}:${owner.turnId}`, false])
     }
   })
 
