@@ -165,6 +165,57 @@ HTTPS proxy can reach it. Only `/healthz` and the HMAC-protected
 Set `WORKER_CONTROL_URL` in Vercel to the base URL only because the Web client
 appends `/internal/admin/control` itself.
 
+## Objective-planning instruction origin snapshots
+
+The Worker writes v2 origin metadata only when
+`ENABLE_OBJECTIVE_PLANNING_PERSONA_ORIGIN_V2` is exactly `1`. An unset value or
+any other value keeps the existing v1 snapshot writer. The checked-in Fly
+configuration leaves this flag unset, so the default deployment remains on v1
+writes. Web and Worker readers accept both v1 and v2 snapshots regardless of the
+write-gate value.
+
+The flag affects only a Session's first snapshot. A Session captured while the
+flag is off keeps its v1 snapshot permanently, and the Web disclosure reports
+the instruction origin as unavailable for that snapshot. Later enabling the
+flag does not enrich or replace an existing v1 snapshot. The saved instruction
+continues to be available in the existing model-facing projection.
+
+The Session Persona-memory API keeps its original v1 response as the default so
+already deployed disclosure clients continue to receive the same closed shape.
+The new disclosure opts into the separated instruction-origin response with
+`projection=v2`; it also accepts the v1 response from an older Web API and shows
+captured planning instructions with origin unavailable. Deploying the API and
+client can overlap without sending new fields to old clients. Keep the default
+v1 projection until old clients are no longer served.
+
+Roll out the writer in stages.
+
+1. Deploy the Web build with the dual-version reader.
+2. Deploy the Worker build with the dual-version reader while leaving the write
+   flag unset or set to a value other than `1`.
+3. Verify from the deployment inventory that every serving Web and Worker
+   instance runs a dual-reader build, and confirm the previous Worker instances
+   have exited. Do not enable v2 writes while an older Worker may resume a
+   Session.
+4. After those compatibility checks, set
+   `ENABLE_OBJECTIVE_PLANNING_PERSONA_ORIGIN_V2=1` in the Worker runtime
+   configuration. Confirm the configured value through the host's existing
+   environment-variable view and check that the existing Worker `/healthz`
+   endpoint remains healthy. Do not expose the flag value in logs or require a
+   real-user Session to verify activation.
+5. Before enabling the v2 writer, require the protected disposable PostgreSQL
+   Worker-to-Web snapshot test to pass on the exact candidate head. It exercises
+   the gate-on v2 source path and Web readback with synthetic test data. This
+   automated database/hand-off acceptance does not add a staging approval-flow
+   rehearsal.
+
+To stop creating new v2 snapshots, unset the flag or set it to a value other
+than `1`. Existing v2 snapshots remain unchanged and still require a reader that
+understands v2. Any rollback after v2 snapshots have been written must use Web
+and Worker versions that retain v2 read support. A v1-only Worker cannot replay
+those snapshots safely. No fixed delay substitutes for confirming the serving
+versions and Worker drain state.
+
 ## First verification
 
 1. Deploy the Web app after the migration, then deploy the Worker image.

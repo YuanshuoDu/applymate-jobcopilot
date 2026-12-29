@@ -23,6 +23,7 @@ export type TaskGraphScoutOverlap = Readonly<{
 
 /** Projects bounded aggregate counts and Scout overlap from the already loaded current graph. */
 export function buildTaskGraphPlanningFacts(loaded: LoadedGraph): TaskGraphPlanningFacts | null {
+  if (loaded.state?.unavailableResultNodeKeys?.size) return null
   const hasSnapshotMarker = loaded.snapshot ? Object.hasOwn(loaded.snapshot, "objectiveTailor") : false
   const hasStateMarker = loaded.state ? Object.hasOwn(loaded.state, "objectiveTailor") : false
   if (hasSnapshotMarker !== hasStateMarker) throw new Error("task_graph_objective_tailor_current_invalid")

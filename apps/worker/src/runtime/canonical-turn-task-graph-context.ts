@@ -6,6 +6,7 @@ import { parseTaskGraphCurrentVerificationMetadata, taskGraphCurrentVerification
 import type { TurnLease } from "./turns/lease.js"
 import type { SubagentTaskRecord } from "./subagents/types.js"
 import { readRootPlanCriteriaObservation } from "./subagents/root-plan-criteria.js"
+import { carryTaskGraphRepairInputBoundary, projectCurrentTaskGraphObservations } from "./subagents/task-graph-repair-applicability.js"
 import { nativeGraphNodeFields } from "./canonical-turn-native-graph-context.js"
 import { retireStaleTaskGraphRepair } from "./turns/completion-recovery-context.js"
 import { withTaskGraphCurrentPlanningObservation } from "./canonical-turn-task-graph-capacity.js"
@@ -13,8 +14,7 @@ import { classifyCurrentTaskGraphExecutionFailure } from "./subagents/task-graph
 import { isBoundTaskGraphTerminalFailureCueProjection } from "./subagents/task-graph-terminal-failure-cue.js"
 import { TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON } from "./subagents/task-graph-child-deadline.js"
 import { hasTaskGraphVerificationUnverifiedFailureReason, projectTaskGraphStructuredFailureCategory, taskGraphStructuredFailureCategoryBytes } from "./subagents/task-graph-structured-failure-category.js"
-import { parseTaskGraphCurrentDiscoveryAttemptHealth, parseTaskGraphCurrentDiscoveryQueryFootprint,
-  type TaskGraphDiscoveryTurnEligibility } from "./subagents/task-graph-discovery-attempt-health.js"
+import { parseTaskGraphCurrentDiscoveryAttemptHealth, parseTaskGraphCurrentDiscoveryQueryFootprint, type TaskGraphDiscoveryTurnEligibility } from "./subagents/task-graph-discovery-attempt-health.js"
 import { withTaskGraphRootSourceIntent } from "./subagents/task-graph-source-intent-context.js"
 import { carryAnalystCoverageCandidate } from "./context/task-graph-analyst-coverage-context.js"
 import { taskGraphReviewConflictObservation } from "./context/task-graph-review-conflicts.js"
@@ -163,7 +163,7 @@ export function mergeTaskGraphCurrentObservation(snapshot: StepContextSnapshot, 
     : sourceNodes.map(({ discoveryQueryFootprint: _omitted, ...item }) => item)
   let planningFacts: unknown
   try { planningFacts = Object.getOwnPropertyDescriptor(state, "planningFacts")?.value } catch { planningFacts = undefined }
-  let baseContent: Record<string, unknown> = withTaskGraphCurrentPlanningObservation({
+  let baseContent: Record<string, unknown> & Readonly<{ nodes: readonly TaskGraphCurrentNode[] }> = withTaskGraphCurrentPlanningObservation({
     kind: "task_graph_current", revision: Number(state.revision),
     ...(rootSuccessCriteria?.length ? { rootSuccessCriteria } : {}), ...taskGraphReviewConflictObservation(contextNodes), nodes: contextNodes,
   }, planningFacts, Number(state.revision), sourceNodes, MAX_TEXT)
@@ -173,12 +173,13 @@ export function mergeTaskGraphCurrentObservation(snapshot: StepContextSnapshot, 
   }
   let sourceIntent: unknown
   try { sourceIntent = Object.getOwnPropertyDescriptor(state, "sourceIntent")?.value } catch { sourceIntent = undefined }
-  const boundedIntent = wave.status === "valid" ? projectObjectiveTailorWaveSourceIntent(sourceIntent, new Set(sourceNodes.map(item => item.key))) : sourceIntent
-  const content = withTaskGraphRootSourceIntent(baseContent, boundedIntent, MAX_TEXT)
+  const content = withTaskGraphRootSourceIntent(baseContent, wave.status === "valid" ? projectObjectiveTailorWaveSourceIntent(sourceIntent, new Set(sourceNodes.map(item => item.key))) : sourceIntent, MAX_TEXT)
   if (JSON.stringify(content).length > MAX_TEXT) throw new Error("task_graph_current_state_too_large")
   carryAnalystCoverageCandidate(value, content)
+  carryTaskGraphRepairInputBoundary(value.nodes, content)
   const current = retireStaleTaskGraphRepair({ ...snapshot, taskGraphRevision: value.revision,
-    toolObservations: [...snapshot.toolObservations.filter(observation => observation.id !== OBSERVATION_ID), { id: OBSERVATION_ID, content }] }, value.revision)
+    toolObservations: [...projectCurrentTaskGraphObservations(snapshot.toolObservations, value.nodes)
+      .filter(observation => observation.id !== OBSERVATION_ID), { id: OBSERVATION_ID, content }] }, value.revision)
   return replaceTaskGraphChildDeadlineObservation(current, {
     revision: Number(state.revision), nodes, packet: ownEnumerableDataValue(state, "activeChildDeadlines"),
   })
