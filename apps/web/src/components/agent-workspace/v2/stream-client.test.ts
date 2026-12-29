@@ -966,6 +966,64 @@ describe('V2 timeline stream client', () => {
     }
   })
 
+  it('resets the targeted hydration retry streak after an independent question hydrates', async () => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    let state: TimelineState = createTimelineState('session-1')
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
+    const body = new ReadableStream<Uint8Array>({ start: value => { streamController = value } }, { highWaterMark: 0 })
+    let timelineCalls = 0
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      const url = String(input)
+      if (url.includes('/timeline?limit=100')) {
+        timelineCalls += 1
+        if (timelineCalls === 1) return new Response(JSON.stringify({ items: [], page: { hasMore: false } }))
+        if (timelineCalls <= 3) return new Response('', { status: 503 })
+        if (timelineCalls === 4) return new Response(JSON.stringify({ items: [questionCanonicalItem('question-1')], page: { hasMore: false } }))
+        if (timelineCalls === 5) return new Response('', { status: 503 })
+        return new Response(JSON.stringify({ items: [questionCanonicalItem('question-2')], page: { hasMore: false } }))
+      }
+      if (url.includes('/events')) return new Response(body, { headers: { 'Content-Type': 'text/event-stream' } })
+      throw new Error('unexpected timeline request')
+    })
+
+    let pending: Promise<void> | null = null
+    try {
+      pending = streamAgentTimeline({ sessionId: 'session-1', dispatch: action => { state = timelineReducer(state, action) },
+        fetcher, signal: controller.signal, retryDelayMs: 100 })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(timelineCalls).toBe(1)
+
+      streamController?.enqueue(new TextEncoder().encode(sseEvent(questionStubEvent('1', 'question-1'))))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(timelineCalls).toBe(2)
+      await vi.advanceTimersByTimeAsync(99)
+      expect(timelineCalls).toBe(2)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(timelineCalls).toBe(3)
+      await vi.advanceTimersByTimeAsync(199)
+      expect(timelineCalls).toBe(3)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(timelineCalls).toBe(4)
+      expect(state.itemsById['question-item-question-1']).toMatchObject({ type: 'question' })
+
+      streamController?.enqueue(new TextEncoder().encode(sseEvent(questionStubEvent('2', 'question-2'))))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(timelineCalls).toBe(5)
+      await vi.advanceTimersByTimeAsync(99)
+      expect(timelineCalls).toBe(5)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(timelineCalls).toBe(6)
+      expect(state.itemsById['question-item-question-2']).toMatchObject({ type: 'question' })
+      controller.abort()
+      await pending
+    } finally {
+      controller.abort()
+      if (pending) await pending
+      vi.useRealTimers()
+    }
+  })
+
   it('aborts an in-flight targeted retry when the main stream fails fatally', async () => {
     const controller = new AbortController()
     let streamController: ReadableStreamDefaultController<Uint8Array> | null = null

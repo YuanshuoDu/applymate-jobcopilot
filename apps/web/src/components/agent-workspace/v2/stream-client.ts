@@ -98,8 +98,8 @@ export async function streamAgentTimeline(options: TimelineStreamClientOptions):
   const questionHydration = createQuestionHydrationPump({
     sessionId: options.sessionId,
     signal: questionAbortController.signal,
-    hydrate: targetItemIds => hydrateWithReconnect({ ...options, signal: questionAbortController.signal, targetItemIds }, retryDelayMs, questionReconnectState, false),
-    hydrateFinalItem: target => hydrateWithReconnect({ ...options, signal: questionAbortController.signal, finalItemTarget: target }, retryDelayMs, questionReconnectState, false),
+    hydrate: targetItemIds => hydrateWithReconnect({ ...options, signal: questionAbortController.signal, targetItemIds }, retryDelayMs, questionReconnectState, false, true),
+    hydrateFinalItem: target => hydrateWithReconnect({ ...options, signal: questionAbortController.signal, finalItemTarget: target }, retryDelayMs, questionReconnectState, false, true),
   })
 
   try {
@@ -226,9 +226,13 @@ export async function streamAgentTimeline(options: TimelineStreamClientOptions):
   }
 }
 async function hydrateWithReconnect(options: TimelineHydrationOptions, retryDelayMs: number, state: ReconnectState,
-  reportConnection = true): Promise<void> {
+  reportConnection = true, resetFailuresOnSuccess = false): Promise<void> {
   while (!options.signal?.aborted) {
-    try { await hydrateTimeline(options); return }
+    try {
+      await hydrateTimeline(options)
+      if (resetFailuresOnSuccess && !options.signal?.aborted) state.failures = 0
+      return
+    }
     catch (error) {
       if (options.signal?.aborted || isAbort(error)) return
       const failure = error instanceof TimelineRequestFailure ? error : null
