@@ -163,6 +163,12 @@ describe("approved Fill settled terminal proof", () => {
     expect(test.calls.every(sql => !/^\s*(INSERT|UPDATE|DELETE)\b/i.test(sql))).toBe(true)
   })
 
+  it.each(["paused", "aborted", "archived", "failed"])("does not treat Session status %s as settled completion evidence", async sessionStatus => {
+    const test = fixture({ turn: { sessionStatus } })
+    await expect(test.read()).resolves.toBeNull()
+    expect(test.calls.every(sql => !/^\s*(INSERT|UPDATE|DELETE)\b/i.test(sql))).toBe(true)
+  })
+
   it.each([
     ["failed terminal queue receipt", () => events().map(row => row.type === "submission_terminal_observed" ? { ...row, data: { ...(row.data as object), terminalState: "failed", attemptsMade: 3 } } : row)],
     ["duplicate terminal receipt", () => [...events(), events().at(-1)!]],

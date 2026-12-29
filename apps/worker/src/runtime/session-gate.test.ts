@@ -2,12 +2,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { PoolClient } from "pg"
 import type { TurnLease } from "./turns/lease.js"
 
-const approvedFillMocks = vi.hoisted(() => ({ stepData: vi.fn(), readSettled: vi.fn() }))
+const approvedFillMocks = vi.hoisted(() => ({ stepData: vi.fn(), readSettled: vi.fn(), readLegacy: vi.fn() }))
 vi.mock("./turns/approved-fill-resume-terminal-step.js", () => ({
   approvedFillResumeTerminalStepData: approvedFillMocks.stepData,
   sameApprovedFillTerminalProof: (left: unknown, right: unknown) => left === right,
 }))
 vi.mock("./turns/approved-fill-settled-terminal-proof.js", () => ({ readApprovedFillSettledTerminalProof: approvedFillMocks.readSettled }))
+vi.mock("./canonical-approved-application-submit-resume-proof.js", () => ({ readCanonicalApprovedApplicationSubmitResumeProof: approvedFillMocks.readLegacy }))
 
 import { assertSessionTerminalAdmission, assertSessionWorkAdmission, OPEN_SESSION, RUNNABLE_SESSION, SESSION_WORK_ADMISSION,
   SessionPauseRequestedError, isSessionPauseRequestedError, rebindApprovedFillRootForTerminalAdmission,
@@ -178,23 +179,30 @@ describe("settled approved Fill terminal admission", () => {
   const proof = { schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1", userId: lease.userId,
     sessionId: lease.sessionId, fillTurnId: lease.turnId, rootTaskId: "root-1", applicationTaskId: "application-1",
     approvalId: "approval-1", turnOwnerId: lease.ownerId, turnLeaseVersion: lease.leaseVersion }
+  const legacyProof = { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: "root-1",
+    turnOwnerId: lease.ownerId, turnLeaseVersion: lease.leaseVersion }
   const owner = { kind: "turn" as const, taskId: proof.rootTaskId, rootTaskId: proof.rootTaskId, userId: lease.userId,
     sessionId: lease.sessionId, turnId: lease.turnId, ownerId: lease.ownerId, leaseVersion: lease.leaseVersion,
     leaseStartedAt: lease.leaseStartedAt, leaseExpiresAt: lease.leaseExpiresAt }
 
-  function fixture(pendingStop = false) {
+  function fixture(options: { pendingStop?: boolean; sessionStatus?: string; settled?: boolean } = {}) {
+    const sessionStatus = options.sessionStatus ?? "running", descriptorProof = options.settled === false ? legacyProof : proof
     const calls: Array<{ sql: string; args: unknown[] }> = []
     const query = vi.fn(async (sql: string, args: unknown[] = []) => {
       calls.push({ sql, args })
       if (sql.includes("UPDATE \"sub_agent_tasks\"")) return { rows: [{ id: proof.rootTaskId, leaseOwner: lease.ownerId, attemptCount: 1 }], rowCount: 1 }
       if (sql.startsWith("SELECT pg_current_xact_id")) return { rows: [{ xid8: "xid-1", userId: lease.userId }], rowCount: 1 }
-      if (pendingStop) return { rows: [] }
+      if (options.pendingStop) return { rows: [] }
+      const allowsSession = ["running", "waiting_for_user"].includes(sessionStatus)
+        || options.settled !== false && sessionStatus === "completed"
+      if (!allowsSession) return { rows: [] }
       return { rows: [{ id: proof.rootTaskId, checkedAt: new Date("2026-12-22T10:00:20Z"), turnRevision: 15,
         status: "running", leaseOwner: lease.ownerId, leaseExpiresAt: lease.leaseExpiresAt }], rowCount: 1 }
     })
     const client = { query } as unknown as PoolClient
-    approvedFillMocks.stepData.mockReturnValue({ proof, lease, rootTaskId: proof.rootTaskId, approvals: {} })
+    approvedFillMocks.stepData.mockReturnValue({ proof: descriptorProof, lease, rootTaskId: proof.rootTaskId, approvals: {} })
     approvedFillMocks.readSettled.mockResolvedValue(proof)
+    approvedFillMocks.readLegacy.mockResolvedValue(legacyProof)
     return { client, query, calls,
       run: () => rebindApprovedFillRootForTerminalAdmission(client, owner, {} as never, { userId: lease.userId, xid8: "xid-1" } as never) }
   }
@@ -204,17 +212,45 @@ describe("settled approved Fill terminal admission", () => {
     const admission = await f.run()
     await expect(sessionTerminalAdmissionKindFor(admission, f.client, owner)).resolves.toBe("approved_fill")
     expect(f.calls[0]?.args).toEqual([lease.sessionId, lease.userId, lease.turnId, proof.rootTaskId, lease.ownerId, lease.leaseVersion,
-      "xid-1", `agent-task-graph-stop:${lease.sessionId}:${lease.turnId}`])
+      "xid-1", `agent-task-graph-stop:${lease.sessionId}:${lease.turnId}`, true])
     expect(approvedFillMocks.readSettled).toHaveBeenCalledWith(f.client,
       expect.objectContaining({ lease, rootTaskId: proof.rootTaskId, applicationTaskId: proof.applicationTaskId, approvalId: proof.approvalId }))
     expect(f.calls[1]?.sql).toContain('turn."revision"=$12')
+    expect(f.calls[1]?.args.at(-1)).toBe(true)
+    expect(f.calls[0]?.sql).toContain(`($9::boolean AND session."status"='completed')`)
   })
 
   it("rejects a pending Stop outbox before reading or rebinding settled proof", async () => {
-    const f = fixture(true)
+    const f = fixture({ pendingStop: true })
     await expect(f.run()).rejects.toBeInstanceOf(SessionPauseRequestedError)
     expect(f.calls[0]?.sql).toContain('NOT EXISTS (SELECT 1 FROM "agent_outbox" WHERE "idempotencyKey"=$8)')
-    expect(f.calls[0]?.args.at(-1)).toBe(`agent-task-graph-stop:${lease.sessionId}:${lease.turnId}`)
+    expect(f.calls[0]?.args.at(-2)).toBe(`agent-task-graph-stop:${lease.sessionId}:${lease.turnId}`)
+    expect(approvedFillMocks.readSettled).not.toHaveBeenCalled()
+    expect(f.calls).toHaveLength(1)
+  })
+
+  it("keeps a completed Session behind the same pending Stop fence", async () => {
+    const f = fixture({ pendingStop: true, sessionStatus: "completed" })
+    await expect(f.run()).rejects.toBeInstanceOf(SessionPauseRequestedError)
+    expect(approvedFillMocks.readSettled).not.toHaveBeenCalled()
+    expect(f.calls[0]?.args.at(-1)).toBe(true)
+    expect(f.calls).toHaveLength(1)
+  })
+
+  it("allows completed Session only for the settled proof discriminator", async () => {
+    const settled = fixture({ sessionStatus: "completed" })
+    await expect(settled.run()).resolves.toBeDefined()
+    expect(settled.calls[0]?.args.at(-1)).toBe(true)
+
+    const preSubmit = fixture({ sessionStatus: "completed", settled: false })
+    await expect(preSubmit.run()).rejects.toBeInstanceOf(SessionPauseRequestedError)
+    expect(preSubmit.calls[0]?.args.at(-1)).toBe(false)
+    expect(approvedFillMocks.readLegacy).not.toHaveBeenCalled()
+  })
+
+  it.each(["paused", "aborted", "archived", "failed"])("keeps settled completion closed for Session status %s", async sessionStatus => {
+    const f = fixture({ sessionStatus })
+    await expect(f.run()).rejects.toBeInstanceOf(SessionPauseRequestedError)
     expect(approvedFillMocks.readSettled).not.toHaveBeenCalled()
     expect(f.calls).toHaveLength(1)
   })

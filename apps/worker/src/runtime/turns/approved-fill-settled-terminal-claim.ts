@@ -11,6 +11,7 @@ type Client = pg.PoolClient
 type Row = Record<string, unknown>
 const claims = new WeakMap<TurnLease, ApprovedFillSettledTerminalProof>()
 const EVENT_TYPES = ["approval.resolved", "turn.wakeup", "turn.resumed"]
+const SETTLED_SESSION_STATUSES = ["running", "waiting_for_user", "completed"] as const
 
 /** Process-local opt-in for the post-submit, completion-only path. */
 export const protectedApprovedFillSettledTerminalAdmission = Symbol("protectedApprovedFillSettledTerminalAdmission")
@@ -34,7 +35,7 @@ export async function claimApprovedFillSettledTerminalLease(input: Readonly<{
       await client.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
       const owner = await client.query<Row>(`SELECT session."userId", turn."rootTaskId" FROM "agent_sessions" AS session
         JOIN "agent_turns" AS turn ON turn."sessionId"=session."id" AND turn."userId"=session."userId"
-        WHERE session."id"=$1 AND turn."id"=$2 AND session."status" IN ('running','waiting_for_user')
+        WHERE session."id"=$1 AND turn."id"=$2 AND session."status" IN ('running','waiting_for_user','completed')
           AND turn."status"='queued' AND turn."source"='user' AND turn."rootTaskId" IS NOT NULL
           AND (turn."executionMode"='canonical_task_graph' OR turn."executionMode" IS NULL) LIMIT 2`, [payload.sessionId, payload.turnId])
       const { userId, rootTaskId } = owner.rows[0] ?? {}
@@ -44,10 +45,10 @@ export async function claimApprovedFillSettledTerminalLease(input: Readonly<{
       await client.query("SELECT set_config($1, $2, true)", ["app.user_id", userId])
       await acquireSourceMaterialFence(client, [userId])
       const session = await client.query<Row>(`SELECT "id", "userId", "status" FROM "agent_sessions"
-        WHERE "id"=$1 AND "userId"=$2 AND "status" IN ('running','waiting_for_user') FOR UPDATE`, [payload.sessionId, userId])
+        WHERE "id"=$1 AND "userId"=$2 AND "status" IN ('running','waiting_for_user','completed') FOR UPDATE`, [payload.sessionId, userId])
       const locked = session.rows[0]
       if (session.rows.length !== 1 || locked?.id !== payload.sessionId || locked.userId !== userId
-        || (locked.status !== "running" && locked.status !== "waiting_for_user")) throw new LeaseUnavailable()
+        || !settledSessionStatus(locked.status)) throw new LeaseUnavailable()
       const applicationTaskId = app.id
       if (!validId(applicationTaskId)) throw new LeaseUnavailable()
       const updated = await client.query<Row>(`UPDATE "agent_turns" AS turn
@@ -192,5 +193,8 @@ function readLease(row: Row, payload: TurnJobPayload, userId: string): TurnLease
 function before(left: unknown, right: unknown): boolean { return typeof left === "string" && typeof right === "string" && /^\d+$/.test(left) && /^\d+$/.test(right) && BigInt(left) < BigInt(right) }
 function object(value: unknown): Row | null { return value && typeof value === "object" && !Array.isArray(value) ? value as Row : null }
 function validDate(value: unknown): value is Date { return value instanceof Date && Number.isFinite(value.getTime()) }
+function settledSessionStatus(value: unknown): value is typeof SETTLED_SESSION_STATUSES[number] {
+  return typeof value === "string" && (SETTLED_SESSION_STATUSES as readonly string[]).includes(value)
+}
 function date(value: unknown): Date | null { const parsed = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null; return parsed && validDate(parsed) ? parsed : null }
 function validId(value: unknown): value is string { return typeof value === "string" && value.trim() === value && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value) }

@@ -32,18 +32,23 @@ const resumed = { id: "resumed", sessionId: payload.sessionId, turnId: payload.t
   type: "turn.resumed", actor: "system", correlationId: payload.turnId, causationId: wake.id,
   idempotencyKey: `agent-wakeup:${wake.id}:resumed`, payload: { ...wait, resumedFromEventId: wake.id } }
 
-function fixture(options: { stop?: boolean; proofMissing?: boolean; candidate?: Row | Row[] } = {}) {
+function fixture(options: { stop?: boolean; proofMissing?: boolean; candidate?: Row | Row[]; sessionStatus?: string; lockedSessionStatus?: string } = {}) {
   const calls: Array<{ sql: string; args: readonly unknown[] }> = []
+  const sessionStatus = options.sessionStatus ?? "waiting_for_user"
+  const lockedSessionStatus = options.lockedSessionStatus ?? sessionStatus
+  const admittedStatuses = ["running", "waiting_for_user", "completed"]
   const dispatch = { id: "dispatch", topic: "agent.turn.dispatch", aggregateId: payload.sessionId, idempotencyKey: turnDispatchKey(payload.turnId),
     payload, publishedAt: null, attemptCount: 6 }
   const query = vi.fn(async (sql: string, args: readonly unknown[] = []) => {
     calls.push({ sql, args })
-    if (sql.includes("WHERE session.\"id\"=$1 AND turn.\"id\"=$2")) return { rows: [{ userId: "user", rootTaskId: "root" }], rowCount: 1 }
+    if (sql.includes("WHERE session.\"id\"=$1 AND turn.\"id\"=$2")) return admittedStatuses.includes(sessionStatus)
+      ? { rows: [{ userId: "user", rootTaskId: "root" }], rowCount: 1 } : { rows: [], rowCount: 0 }
     if (sql.includes('FROM "application_tasks"') && sql.includes('"fillTurnId"=$1')) {
       const candidates = options.candidate === undefined ? [app] : Array.isArray(options.candidate) ? options.candidate : [options.candidate]
       return { rows: candidates, rowCount: candidates.length }
     }
-    if (sql.includes('FROM "agent_sessions"') && sql.includes('FOR UPDATE')) return { rows: [{ id: payload.sessionId, userId: "user", status: "waiting_for_user" }], rowCount: 1 }
+    if (sql.includes('FROM "agent_sessions"') && sql.includes('FOR UPDATE')) return admittedStatuses.includes(lockedSessionStatus)
+      ? { rows: [{ id: payload.sessionId, userId: "user", status: lockedSessionStatus }], rowCount: 1 } : { rows: [], rowCount: 0 }
     if (sql.startsWith('UPDATE "agent_turns"')) return options.stop
       ? { rows: [], rowCount: 0 }
       : { rows: [{ id: payload.turnId, sessionId: payload.sessionId, userId: "user", rootTaskId: "root", leaseOwnerId: payload.ownerId,
@@ -82,7 +87,34 @@ describe("settled approved Fill claim", () => {
     expect(f.calls.at(-1)?.sql).toBe("COMMIT")
   })
 
-  it.each([{ stop: true }, { proofMissing: true }])("rolls back without a private claim on Stop or missing settlement", async options => {
+  it("admits a completed Session only through the exact settled-proof claim", async () => {
+    const f = fixture({ sessionStatus: "completed" })
+    const lease = await claimApprovedFillSettledTerminalLease({ pool: f.pool, payload, now, leaseMs: 60_000, dispatchGeneration: 6 })
+    expect(lease && getApprovedFillSettledTerminalClaim(lease)).toEqual(proof)
+    expect(f.calls.find(row => row.sql.includes('WHERE session."id"=$1 AND turn."id"=$2'))?.sql)
+      .toContain(`session."status" IN ('running','waiting_for_user','completed')`)
+    expect(f.calls.find(row => row.sql.includes('FROM "agent_sessions"') && row.sql.includes("FOR UPDATE"))?.sql)
+      .toContain(`"status" IN ('running','waiting_for_user','completed')`)
+    expect(m.proof).toHaveBeenCalledOnce()
+  })
+
+  it.each(["paused", "aborted", "archived", "failed"])("rejects completed-claim admission for Session status %s", async sessionStatus => {
+    const f = fixture({ sessionStatus })
+    await expect(claimApprovedFillSettledTerminalLease({ pool: f.pool, payload, now, leaseMs: 60_000, dispatchGeneration: 6 })).resolves.toBeNull()
+    expect(m.proof).not.toHaveBeenCalled()
+    expect(f.calls.some(row => row.sql.startsWith('UPDATE "agent_turns"'))).toBe(false)
+  })
+
+  it("rechecks the Session status under lock before settled proof or lease writes", async () => {
+    const f = fixture({ sessionStatus: "completed", lockedSessionStatus: "paused" })
+    await expect(claimApprovedFillSettledTerminalLease({ pool: f.pool, payload, now, leaseMs: 60_000, dispatchGeneration: 6 })).resolves.toBeNull()
+    expect(m.proof).not.toHaveBeenCalled()
+    expect(f.calls.some(row => row.sql.startsWith('UPDATE "agent_turns"'))).toBe(false)
+    expect(f.calls.at(-1)?.sql).toBe("ROLLBACK")
+  })
+
+  it.each([{ stop: true }, { proofMissing: true }, { stop: true, sessionStatus: "completed" }, { proofMissing: true, sessionStatus: "completed" }])
+  ("rolls back without a private claim on Stop or missing settlement", async options => {
     const f = fixture(options)
     await expect(claimApprovedFillSettledTerminalLease({ pool: f.pool, payload, now, leaseMs: 60_000, dispatchGeneration: 6 })).resolves.toBeNull()
     expect(f.calls.at(-1)?.sql).toBe("ROLLBACK")

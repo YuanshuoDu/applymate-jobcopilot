@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { CanonicalApprovedApplicationSubmitResumeProof } from "../canonical-approved-application-submit-resume-proof.js"
+import type { ApprovedFillSettledTerminalProof } from "./approved-fill-settled-terminal-proof.js"
 import { acquireRootTaskHistoryChronologyLock } from "../context/root-task-history-chronology-witness.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { claimApprovedFillTerminalLease, getApprovedFillTerminalClaim } from "./approved-fill-terminal-claim.js"
@@ -10,7 +11,9 @@ import {
 import { withTurnTerminalTransaction } from "./turn-engine-terminal-transaction.js"
 import type { AtomicTurnCompletionInput, TurnEngineEventInput } from "./turn-engine-types.js"
 
-const { readProof, readWitness } = vi.hoisted(() => ({ readProof: vi.fn(), readWitness: vi.fn() }))
+const { readProof, readSettledProof, readWitness, settledClaim } = vi.hoisted(() => ({
+  readProof: vi.fn(), readSettledProof: vi.fn(), readWitness: vi.fn(), settledClaim: vi.fn(),
+}))
 vi.mock("../canonical-approved-application-submit-resume-proof.js", async importOriginal => ({
   ...await importOriginal<typeof import("../canonical-approved-application-submit-resume-proof.js")>(),
   readCanonicalApprovedApplicationSubmitResumeProof: readProof,
@@ -19,6 +22,8 @@ vi.mock("../context/root-task-history-chronology-witness.js", async importOrigin
   ...await importOriginal<typeof import("../context/root-task-history-chronology-witness.js")>(),
   readRootTaskHistoryChronologyWitness: readWitness,
 }))
+vi.mock("./approved-fill-settled-terminal-claim.js", () => ({ getApprovedFillSettledTerminalClaim: settledClaim }))
+vi.mock("./approved-fill-settled-terminal-proof.js", () => ({ readApprovedFillSettledTerminalProof: readSettledProof }))
 
 type Row = Record<string, unknown>
 const now = new Date("2026-11-22T10:00:00Z")
@@ -33,11 +38,15 @@ const proof: CanonicalApprovedApplicationSubmitResumeProof = {
   approvalScopeHash: "e".repeat(64), state: "form_filled", workerTaskId: null, outboxId: null,
 }
 const authorized = { ...proof, state: "submission_authorized" as const, workerTaskId: "worker-task-1", outboxId: "submit-outbox-1" }
+const settledProof = { schemaVersion: "agent-harness.v2.approved-fill-settled-terminal-proof.v1", userId: proof.userId,
+  sessionId: proof.sessionId, fillTurnId: proof.turnId, rootTaskId: proof.rootTaskId, applicationTaskId: proof.applicationTaskId,
+  turnOwnerId: proof.turnOwnerId, turnLeaseVersion: proof.turnLeaseVersion } as unknown as ApprovedFillSettledTerminalProof
 const anchor = { id: "turn-start-1", sessionId: proof.sessionId, turnId: proof.turnId, taskId: proof.rootTaskId,
   itemId: null, sequence: "19", type: "turn.started", actor: "orchestrator", correlationId: proof.turnId, causationId: null,
   idempotencyKey: `turn:${proof.turnId}:event:turn-started`, payload: { taskId: proof.rootTaskId, rootTaskId: proof.rootTaskId } }
 
 async function prepare(claimedProof = proof) {
+  settledClaim.mockReset().mockReturnValue(undefined)
   const wait = { waitKind: "approval", waitId: proof.approvalId, itemId: proof.waitItemId,
     turnId: proof.turnId, toolCallId: "application-submit:app-1", status: "approved" }
   const approved = { ...wait, nextTurnRevision: 5, answerAvailable: false }
@@ -91,10 +100,25 @@ async function prepare(claimedProof = proof) {
   return { owner, plan, descriptor, terminal }
 }
 
+async function prepareSettled() {
+  const lease = { turnId: proof.turnId, sessionId: proof.sessionId, userId: proof.userId, ownerId: proof.turnOwnerId,
+    leaseVersion: proof.turnLeaseVersion, leaseStartedAt: now, leaseExpiresAt: new Date(now.getTime() + 60_000) }
+  settledClaim.mockImplementation(current => current === lease ? settledProof : undefined)
+  const plan = { lease, proof: settledProof, approvals: { inspectSubmissionInTransaction: vi.fn() }, rootTaskId: proof.rootTaskId,
+    ordinal: 2, inputThroughSequence: 4n, modelProfileSnapshot: { provider: "test" }, stepCount: 3, toolCallCount: 1 }
+  const descriptor = createApprovedFillResumeTerminalStepDescriptor(plan)
+  const data = approvedFillResumeTerminalStepData(descriptor)!
+  const owner: TurnExecutionOwnerFence = { ...lease, kind: "turn", taskId: proof.rootTaskId, rootTaskId: proof.rootTaskId }
+  const terminal: AtomicTurnCompletionInput = { stepId: data.stepId, finalItemId: "final-1", finalContent: { text: "completed" },
+    stepCount: 3, toolCallCount: 1, usage: { inputTokens: 5, outputTokens: 4, estimatedCostUsd: 0.001 } }
+  return { owner, plan, descriptor, terminal }
+}
+
 type Prepared = Awaited<ReturnType<typeof prepare>>
+type TerminalCandidate = Pick<Prepared, "owner" | "descriptor" | "terminal">
 type Rows = { step: Row | null; events: Row[]; outboxes: Row[] }
 
-function fixture(options: { stopped?: boolean; pendingStop?: boolean; xidDrift?: boolean; appendFailure?: Error; omitOutbox?: boolean } = {}) {
+function fixture(options: { stopped?: boolean; pendingStop?: boolean; xidDrift?: boolean; appendFailure?: Error; omitOutbox?: boolean; sessionStatus?: string } = {}) {
   let persisted: Rows = { step: null, events: [], outboxes: [] }
   let transaction: Rows | undefined
   let tenant: unknown
@@ -125,7 +149,10 @@ function fixture(options: { stopped?: boolean; pendingStop?: boolean; xidDrift?:
       const exactStopKey = `agent-task-graph-stop:${proof.sessionId}:${proof.turnId}`
       const stopped = (options.stopped || options.pendingStop) && sql.includes(`stopped."type"='turn.interrupted'`)
         && sql.includes('FROM "agent_outbox"') && args[6] === exactStopKey
-      return { rows: stopped ? [] : [{ id: proof.turnId, checkedAt }] }
+      const sessionStatus = options.sessionStatus ?? "running"
+      const allowed = ["running", "waiting_for_user"].includes(sessionStatus)
+        || args[7] === true && sessionStatus === "completed"
+      return { rows: stopped || !allowed ? [] : [{ id: proof.turnId, checkedAt }] }
     }
     if (sql.includes('"taskId"=$3 AND "idempotencyKey"=$4')) return { rows: [anchor] }
     if (sql.includes('SELECT root_task."budgetSnapshot"')) return { rows: [{ budgetSnapshot: { limits: { maxSteps: 32 } } }] }
@@ -163,7 +190,7 @@ function fixture(options: { stopped?: boolean; pendingStop?: boolean; xidDrift?:
       idempotencyKey: `agent-event:${id}`, payload: { eventId: id, ...envelope } })
     return { id, type, itemId, correlationId, causationId, payload: content }
   })
-  const write = (prepared: Prepared, alreadyCommitted = false) => withTurnTerminalTransaction(pool, prepared.owner.userId,
+  const write = (prepared: TerminalCandidate, alreadyCommitted = false) => withTurnTerminalTransaction(pool, prepared.owner.userId,
     { guarded: true, reviewedFillSourceFence: true }, async current => {
       const chronologyLock = await acquireRootTaskHistoryChronologyLock(current, prepared.owner.userId)
       return writeApprovedFillResumeTerminalStep({ client: current, owner: prepared.owner, terminal: prepared.terminal,
@@ -179,6 +206,8 @@ const noWrites = (test: ReturnType<typeof fixture>) => {
 
 beforeEach(() => {
   readProof.mockReset().mockResolvedValue(proof)
+  readSettledProof.mockReset().mockResolvedValue(settledProof)
+  settledClaim.mockReset().mockReturnValue(undefined)
   readWitness.mockReset().mockResolvedValue({ eventId: "start-witness-1", xid8: "66" })
 })
 
@@ -229,6 +258,35 @@ describe("approved Fill atomic terminal Step", () => {
     expect(test.appendEvent).toHaveBeenCalledTimes(2)
     expect(test.query.mock.calls.slice(beginReplay).some(([sql]) => /^(INSERT|UPDATE) /.test(sql))).toBe(false)
     expect(test.persisted).toEqual(snapshot)
+  })
+
+  it("revalidates a completed Session for the exact settled proof before writing its terminal Step", async () => {
+    const candidate = await prepareSettled()
+    const test = fixture({ sessionStatus: "completed" })
+    await expect(test.write(candidate)).resolves.toBe(`turn:${proof.turnId}:event:step-completed:${candidate.terminal.stepId}`)
+    const check = test.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('AS "checkedAt"'))
+    expect(check?.[0]).toContain(`($8::boolean AND session."status"='completed')`)
+    expect(check?.[1]?.[7]).toBe(true)
+    expect(readSettledProof).toHaveBeenCalledOnce()
+  })
+
+  it("does not extend completed-Session admission to the legacy pre-submit proof", async () => {
+    const candidate = await prepare()
+    const test = fixture({ sessionStatus: "completed" })
+    readProof.mockClear()
+    await expect(test.write(candidate)).rejects.toThrow("approved_application_fill_terminal_step_conflict")
+    const check = test.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('AS "checkedAt"'))
+    expect(check?.[1]?.[7]).toBe(false)
+    expect(readProof).not.toHaveBeenCalled()
+    noWrites(test)
+  })
+
+  it.each(["paused", "aborted", "archived", "failed"])("keeps settled completion closed for Session status %s", async sessionStatus => {
+    const candidate = await prepareSettled()
+    const test = fixture({ sessionStatus })
+    await expect(test.write(candidate)).rejects.toThrow("approved_application_fill_terminal_step_conflict")
+    expect(readSettledProof).not.toHaveBeenCalled()
+    noWrites(test)
   })
 
   it("rejects a foreign lease generation or Step ID before reading the proof", async () => {

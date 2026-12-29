@@ -91,7 +91,7 @@ async function revalidate(pool: Input["pool"], lease: TurnLease, rootTaskId: str
       JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
       WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4 AND turn."status"='in_progress'
         AND turn."leaseOwnerId"=$5 AND turn."leaseVersion"=$6 AND turn."leaseExpiresAt">$7
-        AND session."status" IN ('running','waiting_for_user') LIMIT 2`,
+        AND session."status" IN ('running','waiting_for_user','completed') LIMIT 2`,
     [lease.turnId, lease.sessionId, lease.userId, rootTaskId, lease.ownerId, lease.leaseVersion, checkedAt])
     if (row.rows.length !== 1 || row.rows[0]?.id !== lease.turnId) return null
     const latest = await readApprovedFillSettledTerminalProof(client as unknown as pg.PoolClient, { lease, rootTaskId, applicationTaskId: proof.applicationTaskId,

@@ -69,7 +69,7 @@ export async function writeApprovedFillResumeTerminalStep(input: Readonly<{
   const transaction = await client.query<Row>(`SELECT pg_current_xact_id()::text AS "xid8", current_setting('app.user_id', true) AS "userId"`)
   if (transaction.rows.length !== 1 || transaction.rows[0]?.xid8 !== chronologyLock.xid8 || transaction.rows[0]?.userId !== owner.userId) throw conflict()
   if (!input.alreadyCommitted) {
-    const checkedAt = await liveOwnerTime(client, owner)
+    const checkedAt = await liveOwnerTime(client, owner, "schemaVersion" in data.proof)
     const current = await readCurrentProof(client, data, checkedAt)
     if (!current || !sameApprovedFillTerminalProof(data.proof, current)) throw conflict()
   }
@@ -137,13 +137,14 @@ function sameLease(proof: ApprovedFillTerminalProof, lease: TurnLease): boolean 
     && proof.turnOwnerId === lease.ownerId && proof.turnLeaseVersion === lease.leaseVersion
 }
 
-async function liveOwnerTime(client: Client, owner: TurnExecutionOwnerFence): Promise<Date> {
+async function liveOwnerTime(client: Client, owner: TurnExecutionOwnerFence, allowCompletedSession: boolean): Promise<Date> {
   const result = await client.query<Row>(`SELECT turn."id", clock_timestamp() AS "checkedAt" FROM "agent_turns" AS turn
     JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
     JOIN "sub_agent_tasks" AS root ON root."id"=turn."rootTaskId" AND root."rootTaskId"=root."id"
       AND root."turnId"=turn."id" AND root."sessionId"=turn."sessionId"
     WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3 AND turn."rootTaskId"=$4
-      AND session."status" IN ('running','waiting_for_user') AND turn."status"='in_progress'
+      AND (session."status" IN ('running','waiting_for_user') OR ($8::boolean AND session."status"='completed'))
+      AND turn."status"='in_progress'
       AND turn."leaseOwnerId"=$5 AND turn."leaseVersion"=$6 AND turn."leaseExpiresAt" > clock_timestamp()
       AND root."status"='running' AND root."leaseOwner"=$5 AND root."attemptCount"=1
       AND root."leaseExpiresAt" > clock_timestamp() AND root."interruptRequestedAt" IS NULL
@@ -152,7 +153,8 @@ async function liveOwnerTime(client: Client, owner: TurnExecutionOwnerFence): Pr
       AND NOT EXISTS (SELECT 1 FROM "agent_events" AS pause WHERE pause."sessionId"=$2 AND pause."turnId"=$1 AND pause."type"='session.pause_requested'
         AND NOT EXISTS (SELECT 1 FROM "agent_events" AS resumed WHERE resumed."sessionId"=$2 AND resumed."turnId"=$1
           AND resumed."type"='session.resume_requested' AND resumed."sequence" > pause."sequence")) LIMIT 2`,
-  [owner.turnId, owner.sessionId, owner.userId, owner.rootTaskId, owner.ownerId, owner.leaseVersion, `agent-task-graph-stop:${owner.sessionId}:${owner.turnId}`])
+  [owner.turnId, owner.sessionId, owner.userId, owner.rootTaskId, owner.ownerId, owner.leaseVersion,
+    `agent-task-graph-stop:${owner.sessionId}:${owner.turnId}`, allowCompletedSession])
   const row = result.rows[0]
   if (result.rows.length !== 1 || row?.id !== owner.turnId || !validDate(row.checkedAt)) throw conflict()
   return row.checkedAt

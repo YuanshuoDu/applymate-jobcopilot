@@ -38,8 +38,10 @@ const binding = { rootTaskId: proof.rootTaskId, graphRevision: 3, members: [{ ta
   role: "application_filler", taskType: "application_fill_for_review", taskStatus: "completed" }],
   summary: reduceTaskGraphFinalSummary({ graphRevision: 3, nodes: [] }) } as unknown as TaskGraphFinalSummaryBinding
 
-function fixture() {
-  const client = { query: vi.fn(async () => ({ rows: [{ id: lease.turnId }] })) } as unknown as PoolClient
+function fixture(sessionStatus = "running") {
+  const query = vi.fn(async (sql: string) => ({ rows: sql.includes('SELECT turn."id"')
+    && ["running", "waiting_for_user", "completed"].includes(sessionStatus) ? [{ id: lease.turnId }] : [] }))
+  const client = { query } as unknown as PoolClient
   const pool = { connect: vi.fn() }
   const checkCompletion = vi.fn(async () => ({ ok: true as const, [TASK_GRAPH_FINAL_SUMMARY_BINDING]: binding }))
   const state = { scope: { userId: lease.userId }, source: "user", executionMode: "canonical_task_graph", goal: "Submit the reviewed application",
@@ -56,7 +58,7 @@ function fixture() {
     if (!decision.ok) throw new Error("terminal revalidation denied")
     return { status: "completed", finalItemId: (terminal as { finalItemId: string }).finalItemId, events: [] }
   })
-  return { client, pool, state, checkCompletion, rootTasks: { checkCompletion }, input: { pool, lease, state, proof, rootTasks: { checkCompletion },
+  return { client, query, pool, state, checkCompletion, rootTasks: { checkCompletion }, input: { pool, lease, state, proof, rootTasks: { checkCompletion },
     signal: new AbortController().signal, now: () => now } }
 }
 
@@ -73,6 +75,23 @@ describe("settled approved Fill completion caller", () => {
     expect(m.commit).toHaveBeenCalledOnce()
     expect(f.checkCompletion).toHaveBeenCalledTimes(2)
     expect(m.commit.mock.calls[0]?.[3]).toMatchObject({ approvedFillResumeStep: expect.any(Object) })
+  })
+
+  it("revalidates completed Sessions only inside the settled completion path", async () => {
+    const f = fixture("completed")
+    m.read.mockResolvedValue(proof)
+    const prepared = await prepareCanonicalApprovedApplicationSubmitSettledResume(f.input)
+    await expect(prepared.commit()).resolves.toMatchObject({ status: "completed" })
+    const revalidation = f.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('SELECT turn."id"'))?.[0]
+    expect(revalidation).toContain(`session."status" IN ('running','waiting_for_user','completed')`)
+  })
+
+  it.each(["paused", "aborted", "archived", "failed"])("does not revalidate a settled completion from Session status %s", async sessionStatus => {
+    const f = fixture(sessionStatus)
+    m.read.mockResolvedValue(proof)
+    await expect(prepareCanonicalApprovedApplicationSubmitSettledResume(f.input)).rejects.toThrow("settled_not_admitted")
+    expect(f.checkCompletion).not.toHaveBeenCalled()
+    expect(m.commit).not.toHaveBeenCalled()
   })
 
   it("revalidates pending Stop at the terminal guard and writes no completion after proof is fenced", async () => {
