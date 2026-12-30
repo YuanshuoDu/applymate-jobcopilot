@@ -508,6 +508,13 @@ const SETTLED_TERMINAL_DIAGNOSTIC_MARKERS = [
   "REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_COMPLETED", "REVIEWED_MULTIPART_TERMINAL_RUNTIME_RETURNED_OTHER",
   "REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN", "REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD",
 ] as const
+const SETTLED_RUNTIME_THROW_PREFIX = "REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROW_DIAGNOSTIC "
+const SETTLED_RUNTIME_THROW_STAGES = ["approved-fill-settled-terminal-claim", "approved-fill-settled-terminal-proof",
+  "approved-fill-resume-terminal-step", "canonical-approved-application-submit-settled-resume", "canonical-turn-runtime",
+  "session-gate", "turn-engine", "turn-engine-terminal-commit", "turn-execution-loop", "turn-queue", "turn-queue-admission", "other", "missing"] as const
+const SETTLED_RUNTIME_THROW_CAUSES = ["persistence_conflict", "turn_execution_failed", "lease_lost", "session_pause_requested",
+  "database_serialization", "database_deadlock", "database_connection", "database_unique_conflict", "database_permission",
+  "turn_lease", "task_graph_verification", "other"] as const
 const SETTLED_TERMINAL_ADMISSION_PHASES = ["special_owner", "special_hint", "special_source_fence", "special_session_lock", "special_turn_update",
   "special_root_bind", "special_proof_read", "special_wake_item", "special_wake_events", "special_dispatch_read", "special_dispatch_write",
   "special_commit", "special_rollback", "special_other", "candidate_owner", "candidate_task_link", "candidate_commit", "candidate_rollback",
@@ -536,6 +543,16 @@ function settledTerminalAdmissionDiagnostic(child: Child) {
     }
   }
   return { state: "observed", phases }
+}
+
+function settledTerminalRuntimeThrowProjection(child: Child) {
+  const records = child.lines.filter(line => line.startsWith(SETTLED_RUNTIME_THROW_PREFIX))
+  if (records.length === 0) return { state: "missing" as const }
+  if (records.length !== 1) return { state: "ambiguous" as const }
+  const match = /^stage=([a-z0-9-]+) cause=([a-z0-9_]+)$/.exec(records[0]!.slice(SETTLED_RUNTIME_THROW_PREFIX.length))
+  if (!match || !SETTLED_RUNTIME_THROW_STAGES.includes(match[1] as typeof SETTLED_RUNTIME_THROW_STAGES[number])
+    || !SETTLED_RUNTIME_THROW_CAUSES.includes(match[2] as typeof SETTLED_RUNTIME_THROW_CAUSES[number])) return { state: "invalid" as const }
+  return { state: "observed" as const, stage: match[1], cause: match[2] }
 }
 
 const SETTLED_TERMINAL_DIAGNOSTIC_ENUMS = {
@@ -640,6 +657,16 @@ describe("settled terminal acknowledgement diagnostics", () => {
     const malformed = settledTerminalAdmissionDiagnostic({ lines: ["REVIEWED_MULTIPART_ADMISSION_TRACE special_owner=other,100 secret=raw"] } as unknown as Child)
     expect(malformed.phases.special_owner).toEqual({ outcome: "none", count: 0 })
     expect(JSON.stringify(malformed)).not.toContain("secret")
+  })
+
+  it("projects only one allowlisted runtime throw stage and cause", () => {
+    const prefix = SETTLED_RUNTIME_THROW_PREFIX
+    expect(settledTerminalRuntimeThrowProjection({ lines: [prefix + "stage=approved-fill-settled-terminal-claim cause=database_deadlock"] } as unknown as Child))
+      .toEqual({ state: "observed", stage: "approved-fill-settled-terminal-claim", cause: "database_deadlock" })
+    expect(settledTerminalRuntimeThrowProjection({ lines: [prefix + "stage=other cause=private_exception"] } as unknown as Child)).toEqual({ state: "invalid" })
+    expect(settledTerminalRuntimeThrowProjection({ lines: [prefix + "stage=other cause=other", prefix + "stage=other cause=other"] } as unknown as Child))
+      .toEqual({ state: "ambiguous" })
+    expect(settledTerminalRuntimeThrowProjection({ lines: [] } as unknown as Child)).toEqual({ state: "missing" })
   })
 
   it("projects only allowlisted queue and durable states, bounded counts, and booleans", () => {
@@ -4100,7 +4127,9 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           await waitLine(submitWorker, "REVIEWED_MULTIPART_ADMISSION_TRACE", 5_000)
         } catch { /* Optional failure-only fixture diagnostics must not hide the first timeout. */ }
         return { ...settledTerminalFailureProjection({ markers: settledTerminalDiagnostic(submitWorker), queue, snapshot }),
-          admission: settledTerminalAdmissionDiagnostic(submitWorker) }
+          admission: settledTerminalAdmissionDiagnostic(submitWorker),
+          runtimeThrow: settledTerminalRuntimeThrowProjection(submitWorker),
+          runtimeObservation: multipartRuntimeObservationProjection(submitWorker.runtimeObservationLines) }
       }
       submitWorkerCommands.write(`arm-reviewed-settled-terminal ${fillTurnId}\n`)
       await waitLine(submitWorker, "REVIEWED_MULTIPART_TERMINAL_BARRIER_ARMED")
