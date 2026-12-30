@@ -510,9 +510,7 @@ const SETTLED_TERMINAL_DIAGNOSTIC_MARKERS = [
 ] as const
 const SETTLED_RUNTIME_THROW_PREFIX = "REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROW_DIAGNOSTIC "
 const SETTLED_GUARD_PREFIX = "REVIEWED_MULTIPART_TERMINAL_GUARD_DIAGNOSTIC "
-const SETTLED_GUARD_LEAVES = ["signal_abort", "proof_mismatch", "graph_rejection", "fill_graph_mismatch", "summary_copy_mismatch_by_elimination",
-  "preproof_or_signal", "preproof_or_admission"] as const
-const SETTLED_GUARD_CHECKS = ["none", "rejected", "missing_binding", "fill_mismatch", "fill_match"] as const
+const SETTLED_GUARD_COMPLETION_CHECKS = ["none", "rejected", "missing_binding", "threw", "filler_projection_mismatch", "filler_projection_match"] as const
 const SETTLED_RUNTIME_THROW_STAGES = ["approved-fill-settled-terminal-claim", "approved-fill-settled-terminal-proof",
   "approved-fill-resume-terminal-step", "canonical-approved-application-submit-settled-resume", "canonical-turn-runtime",
   "session-gate", "turn-engine", "turn-engine-terminal-commit", "turn-engine-terminal-transaction", "turn-execution-loop", "turn-queue", "turn-queue-admission", "other", "missing"] as const
@@ -575,18 +573,18 @@ function settledTerminalGuardProjection(child: Child) {
   const records = child.lines.filter(line => line.startsWith(SETTLED_GUARD_PREFIX))
   if (records.length === 0) return { state: "missing" as const }
   if (records.length !== 1) return { state: "ambiguous" as const }
-  const match = /^leaf=([a-z_]+) terminalCheck=([a-z_]+) proofHints=([012]) signalAborted=(true|false)$/.exec(records[0]!.slice(SETTLED_GUARD_PREFIX.length))
-  if (!match || !SETTLED_GUARD_LEAVES.includes(match[1] as typeof SETTLED_GUARD_LEAVES[number])
-    || !SETTLED_GUARD_CHECKS.includes(match[2] as typeof SETTLED_GUARD_CHECKS[number])) return { state: "invalid" as const }
-  const [, leaf, terminalCheck, proofHints, signal] = match, signalAborted = signal === "true", hintCount = Number(proofHints)
-  const valid = (terminalCheck === "none" || hintCount === 2) && (leaf === "proof_mismatch" ? terminalCheck === "none" && hintCount === 2
-    : leaf === "graph_rejection" ? (terminalCheck === "rejected" || terminalCheck === "missing_binding") && !signalAborted
-      : leaf === "fill_graph_mismatch" ? terminalCheck === "fill_mismatch" && !signalAborted
-        : leaf === "summary_copy_mismatch_by_elimination" ? terminalCheck === "fill_match" && !signalAborted
-          : leaf === "signal_abort" ? signalAborted && terminalCheck !== "none" && terminalCheck !== "threw"
-          : leaf === "preproof_or_signal" ? terminalCheck === "none" && hintCount === 1 && signalAborted
-              : leaf === "preproof_or_admission" ? terminalCheck === "none" && hintCount === 1 && !signalAborted : false)
-  return valid ? { state: "observed" as const, leaf, terminalCheck, proofHints: hintCount, signalAborted } : { state: "invalid" as const }
+  const match = /^completionCheck=([a-z_]+) proofHints=([012]) signalAborted=(true|false) initialBindingPresent=(true|false) latestBindingPresent=(true|false) bindingComparisonAvailable=(true|false) bindingsSame=(true|false)$/.exec(records[0]!.slice(SETTLED_GUARD_PREFIX.length))
+  if (!match || !SETTLED_GUARD_COMPLETION_CHECKS.includes(match[1] as typeof SETTLED_GUARD_COMPLETION_CHECKS[number])) return { state: "invalid" as const }
+  const [, completionCheck, proofHints, signal, initialBinding, latestBinding, comparisonAvailable, bindingsEqual] = match
+  const signalAborted = signal === "true", hintCount = Number(proofHints), initialBindingPresent = initialBinding === "true"
+  const latestBindingPresent = latestBinding === "true", bindingComparisonAvailable = comparisonAvailable === "true", bindingsSame = bindingsEqual === "true"
+  const valid = hintCount > 0 && (!bindingsSame || bindingComparisonAvailable && initialBindingPresent && latestBindingPresent)
+    && (!bindingComparisonAvailable || initialBindingPresent && latestBindingPresent) && (bindingComparisonAvailable || !bindingsSame)
+    && (!["rejected", "missing_binding", "threw", "none"].includes(completionCheck) || !latestBindingPresent)
+    && (completionCheck !== "filler_projection_match" && completionCheck !== "filler_projection_mismatch" || latestBindingPresent)
+    && (completionCheck !== "none" || !latestBindingPresent && !bindingComparisonAvailable && !bindingsSame)
+  return valid ? { state: "observed" as const, completionCheck, proofHints: hintCount, signalAborted,
+    initialBindingPresent, latestBindingPresent, bindingComparisonAvailable, bindingsSame } : { state: "invalid" as const }
 }
 
 const SETTLED_TERMINAL_DIAGNOSTIC_ENUMS = {
@@ -715,31 +713,38 @@ describe("settled terminal acknowledgement diagnostics", () => {
     expect(settledTerminalRuntimeThrowProjection({ lines: [] } as unknown as Child)).toEqual({ state: "missing" })
   })
 
-  it("projects a closed guard leaf and marks summary-copy attribution as inferential", () => {
+  it("projects exact completion-check facts and full-binding comparison without inferring the rejecting copy", () => {
     const line = (value: string) => SETTLED_GUARD_PREFIX + value
-    expect(settledTerminalGuardProjection({ lines: [line("leaf=summary_copy_mismatch_by_elimination terminalCheck=fill_match proofHints=2 signalAborted=false")] } as unknown as Child))
-      .toEqual({ state: "observed", leaf: "summary_copy_mismatch_by_elimination", terminalCheck: "fill_match", proofHints: 2, signalAborted: false })
-    expect(settledTerminalGuardProjection({ lines: [line("leaf=proof_mismatch terminalCheck=none proofHints=2 signalAborted=false")] } as unknown as Child))
-      .toEqual({ state: "observed", leaf: "proof_mismatch", terminalCheck: "none", proofHints: 2, signalAborted: false })
-    expect(settledTerminalGuardProjection({ lines: [line("leaf=graph_rejection terminalCheck=rejected proofHints=2 signalAborted=false")] } as unknown as Child))
-      .toEqual({ state: "observed", leaf: "graph_rejection", terminalCheck: "rejected", proofHints: 2, signalAborted: false })
-    expect(settledTerminalGuardProjection({ lines: [line("leaf=fill_graph_mismatch terminalCheck=fill_mismatch proofHints=2 signalAborted=false")] } as unknown as Child))
-      .toEqual({ state: "observed", leaf: "fill_graph_mismatch", terminalCheck: "fill_mismatch", proofHints: 2, signalAborted: false })
-    expect(settledTerminalGuardProjection({ lines: [line("leaf=summary_copy_mismatch_by_elimination terminalCheck=fill_match proofHints=2 signalAborted=false extra=private")] } as unknown as Child))
+    expect(settledTerminalGuardProjection({ lines: [line("completionCheck=filler_projection_match proofHints=2 signalAborted=false initialBindingPresent=true latestBindingPresent=true bindingComparisonAvailable=true bindingsSame=true")] } as unknown as Child))
+      .toEqual({ state: "observed", completionCheck: "filler_projection_match", proofHints: 2, signalAborted: false,
+        initialBindingPresent: true, latestBindingPresent: true, bindingComparisonAvailable: true, bindingsSame: true })
+    expect(settledTerminalGuardProjection({ lines: [line("completionCheck=filler_projection_match proofHints=2 signalAborted=false initialBindingPresent=true latestBindingPresent=true bindingComparisonAvailable=true bindingsSame=false")] } as unknown as Child))
+      .toEqual({ state: "observed", completionCheck: "filler_projection_match", proofHints: 2, signalAborted: false,
+        initialBindingPresent: true, latestBindingPresent: true, bindingComparisonAvailable: true, bindingsSame: false })
+    expect(settledTerminalGuardProjection({ lines: [line("completionCheck=rejected proofHints=2 signalAborted=false initialBindingPresent=true latestBindingPresent=false bindingComparisonAvailable=false bindingsSame=false")] } as unknown as Child))
+      .toEqual({ state: "observed", completionCheck: "rejected", proofHints: 2, signalAborted: false,
+        initialBindingPresent: true, latestBindingPresent: false, bindingComparisonAvailable: false, bindingsSame: false })
+    expect(settledTerminalGuardProjection({ lines: [line("completionCheck=threw proofHints=2 signalAborted=false initialBindingPresent=true latestBindingPresent=false bindingComparisonAvailable=false bindingsSame=false")] } as unknown as Child))
+      .toEqual({ state: "observed", completionCheck: "threw", proofHints: 2, signalAborted: false,
+        initialBindingPresent: true, latestBindingPresent: false, bindingComparisonAvailable: false, bindingsSame: false })
+    expect(settledTerminalGuardProjection({ lines: [line("completionCheck=none proofHints=2 signalAborted=false initialBindingPresent=false latestBindingPresent=false bindingComparisonAvailable=false bindingsSame=false")] } as unknown as Child))
+      .toEqual({ state: "observed", completionCheck: "none", proofHints: 2, signalAborted: false,
+        initialBindingPresent: false, latestBindingPresent: false, bindingComparisonAvailable: false, bindingsSame: false })
+    expect(settledTerminalGuardProjection({ lines: [line("completionCheck=none proofHints=2 signalAborted=false initialBindingPresent=true latestBindingPresent=false bindingComparisonAvailable=false bindingsSame=false")] } as unknown as Child))
+      .toEqual({ state: "observed", completionCheck: "none", proofHints: 2, signalAborted: false,
+        initialBindingPresent: true, latestBindingPresent: false, bindingComparisonAvailable: false, bindingsSame: false })
+    expect(settledTerminalGuardProjection({ lines: [line("completionCheck=filler_projection_match proofHints=2 signalAborted=false initialBindingPresent=true latestBindingPresent=true bindingComparisonAvailable=true bindingsSame=true extra=private")] } as unknown as Child))
       .toEqual({ state: "invalid" })
-    expect(settledTerminalGuardProjection({ lines: [line("leaf=private terminalCheck=fill_match proofHints=2 signalAborted=false")] } as unknown as Child))
+    expect(settledTerminalGuardProjection({ lines: [line("completionCheck=private proofHints=2 signalAborted=false initialBindingPresent=true latestBindingPresent=true bindingComparisonAvailable=true bindingsSame=true")] } as unknown as Child))
       .toEqual({ state: "invalid" })
-    expect(settledTerminalGuardProjection({ lines: [line("leaf=proof_mismatch terminalCheck=none proofHints=1 signalAborted=false")] } as unknown as Child))
+    expect(settledTerminalGuardProjection({ lines: [line("completionCheck=filler_projection_match proofHints=2 signalAborted=false initialBindingPresent=false latestBindingPresent=false bindingComparisonAvailable=true bindingsSame=true")] } as unknown as Child))
       .toEqual({ state: "invalid" })
-    expect(settledTerminalGuardProjection({ lines: [line("leaf=preproof_or_admission terminalCheck=none proofHints=1 signalAborted=false")] } as unknown as Child))
-      .toEqual({ state: "observed", leaf: "preproof_or_admission", terminalCheck: "none", proofHints: 1, signalAborted: false })
-    expect(settledTerminalGuardProjection({ lines: [line("leaf=preproof_or_admission terminalCheck=none proofHints=0 signalAborted=false")] } as unknown as Child))
+    expect(settledTerminalGuardProjection({ lines: [line("completionCheck=filler_projection_match proofHints=2 signalAborted=false initialBindingPresent=true latestBindingPresent=true bindingComparisonAvailable=false bindingsSame=true")] } as unknown as Child))
       .toEqual({ state: "invalid" })
-    expect(settledTerminalGuardProjection({ lines: [line("leaf=summary_copy_mismatch_by_elimination terminalCheck=fill_match proofHints=0 signalAborted=false")] } as unknown as Child))
+    expect(settledTerminalGuardProjection({ lines: [line("completionCheck=filler_projection_match proofHints=0 signalAborted=false initialBindingPresent=true latestBindingPresent=true bindingComparisonAvailable=true bindingsSame=true")] } as unknown as Child))
       .toEqual({ state: "invalid" })
-    expect(settledTerminalGuardProjection({ lines: [line("leaf=unclassified terminalCheck=none proofHints=0 signalAborted=false")] } as unknown as Child))
-      .toEqual({ state: "invalid" })
-    expect(settledTerminalGuardProjection({ lines: [line("leaf=graph_rejection terminalCheck=rejected proofHints=2 signalAborted=false"), line("leaf=graph_rejection terminalCheck=rejected proofHints=2 signalAborted=false")] } as unknown as Child))
+    expect(settledTerminalGuardProjection({ lines: [line("completionCheck=filler_projection_match proofHints=2 signalAborted=false initialBindingPresent=true latestBindingPresent=true bindingsSame=true"),
+      line("completionCheck=filler_projection_match proofHints=2 signalAborted=false initialBindingPresent=true latestBindingPresent=true bindingComparisonAvailable=true bindingsSame=true")] } as unknown as Child))
       .toEqual({ state: "ambiguous" })
   })
 

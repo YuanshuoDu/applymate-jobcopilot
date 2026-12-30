@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 // @ts-expect-error The approved test-only MJS fixture intentionally has no public TypeScript declaration.
-import { createSettledMultipartFixtureSupport, settledGuardFailureLeaf } from "./application-task-full-loop.multipart-settled.fixture-support.mjs"
+import { createSettledMultipartFixtureSupport } from "./application-task-full-loop.multipart-settled.fixture-support.mjs"
 import { TASK_GRAPH_FINAL_SUMMARY_BINDING } from "../runtime/subagents/task-graph-final-summary-binding.js"
 
 const scope = Object.freeze({ userId: "user-a", sessionId: "session-a", jobId: "job-a", fillTurnId: "turn-a", applicationTaskId: "task-a",
@@ -14,23 +14,12 @@ const withoutField = (value: Record<string, unknown>, field: string) => Object.f
 )
 
 describe("settled multipart test-only fixture barrier", () => {
-  it("maps only bounded finalization-guard leaf observations", () => {
-    expect(settledGuardFailureLeaf({ signalAborted: false, terminalCheck: "none", proofHintCount: 2 })).toBe("proof_mismatch")
-    expect(settledGuardFailureLeaf({ signalAborted: false, terminalCheck: "rejected", proofHintCount: 0 })).toBe("graph_rejection")
-    expect(settledGuardFailureLeaf({ signalAborted: false, terminalCheck: "missing_binding", proofHintCount: 0 })).toBe("graph_rejection")
-    expect(settledGuardFailureLeaf({ signalAborted: false, terminalCheck: "fill_mismatch", proofHintCount: 2 })).toBe("fill_graph_mismatch")
-    expect(settledGuardFailureLeaf({ signalAborted: false, terminalCheck: "fill_match", proofHintCount: 2 })).toBe("summary_copy_mismatch_by_elimination")
-    expect(settledGuardFailureLeaf({ signalAborted: true, terminalCheck: "fill_match", proofHintCount: 2 })).toBe("signal_abort")
-    expect(settledGuardFailureLeaf({ signalAborted: false, terminalCheck: "none", proofHintCount: 0 })).toBe("preproof_or_admission")
-    expect(settledGuardFailureLeaf({ signalAborted: true, terminalCheck: "none", proofHintCount: 0 })).toBe("preproof_or_signal")
-    expect(settledGuardFailureLeaf({ signalAborted: false, terminalCheck: "private", proofHintCount: 0 })).toBe("unclassified")
-  })
-
-  it("wraps the terminal graph check and emits only a closed summary-copy inference", async () => {
+  it("wraps terminal graph checks and emits only fixed binding-consistency booleans", async () => {
     const emit = vi.fn(), fixture = createSettledMultipartFixtureSupport(emit), binding = {
-      rootTaskId: scope.rootTaskId, graphRevision: 7,
-      members: [{ taskId: "private-filler-task", templateId: "application_filler", role: "application_filler",
-        taskType: "application_fill_for_review", taskStatus: "completed" }],
+      rootTaskId: scope.rootTaskId, graphItemId: "private-graph-item", graphRevision: 7,
+      members: [{ nodeIndex: 0, nodeKey: "private-node", taskId: "private-filler-task", templateId: "application_filler", role: "application_filler",
+        taskType: "application_fill_for_review", taskStatus: "completed", kind: "business" }],
+      summary: { graphRevision: 7, counts: {}, discoveredJobs: [], analyzedJobs: [], prepareResults: [], artifactReferences: [], reviewOutcomes: [], taskOutcomes: [] },
     }
     const rootTaskStore = { checkCompletion: vi.fn(async (_input: unknown) => ({ ok: true, [TASK_GRAPH_FINAL_SUMMARY_BINDING]: binding })) }
     const client = { query: vi.fn(async (..._args: unknown[]) => ({ rows: [{}], rowCount: 1 })) }, pool = { connect: vi.fn(async () => client) }
@@ -44,8 +33,10 @@ describe("settled multipart test-only fixture barrier", () => {
       const proofHint = 'SELECT "id", "userId", "jobId", "sessionId", "fillTurnId", "fillTurnSessionId", "fillTurnUserId" FROM "application_tasks" WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "fillTurnId"=$4'
       await connected.query(proofHint, [scope.applicationTaskId, scope.userId, scope.sessionId, scope.fillTurnId])
       await connected.query(proofHint, [scope.applicationTaskId, scope.userId, scope.sessionId, scope.fillTurnId])
-      await options.rootTaskStore.checkCompletion({ lease: input.lease, rootTaskId: scope.rootTaskId, taskGraphVerification: true, requireTaskGraph: true })
-      await options.rootTaskStore.checkCompletion({ lease: input.lease, rootTaskId: scope.rootTaskId, client: connected, terminalAdmission: {}, taskGraphVerification: true, requireTaskGraph: true })
+      await options.rootTaskStore.checkCompletion({ lease: input.lease, rootTaskId: scope.rootTaskId, taskGraphVerification: true,
+        nativeVerificationPassed: false, requireTaskGraph: true })
+      await options.rootTaskStore.checkCompletion({ lease: input.lease, rootTaskId: scope.rootTaskId, client: connected,
+        terminalAdmission: {}, taskGraphVerification: true, nativeVerificationPassed: false, requireTaskGraph: true })
       throw Object.assign(new Error("TurnEngine persistence conflict: selected-job finalization approved_application_fill_settled_unverified"), {
         name: "TurnEnginePersistenceConflict", stack: "Error\n at commit (C:\\repo\\apps\\worker\\src\\runtime\\turns\\turn-engine-terminal-transaction.ts:10:1)",
       })
@@ -55,10 +46,90 @@ describe("settled multipart test-only fixture barrier", () => {
     fixture.armTerminalFromCommands(["arm-reviewed-settled-terminal " + scope.fillTurnId])
     await expect(runtime.execute({ lease: { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId }, signal: new AbortController().signal })).rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
     const line = emit.mock.calls.map(call => call[0]).find(value => String(value).startsWith("REVIEWED_MULTIPART_TERMINAL_GUARD_DIAGNOSTIC "))
-    expect(line).toBe("REVIEWED_MULTIPART_TERMINAL_GUARD_DIAGNOSTIC leaf=summary_copy_mismatch_by_elimination terminalCheck=fill_match proofHints=2 signalAborted=false")
+    expect(line).toBe("REVIEWED_MULTIPART_TERMINAL_GUARD_DIAGNOSTIC completionCheck=filler_projection_match proofHints=2 signalAborted=false initialBindingPresent=true latestBindingPresent=true bindingComparisonAvailable=true bindingsSame=true")
     expect(String(line)).not.toContain("private-filler-task")
     expect(String(line)).not.toContain(scope.fillTurnId)
+    expect(String(line)).not.toContain("private-graph-item")
     expect(rootTaskStore.checkCompletion).toHaveBeenCalledTimes(2)
+  })
+
+  it("distinguishes a changed full binding from an unchanged filler projection", async () => {
+    const emit = vi.fn(), fixture = createSettledMultipartFixtureSupport(emit), binding = {
+      rootTaskId: scope.rootTaskId, graphItemId: "private-graph-item", graphRevision: 7,
+      members: [{ nodeIndex: 0, nodeKey: "private-node", taskId: "private-filler-task", templateId: "application_filler", role: "application_filler",
+        taskType: "application_fill_for_review", taskStatus: "completed", kind: "business" }],
+      summary: { graphRevision: 7, counts: {}, discoveredJobs: [], analyzedJobs: [], prepareResults: [], artifactReferences: [], reviewOutcomes: [], taskOutcomes: [] },
+    }
+    const latest = { ...binding, graphRevision: 8, summary: { ...binding.summary, graphRevision: 8 } }
+    const rootTaskStore = { checkCompletion: vi.fn(async (input: { client?: unknown; [key: string]: unknown }) => ({ ok: true,
+      [TASK_GRAPH_FINAL_SUMMARY_BINDING]: input.client ? latest : binding })) }
+    const client = { query: vi.fn(async (..._args: unknown[]) => ({ rows: [{}], rowCount: 1 })) }, pool = { connect: vi.fn(async () => client) }
+    const runtimeFactory = fixture.wrapRuntimeFactory(async (_pool: typeof pool,
+      options: { rootTaskStore: typeof rootTaskStore }) => ({ execute: async (input: {
+        lease: { userId: string; sessionId: string; turnId: string }; signal: AbortSignal
+      }) => {
+      const connected = await _pool.connect()
+      await connected.query("BEGIN ISOLATION LEVEL READ COMMITTED")
+      await connected.query('SELECT turn."id", turn."status", turn."finalResponse" FROM "agent_turns" AS turn WHERE turn."id"=$1 AND turn."sessionId"=$2 FOR UPDATE', [scope.fillTurnId, scope.sessionId])
+      const proofHint = 'SELECT "id", "userId", "jobId", "sessionId", "fillTurnId", "fillTurnSessionId", "fillTurnUserId" FROM "application_tasks" WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "fillTurnId"=$4'
+      await connected.query(proofHint, [scope.applicationTaskId, scope.userId, scope.sessionId, scope.fillTurnId])
+      await connected.query(proofHint, [scope.applicationTaskId, scope.userId, scope.sessionId, scope.fillTurnId])
+      await options.rootTaskStore.checkCompletion({ lease: input.lease, rootTaskId: scope.rootTaskId, taskGraphVerification: true,
+        nativeVerificationPassed: false, requireTaskGraph: true })
+      await options.rootTaskStore.checkCompletion({ lease: input.lease, rootTaskId: scope.rootTaskId, client: connected,
+        terminalAdmission: {}, taskGraphVerification: true, nativeVerificationPassed: false, requireTaskGraph: true })
+      throw Object.assign(new Error("TurnEngine persistence conflict: selected-job finalization approved_application_fill_settled_unverified"), {
+        name: "TurnEnginePersistenceConflict", stack: "Error\n at commit (C:\\repo\\apps\\worker\\src\\runtime\\turns\\turn-engine-terminal-transaction.ts:10:1)",
+      })
+    } }))
+    const runtime = await runtimeFactory(pool, { rootTaskStore })
+    fixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify(scope)])
+    fixture.armTerminalFromCommands(["arm-reviewed-settled-terminal " + scope.fillTurnId])
+    await expect(runtime.execute({ lease: { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId }, signal: new AbortController().signal }))
+      .rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    const line = emit.mock.calls.map(call => call[0]).find(value => String(value).startsWith("REVIEWED_MULTIPART_TERMINAL_GUARD_DIAGNOSTIC "))
+    expect(line).toBe("REVIEWED_MULTIPART_TERMINAL_GUARD_DIAGNOSTIC completionCheck=filler_projection_match proofHints=2 signalAborted=false initialBindingPresent=true latestBindingPresent=true bindingComparisonAvailable=true bindingsSame=false")
+    expect(String(line)).not.toContain("private-filler-task")
+    expect(String(line)).not.toContain("private-graph-item")
+    expect(rootTaskStore.checkCompletion).toHaveBeenCalledTimes(2)
+  })
+
+  it("keeps the initial binding visible when terminal completion is denied before latest recheck", async () => {
+    const emit = vi.fn(), fixture = createSettledMultipartFixtureSupport(emit), binding = {
+      rootTaskId: scope.rootTaskId, graphItemId: "private-graph-item", graphRevision: 7,
+      members: [{ nodeIndex: 0, nodeKey: "private-node", taskId: "private-filler-task", templateId: "application_filler", role: "application_filler",
+        taskType: "application_fill_for_review", taskStatus: "completed", kind: "business" }],
+      summary: { graphRevision: 7, counts: {}, discoveredJobs: [], analyzedJobs: [], prepareResults: [], artifactReferences: [], reviewOutcomes: [], taskOutcomes: [] },
+    }
+    const rootTaskStore = { checkCompletion: vi.fn(async (_input: Record<string, unknown>) => ({ ok: true,
+      [TASK_GRAPH_FINAL_SUMMARY_BINDING]: binding })) }
+    const client = { query: vi.fn(async (..._args: unknown[]) => ({ rows: [{}], rowCount: 1 })) }, pool = { connect: vi.fn(async () => client) }
+    const runtimeFactory = fixture.wrapRuntimeFactory(async (_pool: typeof pool,
+      options: { rootTaskStore: typeof rootTaskStore }) => ({ execute: async (input: {
+        lease: { userId: string; sessionId: string; turnId: string }; signal: AbortSignal
+      }) => {
+      const connected = await _pool.connect()
+      await connected.query("BEGIN ISOLATION LEVEL READ COMMITTED")
+      await connected.query('SELECT turn."id", turn."status", turn."finalResponse" FROM "agent_turns" AS turn WHERE turn."id"=$1 AND turn."sessionId"=$2 FOR UPDATE', [scope.fillTurnId, scope.sessionId])
+      const proofHint = 'SELECT "id", "userId", "jobId", "sessionId", "fillTurnId", "fillTurnSessionId", "fillTurnUserId" FROM "application_tasks" WHERE "id"=$1 AND "userId"=$2 AND "sessionId"=$3 AND "fillTurnId"=$4'
+      await connected.query(proofHint, [scope.applicationTaskId, scope.userId, scope.sessionId, scope.fillTurnId])
+      await connected.query(proofHint, [scope.applicationTaskId, scope.userId, scope.sessionId, scope.fillTurnId])
+      await options.rootTaskStore.checkCompletion({ lease: input.lease, rootTaskId: scope.rootTaskId, taskGraphVerification: true,
+        nativeVerificationPassed: false, requireTaskGraph: true })
+      throw Object.assign(new Error("TurnEngine persistence conflict: selected-job finalization approved_application_fill_settled_unverified"), {
+        name: "TurnEnginePersistenceConflict", stack: "Error\n at commit (C:\\repo\\apps\\worker\\src\\runtime\\turns\\turn-engine-terminal-transaction.ts:10:1)",
+      })
+    } }))
+    const runtime = await runtimeFactory(pool, { rootTaskStore })
+    fixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify(scope)])
+    fixture.armTerminalFromCommands(["arm-reviewed-settled-terminal " + scope.fillTurnId])
+    await expect(runtime.execute({ lease: { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId }, signal: new AbortController().signal }))
+      .rejects.toMatchObject({ name: "TurnEnginePersistenceConflict" })
+    const line = emit.mock.calls.map(call => call[0]).find(value => String(value).startsWith("REVIEWED_MULTIPART_TERMINAL_GUARD_DIAGNOSTIC "))
+    expect(line).toBe("REVIEWED_MULTIPART_TERMINAL_GUARD_DIAGNOSTIC completionCheck=none proofHints=2 signalAborted=false initialBindingPresent=true latestBindingPresent=false bindingComparisonAvailable=false bindingsSame=false")
+    expect(String(line)).not.toContain("private-filler-task")
+    expect(String(line)).not.toContain("private-graph-item")
+    expect(rootTaskStore.checkCompletion).toHaveBeenCalledTimes(1)
   })
 
   it("arms transport only for the exact closed synthetic scope", () => {

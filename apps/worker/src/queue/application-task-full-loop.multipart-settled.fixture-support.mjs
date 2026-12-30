@@ -1,5 +1,5 @@
 import { createPgRootTaskStore } from "../runtime/subagents/root-task-store.js"
-import { TASK_GRAPH_FINAL_SUMMARY_BINDING } from "../runtime/subagents/task-graph-final-summary-binding.js"
+import { sameTaskGraphFinalSummaryBinding, TASK_GRAPH_FINAL_SUMMARY_BINDING } from "../runtime/subagents/task-graph-final-summary-binding.js"
 
 const SUBMIT_IDENTITY_FIELDS = ["userId", "sessionId", "jobId", "fillTurnId", "applicationTaskId", "approvalId", "constraintHash"]
 const ARM_SCOPE_FIELDS = [...SUBMIT_IDENTITY_FIELDS, "rootTaskId", "workerTaskId"]
@@ -11,17 +11,6 @@ const RUNTIME_ERROR_CODES = new Map([["persistence_conflict", "persistence_confl
 const RUNTIME_ERROR_NAMES = new Map([["TurnEnginePersistenceConflict", "persistence_conflict"], ["TurnLeaseError", "turn_lease"], ["SessionPauseRequestedError", "session_pause_requested"], ["TaskGraphVerificationRecovery", "task_graph_verification"]])
 const RUNTIME_FAILURE_MODULES = new Set(["canonical-approved-application-submit-settled-resume", "approved-fill-resume-terminal-step", "turn-engine-terminal-commit", "turn-engine-terminal-transaction", "session-gate", "approved-fill-settled-terminal-claim", "approved-fill-settled-terminal-proof", "turn-queue-admission", "turn-queue", "canonical-turn-runtime", "turn-engine", "turn-execution-loop"])
 const RUNTIME_CONFLICT_RESOURCES = [[/^TurnEngine persistence conflict: selected-job finalization(?: |$)/, "selected_job_finalization"], [/^TurnEngine persistence conflict: root task \S+ fence$/, "root_task_fence"], [/^TurnEngine persistence conflict: root task \S+ completion$/, "root_completion_cas"], [/^TurnEngine persistence conflict: turn \S+ completion$/, "turn_completion_cas"], [/^TurnEngine persistence conflict: terminal (?:objective history|chronology) \S+$/, "terminal_history"], [/^TurnEngine persistence conflict: event outbox \S+ identity$/, "event_outbox_identity"]]
-const GUARD_CHECKS = new Set(["none", "rejected", "missing_binding", "fill_mismatch", "fill_match", "threw"])
-
-export function settledGuardFailureLeaf({ signalAborted, terminalCheck, proofHintCount }) {
-  if (!GUARD_CHECKS.has(terminalCheck)) return "unclassified"
-  if (terminalCheck === "threw") return "guard_check_threw"
-  if (terminalCheck === "none") return proofHintCount >= 2 ? "proof_mismatch" : signalAborted ? "preproof_or_signal" : "preproof_or_admission"
-  if (signalAborted) return "signal_abort"
-  if (terminalCheck === "rejected" || terminalCheck === "missing_binding") return "graph_rejection"
-  return terminalCheck === "fill_mismatch" ? "fill_graph_mismatch" : "summary_copy_mismatch_by_elimination"
-}
-
 function safeRuntimeThrowDiagnostic(error) {
   try {
     const value = error && typeof error === "object" ? error : {}, code = typeof value.code === "string" ? RUNTIME_ERROR_CODES.get(value.code) : undefined
@@ -43,7 +32,9 @@ function exactScope(value) { return exactKeys(value, ARM_SCOPE_FIELDS) && SUBMIT
 export function createSettledMultipartFixtureSupport(emit) {
   let scope, boundExecutionId, terminalArmed = false, releaseTerminal
   const admissionTrace = new Map(), instrumentedPools = new WeakSet(), instrumentedClients = new WeakSet(), clientTraces = new WeakMap()
-  const guardTrace = { terminalCheck: "none", proofHintCount: 0, signalAborted: false }
+  const guardTrace = { completionCheck: "none", proofHintCount: 0, signalAborted: false,
+    initialBindingPresent: false, latestBindingPresent: false, bindingsSame: false }
+  let initialBinding
   let guardDiagnosticEmitted = false
   const notify = code => { try { emit(code) } catch { /* Test-only diagnostics must not affect the Worker. */ } }
   const recordAdmission = (phase, outcome) => {
@@ -142,7 +133,8 @@ export function createSettledMultipartFixtureSupport(emit) {
     const command = commands.find(value => value.startsWith("arm-reviewed-settled-terminal ")); if (!command || terminalArmed) return false
     const fillTurnId = command.slice("arm-reviewed-settled-terminal ".length)
     if (fillTurnId !== scope?.fillTurnId || !fillTurnId || fillTurnId.trim() !== fillTurnId) return false
-    terminalArmed = true; admissionTrace.clear(); Object.assign(guardTrace, { terminalCheck: "none", proofHintCount: 0, signalAborted: false })
+    terminalArmed = true; initialBinding = undefined; admissionTrace.clear(); Object.assign(guardTrace, { completionCheck: "none", proofHintCount: 0,
+      signalAborted: false, initialBindingPresent: false, latestBindingPresent: false, bindingComparisonAvailable: false, bindingsSame: false })
     guardDiagnosticEmitted = false; notify("REVIEWED_MULTIPART_TERMINAL_BARRIER_ARMED"); return true
   }
   const release = () => { const resolve = releaseTerminal; releaseTerminal = undefined; resolve?.() }
@@ -156,22 +148,37 @@ export function createSettledMultipartFixtureSupport(emit) {
       return async input => {
         const isExact = matchesScope(input?.lease?.userId, input?.lease?.sessionId, input?.lease?.turnId) && input?.rootTaskId === scope.rootTaskId
         const isGuard = isExact && input?.client && input?.terminalAdmission !== undefined
+        const isSettledPreparationCheck = input?.taskGraphVerification === true && input?.nativeVerificationPassed === false
+          && input?.requireTaskGraph === true && input?.client === undefined && input?.terminalAdmission === undefined
         let result
         try { result = await Reflect.apply(target.checkCompletion, target, [input]) }
-        catch (error) { if (isGuard) guardTrace.terminalCheck = "threw"; throw error }
+        catch (error) { if (isGuard) guardTrace.completionCheck = "threw"; throw error }
         const binding = result?.ok === true ? result[TASK_GRAPH_FINAL_SUMMARY_BINDING] : undefined
         if (isExact && !input?.client && result?.ok === true && Array.isArray(binding?.members) && binding.members.length === 1) {
           initialFillTaskId = binding.members[0]?.taskId
         }
+        if (terminalArmed && isExact && isSettledPreparationCheck && result?.ok === true && binding && initialBinding === undefined) {
+          try { initialBinding = binding } catch { initialBinding = undefined }
+        }
         if (!isGuard) return result
-        if (result?.ok !== true) guardTrace.terminalCheck = "rejected"
-        else if (!binding) guardTrace.terminalCheck = "missing_binding"
+        guardTrace.initialBindingPresent = initialBinding !== undefined && initialBinding !== null
+        guardTrace.latestBindingPresent = binding !== undefined && binding !== null
+        guardTrace.bindingComparisonAvailable = false
+        guardTrace.bindingsSame = false
+        if (guardTrace.initialBindingPresent && guardTrace.latestBindingPresent) {
+          try {
+            guardTrace.bindingsSame = sameTaskGraphFinalSummaryBinding(initialBinding, binding)
+            guardTrace.bindingComparisonAvailable = true
+          } catch { /* diagnostic failure must not change completion behavior */ }
+        }
+        if (result?.ok !== true) guardTrace.completionCheck = "rejected"
+        else if (!binding) guardTrace.completionCheck = "missing_binding"
         else {
           const member = binding.members?.[0]
           const matches = binding.rootTaskId === scope.rootTaskId && Number.isSafeInteger(binding.graphRevision) && binding.graphRevision > 0
             && binding.members?.length === 1 && member?.taskId === initialFillTaskId && member.templateId === "application_filler"
             && member.role === "application_filler" && member.taskType === "application_fill_for_review" && member.taskStatus === "completed"
-          guardTrace.terminalCheck = matches ? "fill_match" : "fill_mismatch"
+          guardTrace.completionCheck = matches ? "filler_projection_match" : "filler_projection_mismatch"
         }
         return result
       }
@@ -188,10 +195,16 @@ export function createSettledMultipartFixtureSupport(emit) {
         const diagnostic = safeRuntimeThrowDiagnostic(error)
         notify(`REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROW_DIAGNOSTIC ${diagnostic}`)
         guardTrace.signalAborted = input?.signal?.aborted === true
-        if (!guardDiagnosticEmitted && guardTrace.proofHintCount > 0 && guardTrace.terminalCheck !== "threw"
+        if (!guardDiagnosticEmitted && guardTrace.proofHintCount > 0
           && diagnostic.includes("conflict=selected_job_finalization")) {
+          if (guardTrace.completionCheck === "none" || guardTrace.completionCheck === "threw") {
+            guardTrace.initialBindingPresent = initialBinding !== undefined && initialBinding !== null
+            guardTrace.latestBindingPresent = false
+            guardTrace.bindingComparisonAvailable = false
+            guardTrace.bindingsSame = false
+          }
           guardDiagnosticEmitted = true
-          notify(`REVIEWED_MULTIPART_TERMINAL_GUARD_DIAGNOSTIC leaf=${settledGuardFailureLeaf(guardTrace)} terminalCheck=${guardTrace.terminalCheck} proofHints=${guardTrace.proofHintCount} signalAborted=${guardTrace.signalAborted}`)
+          notify(`REVIEWED_MULTIPART_TERMINAL_GUARD_DIAGNOSTIC completionCheck=${guardTrace.completionCheck} proofHints=${guardTrace.proofHintCount} signalAborted=${guardTrace.signalAborted} initialBindingPresent=${guardTrace.initialBindingPresent} latestBindingPresent=${guardTrace.latestBindingPresent} bindingComparisonAvailable=${guardTrace.bindingComparisonAvailable} bindingsSame=${guardTrace.bindingsSame}`)
         }
         throw error
       }
