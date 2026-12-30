@@ -1,5 +1,6 @@
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import { OBJECTIVE_HISTORY_INDEX_SEMANTICS_VERSION } from "@jobcopilot/shared"
+import { EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS, rootTaskHistoryExplicitObjectiveTurnPredicate } from "../context/root-task-history-origin.js"
 import {
   persistExplicitObjectiveRootTaskHistoryEligibleOwnerBuildIntent, persistRootTaskHistoryEligibleOwnerBuildIntent,
 } from "../../queue/root-task-history-eligible-owner-build-intent.js"
@@ -71,8 +72,10 @@ async function consentLock(client: QueryClient, owner: TurnExecutionOwnerFence):
   return lock.command === "SELECT" && lock.rowCount === 1 && lock.rows.length === 1
 }
 
-async function currentObjectiveConsent(client: QueryClient, owner: TurnExecutionOwnerFence): Promise<number | undefined> {
+async function currentObjectiveConsent(client: QueryClient, owner: TurnExecutionOwnerFence, explicitObjectiveV3 = false): Promise<number | undefined> {
   const fence = ownerFenceSql(owner, 4)
+  const intentPredicate = explicitObjectiveV3 ? rootTaskHistoryExplicitObjectiveTurnPredicate("$8", "$9")
+    : `turn."source"='user' AND turn."executionMode"='canonical_task_graph' AND turn."input"->'intent'=$8::jsonb`
   const result = await client.query<Row>(`SELECT profile."id",profile."agentTaskHistoryMemoryEnabled",profile."agentTaskHistoryMemoryConsentVersion"
     FROM "agent_turns" AS turn
     JOIN "agent_sessions" AS session ON session."id"=turn."sessionId" AND session."userId"=turn."userId"
@@ -85,9 +88,10 @@ async function currentObjectiveConsent(client: QueryClient, owner: TurnExecution
       AND turn."userId"=NULLIF(current_setting('app.user_id', true), '')
       AND current_setting('transaction_isolation')='read committed'
       AND turn."leaseExpiresAt" > clock_timestamp()
-      AND turn."source"='user' AND turn."executionMode"='canonical_task_graph' AND turn."input"->'intent'=$8::jsonb
+      AND ${intentPredicate}
     FOR SHARE OF root`,
-  [owner.sessionId, owner.userId, owner.turnId, ...fence.values, OBJECTIVE_INTENT])
+  [owner.sessionId, owner.userId, owner.turnId, ...fence.values, OBJECTIVE_INTENT,
+    ...(explicitObjectiveV3 ? [EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS] : [])])
   if (result.command !== "SELECT" || result.rowCount !== 1 || result.rows.length !== 1) return
   const row = result.rows[0], epoch = row?.agentTaskHistoryMemoryConsentVersion
   if (row?.id === owner.userId && row.agentTaskHistoryMemoryEnabled === true && typeof epoch === "number"
@@ -113,7 +117,7 @@ async function stageObjectiveHistoryIntent(client: QueryClient, owner: TurnExecu
 async function stageExplicitObjectiveHistoryIntent(client: QueryClient, owner: TurnExecutionOwnerFence,
   lock: RootTaskHistoryChronologyLock, nativeStartEventId: string): Promise<boolean> {
   await assertRootTaskHistoryChronologyTransaction(client, owner.userId, lock)
-  const expectedConsentVersion = await currentObjectiveConsent(client, owner)
+  const expectedConsentVersion = await currentObjectiveConsent(client, owner, true)
   if (expectedConsentVersion === undefined) return false
   const stamp = await classifyRootTaskHistoryExplicitConsentGenerationStamp(client, owner.userId, expectedConsentVersion, lock)
   const intent = stamp.status === "absent" || stamp.status === "older"

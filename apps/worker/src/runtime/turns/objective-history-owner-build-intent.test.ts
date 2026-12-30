@@ -31,6 +31,7 @@ type Settings = {
   unresolvedPause?: boolean
   executionMode?: string
   planningIntent?: unknown
+  nestedObjectiveIntentOnly?: boolean
   liveLease?: boolean
   sameTransactionTenant?: string
   consentEnabled?: boolean
@@ -140,10 +141,12 @@ function database(settings: Settings = {}) {
       return record("native-turn-lock", packet("SELECT", settings.liveLease === false ? [] : [{ id: currentOwner.turnId }]))
     }
     if (sql.includes('SELECT profile."id"')) {
+      const explicitV3 = sql.includes(rootTaskHistoryExplicitObjectiveTurnPredicate("$8", "$9"))
       expect(values).toEqual([currentOwner.sessionId, currentOwner.userId, currentOwner.turnId, currentOwner.userId,
-        currentOwner.ownerId, currentOwner.leaseVersion, currentOwner.taskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])
+        currentOwner.ownerId, currentOwner.leaseVersion, currentOwner.taskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT),
+        ...(explicitV3 ? [EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS] : [])])
       for (const clause of [
-        'turn."source"=\'user\'', 'turn."executionMode"=\'canonical_task_graph\'', 'turn."input"->\'intent\'=$8::jsonb',
+        'turn."source"=\'user\'', 'turn."executionMode"=\'canonical_task_graph\'',
         'session."userId"=turn."userId"', 'turn."rootTaskId"=$7', 'turn."leaseOwnerId" = $5', 'turn."leaseVersion" = $6',
         'turn."sessionId"=$1 AND turn."userId"=$2 AND turn."id"=$3', 'turn."leaseExpiresAt" > clock_timestamp()',
         'root."id"=turn."rootTaskId" AND root."rootTaskId"=root."id"', 'root."sessionId"=session."id" AND root."turnId"=turn."id"',
@@ -152,7 +155,7 @@ function database(settings: Settings = {}) {
       ]) expect(sql).toContain(clause)
       const admitted = (settings.source ?? "user") === "user" && (settings.executionMode ?? "canonical_task_graph") === "canonical_task_graph"
         && (settings.sessionOwner ?? currentOwner.userId) === currentOwner.userId && (settings.root ?? currentOwner.rootTaskId) === currentOwner.rootTaskId
-        && tenant === currentOwner.userId && JSON.stringify(settings.planningIntent ?? OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT) === values[7]
+        && tenant === currentOwner.userId && (settings.nestedObjectiveIntentOnly ? explicitV3 : JSON.stringify(settings.planningIntent ?? OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT) === values[7])
         && (settings.sessionStatus ?? "running") === "running" && !settings.unresolvedPause && !settings.rootInterrupted
       return record("objective-consent", packet("SELECT", admitted ? [exactConsent()] : []))
     }
@@ -284,6 +287,16 @@ describe("first native Objective start build intent", () => {
       "native-start", "native-witness", "objective-consent", "explicit-generation", "native-start-anchor", "intent-write", "intent-readback", "commit"]
     const observed = order.map(stage => db.trace.indexOf(stage))
     expect(observed.every((index, i) => index >= 0 && (i === 0 || index > observed[i - 1]!))).toBe(true)
+  })
+
+  it("uses the shared nested-aware eligibility predicate before staging a nested-only v3 Objective", async () => {
+    const db = database({ nestedObjectiveIntentOnly: true })
+    await expect(db.append("explicit-v3")).resolves.toEqual({ id: "first-native-start" })
+    const consent = db.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('SELECT profile."id"'))
+    expect(consent?.[0]).toContain(rootTaskHistoryExplicitObjectiveTurnPredicate("$8", "$9"))
+    expect(consent?.[1]).toEqual([owner.sessionId, owner.userId, owner.turnId, owner.userId, owner.ownerId,
+      owner.leaseVersion, owner.taskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS])
+    expect(db.intents()).toHaveLength(1)
   })
 
   it.each([

@@ -49,7 +49,10 @@ import {
 import type { ValidatedRootTaskHistoryOutcome } from "./root-task-history.js"
 import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC,
+  authorizeRootTaskHistoryEligibleOwnerBuildPublication,
+  persistExplicitObjectiveRootTaskHistoryEligibleOwnerBuildIntent,
   readRootTaskHistoryEligibleOwnerBuildIntent,
+  verifyLockedRootTaskHistoryEligibleOwnerBuildIntent,
 } from "../../queue/root-task-history-eligible-owner-build-intent.js"
 import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME,
@@ -1240,6 +1243,25 @@ describePg("root task history objective snapshot PostgreSQL durability", () => {
     }
     expect(await read(valid)).toBe(true)
     expect(await read(nestedValid)).toBe(true)
+    const nativeStartEventId = `objective-snapshot-current-start-${fixture.turnId}`
+    const staged = await buildWitnessTransaction(pool!, fixture.userId, async client => {
+      const lock = await acquireRootTaskHistoryChronologyLock(client, fixture.userId)
+      const anchor = await readRootTaskHistoryOwnerBuildStartAnchor(client, fixture.scope, {
+        sessionId: fixture.sessionId, turnId: fixture.turnId, rootTaskId: fixture.rootTaskId, nativeStartEventId,
+      }, lock, "explicit-objective-v3")
+      if (!anchor) return undefined
+      return persistExplicitObjectiveRootTaskHistoryEligibleOwnerBuildIntent(client, fixture.scope, fixture.sessionId,
+        { kind: "bootstrap", expectedConsentVersion: 1 }, anchor)
+    })
+    expect(staged?.status).toBe("exact")
+    if (staged?.status !== "exact") throw new Error("nested_v3_persistence_not_exact")
+    const persistedProof = await buildWitnessTransaction(pool!, fixture.userId, async client => {
+      const observed = await readRootTaskHistoryEligibleOwnerBuildIntent(client, fixture.scope, staged.jobId)
+      return observed.status === "exact" && observed.sessionId === fixture.sessionId
+        && await verifyLockedRootTaskHistoryEligibleOwnerBuildIntent(client, fixture.scope, observed)
+        && await authorizeRootTaskHistoryEligibleOwnerBuildPublication(client, fixture.scope, observed)
+    })
+    expect(persistedProof).toBe(true)
     for (const candidate of invalid) expect(await read(candidate)).toBe(false)
   }, 30_000)
 })

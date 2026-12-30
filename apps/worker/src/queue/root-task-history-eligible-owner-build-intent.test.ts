@@ -51,7 +51,7 @@ const unavailable = { status: "unavailable" }
 const persistenceFailure = { code: "persistence_conflict" }
 
 type Row = Record<string, unknown>
-type Session = { userId: string; status: string; source: string; mode: string; intent: unknown }
+type Session = { userId: string; status: string; source: string; mode: string; intent: unknown; nestedIntentOnly?: boolean; duplicateIntent?: boolean }
 type Result = { command: string; rows: Row[]; rowCount: number }
 const packet = (rows: Row[] = [], command = "SELECT"): Result => ({ command, rows, rowCount: rows.length })
 const id = "agent-outbox-" + job.id
@@ -63,8 +63,9 @@ function openSession(changes: Partial<Session> = {}): Session {
     intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, ...changes }
 }
 
-function database() {
-  const sessions = new Map([[anchor, openSession()], [second, openSession()]])
+function database(settings: { nestedIntentOnly?: boolean } = {}) {
+  const nestedSession = openSession({ nestedIntentOnly: settings.nestedIntentOnly })
+  const sessions = new Map([[anchor, nestedSession], [second, nestedSession]])
   const outbox = new Map<string, Row>(), events = new Map<string, Row>()
   const sourceFacts = new Map<string, { turnId: string; rootTaskId: string; eventId: string }>()
   const stages: string[] = []
@@ -73,10 +74,13 @@ function database() {
     xid: ["17", "17"], alterResult: undefined as ((stage: string, result: Result) => Result) | undefined,
   }
   let snapshot: Map<string, Row> | undefined
-  function matchingPlanning(id: string, ownerId: unknown, planningJson: unknown) {
+  function matchingPlanning(id: string, ownerId: unknown, planningJson: unknown, explicitV3 = false) {
     const session = sessions.get(id)
+    const topLevel = session?.nestedIntentOnly !== true && JSON.stringify(session?.intent) === planningJson
+    const explicitShape = session?.duplicateIntent !== true && (topLevel || session?.nestedIntentOnly === true)
     return session && session.userId === ownerId && ownerId === state.tenant && !["aborted", "archived"].includes(session.status)
-      && session.source === "user" && session.mode === "canonical_task_graph" && JSON.stringify(session.intent) === planningJson
+      && session.source === "user" && session.mode === "canonical_task_graph"
+      && (explicitV3 ? explicitShape : topLevel)
         ? session : undefined
   }
   function finish(stage: string, result = packet()) {
@@ -126,25 +130,33 @@ function database() {
       expect(sql).toContain('session."userId"=$2 AND session."userId"=NULLIF(current_setting')
       expect(sql).toContain('session."status" NOT IN (\'aborted\', \'archived\')')
       expect(sql).toContain('turn."sessionId"=session."id" AND turn."userId"=session."userId"')
-      expect(sql).toContain('turn."source"=\'user\' AND turn."executionMode"=\'canonical_task_graph\'')
-      expect(sql).toContain('turn."input"->\'intent\'=$3::jsonb')
       expect(args[2]).toBe(JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT))
       if (sql.includes('FROM "agent_sessions" AS session')) {
         expect(sql).toContain('session."id"=$1')
         expect(sql).toContain("FOR SHARE OF session")
-        return finish("session", packet(matchingPlanning(String(args[0]), args[1], args[2])
+        const explicitV3 = sql.includes(rootTaskHistoryExplicitObjectiveTurnPredicate("$3", "$4"))
+        if (explicitV3) expect(args).toEqual([anchor, owner.userId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS])
+        else expect(sql).toContain('turn."input"->\'intent\'=$3::jsonb')
+        return finish("session", packet(matchingPlanning(String(args[0]), args[1], args[2], explicitV3)
           ? [{ id: args[0], userId: args[1] }] : []))
       }
       expect(sql).toContain('session."id"=intent."aggregateId"')
       expect(sql).toContain('intent."id"=$1')
       expect(sql).toContain('intent."topic"=$4')
       expect(sql).toContain("current_setting('transaction_isolation')='read committed'")
+      expect(sql).toContain(`intent."payload"->>'schemaVersion'=$6`)
+      expect(sql).toContain(`intent."payload"->>'schemaVersion' IS DISTINCT FROM $6`)
+      expect(sql).toContain(rootTaskHistoryExplicitObjectiveTurnPredicate("$3", "$7"))
+      expect(args).toHaveLength(7)
       const locked = sql.includes("FOR SHARE OF session")
       if (locked) expect(sql).toContain('AND session."id"=$5 FOR SHARE OF session')
+      else expect(sql).toContain("AND $5::text IS NULL")
       const row = outbox.get(String(args[0]))
+      const explicitV3 = row?.payload && typeof row.payload === "object" && !Array.isArray(row.payload)
+        && row.payload.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3
       return finish(locked ? "locked-read" : "read", packet(row?.topic === args[3] && state.isolation === "read committed"
         && (!locked || row?.aggregateId === args[4])
-        && matchingPlanning(String(row?.aggregateId), args[1], args[2]) ? [{ ...row, userId: args[1] }] : []))
+        && matchingPlanning(String(row?.aggregateId), args[1], args[2], explicitV3) ? [{ ...row, userId: args[1] }] : []))
     }
     if (sql.startsWith("SAVEPOINT")) {
       snapshot = new Map(outbox)
@@ -330,7 +342,8 @@ describe("private Session-anchored owner build intent", () => {
     expect(pool.connect).not.toHaveBeenCalled()
     expect(db.stages).toEqual(["read"])
     expect(db.query.mock.lastCall?.[1]).toEqual([id, owner.userId,
-      JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), TOPIC])
+      JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), TOPIC, null,
+      ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3, EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS])
   })
 
   it("rebinds the distinct explicit bootstrap without inferring a generation", async () => {
@@ -408,6 +421,25 @@ describe("private Session-anchored owner build intent", () => {
     await expect(persistV3(db.client, owner, anchor, intent, native)).resolves.toEqual({
       status: "exact", sessionId: anchor, jobId: expected.id, publication: "pending", replayed: true,
     })
+  })
+
+  it("persists, reads, and revalidates nested-only v3 while v2 remains top-level-only", async () => {
+    const db = database({ nestedIntentOnly: true })
+    const native = await trustedStartAnchor(db, anchor, "nested-v3-turn", "nested-v3-root", "nested-v3-start", true)
+    const expected = bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(owner, advance, native)
+    await expect(persistV3(db.client, owner, anchor, advance, native)).resolves.toMatchObject({ status: "exact", jobId: expected.id })
+    const restored = await read(db.client, owner, expected.id)
+    if (restored.status !== "exact") throw new Error("nested_v3_intent_readback_missing")
+    await expect(verifyLocked(db.client, owner, restored)).resolves.toBe(true)
+    await expect(authorizePublication(db.client, owner, restored)).resolves.toBe(true)
+    db.sessions.get(anchor)!.duplicateIntent = true
+    await expect(read(db.client, owner, expected.id)).resolves.toEqual(unavailable)
+
+    const v2 = database()
+    const v2Anchor = await trustedStartAnchor(v2, anchor, "nested-v2-turn", "nested-v2-root", "nested-v2-start")
+    v2.sessions.get(anchor)!.nestedIntentOnly = true
+    await expect(persist(v2.client, owner, anchor, advance, v2Anchor)).resolves.toEqual(unavailable)
+    expect(v2.outbox.size).toBe(0)
   })
 
   it("rejects a v3 source that disagrees with an otherwise valid same-owner row aggregate", async () => {
@@ -568,7 +600,8 @@ describe("locked revalidation of the original intent", () => {
     await expect(verifyLocked(db.client, owner, observed)).resolves.toBe(true)
     expect(db.stages.slice(-2)).toEqual(["read", "locked-read"])
     expect(db.query.mock.lastCall?.[1]).toEqual([id, owner.userId,
-      JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), TOPIC, anchor])
+      JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), TOPIC, anchor,
+      ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3, EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS])
   })
 
   it("denies a different same-owner planning anchor even if the row is otherwise valid", async () => {
