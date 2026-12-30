@@ -163,7 +163,7 @@ function safeChildResultBoundary(input: {
     && (verificationStatus === "failed" || verificationStatus === "unverified")) return "completed_result_not_verified"
   if (childStatus === "failed" && (resultStatus === "failed" || resultStatus === "missing") && input.structuredResultPresent === false
     && (verificationStatus === "unavailable" || verificationStatus === "unverified")) {
-    return "child_executor_failed_without_structured_result"
+    return "failed_without_structured_result"
   }
   return "undetermined"
 }
@@ -425,13 +425,13 @@ describe("Root budget disposable queue pause ownership", () => {
     }
     const childFailure = projectSafeTerminalSnapshot({ ...shared, childStatus: "failed", childEnvelopeStatus: "failed",
       childStructuredOutputFailureCategory: "result_shape_invalid" })
-    expect(childFailure).toContain("childBoundary=child_executor_failed_without_structured_result")
+    expect(childFailure).toContain("childBoundary=failed_without_structured_result")
     expect(childFailure).toContain("childEnvelope=failed/result_shape_invalid")
     expect(childFailure).toContain("childFields=finalText:no,structuredResult:no")
     expect(childFailure).toContain("childVerification=unverified/result_invalid:0p0f1u")
 
     expect(safeChildResultBoundary({ childStatus: "failed", resultStatus: null,
-      structuredResultPresent: false, verificationReport: null })).toBe("child_executor_failed_without_structured_result")
+      structuredResultPresent: false, verificationReport: null })).toBe("failed_without_structured_result")
 
     const verificationFailure = projectSafeTerminalSnapshot({ ...shared, childStatus: "failed",
       childFailure: "task_graph_verification_failed", childEnvelopeStatus: "completed",
