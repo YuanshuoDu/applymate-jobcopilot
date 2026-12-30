@@ -511,10 +511,12 @@ const SETTLED_TERMINAL_DIAGNOSTIC_MARKERS = [
 const SETTLED_RUNTIME_THROW_PREFIX = "REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROW_DIAGNOSTIC "
 const SETTLED_RUNTIME_THROW_STAGES = ["approved-fill-settled-terminal-claim", "approved-fill-settled-terminal-proof",
   "approved-fill-resume-terminal-step", "canonical-approved-application-submit-settled-resume", "canonical-turn-runtime",
-  "session-gate", "turn-engine", "turn-engine-terminal-commit", "turn-execution-loop", "turn-queue", "turn-queue-admission", "other", "missing"] as const
+  "session-gate", "turn-engine", "turn-engine-terminal-commit", "turn-engine-terminal-transaction", "turn-execution-loop", "turn-queue", "turn-queue-admission", "other", "missing"] as const
 const SETTLED_RUNTIME_THROW_CAUSES = ["persistence_conflict", "turn_execution_failed", "lease_lost", "session_pause_requested",
   "database_serialization", "database_deadlock", "database_connection", "database_unique_conflict", "database_permission",
   "turn_lease", "task_graph_verification", "other"] as const
+const SETTLED_RUNTIME_THROW_CONFLICTS = ["selected_job_finalization", "root_task_fence", "root_completion_cas", "turn_completion_cas",
+  "terminal_history", "event_outbox_identity", "unclassified"] as const
 const SETTLED_TERMINAL_ADMISSION_PHASES = ["special_owner", "special_hint", "special_source_fence", "special_session_lock", "special_turn_update",
   "special_root_bind", "special_proof_read", "special_wake_item", "special_wake_events", "special_dispatch_read", "special_dispatch_write",
   "special_commit", "special_rollback", "special_other", "candidate_owner", "candidate_task_link", "candidate_commit", "candidate_rollback",
@@ -549,10 +551,20 @@ function settledTerminalRuntimeThrowProjection(child: Child) {
   const records = child.lines.filter(line => line.startsWith(SETTLED_RUNTIME_THROW_PREFIX))
   if (records.length === 0) return { state: "missing" as const }
   if (records.length !== 1) return { state: "ambiguous" as const }
-  const match = /^stage=([a-z0-9-]+) cause=([a-z0-9_]+)$/.exec(records[0]!.slice(SETTLED_RUNTIME_THROW_PREFIX.length))
-  if (!match || !SETTLED_RUNTIME_THROW_STAGES.includes(match[1] as typeof SETTLED_RUNTIME_THROW_STAGES[number])
-    || !SETTLED_RUNTIME_THROW_CAUSES.includes(match[2] as typeof SETTLED_RUNTIME_THROW_CAUSES[number])) return { state: "invalid" as const }
-  return { state: "observed" as const, stage: match[1], cause: match[2] }
+  const value = records[0]!.slice(SETTLED_RUNTIME_THROW_PREFIX.length)
+  const match = /^stage=([a-z0-9-]+) cause=([a-z0-9_]+)$/.exec(value)
+  if (match) {
+    if (!SETTLED_RUNTIME_THROW_STAGES.includes(match[1] as typeof SETTLED_RUNTIME_THROW_STAGES[number])
+      || !SETTLED_RUNTIME_THROW_CAUSES.includes(match[2] as typeof SETTLED_RUNTIME_THROW_CAUSES[number])
+      || (match[1] === "turn-engine-terminal-transaction" && match[2] === "persistence_conflict")) return { state: "invalid" as const }
+    return { state: "observed" as const, stage: match[1], cause: match[2] }
+  }
+  const conflictMatch = /^stage=([a-z0-9-]+) cause=([a-z0-9_]+) conflict=([a-z0-9_]+)$/.exec(value)
+  if (!conflictMatch || conflictMatch[1] !== "turn-engine-terminal-transaction" || conflictMatch[2] !== "persistence_conflict"
+    || !SETTLED_RUNTIME_THROW_CONFLICTS.includes(conflictMatch[3] as typeof SETTLED_RUNTIME_THROW_CONFLICTS[number])) {
+    return { state: "invalid" as const }
+  }
+  return { state: "observed" as const, stage: conflictMatch[1], cause: conflictMatch[2], conflict: conflictMatch[3] }
 }
 
 const SETTLED_TERMINAL_DIAGNOSTIC_ENUMS = {
@@ -663,6 +675,18 @@ describe("settled terminal acknowledgement diagnostics", () => {
     const prefix = SETTLED_RUNTIME_THROW_PREFIX
     expect(settledTerminalRuntimeThrowProjection({ lines: [prefix + "stage=approved-fill-settled-terminal-claim cause=database_deadlock"] } as unknown as Child))
       .toEqual({ state: "observed", stage: "approved-fill-settled-terminal-claim", cause: "database_deadlock" })
+    expect(settledTerminalRuntimeThrowProjection({ lines: [prefix + "stage=turn-engine-terminal-transaction cause=persistence_conflict conflict=terminal_history"] } as unknown as Child))
+      .toEqual({ state: "observed", stage: "turn-engine-terminal-transaction", cause: "persistence_conflict", conflict: "terminal_history" })
+    expect(settledTerminalRuntimeThrowProjection({ lines: [prefix + "stage=turn-engine-terminal-transaction cause=persistence_conflict"] } as unknown as Child))
+      .toEqual({ state: "invalid" })
+    expect(settledTerminalRuntimeThrowProjection({ lines: [prefix + "stage=approved-fill-settled-terminal-claim cause=persistence_conflict conflict=terminal_history"] } as unknown as Child))
+      .toEqual({ state: "invalid" })
+    expect(settledTerminalRuntimeThrowProjection({ lines: [prefix + "stage=turn-engine-terminal-transaction cause=database_deadlock conflict=terminal_history"] } as unknown as Child))
+      .toEqual({ state: "invalid" })
+    expect(settledTerminalRuntimeThrowProjection({ lines: [prefix + "stage=turn-engine-terminal-transaction cause=persistence_conflict conflict=private_exception"] } as unknown as Child))
+      .toEqual({ state: "invalid" })
+    expect(settledTerminalRuntimeThrowProjection({ lines: [prefix + "stage=turn-engine-terminal-transaction cause=persistence_conflict conflict=terminal_history extra=private"] } as unknown as Child))
+      .toEqual({ state: "invalid" })
     expect(settledTerminalRuntimeThrowProjection({ lines: [prefix + "stage=other cause=private_exception"] } as unknown as Child)).toEqual({ state: "invalid" })
     expect(settledTerminalRuntimeThrowProjection({ lines: [prefix + "stage=other cause=other", prefix + "stage=other cause=other"] } as unknown as Child))
       .toEqual({ state: "ambiguous" })
