@@ -337,7 +337,7 @@ describe("approved Fill atomic terminal Step", () => {
     if ("pendingStop" in options) {
       const stopFence = test.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('FROM "agent_outbox"'))
       expect(stopFence?.[1]).toEqual([proof.turnId, proof.sessionId, proof.userId, proof.rootTaskId, payload.ownerId,
-        proof.turnLeaseVersion, `agent-task-graph-stop:${proof.sessionId}:${proof.turnId}`])
+        proof.turnLeaseVersion, `agent-task-graph-stop:${proof.sessionId}:${proof.turnId}`, false])
     }
   })
 
