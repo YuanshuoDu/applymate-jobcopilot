@@ -152,8 +152,9 @@ function database(settings: { nestedIntentOnly?: boolean } = {}) {
       if (locked) expect(sql).toContain('AND session."id"=$5 FOR SHARE OF session')
       else expect(sql).toContain("AND $5::text IS NULL")
       const row = outbox.get(String(args[0]))
-      const explicitV3 = row?.payload && typeof row.payload === "object" && !Array.isArray(row.payload)
-        && row.payload.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3
+      const payload = row?.payload && typeof row.payload === "object" && !Array.isArray(row.payload)
+        ? row.payload as Record<string, unknown> : null
+      const explicitV3 = payload?.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3
       return finish(locked ? "locked-read" : "read", packet(row?.topic === args[3] && state.isolation === "read committed"
         && (!locked || row?.aggregateId === args[4])
         && matchingPlanning(String(row?.aggregateId), args[1], args[2], explicitV3) ? [{ ...row, userId: args[1] }] : []))
