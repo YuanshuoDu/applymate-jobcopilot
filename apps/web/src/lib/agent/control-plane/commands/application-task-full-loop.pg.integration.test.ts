@@ -509,6 +509,10 @@ const SETTLED_TERMINAL_DIAGNOSTIC_MARKERS = [
   "REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROWN", "REVIEWED_MULTIPART_TERMINAL_COMMITTED_ACK_HELD",
 ] as const
 const SETTLED_RUNTIME_THROW_PREFIX = "REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROW_DIAGNOSTIC "
+const SETTLED_GUARD_PREFIX = "REVIEWED_MULTIPART_TERMINAL_GUARD_DIAGNOSTIC "
+const SETTLED_GUARD_LEAVES = ["signal_abort", "proof_mismatch", "graph_rejection", "fill_graph_mismatch", "summary_copy_mismatch_by_elimination",
+  "preproof_or_signal", "preproof_or_admission"] as const
+const SETTLED_GUARD_CHECKS = ["none", "rejected", "missing_binding", "fill_mismatch", "fill_match"] as const
 const SETTLED_RUNTIME_THROW_STAGES = ["approved-fill-settled-terminal-claim", "approved-fill-settled-terminal-proof",
   "approved-fill-resume-terminal-step", "canonical-approved-application-submit-settled-resume", "canonical-turn-runtime",
   "session-gate", "turn-engine", "turn-engine-terminal-commit", "turn-engine-terminal-transaction", "turn-execution-loop", "turn-queue", "turn-queue-admission", "other", "missing"] as const
@@ -565,6 +569,24 @@ function settledTerminalRuntimeThrowProjection(child: Child) {
     return { state: "invalid" as const }
   }
   return { state: "observed" as const, stage: conflictMatch[1], cause: conflictMatch[2], conflict: conflictMatch[3] }
+}
+
+function settledTerminalGuardProjection(child: Child) {
+  const records = child.lines.filter(line => line.startsWith(SETTLED_GUARD_PREFIX))
+  if (records.length === 0) return { state: "missing" as const }
+  if (records.length !== 1) return { state: "ambiguous" as const }
+  const match = /^leaf=([a-z_]+) terminalCheck=([a-z_]+) proofHints=([012]) signalAborted=(true|false)$/.exec(records[0]!.slice(SETTLED_GUARD_PREFIX.length))
+  if (!match || !SETTLED_GUARD_LEAVES.includes(match[1] as typeof SETTLED_GUARD_LEAVES[number])
+    || !SETTLED_GUARD_CHECKS.includes(match[2] as typeof SETTLED_GUARD_CHECKS[number])) return { state: "invalid" as const }
+  const [, leaf, terminalCheck, proofHints, signal] = match, signalAborted = signal === "true", hintCount = Number(proofHints)
+  const valid = (terminalCheck === "none" || hintCount === 2) && (leaf === "proof_mismatch" ? terminalCheck === "none" && hintCount === 2
+    : leaf === "graph_rejection" ? (terminalCheck === "rejected" || terminalCheck === "missing_binding") && !signalAborted
+      : leaf === "fill_graph_mismatch" ? terminalCheck === "fill_mismatch" && !signalAborted
+        : leaf === "summary_copy_mismatch_by_elimination" ? terminalCheck === "fill_match" && !signalAborted
+          : leaf === "signal_abort" ? signalAborted && terminalCheck !== "none" && terminalCheck !== "threw"
+          : leaf === "preproof_or_signal" ? terminalCheck === "none" && hintCount === 1 && signalAborted
+              : leaf === "preproof_or_admission" ? terminalCheck === "none" && hintCount === 1 && !signalAborted : false)
+  return valid ? { state: "observed" as const, leaf, terminalCheck, proofHints: hintCount, signalAborted } : { state: "invalid" as const }
 }
 
 const SETTLED_TERMINAL_DIAGNOSTIC_ENUMS = {
@@ -691,6 +713,34 @@ describe("settled terminal acknowledgement diagnostics", () => {
     expect(settledTerminalRuntimeThrowProjection({ lines: [prefix + "stage=other cause=other", prefix + "stage=other cause=other"] } as unknown as Child))
       .toEqual({ state: "ambiguous" })
     expect(settledTerminalRuntimeThrowProjection({ lines: [] } as unknown as Child)).toEqual({ state: "missing" })
+  })
+
+  it("projects a closed guard leaf and marks summary-copy attribution as inferential", () => {
+    const line = (value: string) => SETTLED_GUARD_PREFIX + value
+    expect(settledTerminalGuardProjection({ lines: [line("leaf=summary_copy_mismatch_by_elimination terminalCheck=fill_match proofHints=2 signalAborted=false")] } as unknown as Child))
+      .toEqual({ state: "observed", leaf: "summary_copy_mismatch_by_elimination", terminalCheck: "fill_match", proofHints: 2, signalAborted: false })
+    expect(settledTerminalGuardProjection({ lines: [line("leaf=proof_mismatch terminalCheck=none proofHints=2 signalAborted=false")] } as unknown as Child))
+      .toEqual({ state: "observed", leaf: "proof_mismatch", terminalCheck: "none", proofHints: 2, signalAborted: false })
+    expect(settledTerminalGuardProjection({ lines: [line("leaf=graph_rejection terminalCheck=rejected proofHints=2 signalAborted=false")] } as unknown as Child))
+      .toEqual({ state: "observed", leaf: "graph_rejection", terminalCheck: "rejected", proofHints: 2, signalAborted: false })
+    expect(settledTerminalGuardProjection({ lines: [line("leaf=fill_graph_mismatch terminalCheck=fill_mismatch proofHints=2 signalAborted=false")] } as unknown as Child))
+      .toEqual({ state: "observed", leaf: "fill_graph_mismatch", terminalCheck: "fill_mismatch", proofHints: 2, signalAborted: false })
+    expect(settledTerminalGuardProjection({ lines: [line("leaf=summary_copy_mismatch_by_elimination terminalCheck=fill_match proofHints=2 signalAborted=false extra=private")] } as unknown as Child))
+      .toEqual({ state: "invalid" })
+    expect(settledTerminalGuardProjection({ lines: [line("leaf=private terminalCheck=fill_match proofHints=2 signalAborted=false")] } as unknown as Child))
+      .toEqual({ state: "invalid" })
+    expect(settledTerminalGuardProjection({ lines: [line("leaf=proof_mismatch terminalCheck=none proofHints=1 signalAborted=false")] } as unknown as Child))
+      .toEqual({ state: "invalid" })
+    expect(settledTerminalGuardProjection({ lines: [line("leaf=preproof_or_admission terminalCheck=none proofHints=1 signalAborted=false")] } as unknown as Child))
+      .toEqual({ state: "observed", leaf: "preproof_or_admission", terminalCheck: "none", proofHints: 1, signalAborted: false })
+    expect(settledTerminalGuardProjection({ lines: [line("leaf=preproof_or_admission terminalCheck=none proofHints=0 signalAborted=false")] } as unknown as Child))
+      .toEqual({ state: "invalid" })
+    expect(settledTerminalGuardProjection({ lines: [line("leaf=summary_copy_mismatch_by_elimination terminalCheck=fill_match proofHints=0 signalAborted=false")] } as unknown as Child))
+      .toEqual({ state: "invalid" })
+    expect(settledTerminalGuardProjection({ lines: [line("leaf=unclassified terminalCheck=none proofHints=0 signalAborted=false")] } as unknown as Child))
+      .toEqual({ state: "invalid" })
+    expect(settledTerminalGuardProjection({ lines: [line("leaf=graph_rejection terminalCheck=rejected proofHints=2 signalAborted=false"), line("leaf=graph_rejection terminalCheck=rejected proofHints=2 signalAborted=false")] } as unknown as Child))
+      .toEqual({ state: "ambiguous" })
   })
 
   it("projects only allowlisted queue and durable states, bounded counts, and booleans", () => {
@@ -4153,6 +4203,7 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
         return { ...settledTerminalFailureProjection({ markers: settledTerminalDiagnostic(submitWorker), queue, snapshot }),
           admission: settledTerminalAdmissionDiagnostic(submitWorker),
           runtimeThrow: settledTerminalRuntimeThrowProjection(submitWorker),
+          guard: settledTerminalGuardProjection(submitWorker),
           runtimeObservation: multipartRuntimeObservationProjection(submitWorker.runtimeObservationLines) }
       }
       submitWorkerCommands.write(`arm-reviewed-settled-terminal ${fillTurnId}\n`)
