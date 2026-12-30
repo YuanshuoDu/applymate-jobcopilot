@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto"
+import { randomUUID } from "node:crypto"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { createRequire } from "node:module"
 import { fileURLToPath } from "node:url"
@@ -312,7 +312,7 @@ async function agendaStartProofDiagnostic(pool: Pool, facts: QueueFailureFacts):
     const eventTypeCategory = (value: unknown) => {
       const exact = safeCategory(value, allowed)
       if (exact !== "other" || typeof value !== "string") return exact
-      if (value.startsWith("agent.")) return `agent_other_${createHash("sha256").update(value, "utf8").digest("hex").slice(0, 12)}`
+      if (value.startsWith("agent.")) return "agent_other"
       const prefix = ["turn", "session", "step", "item", "input", "task", "tool_call", "tool_result", "tool", "model", "cognitive",
         "approval", "question", "external_action", "agent", "subagent", "objective", "task_graph", "job", "user", "assistant", "provider",
         "message", "response", "usage", "dispatch", "outbox", "execution", "runtime", "worker", "event", "history", "control", "browser",
@@ -440,6 +440,7 @@ type QueueFailureFacts = Readonly<{
   steerClientMessageId: string; stateLoad: string; runtimeFailure: string; rootStage: "plan" | "execute_child" | "final" | "done"
   runtimeFailureStage: string; runtimeFailureLocation: string; runtimeHelperFailure: string; agendaResumeReject: string; scoutProgress: string
   modelCalls: number; childModelCalls: number; oldStepModelCalls: number; modelStartGateReached: boolean
+  agendaReceiptAccepted: boolean; agendaReceiptRejected: boolean
   retirementUpdates: number; lostAcknowledgements: number; steerAccepted: boolean; plannedTask: boolean
   scoutVerified: boolean; waitReady: boolean; successorSawSteer: boolean
 }>
@@ -475,12 +476,8 @@ function safeRuntimeFailureLocation(error: unknown): string {
   const stack = error instanceof Error ? error.stack : undefined
   if (typeof stack !== "string") return "missing"
   const frame = stack.split("\n").find(line => /[/\\]src[/\\]runtime[/\\]/.test(line) && !line.includes(".test."))
-  const match = frame && /[/\\]([a-z0-9-]+)\.ts:(\d+)(?::\d+)?/i.exec(frame)
-  const module = match?.[1]
-  const line = Number(match?.[2])
-  if (!module || !(RUNTIME_FAILURE_MODULES as readonly string[]).includes(module)
-    || !Number.isSafeInteger(line) || line < 1 || line > 9999) return frame ? "other" : "missing"
-  return `${module}_line_${line}`
+  const module = frame && /[/\\]([a-z0-9-]+)\.ts(?::\d+)?/i.exec(frame)?.[1]
+  return module && (RUNTIME_FAILURE_MODULES as readonly string[]).includes(module) ? module : frame ? "other" : "missing"
 }
 const TURN_ENGINE_HELPER_FAILURES: Readonly<Record<string, string>> = {
   "Pre-agenda retirement is inconsistent": "retirement_receipt_invalid",
@@ -594,9 +591,7 @@ async function scoutFailureProjection(pool: Pool, input: Readonly<{
     const databaseError = record(error)
     const databaseCode = databaseError?.code == null ? "missing" : safeCategory(databaseError.code,
       ["42601", "42703", "42P01", "42804", "42883", "22P02", "23505", "40001", "40P01", "08006"])
-    const position = Number(databaseError?.position)
-    const databasePosition = Number.isSafeInteger(position) && position > 0 && position <= 9999 ? position : "unknown"
-    return `scout_capture_unavailable_manager_${managerStatus}_manager_failure_${managerFailure}_db_${databaseCode}_position_${databasePosition}`
+    return `scout_capture_unavailable_manager_${managerStatus}_manager_failure_${managerFailure}_db_${databaseCode}`
   }
 }
 
@@ -683,6 +678,7 @@ async function queueFailureDiagnostic(pool: Pool, facts: QueueFailureFacts, resu
     + `_runtime_stage_${safeCategory(facts.runtimeFailureStage, [...RUNTIME_FAILURE_MODULES, "none", "missing", "other"])}_result_${result ? safeQueueResultCategory(result) : "rejected"}_${durable}`
     + `_runtime_location_${facts.runtimeFailureLocation}`
     + `_agenda_rejection_${safeCategory(facts.agendaResumeReject, AGENDA_RESUME_REJECTIONS)}`
+    + `_agenda_receipt_accepted_${yesNo(facts.agendaReceiptAccepted)}_agenda_receipt_rejected_${yesNo(facts.agendaReceiptRejected)}`
     + `_start_proof_at_reject_${firstAgendaStartProof}_final_${agendaStartProof}`
 }
 async function expireSyntheticAgendaLeases(
@@ -961,6 +957,7 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     let scoutVerified = false, waitReady = false
     let queueStateLoad = "not_called", queueRuntimeFailure = "none", queueRuntimeFailureStage = "none", queueRuntimeFailureLocation = "none"
     let queueAgendaResumeReject = "not_observed", queueAgendaStartProofAtReject: Promise<string> | undefined
+    let queueAgendaReceiptAccepted = false, queueAgendaReceiptRejected = false
     let queueRuntimeHelperFailure = "none", scoutProgress = "not_captured", modelStartGateReached = false
     let rootStage: "plan" | "execute_child" | "final" | "done" = "plan"
     let plannedTaskId: string | undefined
@@ -970,6 +967,7 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
       runtimeFailureLocation: queueRuntimeFailureLocation, agendaResumeReject: queueAgendaResumeReject,
       runtimeHelperFailure: queueRuntimeHelperFailure, scoutProgress, rootStage,
       modelCalls, childModelCalls, oldStepModelCalls, modelStartGateReached, retirementUpdates: ack.updates(),
+      agendaReceiptAccepted: queueAgendaReceiptAccepted, agendaReceiptRejected: queueAgendaReceiptRejected,
       lostAcknowledgements: ack.lostAcknowledgements(), steerAccepted, plannedTask: plannedTaskId !== undefined,
       scoutVerified, waitReady, successorSawSteer })
     const childExecutor = createProductionChildExecutor({ pool, authorizeUsage: async () => ({ outputReservationRequired: false,
@@ -1088,9 +1086,11 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
           const state = await loadCanonicalTurnState(statePool, stateLease, stateNow, { ...stateOptions,
             onAgendaResumeRejected: reason => {
               queueAgendaResumeReject = reason
+              queueAgendaReceiptRejected = true
               if (reason === "successor_start_missing") queueAgendaStartProofAtReject ??= agendaStartProofDiagnostic(pool, failureFacts())
             } })
           queueStateLoad = "loaded"
+          queueAgendaReceiptAccepted = state.cognitiveAgendaReceipt !== undefined
           return state
         } catch (error: unknown) {
           queueStateLoad = `rejected_${resumedFailureCategory(error)}`

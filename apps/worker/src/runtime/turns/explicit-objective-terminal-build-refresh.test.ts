@@ -67,7 +67,7 @@ describe("explicit Objective terminal build refresh", () => {
     expect(assertChronology).toHaveBeenCalled()
     expect(readAnchor).toHaveBeenCalledWith(db.client, { userId: owner.userId }, {
       sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId, nativeStartEventId: event.id,
-    }, lock)
+    }, lock, "explicit-objective-v3")
     expect(persistIntent).toHaveBeenCalledWith(db.client, { userId: owner.userId }, owner.sessionId,
       { kind: "advance", expectedConsentVersion: 7, expectedSourceGeneration: "12" }, anchor)
   })

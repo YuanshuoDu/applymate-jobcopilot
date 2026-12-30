@@ -9,6 +9,7 @@ import type { RootTaskHistoryEligibleOwnerBuildIntent } from "../runtime/context
 import { isEligibleHistoryIdentifier } from "../runtime/context/root-task-history-eligible-run-insert.js"
 import { OPEN_SESSION } from "../runtime/session-gate.js"
 import { TurnEngineError } from "../runtime/turns/turn-engine-output.js"
+import { EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS, rootTaskHistoryExplicitObjectiveTurnPredicate } from "../runtime/context/root-task-history-origin.js"
 import {
   bindRootTaskHistoryEligibleOwnerBuildJob, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME,
   restoreRootTaskHistoryEligibleOwnerBuildIntentBinding,
@@ -20,7 +21,8 @@ import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3,
 } from "./root-task-history-eligible-owner-build-job-wire.js"
 import {
-  isTrustedRootTaskHistoryOwnerBuildStartAnchorFor, parseRootTaskHistoryOwnerBuildStartAnchorIdentity,
+  isTrustedExplicitObjectiveV3RootTaskHistoryOwnerBuildStartAnchorFor, isTrustedRootTaskHistoryOwnerBuildStartAnchorFor,
+  parseRootTaskHistoryOwnerBuildStartAnchorIdentity,
   readRootTaskHistoryOwnerBuildStartAnchor, type RootTaskHistoryOwnerBuildStartAnchor,
   type RootTaskHistoryOwnerBuildStartAnchorIdentity,
 } from "./root-task-history-owner-build-start-anchor.js"
@@ -30,12 +32,10 @@ const TOPIC = ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_INTENT_TOPIC
 const JOB_ID_PREFIX = ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_QUEUE_NAME + "-"
 const PLANNING_INTENT = JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)
 const TENANT = `NULLIF(current_setting('app.user_id', true), '')`
-const PLANNING_SESSION = `${OPEN_SESSION} AND EXISTS (
-  SELECT 1 FROM "agent_turns" AS turn
-  WHERE turn."sessionId"=session."id" AND turn."userId"=session."userId"
-    AND turn."source"='user' AND turn."executionMode"='canonical_task_graph'
-    AND turn."input"->'intent'=$3::jsonb
-)`
+function planningSession(intentPredicate: string): string {
+  return `${OPEN_SESSION} AND EXISTS (SELECT 1 FROM "agent_turns" AS turn
+    WHERE turn."sessionId"=session."id" AND turn."userId"=session."userId" AND ${intentPredicate})`
+}
 const SAVEPOINT = "root_task_history_owner_build_intent"
 const activeWrites = new WeakSet<Queryable>()
 const UNAVAILABLE = Object.freeze({ status: "unavailable" as const })
@@ -56,13 +56,10 @@ type ReadIntent = typeof UNAVAILABLE | Readonly<{
 function conflict(): TurnEngineError {
   return new TurnEngineError("persistence_conflict", "Root task history owner build intent could not be verified.")
 }
-
 function canonicalId(value: unknown): value is string {
   return isEligibleHistoryIdentifier(value) && Buffer.from(value, "utf8").toString("utf8") === value
 }
-
 function rowId(jobId: string): string { return "agent-outbox-" + jobId }
-
 function idempotencyKey(jobId: string, sessionId: string): string {
   // The row ID deduplicates all Sessions; the key also seals the original anchor.
   return TOPIC + ":" + createHash("sha256").update(JSON.stringify([jobId, sessionId])).digest("hex")
@@ -87,11 +84,12 @@ async function currentTenant(client: Queryable, userId: string): Promise<boolean
 }
 
 async function approvedSession(client: Queryable, binding: BuildBinding, sessionId: string,
-  anchor?: RootTaskHistoryOwnerBuildStartAnchor): Promise<boolean> {
+  anchor?: RootTaskHistoryOwnerBuildStartAnchor, explicitObjectiveV3 = binding.data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3): Promise<boolean> {
   const { userId, expectedConsentVersion } = binding.data
   const lock = await acquireRootTaskHistoryChronologyLock(client, userId)
   await assertRootTaskHistoryChronologyTransaction(client, userId, lock)
-  if (anchor && (anchor.sessionId !== sessionId || !isTrustedRootTaskHistoryOwnerBuildStartAnchorFor(client, userId, anchor, lock))) return false
+  if (anchor && (anchor.sessionId !== sessionId || !isTrustedRootTaskHistoryOwnerBuildStartAnchorFor(client, userId, anchor, lock)
+    || explicitObjectiveV3 && !isTrustedExplicitObjectiveV3RootTaskHistoryOwnerBuildStartAnchorFor(client, userId, anchor, lock))) return false
   await client.query("SELECT pg_advisory_xact_lock(hashtextextended('applymate:agent-task-history-memory:' || $1::text, 0))", [userId])
   const consent = await client.query<Row>(`SELECT "id","agentTaskHistoryMemoryEnabled","agentTaskHistoryMemoryConsentVersion"
     FROM "User" WHERE "id"=$1 AND "id"=${TENANT}`, [userId])
@@ -100,24 +98,30 @@ async function approvedSession(client: Queryable, binding: BuildBinding, session
   if (owner?.id !== userId || owner.agentTaskHistoryMemoryEnabled !== true
     || owner.agentTaskHistoryMemoryConsentVersion !== expectedConsentVersion) return false
 
+  const intentPredicate = explicitObjectiveV3 ? rootTaskHistoryExplicitObjectiveTurnPredicate("$3", "$4")
+    : `turn."source"='user' AND turn."executionMode"='canonical_task_graph' AND turn."input"->'intent'=$3::jsonb`
   const result = await client.query<Row>(`SELECT session."id",session."userId" FROM "agent_sessions" AS session
-    WHERE session."id"=$1 AND session."userId"=$2 AND session."userId"=${TENANT} AND ${PLANNING_SESSION}
-    FOR SHARE OF session`, [sessionId, userId, PLANNING_INTENT])
+    WHERE session."id"=$1 AND session."userId"=$2 AND session."userId"=${TENANT} AND ${planningSession(intentPredicate)}
+    FOR SHARE OF session`, [sessionId, userId, PLANNING_INTENT, ...(explicitObjectiveV3 ? [EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS] : [])])
   if (result.rowCount !== result.rows.length || result.rows.length > 1) throw conflict()
   return result.rows[0]?.id === sessionId && result.rows[0]?.userId === userId
 }
 
 async function readStoredIntent(client: Queryable, userId: string, jobId: string,
   lockedSessionId?: string): Promise<StoredIntent | undefined> {
-  const values = [rowId(jobId), userId, PLANNING_INTENT, TOPIC]
-  if (lockedSessionId !== undefined) values.push(lockedSessionId)
-  const sessionFence = lockedSessionId === undefined ? "" : 'AND session."id"=$5 FOR SHARE OF session'
+  const values = [rowId(jobId), userId, PLANNING_INTENT, TOPIC, lockedSessionId ?? null,
+    ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3, EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS]
+  const sessionFence = lockedSessionId === undefined ? "AND $5::text IS NULL" : 'AND session."id"=$5 FOR SHARE OF session'
+  const v3Intent = rootTaskHistoryExplicitObjectiveTurnPredicate("$3", "$7")
+  const intentPredicate = `(intent."payload"->>'schemaVersion'=$6 AND ${v3Intent}
+    OR intent."payload"->>'schemaVersion' IS DISTINCT FROM $6 AND turn."source"='user'
+      AND turn."executionMode"='canonical_task_graph' AND turn."input"->'intent'=$3::jsonb)`
   const result = await client.query<Row>(`SELECT intent."id",intent."topic",intent."aggregateId",intent."idempotencyKey",
     intent."payload",intent."publishedAt" IS NOT NULL AS "published",session."userId"
     FROM "agent_outbox" AS intent JOIN "agent_sessions" AS session ON session."id"=intent."aggregateId"
     WHERE intent."id"=$1 AND session."userId"=$2 AND session."userId"=${TENANT}
       AND current_setting('transaction_isolation')='read committed'
-      AND ${PLANNING_SESSION} AND intent."topic"=$4 ${sessionFence}`, values)
+      AND ${planningSession(intentPredicate)} AND intent."topic"=$4 ${sessionFence}`, values)
   if (result.rowCount !== result.rows.length || result.rows.length > 1) throw conflict()
   const row = result.rows[0]
   if (!row || row.id !== rowId(jobId) || row.topic !== TOPIC || row.userId !== userId || !canonicalId(row.aggregateId)
@@ -152,12 +156,13 @@ async function writeIntent(client: Queryable, binding: BuildBinding, sessionId: 
 }
 
 async function persistBinding(client: Queryable, binding: BuildBinding | undefined, sessionId: string,
-  anchor?: RootTaskHistoryOwnerBuildStartAnchor): Promise<IntentReceipt> {
+  anchor?: RootTaskHistoryOwnerBuildStartAnchor, explicitObjectiveV3 = false): Promise<IntentReceipt> {
   if (!binding) return UNAVAILABLE
   if (activeWrites.has(client)) throw conflict()
   activeWrites.add(client)
   try {
-    if (!await currentTenant(client, binding.data.userId) || !await approvedSession(client, binding, sessionId, anchor)) return UNAVAILABLE
+    if (!await currentTenant(client, binding.data.userId)
+      || !await approvedSession(client, binding, sessionId, anchor, explicitObjectiveV3)) return UNAVAILABLE
     return await writeIntent(client, binding, sessionId)
   } finally { activeWrites.delete(client) }
 }
@@ -175,7 +180,7 @@ export async function persistExplicitObjectiveRootTaskHistoryEligibleOwnerBuildI
   sessionId: string, intent: RootTaskHistoryEligibleOwnerBuildIntent,
   anchor: RootTaskHistoryOwnerBuildStartAnchor): Promise<IntentReceipt> {
   if (!canonicalId(sessionId) || !anchor || anchor.sessionId !== sessionId) return UNAVAILABLE
-  return persistBinding(client, bind(scope, intent, anchor, true), sessionId, anchor)
+  return persistBinding(client, bind(scope, intent, anchor, true), sessionId, anchor, true)
 }
 
 async function readIntent(client: Queryable, scope: TenantScope, jobId: string, lockedSessionId?: string): Promise<ReadIntent> {
@@ -216,7 +221,8 @@ export async function verifyLockedRootTaskHistoryEligibleOwnerBuildIntent(client
   const anchor = await readRootTaskHistoryOwnerBuildStartAnchor(client, scope, {
     sessionId, turnId: expectedAnchor.turnId, rootTaskId: expectedAnchor.rootTaskId,
     nativeStartEventId: expectedAnchor.nativeStartEventId,
-  }, lock)
+  }, lock, binding.data.schemaVersion === ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3
+    ? "explicit-objective-v3" : undefined)
   const actual = anchor && parseRootTaskHistoryOwnerBuildStartAnchorIdentity({
     sessionId: anchor.sessionId, turnId: anchor.turnId, rootTaskId: anchor.rootTaskId,
     nativeStartEventId: anchor.nativeStartEventId, nativeStartEventIdempotencyKey: anchor.nativeStartEventIdempotencyKey,

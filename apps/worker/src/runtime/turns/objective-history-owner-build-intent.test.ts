@@ -8,6 +8,7 @@ import {
   ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2,
 } from "../../queue/root-task-history-eligible-owner-build-job.js"
 import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } from "../../queue/root-task-history-eligible-owner-build-job-wire.js"
+import { EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS, rootTaskHistoryExplicitObjectiveTurnPredicate } from "../context/root-task-history-origin.js"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
 import { SESSION_WORK_ADMISSION } from "../session-gate.js"
 import { objectiveHistoryRuntimeOptions, prepareNativeRootStart, type ObjectiveHistoryBuildIntentMode } from "./objective-history-owner-build-intent.js"
@@ -18,6 +19,19 @@ const owner: TurnExecutionOwnerFence = { kind: "turn", userId: "user-1", session
   taskId: "root-1", rootTaskId: "root-1", ownerId: "worker-1", leaseVersion: 3, leaseExpiresAt: new Date("2026-12-01T00:01:00Z") }
 const highGeneration = "9007199254740993"
 const savepoint = "objective_history_owner_build_intent"
+const FIXED_TRACE_PHASES = new Set([
+  "begin", "commit", "rollback", `save:${savepoint}`, `undo:${savepoint}`, `release:${savepoint}`,
+  "unconfirmed-rollback", "unconfirmed-release", "tenant", "consent-lock", "generation-consent-lock", "chronology", "xid",
+  "native-start-anchor", "intent-session-lock", "native-session-lock", "native-turn-lock", "objective-consent",
+  "explicit-generation", "generation", "intent-tenant", "intent-consent", "intent-readback", "native-start", "native-witness", "intent-write",
+])
+function fixedTracePhases(db: ReturnType<typeof database>): string {
+  if (db.trace.length > 64) throw new Error("objective_history_trace_overflow")
+  return db.trace.map(phase => FIXED_TRACE_PHASES.has(phase) ? phase : "other").join(" > ")
+}
+function fixedV3Diagnostic(db: ReturnType<typeof database>): string {
+  return db.v3Diagnostic()
+}
 type Row = Record<string, unknown>
 type Packet = { command: string; rows: Row[]; rowCount: number }
 const packet = (command: string, rows: Row[] = [], rowCount = rows.length): Packet => ({ command, rows, rowCount })
@@ -30,6 +44,7 @@ type Settings = {
   unresolvedPause?: boolean
   executionMode?: string
   planningIntent?: unknown
+  nestedObjectiveIntentOnly?: boolean
   liveLease?: boolean
   sameTransactionTenant?: string
   consentEnabled?: boolean
@@ -120,8 +135,10 @@ function database(settings: Settings = {}) {
     }
     if (sql.includes("pg_current_xact_id")) return record("xid", packet("SELECT", [{ xid8: "701" }]))
     if (sql.includes('FOR SHARE OF session,turn,root')) {
+      const explicitV3 = sql.includes(rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6"))
       expect(values).toEqual([currentOwner.sessionId, currentOwner.userId, currentOwner.turnId,
-        currentOwner.rootTaskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])
+        currentOwner.rootTaskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT),
+        ...(explicitV3 ? [EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS] : [])])
       return record("native-start-anchor", packet("SELECT", settings.missingNativeAnchor ? [] : [{ sessionId: currentOwner.sessionId, userId: currentOwner.userId,
         sessionStatus: sessionStatuses.get(currentOwner.sessionId) ?? "running", turnId: currentOwner.turnId, turnUserId: currentOwner.userId,
         turnSource: settings.source ?? "user", executionMode: settings.executionMode ?? "canonical_task_graph",
@@ -142,10 +159,13 @@ function database(settings: Settings = {}) {
       return record("native-turn-lock", packet("SELECT", settings.liveLease === false ? [] : [{ id: currentOwner.turnId }]))
     }
     if (sql.includes('SELECT profile."id"')) {
+      const explicitV3 = sql.includes(rootTaskHistoryExplicitObjectiveTurnPredicate("$8", "$9"))
       expect(values).toEqual([currentOwner.sessionId, currentOwner.userId, currentOwner.turnId, currentOwner.userId,
-        currentOwner.ownerId, currentOwner.leaseVersion, currentOwner.taskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])
+        currentOwner.ownerId, currentOwner.leaseVersion, currentOwner.taskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT),
+        ...(explicitV3 ? [EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS] : [])])
+      expect(sql).toContain(explicitV3 ? 'turn."source" = \'user\'' : 'turn."source"=\'user\'')
+      expect(sql).toContain(explicitV3 ? 'turn."executionMode" = \'canonical_task_graph\'' : 'turn."executionMode"=\'canonical_task_graph\'')
       for (const clause of [
-        'turn."source"=\'user\'', 'turn."executionMode"=\'canonical_task_graph\'', 'turn."input"->\'intent\'=$8::jsonb',
         'session."userId"=turn."userId"', 'turn."rootTaskId"=$7', 'turn."leaseOwnerId" = $5', 'turn."leaseVersion" = $6',
         'turn."sessionId"=$1 AND turn."userId"=$2 AND turn."id"=$3', 'turn."leaseExpiresAt" > clock_timestamp()',
         'root."id"=turn."rootTaskId" AND root."rootTaskId"=root."id"', 'root."sessionId"=session."id" AND root."turnId"=turn."id"',
@@ -154,7 +174,7 @@ function database(settings: Settings = {}) {
       ]) expect(sql).toContain(clause)
       const admitted = (settings.source ?? "user") === "user" && (settings.executionMode ?? "canonical_task_graph") === "canonical_task_graph"
         && (settings.sessionOwner ?? currentOwner.userId) === currentOwner.userId && (settings.root ?? currentOwner.rootTaskId) === currentOwner.rootTaskId
-        && tenant === currentOwner.userId && JSON.stringify(settings.planningIntent ?? OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT) === values[7]
+        && tenant === currentOwner.userId && (settings.nestedObjectiveIntentOnly ? explicitV3 : JSON.stringify(settings.planningIntent ?? OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT) === values[7])
         && (settings.sessionStatus ?? "running") === "running" && !settings.unresolvedPause && !settings.rootInterrupted
       return record("objective-consent", packet("SELECT", admitted ? [exactConsent()] : []))
     }
@@ -228,7 +248,29 @@ function database(settings: Settings = {}) {
     }).appendEvent(input)
   }
   const intents = () => [...outbox.values()].filter(row => row.topic === INTENT_TOPIC)
-  return { client, events, intents, sessionStatuses, trace, append }
+  const v3Diagnostic = () => {
+    const calls = query.mock.calls
+    const consentCall = calls.find(([sql]) => typeof sql === "string" && sql.includes('SELECT profile."id"'))
+    const consentSqlMatched = consentCall !== undefined
+    const predicateMatched = consentCall !== undefined
+      && String(consentCall[0]).includes(rootTaskHistoryExplicitObjectiveTurnPredicate("$8", "$9"))
+    const values = consentCall?.[1] ?? []
+    const expectedValues = [currentOwner.sessionId, currentOwner.userId, currentOwner.turnId, currentOwner.userId,
+      currentOwner.ownerId, currentOwner.leaseVersion, currentOwner.taskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT),
+      EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS]
+    const bindShapeMatched = values.length === expectedValues.length
+      && values.every((value, index) => Object.is(value, expectedValues[index]))
+    const stageSaveCount = trace.filter(phase => phase === `save:${savepoint}`).length
+    const stageReleaseCount = trace.filter(phase => phase === `release:${savepoint}`).length
+    return `v3-consent-sql=${consentSqlMatched};v3-predicate=${predicateMatched};v3-bind-shape=${bindShapeMatched}`
+      + `;native-start=${trace.includes("native-start")};native-witness=${trace.includes("native-witness")}`
+      + `;stage-effect-entered=${stageSaveCount >= 2};consent-stage=${trace.includes("objective-consent")}`
+      + `;stage-effect-released=${stageReleaseCount >= 2};stage-effect-rolled-back=${trace.includes(`undo:${savepoint}`)}`
+      + `;generation-stage=${trace.includes("explicit-generation")};anchor-stage=${trace.includes("native-start-anchor")}`
+      + `;intent-write=${trace.includes("intent-write")};intent-readback=${trace.includes("intent-readback")}`
+      + `;phase-labels-valid=${trace.every(phase => FIXED_TRACE_PHASES.has(phase))}`
+  }
+  return { client, query, events, intents, sessionStatuses, trace, append, v3Diagnostic }
 }
 
 describe("first native Objective start build intent", () => {
@@ -271,7 +313,7 @@ describe("first native Objective start build intent", () => {
     const db = database()
     await expect(db.append("explicit-v3")).resolves.toEqual({ id: "first-native-start" })
     const data = parseRootTaskHistoryEligibleOwnerBuildJobData(db.intents()[0]?.payload)
-    expect(data?.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3)
+    expect(data?.schemaVersion, `v3 staging phases: ${fixedTracePhases(db)}; ${fixedV3Diagnostic(db)}`).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3)
     expect(data).toMatchObject({ kind: "bootstrap", expectedConsentVersion: 8, userId: owner.userId,
       sourceSessionId: owner.sessionId, sourceTurnId: owner.turnId, sourceRootTaskId: owner.rootTaskId,
       nativeStartEventId: "first-native-start", nativeStartEventIdempotencyKey: `turn:${owner.turnId}:event:turn-started`,
@@ -281,10 +323,21 @@ describe("first native Objective start build intent", () => {
     expect(binding).toBeDefined()
     expect(db.intents()).toEqual([expect.objectContaining({ id: `agent-outbox-${binding?.id}`,
       aggregateId: owner.sessionId, payload: data })])
+    expect(db.query.mock.calls.some(([sql]) => String(sql).includes(rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6")))).toBe(true)
     const order = ["begin", "tenant", "chronology", "consent-lock", "native-session-lock", "native-turn-lock",
       "native-start", "native-witness", "objective-consent", "explicit-generation", "native-start-anchor", "intent-write", "intent-readback", "commit"]
     const observed = order.map(stage => db.trace.indexOf(stage))
     expect(observed.every((index, i) => index >= 0 && (i === 0 || index > observed[i - 1]!))).toBe(true)
+  })
+
+  it("uses the shared nested-aware eligibility predicate before staging a nested-only v3 Objective", async () => {
+    const db = database({ nestedObjectiveIntentOnly: true })
+    await expect(db.append("explicit-v3")).resolves.toEqual({ id: "first-native-start" })
+    const consent = db.query.mock.calls.find(([sql]) => typeof sql === "string" && sql.includes('SELECT profile."id"'))
+    expect(consent?.[0]).toContain(rootTaskHistoryExplicitObjectiveTurnPredicate("$8", "$9"))
+    expect(consent?.[1]).toEqual([owner.sessionId, owner.userId, owner.turnId, owner.userId, owner.ownerId,
+      owner.leaseVersion, owner.taskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS])
+    expect(db.intents(), `v3 staging phases: ${fixedTracePhases(db)}; ${fixedV3Diagnostic(db)}`).toHaveLength(1)
   })
 
   it.each([
@@ -300,7 +353,7 @@ describe("first native Objective start build intent", () => {
     await expect(db.append("explicit-v3")).resolves.toEqual({ id: "first-native-start" })
     if (kind) {
       const data = parseRootTaskHistoryEligibleOwnerBuildJobData(db.intents()[0]?.payload)
-      expect(data?.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3)
+      expect(data?.schemaVersion, `v3 staging phases: ${fixedTracePhases(db)}; ${fixedV3Diagnostic(db)}`).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3)
       expect(data?.kind).toBe(kind)
       if (kind === "advance") expect(data).toMatchObject({ expectedSourceGeneration: highGeneration })
     } else {
@@ -316,7 +369,7 @@ describe("first native Objective start build intent", () => {
     await expect(db.append("explicit-v3", startEvent(owner, "duplicate-v3-start"))).resolves.toEqual({ id: "first-native-start" })
     expect(db.trace).not.toContain("explicit-generation")
     expect(db.trace).not.toContain("intent-write")
-    expect(db.intents()).toHaveLength(1)
+    expect(db.intents(), `v3 staging phases: ${fixedTracePhases(db)}; ${fixedV3Diagnostic(db)}`).toHaveLength(1)
   })
 
   it.each<Settings>([
@@ -334,6 +387,7 @@ describe("first native Objective start build intent", () => {
   it("uses the same transaction and stages one bootstrap after the persisted start and witness", async () => {
     const db = database()
     await expect(db.append(true)).resolves.toEqual({ id: "first-native-start" })
+    expect(db.query.mock.calls.some(([sql]) => String(sql).includes(rootTaskHistoryExplicitObjectiveTurnPredicate("$5", "$6")))).toBe(false)
     const data = parseRootTaskHistoryEligibleOwnerBuildJobData(db.intents()[0]?.payload)
     expect(data?.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V2)
     const job = data && restoreRootTaskHistoryEligibleOwnerBuildJobBinding(data)

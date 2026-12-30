@@ -34,7 +34,7 @@ export async function continueRootTaskHistoryExplicitBootstrap(client: Client, s
   const sessionId = data.sourceSessionId, expectedConsentVersion = data.expectedConsentVersion
   const anchor = await readRootTaskHistoryOwnerBuildStartAnchor(client, scope, {
     sessionId, turnId: data.sourceTurnId, rootTaskId: data.sourceRootTaskId, nativeStartEventId: data.nativeStartEventId,
-  }, lock)
+  }, lock, "explicit-objective-v3")
   if (!anchor) return undefined
   const original = bindExplicitObjectiveRootTaskHistoryEligibleOwnerBuildJob(scope, { kind: "bootstrap", expectedConsentVersion }, anchor)
   if (original.id !== bootstrapJobId || !sameRootTaskHistoryEligibleOwnerBuildJobPayload(data, original.data)) return undefined

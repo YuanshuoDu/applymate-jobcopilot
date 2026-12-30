@@ -117,7 +117,7 @@ export async function stageExplicitObjectiveTerminalBuildRefresh(client: Client,
     || payload?.taskId !== owner.rootTaskId || payload.rootTaskId !== owner.rootTaskId) throw conflict()
   const anchor = await readRootTaskHistoryOwnerBuildStartAnchor(client, { userId: owner.userId }, {
     sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId: owner.rootTaskId, nativeStartEventId: event.id,
-  }, lock)
+  }, lock, "explicit-objective-v3")
   if (!anchor) throw conflict()
   const staged = await persistExplicitObjectiveRootTaskHistoryEligibleOwnerBuildIntent(client, { userId: owner.userId }, owner.sessionId,
     { kind: "advance", expectedConsentVersion: consentVersion, expectedSourceGeneration: generation }, anchor)

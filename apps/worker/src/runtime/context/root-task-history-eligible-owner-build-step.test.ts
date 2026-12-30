@@ -15,6 +15,8 @@ import {
   readRootTaskHistoryEligibleOwnerBuildIntent, verifyLockedRootTaskHistoryEligibleOwnerBuildIntent,
 } from "../../queue/root-task-history-eligible-owner-build-intent.js"
 import { bindRootTaskHistoryEligibleOwnerBuildJob } from "../../queue/root-task-history-eligible-owner-build-job.js"
+import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } from "../../queue/root-task-history-eligible-owner-build-job-wire.js"
+import { EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS, rootTaskHistoryExplicitObjectiveTurnPredicate } from "./root-task-history-origin.js"
 
 const mocks = vi.hoisted(() => ({
   startProducer: vi.fn(), readProducer: vi.fn(), runProducer: vi.fn(), startVerifier: vi.fn(),
@@ -107,12 +109,16 @@ function fixture(options: Options = {}) {
     if (sql.includes('FROM "agent_outbox" AS intent')) {
       const locked = sql.includes("FOR SHARE OF session")
       trace.push(locked ? "intent-fence" : "intent-read")
-      const expectedArgs = [outboxId, scope.userId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), INTENT_TOPIC]
+      expect(sql).toContain(`intent."payload"->>'schemaVersion'=$6`)
+      expect(sql).toContain(`intent."payload"->>'schemaVersion' IS DISTINCT FROM $6`)
+      expect(sql).toContain(rootTaskHistoryExplicitObjectiveTurnPredicate("$3", "$7"))
+      expect(sql).toContain('turn."input"->\'intent\'=$3::jsonb')
+      const expectedArgs = [outboxId, scope.userId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), INTENT_TOPIC,
+        locked ? planningSession : null, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3, EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS]
       if (locked) {
         active()
         expect(sql).toContain('AND session."id"=$5 FOR SHARE OF session')
-        expectedArgs.push(planningSession)
-      }
+      } else expect(sql).toContain("AND $5::text IS NULL")
       expect(args).toEqual(expectedArgs)
       return respond("SELECT", openAnchor
         ? [{ id: outboxId, topic: INTENT_TOPIC, aggregateId: planningSession, idempotencyKey: intentKey,
