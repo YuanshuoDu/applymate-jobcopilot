@@ -19,6 +19,17 @@ const owner: TurnExecutionOwnerFence = { kind: "turn", userId: "user-1", session
   taskId: "root-1", rootTaskId: "root-1", ownerId: "worker-1", leaseVersion: 3, leaseExpiresAt: new Date("2026-12-01T00:01:00Z") }
 const highGeneration = "9007199254740993"
 const savepoint = "objective_history_owner_build_intent"
+const FIXED_TRACE_PHASES = new Set([
+  "begin", "commit", "rollback", `save:${savepoint}`, `undo:${savepoint}`, `release:${savepoint}`,
+  "unconfirmed-rollback", "unconfirmed-release", "tenant", "consent-lock", "generation-consent-lock", "chronology", "xid",
+  "native-start-anchor", "intent-session-lock", "native-session-lock", "native-turn-lock", "objective-consent",
+  "explicit-generation", "generation", "intent-tenant", "intent-consent", "intent-readback", "native-start", "native-witness", "intent-write",
+])
+function fixedTracePhases(db: ReturnType<typeof database>): string {
+  if (db.trace.length > 64) throw new Error("objective_history_trace_overflow")
+  if (db.trace.some(phase => !FIXED_TRACE_PHASES.has(phase))) throw new Error("objective_history_trace_label_invalid")
+  return db.trace.join(" > ")
+}
 type Row = Record<string, unknown>
 type Packet = { command: string; rows: Row[]; rowCount: number }
 const packet = (command: string, rows: Row[] = [], rowCount = rows.length): Packet => ({ command, rows, rowCount })
@@ -277,7 +288,7 @@ describe("first native Objective start build intent", () => {
     const db = database()
     await expect(db.append("explicit-v3")).resolves.toEqual({ id: "first-native-start" })
     const data = parseRootTaskHistoryEligibleOwnerBuildJobData(db.intents()[0]?.payload)
-    expect(data?.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3)
+    expect(data?.schemaVersion, `v3 staging phases: ${fixedTracePhases(db)}`).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3)
     expect(data).toMatchObject({ kind: "bootstrap", expectedConsentVersion: 8, userId: owner.userId,
       sourceSessionId: owner.sessionId, sourceTurnId: owner.turnId, sourceRootTaskId: owner.rootTaskId,
       nativeStartEventId: "first-native-start", nativeStartEventIdempotencyKey: `turn:${owner.turnId}:event:turn-started`,
@@ -301,7 +312,7 @@ describe("first native Objective start build intent", () => {
     expect(consent?.[0]).toContain(rootTaskHistoryExplicitObjectiveTurnPredicate("$8", "$9"))
     expect(consent?.[1]).toEqual([owner.sessionId, owner.userId, owner.turnId, owner.userId, owner.ownerId,
       owner.leaseVersion, owner.taskId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS])
-    expect(db.intents()).toHaveLength(1)
+    expect(db.intents(), `v3 staging phases: ${fixedTracePhases(db)}`).toHaveLength(1)
   })
 
   it.each([
@@ -317,7 +328,7 @@ describe("first native Objective start build intent", () => {
     await expect(db.append("explicit-v3")).resolves.toEqual({ id: "first-native-start" })
     if (kind) {
       const data = parseRootTaskHistoryEligibleOwnerBuildJobData(db.intents()[0]?.payload)
-      expect(data?.schemaVersion).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3)
+      expect(data?.schemaVersion, `v3 staging phases: ${fixedTracePhases(db)}`).toBe(ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3)
       expect(data?.kind).toBe(kind)
       if (kind === "advance") expect(data).toMatchObject({ expectedSourceGeneration: highGeneration })
     } else {
@@ -333,7 +344,7 @@ describe("first native Objective start build intent", () => {
     await expect(db.append("explicit-v3", startEvent(owner, "duplicate-v3-start"))).resolves.toEqual({ id: "first-native-start" })
     expect(db.trace).not.toContain("explicit-generation")
     expect(db.trace).not.toContain("intent-write")
-    expect(db.intents()).toHaveLength(1)
+    expect(db.intents(), `v3 staging phases: ${fixedTracePhases(db)}`).toHaveLength(1)
   })
 
   it.each<Settings>([

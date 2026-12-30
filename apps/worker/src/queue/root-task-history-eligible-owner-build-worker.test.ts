@@ -17,6 +17,7 @@ import {
 } from "./root-task-history-eligible-owner-build-job.js"
 import { ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3 } from "./root-task-history-eligible-owner-build-job-wire.js"
 import { startRootTaskHistoryEligibleOwnerBuildWorker } from "./root-task-history-eligible-owner-build-worker.js"
+import { EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS, rootTaskHistoryExplicitObjectiveTurnPredicate } from "../runtime/context/root-task-history-origin.js"
 
 const transport = vi.hoisted(() => ({
   redis: { disconnect: vi.fn() },
@@ -93,12 +94,16 @@ function fixture(intent: typeof bootstrap | typeof advance = bootstrap,
   const checkIntent = (sql: string, args: readonly unknown[], locked: boolean) => {
     expect(sql).toContain('session."userId"=$2')
     expect(sql).toContain("current_setting('app.user_id', true)")
-    const expected = [row.id, scope.userId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), TOPIC]
+    expect(sql).toContain(`intent."payload"->>'schemaVersion'=$6`)
+    expect(sql).toContain(`intent."payload"->>'schemaVersion' IS DISTINCT FROM $6`)
+    expect(sql).toContain(rootTaskHistoryExplicitObjectiveTurnPredicate("$3", "$7"))
+    expect(sql).toContain('turn."input"->\'intent\'=$3::jsonb')
+    const expected = [row.id, scope.userId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), TOPIC,
+      locked ? sessionId : null, ROOT_TASK_HISTORY_ELIGIBLE_OWNER_BUILD_JOB_SCHEMA_V3, EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS]
     if (locked) {
       expect(sql).toContain('AND session."id"=$5 FOR SHARE OF session')
-      expected.push(sessionId)
     } else {
-      expect(sql).not.toContain("FOR SHARE")
+      expect(sql).toContain("AND $5::text IS NULL")
     }
     expect(args).toEqual(expected)
   }

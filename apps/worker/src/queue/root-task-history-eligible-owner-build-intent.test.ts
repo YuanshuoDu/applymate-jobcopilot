@@ -440,7 +440,7 @@ describe("private Session-anchored owner build intent", () => {
     const v2Anchor = await trustedStartAnchor(v2, anchor, "nested-v2-turn", "nested-v2-root", "nested-v2-start")
     v2.sessions.get(anchor)!.nestedIntentOnly = true
     await expect(persist(v2.client, owner, anchor, advance, v2Anchor)).resolves.toEqual(unavailable)
-    expect(v2.outbox.size).toBe(0)
+    expect([...v2.outbox.values()].filter(row => row.topic === TOPIC)).toHaveLength(0)
   })
 
   it("rejects a v3 source that disagrees with an otherwise valid same-owner row aggregate", async () => {

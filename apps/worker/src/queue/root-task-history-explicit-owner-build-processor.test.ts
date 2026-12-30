@@ -172,7 +172,11 @@ function fixture(intent: RootTaskHistoryEligibleOwnerBuildIntent = bootstrap, pr
         return response("SELECT", state.anchorOpen ? [nativeRow] : [])
       }
       if (sql.startsWith('SELECT session."id",session."userId"')) {
-        expect(values).toEqual([sessionId, userId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])
+        const explicitV3 = sql.includes(rootTaskHistoryExplicitObjectiveTurnPredicate("$3", "$4"))
+        expect(values).toEqual([sessionId, userId, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT),
+          ...(explicitV3 ? [EXPLICIT_OBJECTIVE_INCOMPATIBLE_INPUT_KEYS] : [])])
+        if (explicitV3) expect(sql).toContain(rootTaskHistoryExplicitObjectiveTurnPredicate("$3", "$4"))
+        else expect(sql).toContain('turn."input"->\'intent\'=$3::jsonb')
         return response("SELECT", state.anchorOpen ? [{ id: sessionId, userId }] : [])
       }
       if (sql.startsWith("SAVEPOINT")) { savepoint = structuredClone(active); return response("SAVEPOINT") }
