@@ -572,8 +572,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       const boundedTurn = await pool!.query(`UPDATE "agent_turns" SET "budgetSnapshot" = $4::jsonb
         WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "status" = 'queued'
           AND "leaseOwnerId" IS NULL AND "rootTaskId" IS NULL RETURNING "id"`,
-      // The success path uses one planning Step, two Scout Steps, and the Root Wait/wake pair.
-      [ids.turnId, ids.sessionId, ids.userId, JSON.stringify({ limits: { maxSteps: 5 } })])
+      [ids.turnId, ids.sessionId, ids.userId, JSON.stringify({ limits: { maxSteps: 4 } })])
       expect(boundedTurn.rowCount).toBe(1)
 
       const turns = await pool!.query<{ id: string; rootTaskId: string | null }>(`SELECT "id", "rootTaskId" FROM "agent_turns"
