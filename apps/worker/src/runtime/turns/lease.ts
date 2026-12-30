@@ -3,7 +3,7 @@ import type pg from "pg"
 import { RUNNABLE_SESSION, assertSessionWorkAdmission, isSessionPauseRequestedError } from "../session-gate.js"
 import { ClaimSessionUnavailable, lockClaimSession } from "./lease-claim-session.js"
 import { LeaseUnavailable, transaction, withOpenLease } from "./lease-transaction.js"
-export { releaseTurnLease } from "./lease-release.js"
+export { releaseTurnLease, releaseTurnLeaseWithTerminalDlq } from "./lease-release.js"
 
 /** Normal owner window. A scanner reclaims the Turn after this expires. */
 export const TURN_LEASE_WINDOW_MS = 60_000

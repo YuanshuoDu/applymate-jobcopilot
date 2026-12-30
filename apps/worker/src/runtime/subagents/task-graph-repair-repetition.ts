@@ -3,6 +3,9 @@ import { TASK_GRAPH_LIMITS, type TaskGraphNodeProposal, type TaskGraphProposal }
 import type { TaskGraphExecutionScope, TaskGraphTaskTemplate } from "./task-graph-schedule-input.js"
 import type { TaskGraphSnapshot } from "./task-graph-snapshot.js"
 import type { TaskGraphSourceCheckpoint } from "./task-graph-pg-source-provenance.js"
+import { canonicalTaskGraphRepairRetryValue, createRepairRepetitionRecoveryFingerprint, takeRepairRepetitionPrior,
+  type RepairRepetitionPrior } from "./task-graph-repair-restart.js"
+export { canonicalTaskGraphRepairRetryValue } from "./task-graph-repair-restart.js"
 
 export type RepairRepetitionEvidence = Readonly<{ fingerprint: string; stepId: string }>
 export type RepairRepetitionObserver = (evidence: RepairRepetitionEvidence) => boolean
@@ -24,51 +27,9 @@ type FingerprintInput = Readonly<{
   exhaustedCriterionIds: readonly string[]
 }>
 export type RepairRepetitionBlock = Readonly<{ nodeIndex: number; criterionIndexes: readonly number[] }>
+type PriorObservation = Readonly<{ stepId: string; fingerprint?: string; recoveryFingerprint?: string }>
 type CallState = { finished: boolean; current?: RepairRepetitionEvidence }
-const MAX_DEPTH = 20, MAX_ENTRIES = 4096
-
-function canonical(value: unknown, seen = new Set<object>(), depth = 0, budget = { entries: 0 }): string | undefined {
-  if (++budget.entries > MAX_ENTRIES || depth > MAX_DEPTH) return undefined
-  if (value === null) return "null"
-  if (typeof value === "string") return value.length <= TASK_GRAPH_LIMITS.maxSnapshotBytes ? JSON.stringify(value) : undefined
-  if (typeof value === "boolean") return value ? "true" : "false"
-  if (typeof value === "number") return Number.isFinite(value) ? JSON.stringify(value) : undefined
-  if (!value || typeof value !== "object" || seen.has(value)) return undefined
-  seen.add(value)
-  try {
-    if (Array.isArray(value)) {
-      if (Object.getPrototypeOf(value) !== Array.prototype || value.length > TASK_GRAPH_LIMITS.maxSnapshotBytes
-        || Reflect.ownKeys(value).length !== value.length + 1) return undefined
-      const entries: string[] = []
-      for (let index = 0; index < value.length; index += 1) {
-        const descriptor = Object.getOwnPropertyDescriptor(value, String(index))
-        if (!descriptor?.enumerable || !("value" in descriptor)) return undefined
-        const item = canonical(descriptor.value, seen, depth + 1, budget)
-        if (item === undefined) return undefined
-        entries.push(item)
-      }
-      return `[${entries.join(",")}]`
-    }
-    const prototype = Object.getPrototypeOf(value)
-    if (prototype !== Object.prototype && prototype !== null) return undefined
-    const keys = Reflect.ownKeys(value)
-    if (keys.length > 64 || keys.some(key => typeof key !== "string")) return undefined
-    const entries: string[] = []
-    for (const key of (keys as string[]).sort()) {
-      const descriptor = Object.getOwnPropertyDescriptor(value, key)
-      if (!descriptor?.enumerable || !("value" in descriptor)) return undefined
-      const item = canonical(descriptor.value, seen, depth + 1, budget)
-      if (item === undefined) return undefined
-      entries.push(`${JSON.stringify(key)}:${item}`)
-    }
-    return `{${entries.join(",")}}`
-  } catch { return undefined } finally { seen.delete(value) }
-}
-
-/** Shared bounded own-data canonicalizer for retry fingerprints and their proposal binding. */
-export function canonicalTaskGraphRepairRetryValue(value: unknown): string | undefined {
-  return canonical(value)
-}
+const recoveryFingerprintByEvidence = new WeakMap<object, string>()
 
 function validText(value: unknown, maximum = 256): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= maximum && value.trim() === value
@@ -124,6 +85,12 @@ export function createRepairRepetitionEvidence(input: FingerprintInput): RepairR
     const encoded = canonicalTaskGraphRepairRetryValue(tuple)
     if (!encoded || Buffer.byteLength(encoded, "utf8") > TASK_GRAPH_LIMITS.maxSnapshotBytes) return undefined
     const evidence = Object.freeze({ fingerprint: createHash("sha256").update(`repair-repetition:v1\0${encoded}`).digest("hex"), stepId: scope.stepId })
+    if (scope.parentTaskId === scope.rootTaskId) {
+      const recoveryFingerprint = createRepairRepetitionRecoveryFingerprint({ scope: { userId: scope.userId, sessionId: scope.sessionId,
+        turnId: scope.turnId, rootTaskId: scope.rootTaskId }, inputThroughSequence: checkpoint.inputThroughSequence,
+        graphRevision: input.graphRevision, proposal, blocks: [{ nodeIndex: 0, criterionIndexes }] })
+      if (recoveryFingerprint) recoveryFingerprintByEvidence.set(evidence, recoveryFingerprint)
+    }
     repetitionEvidenceBindings.set(evidence, { proposal, proposalNode: node, proposalSnapshot,
       expectedRevision: input.expectedRevision, expectedBlocksCanonical, evidence })
     return evidence
@@ -156,11 +123,14 @@ export function consumeRepairRepetitionEvidence(
 }
 
 /** Tracks only consecutive, non-overlapping denials inside one live planning tool. */
-export function createRepairRepetitionTracker(): RepairRepetitionTracker {
+export function createRepairRepetitionTracker(repairRepetitionPrior?: RepairRepetitionPrior): RepairRepetitionTracker {
   let previous: RepairRepetitionEvidence | undefined, active = 0, overlapping = false
+  let recoveredPrior: PriorObservation | undefined = takeRepairRepetitionPrior(repairRepetitionPrior)
   const calls = new WeakMap<RepairRepetitionObserver, CallState>()
   function begin(): RepairRepetitionObserver {
-    const prior = active === 0 && !overlapping ? previous : undefined
+    const prior: PriorObservation | undefined = active === 0 && !overlapping
+      ? previous ?? recoveredPrior : undefined
+    recoveredPrior = undefined
     if (active > 0) { overlapping = true; previous = undefined } else previous = undefined
     active += 1
     const state: CallState = { finished: false }
@@ -171,7 +141,10 @@ export function createRepairRepetitionTracker(): RepairRepetitionTracker {
       if (overlapping || active !== 1 || !/^[a-f0-9]{64}$/.test(evidence.fingerprint)
         || !validText(evidence.stepId)) return false
       state.current = Object.freeze({ fingerprint: evidence.fingerprint, stepId: evidence.stepId })
-      return Boolean(prior && prior.fingerprint === evidence.fingerprint && prior.stepId !== evidence.stepId)
+      const recoveryFingerprint = recoveryFingerprintByEvidence.get(evidence)
+      return Boolean(prior && prior.stepId !== evidence.stepId && (prior.recoveryFingerprint
+        ? prior.recoveryFingerprint === recoveryFingerprint
+        : prior.fingerprint === evidence.fingerprint))
     }
     calls.set(observer, state)
     return observer

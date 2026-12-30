@@ -633,6 +633,60 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm turbo build --filter=@jobcopilot/worker
+      - name: Verify independent TaskGraph waves through real child Workers on disposable PostgreSQL/Redis
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+          AGENT_TURN_REDIS_TEST_URL: redis://127.0.0.1:6379/15
+          AGENT_TURN_REDIS_TEST_DISPOSABLE: "true"
+          AGENT_TURN_REDIS_TEST_REQUIRED: "true"
+          RUN_AGENT_TURN_REDIS_INTEGRATION: "1"
+          REDIS_URL: redis://127.0.0.1:6379/15
+          RESULT_PATH: ${{ runner.temp }}/independent-task-graph-waves-vitest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly EXPECTED_PG_URL=postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          readonly EXPECTED_REDIS_URL=redis://127.0.0.1:6379/15
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "$EXPECTED_PG_URL"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$EXPECTED_PG_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          test "$AGENT_TURN_REDIS_TEST_URL" = "$EXPECTED_REDIS_URL"
+          test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
+          test "$AGENT_TURN_REDIS_TEST_REQUIRED" = "true"
+          test "$RUN_AGENT_TURN_REDIS_INTEGRATION" = "1"
+          test "$REDIS_URL" = "$EXPECTED_REDIS_URL"
+          test ! -e "$RESULT_PATH"
+          TEST_PATTERN='executes only the fresh Scout-to-Analyst branch after durable repair exhaustion'
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/subagents/task-graph-independent-waves.pg.integration.test.ts \
+            --testNamePattern="$TEST_PATTERN" --reporter=default --reporter=json --outputFile.json="$RESULT_PATH"
+          node - "$RESULT_PATH" <<'NODE'
+          const { readFileSync } = require("node:fs")
+          const { basename } = require("node:path")
+          const report = JSON.parse(readFileSync(process.argv[2], "utf8"))
+          const expected = {
+            file: "task-graph-independent-waves.pg.integration.test.ts",
+            title: "executes only the fresh Scout-to-Analyst branch after durable repair exhaustion",
+          }
+          const results = (report.testResults ?? []).flatMap(suite => (suite.assertionResults ?? []).map(test => ({
+            file: basename(suite.name ?? ""), title: test.title, status: test.status,
+          })))
+          const selected = results.filter(test => test.file === expected.file && test.title === expected.title)
+          if (selected.length !== 1 || selected[0].status !== "passed"
+            || report.numPassedTests !== 1 || report.numFailedTests !== 0 || report.numPendingTests !== 0) {
+            console.error("Independent TaskGraph wave acceptance did not execute and pass exactly the named case.")
+            console.error(JSON.stringify({ passed: report.numPassedTests, failed: report.numFailedTests,
+              pending: report.numPendingTests, selected: selected.map(test => test.status) }))
+            process.exit(1)
+          }
+          console.log("Verified the real independent TaskGraph wave acceptance passed without skipping.")
+          NODE
       - name: Verify committed Objective agenda recovery on disposable PostgreSQL
         env:
           CI: "true"
@@ -783,6 +837,21 @@ jobs:
           test "$REDIS_URL" = "$AGENT_TURN_REDIS_TEST_URL"
           pnpm --filter @jobcopilot/web exec vitest run --no-file-parallelism \
             src/lib/agent/control-plane/commands/selected-job-batch-full-loop.pg.integration.test.ts
+      - name: Verify Prepare pending Job status source fence on disposable PostgreSQL
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: |
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$DATABASE_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          pnpm --filter @jobcopilot/web exec vitest run --no-file-parallelism \
+            src/lib/agent/session/run-recorder-source-material-fence.pg.integration.test.ts
       - name: Verify Web and Worker source material fences on disposable PostgreSQL
         env:
           CI: "true"
@@ -798,6 +867,21 @@ jobs:
           test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
             src/db/source-material-fence.pg.integration.test.ts
+      - name: Verify Gmail status projection fence on disposable PostgreSQL
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: |
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$DATABASE_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          pnpm --filter @jobcopilot/web exec vitest run --no-file-parallelism \
+            src/lib/gmail-tracking/gmail-status-projection.pg.integration.test.ts
       - name: Verify fair child-wait reconciliation on disposable PostgreSQL
         env:
           CI: "true"
@@ -1075,6 +1159,7 @@ jobs:
           test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
           test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
           pnpm --filter @jobcopilot/web exec vitest run src/lib/persona-facts.pg.integration.test.ts
+          pnpm --filter @jobcopilot/web exec vitest run --no-file-parallelism src/lib/agent/session/objective-planning-instruction.pg.integration.test.ts
       - name: Verify TaskGraph child deadline terminalization on disposable PostgreSQL and Redis
         env:
           CI: "true"
@@ -1107,6 +1192,9 @@ jobs:
           test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
           test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism src/runtime/context/discovery-persona-facts-pg.integration.test.ts
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism src/runtime/context/objective-planning-persona-memory-pg.integration.test.ts
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism src/runtime/context/objective-planning-persona-capacity.pg.integration.test.ts
+          pnpm --filter @jobcopilot/web exec vitest run --no-file-parallelism src/lib/agent/session/objective-planning-persona-snapshot-read.pg.integration.test.ts
       - name: Verify AgentRun mode pinning on disposable PostgreSQL
         env:
           CI: "true"
@@ -1501,6 +1589,21 @@ jobs:
           AGENT_PLAN_LEDGER_TRACE_ARTIFACT_PATH: ${{ runner.temp }}/task-graph-plan-ledger.json
           AGENT_INTERACTIVE_DISCOVERY_TRACE_ARTIFACT_PATH: ${{ runner.temp }}/interactive-discovery-trace.json
         run: pnpm --filter @jobcopilot/worker exec vitest run --testNamePattern '^(?!.*restores digest-verified Scout discovery history after the real child Worker restarts).*$' src/runtime/subagents/task-graph-resume-pg.integration.test.ts
+      - name: Verify private sponsorship context wait binding on disposable PostgreSQL
+        env:
+          CI: "true"
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+          AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+          AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+        run: |
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$DATABASE_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/subagents/sponsorship-private-context-reader.pg.integration.test.ts
       - name: Verify ObjectiveStart pre-model restart if the broad TaskGraph suite did not pass
         if: ${{ always() && !cancelled() && steps.worker_integration_build.outcome == 'success' && (steps.task_graph_resume_broad.outcome == 'skipped' || steps.task_graph_resume_broad.outcome == 'failure') }}
         env:
@@ -1657,6 +1760,105 @@ jobs:
         env:
           AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
         run: pnpm --filter @jobcopilot/worker exec vitest run src/runtime/turns/recovery-scanner-lock-order-pg.integration.test.ts
+      - name: Verify authenticated V5 and V6 final Workbench sources on disposable services
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          AGENT_TURN_REDIS_TEST_URL: redis://127.0.0.1:6379/15
+          AGENT_TURN_REDIS_TEST_DISPOSABLE: "true"
+        run: |
+          set -euo pipefail
+          test "$CI" = true
+          test "$RUNNER_OS" = Linux
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = true
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = true
+          test "$AGENT_TURN_REDIS_TEST_URL" = "redis://127.0.0.1:6379/15"
+          test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = true
+          test -z "${AGENT_PREVIEW_FIXTURE:-}"
+          test -S /var/run/docker.sock
+          docker_local() { env -u DOCKER_HOST -u DOCKER_CONTEXT docker --host unix:///var/run/docker.sock "$@"; }
+          pg_image=pgvector/pgvector:pg16
+          redis_image=redis:7.4-alpine
+          docker_local image inspect "$pg_image" "$redis_image" >/dev/null
+          image="applymate-workbench-ci:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if docker_local image inspect "$image" >/dev/null 2>&1; then
+            echo 'Refusing to reuse an existing Workbench fixture image' >&2
+            exit 1
+          fi
+          context="$(mktemp -d)"
+          database='' redis='' fixture=''
+          built_image=false
+          cleanup() {
+            local result=$? failed=0
+            trap - EXIT
+            for id in "$fixture" "$redis" "$database"; do
+              if [ -n "$id" ]; then docker_local rm -fv "$id" >/dev/null || failed=1; fi
+            done
+            if "$built_image"; then docker_local image rm "$image" >/dev/null || failed=1; fi
+            rm -rf -- "$context" || failed=1
+            if [ "$result" -ne 0 ]; then exit "$result"; fi
+            exit "$failed"
+          }
+          trap cleanup EXIT
+          git archive HEAD | tar -x -C "$context"
+          docker_local build -f "$context/e2e/application-authenticated.Dockerfile" -t "$image" "$context"
+          built_image=true
+          # Three containers share a private network namespace with only loopback.
+          database="$(docker_local create --pull never --network none -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=applymate_agent_brain_ci "$pg_image" postgres -c listen_addresses=127.0.0.1)"
+          test "$(docker_local inspect -f '{{.HostConfig.NetworkMode}}' "$database")" = none
+          docker_local start "$database" >/dev/null
+          loopback="container:$database"
+          redis="$(docker_local create --pull never --network "$loopback" "$redis_image" redis-server --bind 127.0.0.1)"
+          test "$(docker_local inspect -f '{{.HostConfig.NetworkMode}}' "$redis")" = "$loopback"
+          docker_local start "$redis" >/dev/null
+          for attempt in $(seq 1 60); do
+            if docker_local exec "$database" pg_isready -h 127.0.0.1 -U postgres -d applymate_agent_brain_ci >/dev/null \
+              && docker_local exec "$redis" redis-cli -h 127.0.0.1 ping | grep -qx PONG; then break; fi
+            test "$attempt" -lt 60
+            sleep 1
+          done
+          fixture="$(docker_local create --pull never --interactive --init --network "$loopback" --cap-drop ALL --security-opt no-new-privileges \
+            -e CI=true -e PLATFORM_ENV=development -e RLS_RUNTIME_MODE=off \
+            -e AGENT_RUNTIME_PG_TEST_URL -e AGENT_RUNTIME_PG_TEST_REQUIRED -e AGENT_RUNTIME_PG_TEST_DISPOSABLE \
+            -e AGENT_TURN_REDIS_TEST_URL -e AGENT_TURN_REDIS_TEST_DISPOSABLE "$image" bash -se)"
+          test "$(docker_local inspect -f '{{.HostConfig.NetworkMode}}' "$fixture")" = "$loopback"
+          docker_local start --attach --interactive "$fixture" <<'WORKBENCH'
+          set -euo pipefail
+          node -e 'const nets = Object.values(require("node:os").networkInterfaces()).flat();
+            if (nets.some(net => !net.internal) || !nets.some(net => net.address === "127.0.0.1")) throw Error("Workbench requires loopback only")'
+          test -z "${AGENT_PREVIEW_FIXTURE:-}"
+          export DATABASE_URL="$AGENT_RUNTIME_PG_TEST_URL" DIRECT_URL="$AGENT_RUNTIME_PG_TEST_URL" REDIS_URL="$AGENT_TURN_REDIS_TEST_URL"
+          export AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN=http://127.0.0.1:3100
+          export AUTH_URL="$AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN" NEXTAUTH_URL="$AGENT_REVIEWED_FINAL_WORKBENCH_ORIGIN"
+          export AUTH_SECRET="$(node -p 'require("node:crypto").randomBytes(32).toString("base64url")')"
+          export NODE_OPTIONS=--max-old-space-size=4096
+          pnpm --filter @jobcopilot/web exec prisma migrate deploy --schema prisma/schema.prisma
+          pnpm --filter web exec next start --hostname 127.0.0.1 --port 3100 >/tmp/workbench-next.log 2>&1 &
+          next_pid=$!
+          trap 'kill "$next_pid" 2>/dev/null || true' EXIT
+          node --input-type=module <<'READY'
+          const login = 'http://127.0.0.1:3100/login'
+          const deadline = Date.now() + 90_000
+          while (Date.now() < deadline) {
+            try {
+              const timeout = Math.max(1, Math.min(1000, deadline - Date.now()))
+              const response = await fetch(login, { redirect: 'error', signal: AbortSignal.timeout(timeout) })
+              await response.body?.cancel()
+              if (response.status === 200) process.exit(0)
+            } catch {}
+            await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(1000, deadline - Date.now()))))
+          }
+          throw Error('Disposable Workbench login did not become ready')
+          READY
+          pnpm --filter @jobcopilot/worker exec vitest run --no-color --no-file-parallelism \
+            --testNamePattern '(restarts a two-Scout delta repair and adopts a fresh verified Analyst on the same Root|rebuilds both Scout groups after a non-location steer while keeping the Objective candidate count)$' \
+            src/runtime/subagents/task-graph-resume-pg.integration.test.ts | tee /tmp/reviewed-final-workbench-vitest.log
+          test "$(grep -Fxc REVIEWED_FINAL_WORKBENCH_V5_V6_VERIFIED /tmp/reviewed-final-workbench-vitest.log)" -eq 1
+          WORKBENCH
+          test "$(docker_local inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$fixture")" = "false 0"
+
   root-budget-wait-process-restart:
     name: Root budget Wait process restart on isolated PostgreSQL and Redis
     runs-on: ubuntu-24.04
@@ -1695,7 +1897,6 @@ jobs:
           test "$AGENT_TURN_REDIS_TEST_DISPOSABLE" = "true"
           test "$RUN_AGENT_TURN_REDIS_INTEGRATION" = "1"
           test "$REDIS_URL" = "$AGENT_TURN_REDIS_TEST_URL"
-
           RESULT_PATH="$RUNNER_TEMP/root-budget-wait-process-restart-vitest.json"
           test ! -e "$RESULT_PATH"
           pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
@@ -1734,6 +1935,50 @@ jobs:
           }
           console.log("Verified all six Root budget process restart witnesses passed without skips.")
           NODE
+
+  sponsorship-private-context-postgres:
+    name: Private sponsorship context PostgreSQL integration
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: applymate_agent_brain_ci
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d applymate_agent_brain_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      CI: "true"
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+      AGENT_RUNTIME_PG_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci
+      AGENT_RUNTIME_PG_TEST_DISPOSABLE: "true"
+      AGENT_RUNTIME_PG_TEST_REQUIRED: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - *prepare-agent-runtime-candidate-role
+      - *apply-agent-runtime-migrations
+      - *generate-agent-runtime-prisma
+      - *build-agent-runtime-worker
+      - name: Verify private sponsorship context wait binding on isolated disposable PostgreSQL
+        run: |
+          test "$CI" = "true"
+          test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:5432/applymate_agent_brain_ci"
+          test "$AGENT_RUNTIME_PG_TEST_URL" = "$DATABASE_URL"
+          test "$AGENT_RUNTIME_PG_TEST_DISPOSABLE" = "true"
+          test "$AGENT_RUNTIME_PG_TEST_REQUIRED" = "true"
+          pnpm --filter @jobcopilot/worker exec vitest run --no-file-parallelism \
+            src/runtime/subagents/sponsorship-private-context-reader.pg.integration.test.ts
+
   agent-native-v3-restart:
     name: Native v3 Objective history restart on disposable PostgreSQL and Redis
     runs-on: ubuntu-24.04

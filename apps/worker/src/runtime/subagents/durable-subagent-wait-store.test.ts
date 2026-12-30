@@ -104,6 +104,26 @@ describe("registerDurableSubagentWait", () => {
     expect(rejected.outcome.waitId).toBe("[REDACTED_PHONE]")
   })
 
+  it("rehydrates only closed matched Scout status and keeps malformed or unqualified frames out", () => {
+    const targetId = "subagent-00000000-0000-4000-8000-000000000001", waitId = "00000000-0000-4000-8000-000000000000"
+    const frame = { jobId: "00000000-0000-4000-8000-000000000002", sourceRef: "saved_job_listing",
+      observation: { schemaVersion: "agent-harness.v2.job-sponsorship-observation-public.v1", status: "unavailable", reason: "source_missing" },
+      guidance: "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source." }
+    const snapshot = { waitId, status: "ready", taskIds: [targetId], matchedTaskIds: [targetId], deadlineAt: now.toISOString(), tasks: [
+      { taskId: targetId, status: "completed", role: "scout", result: { sponsorshipObservations: [frame] }, failureReason: null },
+    ] }
+    const row = { id: waitId, targetTaskIds: [targetId], matchedTaskIds: [targetId], status: "ready", deadlineAt: now, result: { outcome: snapshot } }
+    const restored = waitResult(row, [targetId])
+    expect((restored.tasks[0]?.result as Record<string, unknown>).sponsorshipObservations).toEqual([frame])
+
+    const unqualified = waitResult(row)
+    expect(unqualified.tasks[0]?.result).not.toHaveProperty("sponsorshipObservations")
+    const malformed = waitResult({ ...row, result: { outcome: { ...snapshot, tasks: [{ ...snapshot.tasks[0], result: {
+      sponsorshipObservations: [{ ...frame, jobId: "forged" }],
+    } }] } } }, [targetId])
+    expect(malformed.tasks[0]?.result).not.toHaveProperty("sponsorshipObservations")
+  })
+
   it("preserves target IDs from an exact persisted wait projection without trusting result text", () => {
     const targetId = "subagent-00000000-0000-4000-8000-000000000000"
     const waitId = "00000000-0000-4000-8000-000000000000"

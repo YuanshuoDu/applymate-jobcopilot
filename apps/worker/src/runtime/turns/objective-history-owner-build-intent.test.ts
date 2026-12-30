@@ -44,6 +44,7 @@ type Settings = {
   rollbackUnconfirmed?: boolean
   rollbackReleaseUnconfirmed?: boolean
   consentLockFailure?: Error
+  consentLockReply?: Packet
   missingNativeAnchor?: boolean
 }
 function startEvent(fence = owner, id = "first-native-start"): TurnEngineEventInput {
@@ -104,12 +105,16 @@ function database(settings: Settings = {}) {
       tenant = settings.sameTransactionTenant ?? currentOwner.userId
       return record("tenant")
     }
-    if (sql.includes("pg_advisory_xact_lock")) {
-      if (sql.includes("applymate:agent-task-history-memory:")) {
+    if (sql.includes("applymate:agent-task-history-memory:")) {
+      if (sql.includes("pg_try_advisory_xact_lock")) {
         expect(values).toEqual([currentOwner.userId])
         if (settings.consentLockFailure) throw settings.consentLockFailure
-        return record("consent-lock", packet("SELECT", [{}]))
+        return record("consent-lock", settings.consentLockReply ?? packet("SELECT", [{ acquired: true }]))
       }
+      expect(values).toEqual([currentOwner.userId])
+      return record("generation-consent-lock", packet("SELECT", [{}]))
+    }
+    if (sql.includes("pg_advisory_xact_lock")) {
       expect(values).toEqual([ROOT_TASK_HISTORY_CHRONOLOGY_LOCK_NAMESPACE, currentOwner.userId])
       return record("chronology", packet("SELECT", [{}]))
     }
@@ -457,6 +462,47 @@ describe("first native Objective start build intent", () => {
     await expect(db.append(true)).resolves.toEqual({ id: "first-native-start" })
     expect(db.trace).toContain("undo:" + savepoint)
     expect(db.intents()).toEqual([])
+    expect(db.trace.at(-1)).toBe("commit")
+  })
+
+  it("keeps the native start and does not restage after a contended consent lock", async () => {
+    const settings: Settings = { consentLockReply: packet("SELECT", [{ acquired: false }]) }
+    const db = database(settings)
+    await expect(db.append("explicit-v3")).resolves.toEqual({ id: "first-native-start" })
+    expect(db.trace.indexOf("chronology")).toBeLessThan(db.trace.indexOf("consent-lock"))
+    expect(db.trace.indexOf("consent-lock")).toBeLessThan(db.trace.indexOf("native-session-lock"))
+    expect(db.trace).toContain("undo:" + savepoint)
+    expect(db.trace).toContain("native-start")
+    expect(db.trace).toContain("native-witness")
+    expect(db.trace).not.toContain("objective-consent")
+    expect(db.intents()).toEqual([])
+    expect(db.events.size).toBe(2)
+
+    settings.consentLockReply = packet("SELECT", [{ acquired: true }])
+    db.trace.length = 0
+    await expect(db.append("explicit-v3")).resolves.toEqual({ id: "first-native-start" })
+    expect(db.trace).not.toContain("explicit-generation")
+    expect(db.trace).not.toContain("intent-write")
+    expect(db.intents()).toEqual([])
+    expect(db.events.size).toBe(2)
+  })
+
+  it.each([
+    { name: "missing acquisition value", reply: packet("SELECT", [{}]) },
+    { name: "truthy non-boolean acquisition value", reply: packet("SELECT", [{ acquired: "true" }]) },
+    { name: "unexpected command", reply: packet("UPDATE", [{ acquired: true }]) },
+    { name: "unexpected row count", reply: packet("SELECT", [{ acquired: true }], 0) },
+    { name: "ambiguous rows", reply: packet("SELECT", [{ acquired: true }, { acquired: true }], 2) },
+  ])("fails closed for malformed optional lock result: $name", async ({ reply }) => {
+    const db = database({ consentLockReply: reply })
+    await expect(db.append("explicit-v3")).resolves.toEqual({ id: "first-native-start" })
+    expect(db.trace).toContain("undo:" + savepoint)
+    expect(db.trace.indexOf("consent-lock")).toBeLessThan(db.trace.indexOf("native-session-lock"))
+    expect(db.trace).toContain("native-start")
+    expect(db.trace).toContain("native-witness")
+    expect(db.trace).not.toContain("objective-consent")
+    expect(db.intents()).toEqual([])
+    expect(db.events.size).toBe(2)
     expect(db.trace.at(-1)).toBe("commit")
   })
 

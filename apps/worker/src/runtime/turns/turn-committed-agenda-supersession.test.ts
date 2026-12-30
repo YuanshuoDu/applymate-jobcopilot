@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import { commitAgendaRetirement, committedAgendaRetirement, readCommittedAgendaRetirement, readStoredAgendaPredecessor, retireCommittedAgendaStep } from "./turn-committed-agenda-supersession.js"
 import * as preAgenda from "./turn-committed-agenda-resume.js"
 import { readBoundAgendaSteer } from "./turn-pre-agenda-resume.js"
+import * as retirementReadback from "./turn-committed-agenda-retirement-readback.js"
 import type { TurnEngineEventInput } from "./turn-engine-types.js"
 import { buildCognitiveAgendaReceipt, cognitiveAgendaReceiptIdempotencyKey } from "./cognitive-agenda-receipt.js"
 import { buildCognitiveActionAgenda } from "./cognitive-action-agenda.js"
@@ -50,12 +51,20 @@ describe("exact committed agenda supersession", () => {
         if (tag === "throw") throw new Error("lost commit acknowledgement")
         return { rows: [], command: tag === "unknown" ? undefined : tag }
       }
-      if (sql === "BEGIN" || sql === "ROLLBACK" || sql.includes("set_config")) return { rows: [] }
+      if (sql === "BEGIN") return { rows: [], command: "BEGIN" }
+      if (sql === "ROLLBACK") return { rows: [], command: "ROLLBACK" }
+      if (sql.includes("set_config")) return { rows: [] }
       return base.query(sql, args)
     })
     const client = { query, release: vi.fn() }, pool = { connect: async () => client } as unknown as Pick<pg.Pool, "connect">
     const resolve = vi.spyOn(preAgenda, "resolveCommittedAgendaRetirement").mockResolvedValueOnce({ step, agenda, steer }).mockResolvedValue(null)
     const revoke = vi.spyOn(preAgenda, "revokeCommittedAgendaProof").mockImplementation(() => undefined)
+    const readback = vi.spyOn(retirementReadback, "readCommittedAgendaRetirementAfterLostAck")
+      .mockImplementation(async () => {
+        expect(client.release).toHaveBeenCalledOnce()
+        expect(revoke).not.toHaveBeenCalled()
+        return tag === "throw" ? { stepId: step.id, eventId: "retirement-event", agendaEventId: agenda.eventId } : undefined
+      })
     const append = vi.fn(async (_client: Pick<pg.PoolClient, "query">, input: TurnEngineEventInput) => ({ id: input.id }))
     try {
       if (tag === "COMMIT") {
@@ -64,13 +73,21 @@ describe("exact committed agenda supersession", () => {
         expect(append).toHaveBeenCalledWith(client, expect.anything())
         expect(await commitAgendaRetirement(pool, owner, proof, append)).toBeUndefined()
         expect(append).toHaveBeenCalledTimes(1)
+      } else if (tag === "throw") {
+        const committed = await commitAgendaRetirement(pool, owner, proof, append)
+        expect(readCommittedAgendaRetirement(committed)).toMatchObject({ stepId: step.id, agendaEventId: agenda.eventId })
+        expect(client.release).toHaveBeenCalledWith(expect.any(Error))
+        expect(readback).toHaveBeenCalledOnce()
+        expect(append).toHaveBeenCalledOnce()
+        expect(revoke).toHaveBeenCalledOnce()
       } else {
         await expect(commitAgendaRetirement(pool, owner, proof, append)).rejects.toThrow()
         expect(client.release).toHaveBeenCalledWith(expect.any(Error))
+        expect(readback).toHaveBeenCalledOnce()
       }
       expect(resolve).toHaveBeenCalledWith(client, proof, owner)
-      expect(revoke).toHaveBeenCalledTimes(tag === "COMMIT" ? 1 : 0)
-    } finally { resolve.mockRestore(); revoke.mockRestore() }
+      if (tag !== "throw") expect(revoke).toHaveBeenCalledTimes(tag === "COMMIT" ? 1 : 0)
+    } finally { resolve.mockRestore(); revoke.mockRestore(); readback.mockRestore() }
   })
   it("rejects a conflicting predecessor event from another task in the same Turn", async () => {
     const closed = { ...agendaRow, id: "closed", type: "step.completed", sequence: "12",
