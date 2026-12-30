@@ -1,6 +1,7 @@
 import type { PoolClient } from "pg"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { TASK_GRAPH_FINAL_SUMMARY_BINDING, type TaskGraphFinalSummaryBinding } from "./subagents/task-graph-final-summary-binding.js"
+import { buildGroundedTaskGraphFinalResponse } from "./subagents/task-graph-final-response.js"
 import { reduceTaskGraphFinalSummary } from "./subagents/task-graph-final-summary.js"
 import type { TurnEngineTerminalGuard } from "./turns/turn-engine-terminal-commit.js"
 import type { TurnLease } from "./turns/lease.js"
@@ -75,6 +76,10 @@ describe("settled approved Fill completion caller", () => {
     expect(m.commit).toHaveBeenCalledOnce()
     expect(f.checkCompletion).toHaveBeenCalledTimes(2)
     expect(m.commit.mock.calls[0]?.[3]).toMatchObject({ approvedFillResumeStep: expect.any(Object) })
+    const groundedResponse = buildGroundedTaskGraphFinalResponse(binding)
+    const terminal = m.commit.mock.calls[0]?.[1] as { finalContent: { text: string; final: { response: string } }; response: string }
+    expect(terminal.finalContent).toMatchObject({ text: groundedResponse, final: { response: groundedResponse } })
+    expect(JSON.parse(terminal.response)).toMatchObject({ response: groundedResponse })
   })
 
   it("revalidates completed Sessions only inside the settled completion path", async () => {

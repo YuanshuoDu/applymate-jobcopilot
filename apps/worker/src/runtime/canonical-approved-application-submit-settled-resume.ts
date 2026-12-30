@@ -8,6 +8,7 @@ import { finalizeTurn, serializeFinalResponse, taskGraphFinalSummaryCopiesMatch 
 import { sessionTerminalAdmissionKindFor } from "./session-gate.js"
 import type { RootTaskStore } from "./subagents/root-task-store.js"
 import { TASK_GRAPH_FINAL_SUMMARY_BINDING, type TaskGraphFinalSummaryBinding } from "./subagents/task-graph-final-summary-binding.js"
+import { buildGroundedTaskGraphFinalResponse } from "./subagents/task-graph-final-response.js"
 import { formatTaskGraphFinalSummary } from "./subagents/task-graph-final-summary-format.js"
 import { buildTaskGraphFinalSourceManifest } from "./subagents/task-graph-final-source-manifest.js"
 import { approvedFillResumeTerminalStepId, createApprovedFillResumeTerminalStepDescriptor } from "./turns/approved-fill-resume-terminal-step.js"
@@ -49,7 +50,7 @@ export async function prepareCanonicalApprovedApplicationSubmitSettledResume(inp
   const step = Object.freeze({ id: approvedFillResumeTerminalStepId(lease, resume.nextOrdinal), ordinal: resume.nextOrdinal,
     inputThroughSequence: resume.inputThroughSequence })
   const finalItemId = `turn:${lease.turnId}:item:final:${step.id}`
-  const message = "The application was submitted successfully."
+  const message = buildGroundedTaskGraphFinalResponse(binding)
   const evidenceRef = "approved-application-submit-settled"
   const verification = verifyCandidateFinal({ goal: state.goal, candidate: { text: message, finishReason: "stop", evidenceRefs: [evidenceRef] },
     evidence: [{ id: evidenceRef, status: "verified" }] })
