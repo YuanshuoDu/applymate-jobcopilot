@@ -146,6 +146,12 @@ export {
 export type { PlanLedger, PlanLedgerEvidencePreview, PlanLedgerReadiness, PlanLedgerStatus, TaskGraphSnapshot, TaskGraphSnapshotNode } from './plan-ledger.js'
 export { parseTaskGraphVerificationSummary, projectTaskGraphVerificationSummary, TASK_GRAPH_VERIFICATION_DISPLAY_V2_VERSION, TASK_GRAPH_VERIFICATION_DISPLAY_VERSION } from './plan-ledger-task-graph-verification-display.js'
 export type { TaskGraphVerificationDisplayCheck, TaskGraphVerificationDisplayNode, TaskGraphVerificationDisplayReason, TaskGraphVerificationDisplayVersion, TaskGraphVerificationSummary } from './plan-ledger-task-graph-verification-display.js'
+export { TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA, taskGraphFinalAnalystReplacementFactsInput,
+  taskGraphFinalAnalystReplacementProofInput, type TaskGraphFinalAnalystReplacementPositions } from './task-graph-final-analyst-replacement-proof.js'
+export { TASK_GRAPH_FINAL_ANALYST_FRESH_PLAN_STORAGE_SCHEMA, parseTaskGraphFinalAnalystFreshPlanProofPositions,
+  sameTaskGraphFinalAnalystFreshPlanContracts, taskGraphFinalAnalystFreshPlanFactsInput, taskGraphFinalAnalystFreshPlanProofInput,
+  type TaskGraphFinalAnalystScoutRemap, type TaskGraphFinalAnalystFreshPlanProofPositions } from './task-graph-final-analyst-fresh-plan-proof.js'
+export { remapTaskGraphVerificationCheckSelectors } from './task-graph-verification-selector-remap.js'
 export type {
   ModelCapabilities,
   ModelContentPart,
@@ -208,3 +214,20 @@ export type {
   ScheduledPipelineExecutionIdentity,
   ScheduledPipelinePrepareReceiptKeyBinding,
 } from './scheduled-pipeline-continuation-key-material.js'
+export {
+  OBJECTIVE_TAILOR_GRAPH_MAX_NODES,
+  OBJECTIVE_TAILOR_GRAPH_SCHEMA_VERSION,
+  parseObjectiveTailorGraph,
+} from './objective-tailor-graph.js'
+export type { ObjectiveTailorGraph } from './objective-tailor-graph.js'
+export {
+  OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_SCHEMA,
+  OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_V2_SCHEMA,
+  OBJECTIVE_TAILOR_FINAL_OUTCOME_SIDECAR_STATUSES,
+  parseObjectiveTailorFinalOutcomeSidecar,
+} from './objective-tailor-final-outcome-sidecar.js'
+export type {
+  ObjectiveTailorFinalOutcomeSidecar,
+  ObjectiveTailorFinalOutcomeSidecarStatus,
+  ObjectiveTailorFinalOutcomeSidecarV2,
+} from './objective-tailor-final-outcome-sidecar.js'

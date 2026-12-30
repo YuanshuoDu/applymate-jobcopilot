@@ -136,9 +136,10 @@ const batchReady = {
     cover_letter_reviewer_slot_1: { role: "reviewer", allowedActions: ["artifact.version.read", "artifact.review"] } } as never,
 }
 
-function setupState(intent: unknown = batchIntent) {
+function setupState(intent: unknown = batchIntent, overrides: Record<string, unknown> = {}) {
   return { scope: { userId: owner.userId }, source: "user", intent, goal: "Prepare reviewed materials", turnInput: { intent },
-    modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {}, snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] } } as never
+    modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {}, snapshot: { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] },
+    ...overrides } as never
 }
 
 function setupInput(state = setupState(), batchGate?: () => unknown, commandPort: unknown = {}, objectiveTailorEnabled = false) {
@@ -180,6 +181,7 @@ describe("canonical batch production setup", () => {
     expect(setupMocks.registerPlanning).toHaveBeenCalledWith(expect.anything(), true, expect.objectContaining({
       templates: batchReady.templates, selectedJobBatchSlots: batchReady.slots,
     }))
+    expect(setupMocks.registerPlanning.mock.calls.at(-1)?.[2]).not.toHaveProperty("allowIndependentWaves")
     const toolNames = setup.rootTools.map(tool => (tool as { name: string }).name)
     expect(toolNames).toEqual(["agent.plan", "agent.ask_user", "agent.wait", "agent.list", "agent.reconcile"])
     expect(setupMocks.ensure.mock.calls[0]?.[0].allowedActions).toEqual([...toolNames, "artifact.version.read", "cover_letter.draft", "artifact.review"])
@@ -219,6 +221,7 @@ describe("canonical batch production setup", () => {
     expect(setup.selectedJobBatch).toBeUndefined()
     expect(setupMocks.graph).toHaveBeenCalledOnce()
     expect(setupMocks.registerPlanning.mock.calls.at(-1)?.[2]).not.toHaveProperty("selectedJobBatchSlots")
+    expect(setupMocks.registerPlanning.mock.calls.at(-1)?.[2]).not.toHaveProperty("allowIndependentWaves")
   })
 
   it("registers tailoring only for an ordinary user Objective root with both command seams", async () => {
@@ -287,5 +290,43 @@ describe("canonical Objective repair-repetition setup", () => {
     expect(setupMocks.registerPlanning.mock.calls[0]?.[2].repairRepetitionPrior).toBe(prior)
     expect(state).not.toHaveProperty("repairRepetitionPrior")
     expect((state as { snapshot: Record<string, unknown> }).snapshot).not.toHaveProperty("repairRepetitionPrior")
+  })
+})
+
+describe("canonical independent-wave setup", () => {
+  const graph = { enabled: true, selectedJobMode: false, selectedJobPreparation: undefined, scheduledDraftMode: false,
+    templates: { scout: { role: "scout", taskType: "job_discovery", allowedActions: ["jobs.search"] } } }
+
+  it("enables the private option only for an ordinary user Objective TaskGraph Root", async () => {
+    setupMocks.prepareBatch.mockResolvedValue({ status: "not_batch" })
+    setupMocks.graph.mockResolvedValue(graph)
+    const state = setupState(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, { ordinaryObjectiveContextBinding: true })
+    const result = await prepareCanonicalTurnSetup(setupInput(state) as never)
+
+    expect("earlyResult" in result).toBe(false)
+    expect(setupMocks.registerPlanning.mock.calls.at(-1)?.[2]).toMatchObject({ allowIndependentWaves: true })
+  })
+
+  it.each([
+    ["missing ordinary objective binding", OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, {}],
+    ["automation source", OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, { ordinaryObjectiveContextBinding: true, source: "automation" }],
+    ["scheduled run", OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, { ordinaryObjectiveContextBinding: true, automationRunMode: "scheduled" }],
+    ["other intent", batchIntent, { ordinaryObjectiveContextBinding: true }],
+  ] as const)("withholds the private option for %s", async (_name, intent, overrides) => {
+    setupMocks.prepareBatch.mockResolvedValue({ status: "not_batch" })
+    setupMocks.graph.mockResolvedValue(graph)
+    await prepareCanonicalTurnSetup(setupInput(setupState(intent, overrides)) as never)
+    expect(setupMocks.registerPlanning.mock.calls.at(-1)?.[2]).not.toHaveProperty("allowIndependentWaves")
+  })
+
+  it.each([
+    ["selected-job graph", { ...graph, selectedJobMode: true }],
+    ["scheduled graph", { ...graph, scheduledDraftMode: true }],
+  ] as const)("withholds the private option for a %s", async (_name, currentGraph) => {
+    setupMocks.prepareBatch.mockResolvedValue({ status: "not_batch" })
+    setupMocks.graph.mockResolvedValue(currentGraph)
+    await prepareCanonicalTurnSetup(setupInput(setupState(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      { ordinaryObjectiveContextBinding: true })) as never)
+    expect(setupMocks.registerPlanning.mock.calls.at(-1)?.[2]).not.toHaveProperty("allowIndependentWaves")
   })
 })

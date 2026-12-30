@@ -7,6 +7,7 @@ import { useI18n } from '@/lib/i18n'
 import { taskGraphPlanLabel } from '@/lib/task-graph-plan-labels'
 
 import { TaskGraphPlanPanel } from './TaskGraphPlanPanel'
+import { ObjectiveTailorProgress, objectiveTailorProgressRequestForTurn, objectiveTailorTurnForCurrentView } from './ObjectiveTailorProgress'
 import { SelectedJobDraftArtifact } from './SelectedJobDraftArtifact'
 import { latestWriterArtifact } from './draft-artifact-projection'
 import type { SelectedJobBatchCommandResult } from './selected-job-batch-command'
@@ -62,6 +63,9 @@ export function AgentSupervisorPlanView({
   const historyLookup = useMemo(() => turnId ? readTaskGraphLookup(latestTaskGraphItem(items, sessionId, turnId)) : null, [items, sessionId, turnId])
   const currentBatch = resolveCurrentSelectedJobBatchTurn(inspectionTurns, sessionId, activeTurnProjection)
   const planIdentity = turnId ? historyLookup?.identity : currentPlan?.lookup?.identity
+  const tailorTurnId = selection.kind === 'selected' ? turnId
+    : selection.kind === 'current' ? objectiveTailorTurnForCurrentView(activeTurnProjection, currentPlan?.turnId ?? null) : null
+  const tailorProgress = objectiveTailorProgressRequestForTurn(items, sessionId, tailorTurnId)
   const selectionIdentity = JSON.stringify([sessionId, selection.kind, selectedNodeId ?? null, turnId ?? currentPlan?.turnId ?? null,
     planIdentity?.graphItemId ?? null, planIdentity?.rootTaskId ?? null, planIdentity?.revision ?? null])
   const selectionEpoch = useRef({ identity: selectionIdentity, value: 0 })
@@ -125,6 +129,7 @@ export function AgentSupervisorPlanView({
   </section>
   return <>
     {selection.kind === 'current' ? batchProgress : inspectedPlan}
+    {tailorProgress && <ObjectiveTailorProgress request={tailorProgress} lifecycleRevision={lifecycleRevision} />}
     {currentPlan?.lookup && <CurrentGraphEvidence key={currentPlan.lookup.url} lookup={currentPlan.lookup} tasks={tasks}
       showPlan={selection.kind === 'current'} selectionKey={selectionKey} refreshKey={`${lifecycleRevision}:${graphRefresh}`}
       onPrepareBatch={onPrepareBatch} onBatchStarted={focusBatch} />}
