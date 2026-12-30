@@ -168,6 +168,34 @@ describe("settled multipart test-only fixture barrier", () => {
     expect(emitted).not.toContain(scope.fillTurnId)
   })
 
+  it("maps only closed persistence-conflict resources to sanitized categories", async () => {
+    const cases = [
+      ["selected-job finalization private-blocker-id", "selected_job_finalization"],
+      ["root task private-root-id fence", "root_task_fence"],
+      ["root task private-root-id completion", "root_completion_cas"],
+      ["turn private-turn-id completion", "turn_completion_cas"],
+      ["terminal objective history private-turn-id", "terminal_history"],
+      ["event outbox private-key identity", "event_outbox_identity"],
+      ["private unknown resource private-id", "unclassified"],
+    ] as const
+    for (const [resource, category] of cases) {
+      const emit = vi.fn(), fixture = createSettledMultipartFixtureSupport(emit)
+      fixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify(scope)])
+      fixture.armTerminalFromCommands(["arm-reviewed-settled-terminal " + scope.fillTurnId])
+      const message = `TurnEngine persistence conflict: ${resource}`
+      const error = Object.assign(new Error(message), { name: "TurnEnginePersistenceConflict",
+        stack: `${message}\n    at conflict (/repo/apps/worker/src/runtime/turns/turn-engine-terminal-transaction.ts:10:1)` })
+      const runtime = await fixture.wrapRuntimeFactory(async () => ({ execute: vi.fn(async () => { throw error }) }))({}, {})
+      await expect(runtime.execute({ lease: { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.fillTurnId } })).rejects.toBe(error)
+      const diagnostic = emit.mock.calls.at(-1)?.[0]
+      expect(diagnostic).toBe(`REVIEWED_MULTIPART_TERMINAL_RUNTIME_THROW_DIAGNOSTIC stage=turn-engine-terminal-transaction cause=persistence_conflict conflict=${category}`)
+      expect(String(diagnostic)).not.toContain(resource)
+      expect(String(diagnostic)).not.toContain(message)
+      expect(String(diagnostic)).not.toContain(scope.sessionId)
+      expect(String(diagnostic)).not.toContain(scope.fillTurnId)
+    }
+  })
+
   it("does not hold a completed result for a foreign lease and ignores diagnostic sink failures", async () => {
     const emit = vi.fn((_code: string) => { throw new Error("diagnostic sink failure") }), fixture = createSettledMultipartFixtureSupport(emit)
     expect(fixture.armFromCommands(["arm-reviewed-settled-multipart " + JSON.stringify(scope)])).toBe(true)

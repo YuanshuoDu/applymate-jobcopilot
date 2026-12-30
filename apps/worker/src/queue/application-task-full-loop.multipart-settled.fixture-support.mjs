@@ -14,8 +14,14 @@ const RUNTIME_ERROR_CODES = new Map([["persistence_conflict", "persistence_confl
 const RUNTIME_ERROR_NAMES = new Map([["TurnEnginePersistenceConflict", "persistence_conflict"], ["TurnLeaseError", "turn_lease"],
   ["SessionPauseRequestedError", "session_pause_requested"], ["TaskGraphVerificationRecovery", "task_graph_verification"]])
 const RUNTIME_FAILURE_MODULES = new Set(["canonical-approved-application-submit-settled-resume", "approved-fill-resume-terminal-step",
-  "turn-engine-terminal-commit", "session-gate", "approved-fill-settled-terminal-claim", "approved-fill-settled-terminal-proof",
+  "turn-engine-terminal-commit", "turn-engine-terminal-transaction", "session-gate", "approved-fill-settled-terminal-claim", "approved-fill-settled-terminal-proof",
   "turn-queue-admission", "turn-queue", "canonical-turn-runtime", "turn-engine", "turn-execution-loop"])
+
+const RUNTIME_CONFLICT_RESOURCES = [
+  [/^TurnEngine persistence conflict: selected-job finalization(?: |$)/, "selected_job_finalization"], [/^TurnEngine persistence conflict: root task \S+ fence$/, "root_task_fence"],
+  [/^TurnEngine persistence conflict: root task \S+ completion$/, "root_completion_cas"], [/^TurnEngine persistence conflict: turn \S+ completion$/, "turn_completion_cas"],
+  [/^TurnEngine persistence conflict: terminal (?:objective history|chronology) \S+$/, "terminal_history"], [/^TurnEngine persistence conflict: event outbox \S+ identity$/, "event_outbox_identity"],
+]
 
 function safeRuntimeThrowDiagnostic(error) {
   try {
@@ -26,8 +32,12 @@ function safeRuntimeThrowDiagnostic(error) {
     const frame = stack.split(/\r?\n/).find(line => /[/\\]src[/\\]runtime[/\\]/.test(line) && !line.includes(".test."))
     const module = frame && /[/\\]([a-z0-9-]+)\.(?:ts|js)(?::\d+)?/i.exec(frame)?.[1]
     const stage = module && RUNTIME_FAILURE_MODULES.has(module) ? module : frame ? "other" : "missing"
-    return `stage=${stage} cause=${cause}`
+    return `stage=${stage} cause=${cause}${cause === "persistence_conflict" ? ` conflict=${runtimeConflictCategory(value.message)}` : ""}`
   } catch { return "stage=other cause=other" }
+}
+
+function runtimeConflictCategory(message) {
+  return RUNTIME_CONFLICT_RESOURCES.find(([pattern]) => pattern.test(typeof message === "string" ? message : ""))?.[1] ?? "unclassified"
 }
 
 function exactKeys(value, fields) {
