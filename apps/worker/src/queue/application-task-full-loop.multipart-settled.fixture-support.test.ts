@@ -32,9 +32,12 @@ describe("settled multipart test-only fixture barrier", () => {
       members: [{ taskId: "private-filler-task", templateId: "application_filler", role: "application_filler",
         taskType: "application_fill_for_review", taskStatus: "completed" }],
     }
-    const rootTaskStore = { checkCompletion: vi.fn(async () => ({ ok: true, [TASK_GRAPH_FINAL_SUMMARY_BINDING]: binding })) }
-    const client = { query: vi.fn(async () => ({ rows: [{}], rowCount: 1 })) }, pool = { connect: vi.fn(async () => client) }
-    const runtimeFactory = fixture.wrapRuntimeFactory(async (_pool, options) => ({ execute: async input => {
+    const rootTaskStore = { checkCompletion: vi.fn(async (_input: unknown) => ({ ok: true, [TASK_GRAPH_FINAL_SUMMARY_BINDING]: binding })) }
+    const client = { query: vi.fn(async (..._args: unknown[]) => ({ rows: [{}], rowCount: 1 })) }, pool = { connect: vi.fn(async () => client) }
+    const runtimeFactory = fixture.wrapRuntimeFactory(async (_pool: typeof pool,
+      options: { rootTaskStore: typeof rootTaskStore }) => ({ execute: async (input: {
+        lease: { userId: string; sessionId: string; turnId: string }; signal: AbortSignal
+      }) => {
       const connected = await _pool.connect()
       await connected.query("BEGIN ISOLATION LEVEL READ COMMITTED")
       await connected.query('SELECT turn."id", turn."status", turn."finalResponse" FROM "agent_turns" AS turn WHERE turn."id"=$1 AND turn."sessionId"=$2 FOR UPDATE', [scope.fillTurnId, scope.sessionId])
