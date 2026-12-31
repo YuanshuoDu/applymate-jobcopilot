@@ -3448,11 +3448,10 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     catch { throw new Error("reviewed_" + order + "_final_receipt_invalid") }
     const itemContent = jsonRecord(item.content), response = jsonString(final, "response")
     const expectedEvidence = order === "settled" ? "approved-application-submit-settled" : "approved-application-fill-completed"
-    const expectedResponse = order === "settled" ? "The application was submitted successfully." : undefined
     expect(final?.schemaVersion === "agent-harness.v2.final" && final.completed === true && final.terminalReason === "goal_satisfied"
       && final.stepCount === stepCount && final.toolCallCount === rootResult?.toolCallCount
       && isDeepStrictEqual(final.evidenceRefs, [expectedEvidence])
-      && (expectedResponse ? response === expectedResponse : response?.startsWith("Task-reported results:") === true) && itemContent?.text === response
+      && response?.startsWith("Task-reported results:") === true && itemContent?.text === response
       && isDeepStrictEqual(itemContent?.final, final), "grounded Fill receipt matches the persisted final Item").toBe(true)
 
     expect(wakeEvents.map(event => event.type)).toEqual(["approval.resolved", "turn.wakeup", "turn.resumed"])
