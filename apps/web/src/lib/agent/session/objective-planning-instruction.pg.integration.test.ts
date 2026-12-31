@@ -3,9 +3,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import { PrismaClient } from "@prisma/client"
 import { commandEventKey } from "@/lib/agent/control-plane/commands/transaction"
 import { TaskMessageService } from "@/lib/agent/control-plane/commands/task-message-service"
-import { OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT, projectObjectivePlanningPersonaFacts, redactSensitiveText } from "@jobcopilot/shared"
+import { buildAgentSourceMaterialFenceKey, OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT, projectObjectivePlanningPersonaFacts, redactSensitiveText } from "@jobcopilot/shared"
 import { listConfirmedPersonaFacts, listDiscoveryPersonaFacts, OBJECTIVE_PLANNING_INSTRUCTION_KEY_PREFIX,
-  setDiscoveryPersonaFactConsent } from "@/lib/persona-facts"
+  setDiscoveryPersonaFactConsent, setObjectivePlanningPersonaFactConsent } from "@/lib/persona-facts"
 import { objectivePlanningInstructionSourceRef } from "./objective-planning-instruction-source-binding"
 import {
   editObjectivePlanningInstruction, listObjectivePlanningInstructions, revokeObjectivePlanningInstruction,
@@ -299,5 +299,119 @@ describePg("objective planning instruction source and consent", () => {
       sourceKind: "agent_input", sourceId: source.inputId, text: "Short instruction", requestId,
     })
     expect(shortened.enabled).toBe(true)
+  })
+
+  it("overlaps a fact grant with an instruction save before the shared capacity lock admits one", async () => {
+    const client = prisma!, userId = await createOwner(client), source = await createSource(client, userId)
+    for (let index = 0; index < OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT - 1; index += 1) {
+      const value = `existing-${index}`
+      await client.personaFact.create({ data: { id: `cross-writer-${randomUUID()}`, userId, key: `cross_writer_${String(index).padStart(2, "0")}`,
+        category: "preferences", value, normalizedValue: value, source: "manual", evidence: { label: `Existing ${index}` },
+        status: "confirmed", allowedUses: ["objective_planning"], consentAt: new Date() } })
+    }
+    const candidate = await client.personaFact.create({ data: { id: `cross-writer-${randomUUID()}`, userId, key: "cross_writer_candidate",
+      category: "preferences", value: "Dublin", normalizedValue: "dublin", source: "manual", evidence: { label: "Candidate location" },
+      status: "confirmed", allowedUses: ["form_fill"], consentAt: new Date() } })
+    const request = { sourceKind: "agent_input" as const, sourceId: source.inputId, text: "Prefer concise plans", requestId: randomUUID() }
+    let signalLockHeld!: (result: { pid: number } | { error: unknown }) => void
+    let releaseHeldLock!: () => void
+    const lockHeld = new Promise<{ pid: number } | { error: unknown }>(resolve => { signalLockHeld = resolve })
+    const hold = new Promise<void>(resolve => { releaseHeldLock = resolve })
+    const sourceFenceKey = buildAgentSourceMaterialFenceKey(userId)
+    const blocker = client.$transaction(async tx => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${sourceFenceKey}::text, 0))::text AS lock_acquired`
+      const rows = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid()::int AS "pid"`
+      const pid = rows[0]?.pid
+      if (typeof pid !== "number") throw new Error("Expected the source-fence barrier backend PID")
+      signalLockHeld({ pid })
+      await hold
+    }, { timeout: 30_000 }).catch(error => { signalLockHeld({ error }); throw error })
+    const held = await lockHeld
+    if ("error" in held) { await blocker; throw held.error }
+    const holderPid = held.pid
+    const race = Promise.allSettled([
+      setObjectivePlanningPersonaFactConsent(userId, { factId: candidate.id, key: candidate.key, expectedValue: candidate.value,
+        expectedNormalizedValue: candidate.normalizedValue, expectedUpdatedAt: candidate.updatedAt.toISOString(), enabled: true }, client),
+      saveObjectivePlanningInstruction(client, { userId, sessionId: source.sessionId }, request),
+    ])
+    let blockedByBarrier = 0, barrierError: unknown
+    const deadline = Date.now() + 10_000
+    try {
+      while (Date.now() < deadline) {
+        const rows = await client.$queryRaw<{ waiting: number }[]>`
+          SELECT COUNT(DISTINCT waiting.pid)::int AS "waiting"
+          FROM pg_locks AS held
+          JOIN pg_locks AS waiting
+            ON waiting.locktype = held.locktype
+            AND waiting.database IS NOT DISTINCT FROM held.database
+            AND waiting.classid IS NOT DISTINCT FROM held.classid
+            AND waiting.objid IS NOT DISTINCT FROM held.objid
+            AND waiting.objsubid IS NOT DISTINCT FROM held.objsubid
+          WHERE held.pid = ${holderPid} AND held.locktype = 'advisory' AND held.granted
+            AND waiting.pid <> held.pid AND NOT waiting.granted
+        `
+        blockedByBarrier = rows[0]?.waiting ?? 0
+        if (blockedByBarrier === 2) break
+        await new Promise<void>(resolve => setTimeout(resolve, 10))
+      }
+    } catch (error) { barrierError = error }
+    finally { releaseHeldLock() }
+    await blocker
+    const [grant, instruction] = await race
+    if (barrierError) throw barrierError
+    expect(blockedByBarrier).toBe(2)
+    const grantAccepted = grant.status === "fulfilled" && grant.value.kind === "updated"
+    const instructionAccepted = instruction.status === "fulfilled"
+    expect(Number(grantAccepted) + Number(instructionAccepted)).toBe(1)
+
+    if (grant.status === "fulfilled" && grant.value.kind === "updated") {
+      expect(instruction).toMatchObject({ status: "rejected", reason: { code: "planning_instruction_capacity_exceeded", status: 409 } })
+      expect(grant.value.fact.allowedUses).toContain("objective_planning")
+      expect(await client.personaFact.count({ where: { userId, sourceRef: objectivePlanningInstructionSourceRef({ sourceKind: "agent_input", sourceId: source.inputId }) } })).toBe(0)
+    } else {
+      expect(grant).toMatchObject({ status: "fulfilled", value: { kind: "capacity_exceeded" } })
+      if (instruction.status !== "fulfilled") throw new Error("Expected the serialized instruction save to win")
+      expect(instruction.value.enabled).toBe(true)
+      const unchanged = await client.personaFact.findUniqueOrThrow({ where: { id: candidate.id } })
+      expect(unchanged.allowedUses).toEqual(["form_fill"])
+      expect(unchanged.updatedAt).toEqual(candidate.updatedAt)
+    }
+
+    const active = await client.personaFact.findMany({ where: { userId, status: "confirmed", revokedAt: null,
+      allowedUses: { has: "objective_planning" } }, orderBy: [{ key: "asc" }, { normalizedValue: "asc" }, { id: "asc" }],
+      select: { id: true, key: true, category: true, value: true, normalizedValue: true, source: true, evidence: true, updatedAt: true } })
+    const projection = projectObjectivePlanningPersonaFacts(active)
+    expect(projection.kind).toBe("accepted")
+    if (projection.kind !== "accepted") throw new Error("Serialized writes must leave a bounded Worker projection")
+    expect(projection.payload.projection.facts).toHaveLength(OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT)
+    expect(projection.payload.projection.facts.map(fact => fact.key)).toEqual(active.map(fact => fact.key))
+  }, 30_000)
+
+  it("keeps identical instruction saves and revoke available while a legacy projection is over capacity", async () => {
+    const client = prisma!, userId = await createOwner(client), source = await createSource(client, userId)
+    const scope = { userId, sessionId: source.sessionId }, requestId = randomUUID()
+    const saved = await saveObjectivePlanningInstruction(client, scope, { sourceKind: "agent_input", sourceId: source.inputId,
+      text: "Prefer concise plans", requestId })
+    for (let index = 0; index < OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT + 1; index += 1) {
+      const value = `legacy-${index}`
+      await client.personaFact.create({ data: { id: `legacy-overflow-${randomUUID()}`, userId, key: `legacy_${String(index).padStart(2, "0")}`,
+        category: "preferences", value, normalizedValue: value, source: "manual", evidence: { label: `Legacy ${index}` },
+        status: "confirmed", allowedUses: ["objective_planning"], consentAt: new Date() } })
+    }
+    const before = await client.personaFact.findMany({ where: { userId, status: "confirmed", revokedAt: null, allowedUses: { has: "objective_planning" } },
+      select: { id: true, key: true, category: true, value: true, normalizedValue: true, source: true, evidence: true, updatedAt: true } })
+    expect(projectObjectivePlanningPersonaFacts(before).kind).toBe("overflow")
+
+    const replay = await saveObjectivePlanningInstruction(client, scope, { sourceKind: "agent_input", sourceId: source.inputId,
+      text: saved.text, requestId })
+    expect(replay).toEqual(saved)
+    const noOpEdit = await editObjectivePlanningInstruction(client, userId, { instructionId: saved.id, expectedVersion: saved.version, text: saved.text })
+    expect(noOpEdit).toEqual(saved)
+    const revoked = await revokeObjectivePlanningInstruction(client, userId, { instructionId: saved.id, expectedVersion: saved.version })
+    expect(revoked.enabled).toBe(false)
+    const after = await client.personaFact.findMany({ where: { userId, status: "confirmed", revokedAt: null, allowedUses: { has: "objective_planning" } },
+      select: { id: true, key: true, category: true, value: true, normalizedValue: true, source: true, evidence: true, updatedAt: true } })
+    expect(after).toHaveLength(OBJECTIVE_PLANNING_PERSONA_FACT_LIMIT + 1)
+    expect(projectObjectivePlanningPersonaFacts(after).kind).toBe("overflow")
   })
 })

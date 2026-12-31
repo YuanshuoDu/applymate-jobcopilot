@@ -14,6 +14,7 @@ vi.mock('@/lib/agent/session/objective-planning-persona-snapshot-read', () => ({
 }))
 
 const request = new Request('http://localhost/api/agent/sessions/session-1/persona-memory')
+const v2Request = new Request('http://localhost/api/agent/sessions/session-1/persona-memory?projection=v2')
 const context = { params: Promise.resolve({ id: 'session-1' }) }
 
 describe('Session Persona memory API', () => {
@@ -23,17 +24,36 @@ describe('Session Persona memory API', () => {
     mocks.readSnapshot.mockReset()
   })
 
-  it('uses the authenticated owner and returns the immutable snapshot projection without caching', async () => {
+  it('keeps the default response compatible with old clients, including generic instructions', async () => {
     const snapshot = { kind: 'captured', capturedAt: '2026-10-15T10:00:00.000Z', facts: [
       { key: 'target_location', label: 'Preferred city', category: 'preferences', source: 'confirmed', value: 'Dublin', updatedAt: '2026-10-14T09:00:00.000Z' },
-    ] }
+      { key: 'planning_instruction', label: 'Planning instruction', category: 'planning_instruction', source: 'confirmed', value: 'Prefer accessibility roles.', updatedAt: '2026-10-14T10:00:00.000Z' },
+    ], instructions: [{ text: 'Prefer accessibility roles.', updatedAt: '2026-10-14T10:00:00.000Z', origin: { kind: 'verified' } }] }
     mocks.readSnapshot.mockResolvedValueOnce(snapshot)
     const { GET } = await import('./route')
     const response = await GET(request as never, context)
     expect(response.status).toBe(200)
     expect(response.headers.get('Cache-Control')).toBe('private, no-store')
-    await expect(response.json()).resolves.toEqual({ snapshot })
+    const body = await response.json()
+    expect(body).toEqual({ snapshot: {
+      kind: 'captured', capturedAt: snapshot.capturedAt, facts: snapshot.facts,
+    } })
+    expect(body).not.toHaveProperty('snapshot.instructions')
     expect(mocks.readSnapshot).toHaveBeenCalledWith(expect.anything(), { userId: 'owner-1', sessionId: 'session-1' })
+  })
+
+  it('returns separated verified instructions only to clients that opt into v2', async () => {
+    const snapshot = { kind: 'captured', capturedAt: '2026-10-15T10:00:00.000Z', facts: [
+      { key: 'target_location', label: 'Preferred city', category: 'preferences', source: 'confirmed', value: 'Dublin', updatedAt: '2026-10-14T09:00:00.000Z' },
+      { key: 'planning_instruction', label: 'Planning instruction', category: 'planning_instruction', source: 'confirmed', value: 'Prefer accessibility roles.', updatedAt: '2026-10-14T10:00:00.000Z' },
+    ], instructions: [{ text: 'Prefer accessibility roles.', updatedAt: '2026-10-14T10:00:00.000Z', origin: { kind: 'verified', sourceKind: 'agent_input' } }] }
+    mocks.readSnapshot.mockResolvedValueOnce(snapshot)
+    const { GET } = await import('./route')
+    const response = await GET(v2Request as never, context)
+    expect(response.status).toBe(200)
+    await expect(response.json()).resolves.toEqual({ snapshot: {
+      kind: 'captured', capturedAt: snapshot.capturedAt, facts: [snapshot.facts[0]], instructions: snapshot.instructions,
+    } })
   })
 
   it.each([

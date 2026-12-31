@@ -1,6 +1,6 @@
 import type { Lang } from '@/lib/i18n'
 
-export type PersonaObjectivePlanningMessageKey = 'title' | 'disclosure' | 'useFact' | 'enabled' | 'disabled' | 'loading' | 'empty' | 'loadFailed' | 'saveFailed' | 'stale'
+export type PersonaObjectivePlanningMessageKey = 'title' | 'disclosure' | 'useFact' | 'enabled' | 'disabled' | 'loading' | 'empty' | 'loadFailed' | 'saveFailed' | 'stale' | 'capacityExceeded'
 export type PersonaObjectivePlanningInstructionMessageKey = 'instructionTitle' | 'instructionDisclosure' | 'sourceChoice' | 'sourceMessage' | 'instructionText' | 'saveConfirmation' | 'confirmSave' | 'save' | 'update' | 'revoke' | 'confirmRevoke' | 'edit' | 'cancel' | 'refresh' | 'loadingInstructions' | 'noSources' | 'noInstructions' | 'loadInstructionsFailed' | 'saveInstructionFailed' | 'instructionUncertain' | 'instructionConflict' | 'instructionCapacityExceeded' | 'sourceUnavailable' | 'sourceUnavailableText' | 'sourceAlreadySaved' | 'instructionSaved' | 'instructionUpdated' | 'instructionRevoked' | 'instructionInactive' | 'sourceSteer' | 'sourceFollowUp' | 'sourceMailbox' | 'sourceAttempt' | 'savedFrom' | 'savedText' | 'sourceOtherSession'
 
 const messages: Record<Lang, Record<PersonaObjectivePlanningMessageKey, string>> = {
@@ -11,6 +11,7 @@ const messages: Record<Lang, Record<PersonaObjectivePlanningMessageKey, string>>
     loading: 'Loading current confirmed facts…', empty: 'No current confirmed facts are available to select.',
     loadFailed: 'Could not load objective planning preferences.', saveFailed: 'Could not update objective planning consent. No change was applied.',
     stale: 'This fact changed or is no longer current. Your choice was not applied; the list was refreshed.',
+    capacityExceeded: 'Objective-planning memory is at capacity. Remove or revoke some selected facts, then try again. No automatic retry was made.',
   },
   de: {
     title: 'Einstellungen für die Zielplanung',
@@ -19,6 +20,7 @@ const messages: Record<Lang, Record<PersonaObjectivePlanningMessageKey, string>>
     loading: 'Aktuelle bestätigte Fakten werden geladen…', empty: 'Keine aktuellen bestätigten Fakten zur Auswahl vorhanden.',
     loadFailed: 'Einstellungen für die Zielplanung konnten nicht geladen werden.', saveFailed: 'Die Freigabe für die Zielplanung konnte nicht geändert werden. Es wurde nichts übernommen.',
     stale: 'Dieser Fakt wurde geändert oder ist nicht mehr aktuell. Deine Auswahl wurde nicht übernommen; die Liste wurde aktualisiert.',
+    capacityExceeded: 'Der Speicher für die Objective-Planung ist voll. Entferne oder widerrufe einige ausgewählte Fakten und versuche es dann erneut. Es wurde kein automatischer Wiederholungsversuch gestartet.',
   },
   fr: {
     title: 'Préférences de planification d’objectif',
@@ -27,6 +29,7 @@ const messages: Record<Lang, Record<PersonaObjectivePlanningMessageKey, string>>
     loading: 'Chargement des faits confirmés actuels…', empty: 'Aucun fait confirmé et actuel à sélectionner.',
     loadFailed: 'Impossible de charger les préférences de planification d’objectif.', saveFailed: 'Impossible de modifier le consentement. Aucun changement n’a été appliqué.',
     stale: 'Ce fait a changé ou n’est plus actuel. Votre choix n’a pas été appliqué ; la liste a été actualisée.',
+    capacityExceeded: 'La mémoire de planification Objective a atteint sa limite. Supprimez ou révoquez certains faits sélectionnés, puis réessayez. Aucune nouvelle tentative automatique.',
   },
   es: {
     title: 'Preferencias de planificación de objetivos',
@@ -35,6 +38,7 @@ const messages: Record<Lang, Record<PersonaObjectivePlanningMessageKey, string>>
     loading: 'Cargando datos confirmados actuales…', empty: 'No hay datos confirmados y actuales para seleccionar.',
     loadFailed: 'No se pudieron cargar las preferencias de planificación de objetivos.', saveFailed: 'No se pudo cambiar el consentimiento. No se aplicó ningún cambio.',
     stale: 'Este dato cambió o ya no está vigente. No se aplicó tu elección; se actualizó la lista.',
+    capacityExceeded: 'La memoria de planificación Objective ha alcanzado su límite. Elimina o revoca algunos datos seleccionados y vuelve a intentarlo. No se realizó ningún reintento automático.',
   },
   nl: {
     title: 'Voorkeuren voor doelplanning',
@@ -43,6 +47,7 @@ const messages: Record<Lang, Record<PersonaObjectivePlanningMessageKey, string>>
     loading: 'Actuele bevestigde feiten laden…', empty: 'Er zijn geen actuele bevestigde feiten om te kiezen.',
     loadFailed: 'Voorkeuren voor doelplanning konden niet worden geladen.', saveFailed: 'Toestemming voor doelplanning kon niet worden aangepast. Er is niets gewijzigd.',
     stale: 'Dit feit is gewijzigd of niet meer actueel. Je keuze is niet toegepast; de lijst is vernieuwd.',
+    capacityExceeded: 'Het geheugen voor Objective-planning heeft de limiet bereikt. Verwijder of trek enkele geselecteerde feiten in en probeer het daarna opnieuw. Er is niet automatisch opnieuw geprobeerd.',
   },
   zh: {
     title: '目标规划偏好',
@@ -51,6 +56,7 @@ const messages: Record<Lang, Record<PersonaObjectivePlanningMessageKey, string>>
     loading: '正在加载当前已确认的事实…', empty: '没有可选择的当前已确认事实。',
     loadFailed: '无法加载目标规划偏好。', saveFailed: '无法更新目标规划授权，未应用任何更改。',
     stale: '此事实已更改或不再有效。你的选择未应用；列表已刷新。',
+    capacityExceeded: '目标规划记忆已达到容量上限。请先移除或撤销部分已选事实，再手动重试。系统没有自动重试。',
   },
 }
 

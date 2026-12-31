@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { Pool, type PoolClient } from "pg"
 
 // This Web alias is intentionally supplied by the Worker Vitest configuration for the cross-workspace PG proof.
@@ -15,7 +15,7 @@ import type { TurnLease } from "../turns/lease.js"
 
 type PersonaFactRow = {
   id: string; userId: string; key: string; category: string; value: string; normalizedValue: string; source: string
-  evidence: unknown; status: string; allowedUses: string[]; consentAt: Date | null; updatedAt: Date; expiresAt: Date | null
+  sourceRef?: string | null; evidence: unknown; status: string; allowedUses: string[]; consentAt: Date | null; updatedAt: Date; expiresAt: Date | null
 }
 type WebPrismaClient = {
   $connect(): Promise<void>; $disconnect(): Promise<void>
@@ -32,6 +32,7 @@ const PrismaClient = (webRequire("@prisma/client") as {
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const WAIT_TIMEOUT_MS = 8_000
+const ORIGIN_V2_WRITE_FLAG = "ENABLE_OBJECTIVE_PLANNING_PERSONA_ORIGIN_V2"
 function disposableUrl(): string | null {
   const value = process.env.AGENT_RUNTIME_PG_TEST_URL
   if (!value) {
@@ -135,6 +136,7 @@ async function outboxRows(sessionId: string) {
 }
 
 describePg("objective-planning Persona Worker/Web PostgreSQL serialization", () => {
+  beforeEach(() => vi.stubEnv(ORIGIN_V2_WRITE_FLAG, undefined))
   beforeAll(async () => {
     const webUrl = new URL(databaseUrl!)
     webUrl.searchParams.set("application_name", prismaApplication)
@@ -147,6 +149,7 @@ describePg("objective-planning Persona Worker/Web PostgreSQL serialization", () 
     for (const sessionId of sessions) await pool!.query(`DELETE FROM "agent_outbox" WHERE "aggregateId"=$1`, [sessionId]).catch(() => undefined)
     for (const userId of owners) await pool!.query(`DELETE FROM "User" WHERE "id"=$1`, [userId]).catch(() => undefined)
     owners.clear(); sessions.clear()
+    vi.unstubAllEnvs()
   })
   afterAll(async () => { await prisma?.$disconnect(); await pool?.end() })
 
@@ -167,6 +170,41 @@ describePg("objective-planning Persona Worker/Web PostgreSQL serialization", () 
     const later = await advanceTurn(fixture)
     const currentFact = await prisma!.personaFact.findUniqueOrThrow({ where: { id: granted.id } })
     await setObjectivePlanningPersonaFactConsent(userId, consentInput(currentFact, false), prisma!)
+    expect(await loadOrCreateObjectivePlanningPersonaSnapshot(pool!, workerInput(later))).toEqual(first)
+    expect((await eventRows(sessionId)).map(row => row.turnId)).toEqual([fixture.turnId])
+    expect(await outboxRows(sessionId)).toHaveLength(1)
+  })
+
+  it("writes a gated v2 origin snapshot and replays it after the writer gate is disabled", async () => {
+    const userId = await createOwner(), sessionId = await createSession(userId), fixture = await createTurn(userId, sessionId)
+    const sourceId = randomUUID(), requestId = randomUUID()
+    const instruction = await prisma!.personaFact.create({ data: { id: `objective-planning-instruction-${randomUUID()}`,
+      userId, key: `objective_planning_instruction:pg-${randomUUID()}`, category: "planning_instruction", value: "Prefer concise plans",
+      normalizedValue: "prefer concise plans", source: "manual", sourceRef: `objective-planning-source:agent_input:${sourceId}`,
+      evidence: { schemaVersion: "applymate.objective-planning-instruction.v2", label: "Objective planning instruction",
+        sourceKind: "agent_input", sourceId, sourceSessionId: sessionId, sourceTurnId: fixture.turnId,
+        delivery: "steer", acceptedSequence: "19", requestId }, status: "confirmed", allowedUses: ["objective_planning"],
+      consentAt: new Date(), updatedAt: new Date() } })
+    vi.stubEnv(ORIGIN_V2_WRITE_FLAG, "1")
+    const first = await loadOrCreateObjectivePlanningPersonaSnapshot(pool!, workerInput(fixture))
+    expect(first).toMatchObject({ kind: "accepted", projection: {
+      purpose: "objective_planning", facts: [{ factId: instruction.id, value: "Prefer concise plans" }],
+    } })
+    if (first.kind !== "accepted") throw new Error("Expected objective-planning snapshot")
+    expect(JSON.stringify(first)).not.toContain(sourceId)
+    const events = await eventRows(sessionId)
+    expect(events).toHaveLength(1)
+    expect(events[0]?.payload).toMatchObject({ schemaVersion: "applymate.objective-planning-persona-snapshot.v2",
+      instructionOrigins: { schemaVersion: "applymate.objective-planning-persona-origins.v1", instructionCount: 1,
+        entries: [{ factId: instruction.id, selector: { sourceKind: "agent_input", sourceId }, sourceSessionId: sessionId,
+          sourceTurnId: fixture.turnId, delivery: "steer", acceptedSequence: "19" }] } })
+    expect(JSON.stringify(events[0]?.payload.instructionOrigins)).not.toContain(requestId)
+    expect(JSON.stringify(events[0]?.payload.projection)).not.toContain(sourceId)
+    expect(events[0]?.idempotencyKey).toBe(`objective-planning-persona-snapshot:${sessionId}:v1`)
+    expect(await outboxRows(sessionId)).toHaveLength(1)
+
+    vi.stubEnv(ORIGIN_V2_WRITE_FLAG, undefined)
+    const later = await advanceTurn(fixture)
     expect(await loadOrCreateObjectivePlanningPersonaSnapshot(pool!, workerInput(later))).toEqual(first)
     expect((await eventRows(sessionId)).map(row => row.turnId)).toEqual([fixture.turnId])
     expect(await outboxRows(sessionId)).toHaveLength(1)

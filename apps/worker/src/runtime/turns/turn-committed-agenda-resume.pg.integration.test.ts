@@ -439,6 +439,7 @@ type QueueFailureFacts = Readonly<{
   sessionId: string; turnId: string; userId: string; rootTaskId: string; oldStepId: string; workerId: string
   steerClientMessageId: string; stateLoad: string; runtimeFailure: string; rootStage: "plan" | "execute_child" | "final" | "done"
   runtimeFailureStage: string; runtimeFailureLocation: string; runtimeHelperFailure: string; agendaResumeReject: string; scoutProgress: string
+  scoutAdapterPhase: string
   modelCalls: number; childModelCalls: number; oldStepModelCalls: number; modelStartGateReached: boolean
   retirementUpdates: number; lostAcknowledgements: number; steerAccepted: boolean; plannedTask: boolean
   scoutVerified: boolean; waitReady: boolean; successorSawSteer: boolean
@@ -464,6 +465,9 @@ const AGENDA_RESUME_REJECTIONS = ["not_observed", "step_snapshot_invalid", "prev
   "successor_start_event_changed", "successor_start_order_invalid",
   "predecessor_changed", "closure_without_predecessor", "agenda_changed", "active_work_present", "model_start_present",
   "steer_changed", "inputs_changed", "successor_start_changed"] as const
+const SCOUT_ADAPTER_PHASES = ["not_called", "task_scope_rejected", "model_call_entered", "model_scope_rejected",
+  "model_scope_accepted", "search_tool_missing", "search_tool_call_emitted", "second_model_request_entered",
+  "unexpected_round", "search_evidence_rejected", "structured_result_emitting", "structured_result_completed"] as const
 function safeRuntimeFailureStage(error: unknown): string {
   const stack = error instanceof Error ? error.stack : undefined
   if (typeof stack !== "string") return "missing"
@@ -676,6 +680,7 @@ async function queueFailureDiagnostic(pool: Pool, facts: QueueFailureFacts, resu
     + `_helper_${safeCategory(facts.runtimeHelperFailure, ["none", "not_helper", "missing", "retirement_receipt_invalid",
       "pre_agenda_proof_inconsistent", "pre_agenda_step_replaced", "committed_agenda_binding_invalid",
       "pre_agenda_context_binding_invalid", "retired_agenda_receipt_invalid", "other"])}_${facts.scoutProgress}`
+    + `_scout_adapter_${safeCategory(facts.scoutAdapterPhase, SCOUT_ADAPTER_PHASES)}`
     + `_calls_${count(facts.modelCalls)}_child_calls_${count(facts.childModelCalls)}_old_step_calls_${count(facts.oldStepModelCalls)}`
     + `_planned_${yesNo(facts.plannedTask)}_scout_verified_${yesNo(facts.scoutVerified)}_wait_ready_${yesNo(facts.waitReady)}`
     + `_steer_seen_${yesNo(facts.successorSawSteer)}_steer_accepted_${yesNo(facts.steerAccepted)}`
@@ -959,6 +964,7 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
       : loseRetirementCommitAcknowledgement(pool, oldStep.stepId)
     let modelCalls = 0, childModelCalls = 0, oldStepModelCalls = 0, successorSawSteer = false
     let scoutVerified = false, waitReady = false
+    let scoutAdapterPhase: typeof SCOUT_ADAPTER_PHASES[number] = "not_called"
     let queueStateLoad = "not_called", queueRuntimeFailure = "none", queueRuntimeFailureStage = "none", queueRuntimeFailureLocation = "none"
     let queueAgendaResumeReject = "not_observed", queueAgendaStartProofAtReject: Promise<string> | undefined
     let queueRuntimeHelperFailure = "none", scoutProgress = "not_captured", modelStartGateReached = false
@@ -968,7 +974,7 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     const failureFacts = (): QueueFailureFacts => ({ sessionId, turnId: turnId!, userId, rootTaskId: root.id, oldStepId: oldStep.stepId,
       workerId, steerClientMessageId, stateLoad: queueStateLoad, runtimeFailure: queueRuntimeFailure, runtimeFailureStage: queueRuntimeFailureStage,
       runtimeFailureLocation: queueRuntimeFailureLocation, agendaResumeReject: queueAgendaResumeReject,
-      runtimeHelperFailure: queueRuntimeHelperFailure, scoutProgress, rootStage,
+      runtimeHelperFailure: queueRuntimeHelperFailure, scoutProgress, scoutAdapterPhase, rootStage,
       modelCalls, childModelCalls, oldStepModelCalls, modelStartGateReached, retirementUpdates: ack.updates(),
       lostAcknowledgements: ack.lostAcknowledgements(), steerAccepted, plannedTask: plannedTaskId !== undefined,
       scoutVerified, waitReady, successorSawSteer })
@@ -977,36 +983,51 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
       modelRuntimeFactory: ({ task }) => {
         if (task.userId !== userId || task.sessionId !== sessionId || task.turnId !== turnId
           || task.rootTaskId !== root.id || task.parentTaskId !== root.id || task.role !== "scout") {
+          scoutAdapterPhase = "task_scope_rejected"
           throw new Error("fixture_queue_scout_scope_mismatch")
         }
         let scoutRound = 0
         const searchCallId = `search:agenda-queue:${suffix}`
         const scoutAdapter: ModelAdapter = { id: "fixture-agenda-queue-scout", profile, async *stream(request) {
           childModelCalls += 1
+          scoutAdapterPhase = "model_call_entered"
           if (request.metadata.userId !== userId || request.metadata.sessionId !== sessionId
             || request.metadata.turnId !== turnId || request.metadata.taskId !== task.id) {
+            scoutAdapterPhase = "model_scope_rejected"
             throw new Error("fixture_queue_scout_model_scope_mismatch")
           }
+          scoutAdapterPhase = "model_scope_accepted"
           scoutRound += 1
           if (scoutRound === 1) {
-            if (!request.tools.some(tool => record(tool)?.name === "jobs.search")) throw new Error("fixture_queue_jobs_search_missing")
+            if (!request.tools.some(tool => record(tool)?.name === "jobs.search")) {
+              scoutAdapterPhase = "search_tool_missing"
+              throw new Error("fixture_queue_jobs_search_missing")
+            }
+            scoutAdapterPhase = "search_tool_call_emitted"
             yield { type: "tool_call_completed", callId: searchCallId, name: "jobs.search", arguments: searchInput }
             yield { type: "completed", finishReason: "tool_calls" }
             return
           }
-          if (scoutRound !== 2) throw new Error("fixture_queue_scout_unexpected_round")
+          if (scoutRound !== 2) {
+            scoutAdapterPhase = "unexpected_round"
+            throw new Error("fixture_queue_scout_unexpected_round")
+          }
+          scoutAdapterPhase = "second_model_request_entered"
           const search = record(latestToolResult(request, searchCallId))
           const jobs = Array.isArray(search?.jobs) ? search.jobs.map(record) : []
           const job = jobs.find(candidate => candidate?.id === jobId)
           if (!search || search.page !== 1 || search.hasMore !== false || !job || job.source !== "greenhouse") {
+            scoutAdapterPhase = "search_evidence_rejected"
             throw new Error("fixture_queue_search_evidence_missing")
           }
           const evidenceId = `read:job:${jobId}`
+          scoutAdapterPhase = "structured_result_emitting"
           yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout",
             status: "completed", candidates: [{ jobId, source: "greenhouse", url: null, evidenceIds: [evidenceId] }],
             evidence: [{ id: evidenceId, kind: "job", ref: jobId, source: "greenhouse" }],
             summary: "Found one owner-scoped engineering role" }) }
           yield { type: "completed", finishReason: "stop" }
+          scoutAdapterPhase = "structured_result_completed"
         } }
         return scoutAdapter
       } })
