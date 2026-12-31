@@ -196,6 +196,18 @@ const FRESH_WAIT_DIAGNOSTIC_STATUSES = new Set([
 const FRESH_WAIT_DIAGNOSTIC_ROLES = new Set(["scout", "analyst"])
 const FRESH_WAIT_DIAGNOSTIC_RECEIPT_STATUSES = new Set(["ready", "waiting", "timed_out", "failed", "error"])
 const FRESH_WAIT_DIAGNOSTIC_GRAPH_KINDS = new Set(["task_graph_current"])
+const FRESH_CHILD_DIAGNOSTIC_NODE_KEYS = ["independent-scout", "independent-analyst"] as const
+const FRESH_CHILD_DIAGNOSTIC_FAILURE_REASONS = new Set([
+  ...ROOT_DIAGNOSTIC_ERROR_CODES, "budget_exhausted", "invalid_structured_result", "turn_execution_failed",
+  "child_resume_unavailable", "child_resume_evidence_unavailable",
+])
+const FRESH_CHILD_DIAGNOSTIC_RESULT_STATUSES = new Set(["completed", "failed", "unverified", "waiting"])
+const FRESH_CHILD_DIAGNOSTIC_VERIFICATION_STATUSES = new Set(["passed", "failed"])
+const FRESH_CHILD_DIAGNOSTIC_VERIFICATION_REASONS = new Set(["criteria_met", "criterion_not_met", "result_invalid"])
+const FRESH_CHILD_DIAGNOSTIC_EVENTS = ["model.started", "model.completed", "model.failed", "model.usage",
+  "tool_call.started", "tool_call.completed", "tool_call.failed", "step.started", "step.completed", "step.failed"] as const
+const FRESH_CHILD_DIAGNOSTIC_EVENT_LIMIT = 96
+const FRESH_CHILD_DIAGNOSTIC_GRAPH_MAX_BYTES = 16_384
 const AFTER_REPAIR2_WAIT_STAGE_STAGES = new Set([
   "read_wait", "inspect_wait", "read_graph", "validate_wait", "verify_repair", "validate_source",
   "read_denial_counts", "prepare_mixed_plan", "emit_mixed_plan",
@@ -245,7 +257,7 @@ function terminalErrorCategory(value: unknown): string {
   return "other"
 }
 async function rootTerminalFailureDiagnostic(pool: Pool, input: Readonly<{
-  sessionId: string; turnId: string; rootTaskId: string; userId: string; terminal: Row
+  sessionId: string; turnId: string; rootTaskId: string; userId: string; rootStage: RootStage; terminal: Row
 }>): Promise<Readonly<Record<string, unknown>>> {
   try {
     const rootTaskQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
@@ -314,6 +326,9 @@ async function rootTerminalFailureDiagnostic(pool: Pool, input: Readonly<{
       type, Math.min(64, events.rows.filter(row => row.type === type).length),
     ]))
     const root = rootTask.rows[0]
+    const freshChildDetails = input.rootStage === "after_fresh_wait"
+      ? await freshChildFailureDiagnostic(pool, input).catch(() => ({ available: false, reason: "fresh_child_projection_unavailable" }))
+      : undefined
     return {
       available: true,
       turnStatus: safeDiagnosticEnum(input.terminal.status, ROOT_DIAGNOSTIC_STATUSES),
@@ -337,9 +352,126 @@ async function rootTerminalFailureDiagnostic(pool: Pool, input: Readonly<{
       eventCounts,
       eventWindowCapped: events.rows.length === 64,
       itemWindowCapped: items.rows.length === 32,
+      ...(freshChildDetails ? { freshChildDetails } : {}),
     }
   } catch {
     return { available: false, reason: "exact_root_projection_unavailable" }
+  }
+}
+async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
+  sessionId: string; turnId: string; rootTaskId: string; userId: string
+}>): Promise<Readonly<Record<string, unknown>>> {
+  const graphQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
+    text: `SELECT CASE WHEN octet_length(item."content"::text) <= $6 THEN item."content" ELSE NULL END AS "content",
+         octet_length(item."content"::text) > $6 AS "oversized"
+       FROM "agent_items" AS item
+       JOIN "agent_sessions" AS session ON session."id" = item."sessionId"
+       JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId"
+       WHERE item."id" = $1 AND item."sessionId" = $2 AND item."turnId" = $3 AND item."taskId" = $4
+         AND item."type" = 'task_graph' AND turn."rootTaskId" = $4
+         AND session."userId" = $5 AND turn."userId" = $5 LIMIT 2`,
+    values: [taskGraphItemId(input.rootTaskId), input.sessionId, input.turnId, input.rootTaskId, input.userId,
+      FRESH_CHILD_DIAGNOSTIC_GRAPH_MAX_BYTES],
+    query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+  }
+  const graphResult = await pool.query<{ content: unknown; oversized: boolean }, unknown[]>(graphQuery)
+  const graphRow = graphResult.rows[0]
+  const graph = record(graphRow?.content)
+  const graphNodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record).filter((node): node is Row => node !== null) : []
+  const nodeMatches = FRESH_CHILD_DIAGNOSTIC_NODE_KEYS.map(nodeKey => ({
+    nodeKey,
+    matches: graphNodes.filter(node => node.key === nodeKey),
+  }))
+  const taskIds = nodeMatches.flatMap(({ matches }) => matches.length === 1 && typeof matches[0]?.taskId === "string"
+    ? [matches[0].taskId] : [])
+  const taskIdCounts = new Map<string, number>()
+  for (const taskId of taskIds) taskIdCounts.set(taskId, (taskIdCounts.get(taskId) ?? 0) + 1)
+  const uniqueTaskIds = [...taskIdCounts].filter(([, count]) => count === 1).map(([taskId]) => taskId)
+  if (uniqueTaskIds.length === 0) return {
+    available: true, graphPresent: graph !== null, graphOversized: graphRow?.oversized === true,
+    childNodes: nodeMatches.map(({ nodeKey, matches }) => ({ nodeKey, nodePresent: matches.length === 1,
+      taskIdPresent: matches.length === 1 && typeof matches[0]?.taskId === "string", taskIdentityUnique: false })),
+  }
+  const taskRowsQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
+    text: `SELECT task."id", task."role", task."status", task."failureReason", task."result"
+       FROM "sub_agent_tasks" AS task
+       JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
+       JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+       WHERE task."id" = ANY($1::text[]) AND task."sessionId" = $2 AND task."turnId" = $3
+         AND task."rootTaskId" = $4 AND task."parentTaskId" = $4 AND turn."rootTaskId" = $4
+         AND session."userId" = $5 AND turn."userId" = $5 ORDER BY task."id" LIMIT 2`,
+    values: [uniqueTaskIds, input.sessionId, input.turnId, input.rootTaskId, input.userId],
+    query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+  }
+  const stepsQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
+    text: `SELECT step."taskId", step."status", step."errorCode", step."finishReason"
+       FROM "agent_steps" AS step
+       JOIN "agent_sessions" AS session ON session."id" = step."sessionId"
+       JOIN "agent_turns" AS turn ON turn."id" = step."turnId" AND turn."sessionId" = step."sessionId"
+       WHERE step."sessionId" = $1 AND step."turnId" = $2 AND step."taskId" = ANY($3::text[])
+         AND turn."rootTaskId" = $4 AND session."userId" = $5 AND turn."userId" = $5
+       ORDER BY step."taskId", step."ordinal", step."attempt" LIMIT 6`,
+    values: [input.sessionId, input.turnId, uniqueTaskIds, input.rootTaskId, input.userId],
+    query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+  }
+  const eventsQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
+    text: `SELECT event."taskId", event."type" FROM "agent_events" AS event
+       JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
+       JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+       WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = ANY($3::text[])
+         AND event."type" = ANY($4::text[]) AND turn."rootTaskId" = $5
+         AND session."userId" = $6 AND turn."userId" = $6
+       ORDER BY event."sequence" LIMIT ${FRESH_CHILD_DIAGNOSTIC_EVENT_LIMIT}`,
+    values: [input.sessionId, input.turnId, uniqueTaskIds, [...FRESH_CHILD_DIAGNOSTIC_EVENTS], input.rootTaskId, input.userId],
+    query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+  }
+  const [taskRows, stepRows, eventRows] = await Promise.all([
+    pool.query<{ id: string; role: string; status: string; failureReason: string | null; result: unknown }, unknown[]>(taskRowsQuery),
+    pool.query<{ taskId: string; status: string; errorCode: string | null; finishReason: string | null }, unknown[]>(stepsQuery),
+    pool.query<{ taskId: string; type: string }, unknown[]>(eventsQuery),
+  ])
+  const taskById = new Map(taskRows.rows.map(task => [task.id, task]))
+  return {
+    available: true,
+    graphPresent: graph !== null,
+    graphOversized: graphRow?.oversized === true,
+    childNodes: nodeMatches.map(({ nodeKey, matches }) => {
+      const taskId = matches.length === 1 && typeof matches[0]?.taskId === "string" ? matches[0].taskId : null
+      const taskIdentityUnique = taskId !== null && taskIdCounts.get(taskId) === 1
+      const task = taskIdentityUnique ? taskById.get(taskId) : undefined
+      const result = record(task?.result)
+      const report = record(result?.taskGraphVerificationReport ?? result?.verificationReport)
+      const childSteps = taskId ? stepRows.rows.filter(step => step.taskId === taskId).slice(0, 3) : []
+      const eventCounts = Object.fromEntries(FRESH_CHILD_DIAGNOSTIC_EVENTS.map(type => [type,
+        Math.min(FRESH_CHILD_DIAGNOSTIC_EVENT_LIMIT, eventRows.rows.filter(event => event.taskId === taskId && event.type === type).length),
+      ]))
+      const expectedRole = nodeKey === "independent-scout" ? "scout" : "analyst"
+      return {
+        nodeKey,
+        nodePresent: matches.length === 1,
+        taskIdPresent: taskId !== null,
+        taskIdentityUnique,
+        taskRowPresent: task !== undefined,
+        role: safeDiagnosticEnum(task?.role, FRESH_WAIT_DIAGNOSTIC_ROLES),
+        roleMatchesNode: task ? task.role === expectedRole : null,
+        status: safeDiagnosticEnum(task?.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
+        failureReason: safeDiagnosticEnum(task?.failureReason, FRESH_CHILD_DIAGNOSTIC_FAILURE_REASONS),
+        resultPresent: task?.result !== null && task?.result !== undefined,
+        resultStatus: safeDiagnosticEnum(result?.status, FRESH_CHILD_DIAGNOSTIC_RESULT_STATUSES),
+        structuredResultPresent: result !== null && Object.hasOwn(result, "structuredResult"),
+        verificationReportPresent: report !== null,
+        verificationStatus: safeDiagnosticEnum(report?.status, FRESH_CHILD_DIAGNOSTIC_VERIFICATION_STATUSES),
+        verificationReason: safeDiagnosticEnum(report?.reasonCode, FRESH_CHILD_DIAGNOSTIC_VERIFICATION_REASONS),
+        stepCount: Math.min(3, childSteps.length),
+        steps: childSteps.map(step => ({
+          status: safeDiagnosticEnum(step.status, ROOT_DIAGNOSTIC_STEP_STATUSES),
+          errorCode: safeDiagnosticEnum(step.errorCode, ROOT_DIAGNOSTIC_ERROR_CODES),
+          finishReason: safeDiagnosticEnum(step.finishReason, ROOT_DIAGNOSTIC_FINISH_REASONS),
+        })),
+        eventCounts,
+        eventWindowCapped: eventRows.rows.length === FRESH_CHILD_DIAGNOSTIC_EVENT_LIMIT,
+      }
+    }),
   }
 }
 function expectFailedVerification(value: unknown, criterionId: string): void {
@@ -925,7 +1057,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
       phase = "verify_terminal"
       expect(terminal.status).toBe("failed")
       if (!rootWaitRead && rootTaskId) {
-        const diagnostic = await rootTerminalFailureDiagnostic(db, { sessionId, turnId, rootTaskId, userId, terminal })
+        const diagnostic = await rootTerminalFailureDiagnostic(db, { sessionId, turnId, rootTaskId, userId, rootStage, terminal })
         console.error("INDEPENDENT_WAVES_ROOT_TERMINAL_FAILURE " + JSON.stringify(diagnostic))
       }
       expect(rootWaitRead).toBe(true)
