@@ -286,11 +286,28 @@ function safeRootStepReservationReadStage(errors: readonly string[]): string {
   return stage && SAFE_ROOT_STEP_RESERVATION_READ_STAGES.has(stage) && phase ? `${stage}:${phase}` : "unavailable"
 }
 
+function safeRootStepReservationReadHistory(errors: readonly string[]): string {
+  const markers = errors.filter(line => line.startsWith("ROOT_STEP_RESERVATION_PHASE ")).slice(-8)
+  return markers.map(marker => {
+    const match = /^ROOT_STEP_RESERVATION_PHASE ([a-z_]+) (entered|returned)$/.exec(marker)
+    const stage = match?.[1], phase = match?.[2]
+    return stage && SAFE_ROOT_STEP_RESERVATION_READ_STAGES.has(stage) && phase ? `${stage}:${phase}` : "unavailable"
+  }).join(">") || "none"
+}
+
 function safeRootContinuationLedgerStage(errors: readonly string[]): string {
   const marker = errors.filter(line => line.startsWith("ROOT_CONTINUATION_LEDGER_STAGE ")).at(-1)
   if (!marker) return "none"
   const stage = /^ROOT_CONTINUATION_LEDGER_STAGE ([a-z_]+)$/.exec(marker)?.[1]
   return stage && SAFE_ROOT_CONTINUATION_LEDGER_STAGES.has(stage) ? stage : "unavailable"
+}
+
+function safeRootContinuationLedgerHistory(errors: readonly string[]): string {
+  const markers = errors.filter(line => line.startsWith("ROOT_CONTINUATION_LEDGER_STAGE ")).slice(-8)
+  return markers.map(marker => {
+    const stage = /^ROOT_CONTINUATION_LEDGER_STAGE ([a-z_]+)$/.exec(marker)?.[1]
+    return stage && SAFE_ROOT_CONTINUATION_LEDGER_STAGES.has(stage) ? stage : "unavailable"
+  }).join(">") || "none"
 }
 
 function safeRootBudgetWaitResumeGateStage(errors: readonly string[]): string {
@@ -410,10 +427,12 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const stateQueryTrace = safeRootWaitStateQueryTrace(child.output)
   const resumeProofOperationStage = safeRootBudgetWaitResumeOperationStage(child.errors)
   const reservationReadStage = safeRootStepReservationReadStage(child.errors)
+  const reservationReadHistory = safeRootStepReservationReadHistory(child.errors)
   const continuationLedgerStage = safeRootContinuationLedgerStage(child.errors)
+  const continuationLedgerHistory = safeRootContinuationLedgerHistory(child.errors)
   return `${base}${resumeProofOperationStage === "none" ? "" : `; resumeProofOperationStage=${resumeProofOperationStage}`}`
-    + (reservationReadStage === "none" ? "" : `; reservationReadStage=${reservationReadStage}`)
-    + (continuationLedgerStage === "none" ? "" : `; continuationLedgerStage=${continuationLedgerStage}`)
+    + (reservationReadStage === "none" ? "" : `; reservationReadStage=${reservationReadStage}; reservationReadHistory=${reservationReadHistory}`)
+    + (continuationLedgerStage === "none" ? "" : `; continuationLedgerStage=${continuationLedgerStage}; continuationLedgerHistory=${continuationLedgerHistory}`)
     + (resumeGateStages === "none" ? "" : `; resumeGateStages=${resumeGateStages}`)
     + (postProofStages === "none" && postProofFailure === "none" ? "" : `; postProofStages=${postProofStages}; postProofFailure=${postProofFailure}`)
     + (stateLoadFailure === "none" ? "" : `; stateLoadFailure=${stateLoadFailure}`)
@@ -1199,14 +1218,28 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(unknownOperationStage).not.toContain("private-operation-id")
     const reservationReadStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_STEP_RESERVATION_PHASE continuation_ledger entered"] })
     expect(reservationReadStage).toContain("reservationReadStage=continuation_ledger:entered")
+    expect(reservationReadStage).toContain("reservationReadHistory=continuation_ledger:entered")
     const unknownReservationReadStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_STEP_RESERVATION_PHASE private-stage entered"] })
     expect(unknownReservationReadStage).toContain("reservationReadStage=unavailable")
     expect(unknownReservationReadStage).not.toContain("private-stage")
+    const reservationReadHistory = fixtureFailureDiagnostic({ output: [], errors: [
+      "ROOT_STEP_RESERVATION_PHASE private-stage entered",
+      ...Array.from({ length: 8 }, (_, index) => `ROOT_STEP_RESERVATION_PHASE ${index % 2 ? "continuation_ledger" : "family_rows"} ${index % 2 ? "entered" : "returned"}`),
+    ] })
+    expect(reservationReadHistory).toContain(`reservationReadHistory=${Array.from({ length: 8 }, (_, index) => `${index % 2 ? "continuation_ledger:entered" : "family_rows:returned"}`).join(">")}`)
+    expect(reservationReadHistory).not.toContain("private-stage")
     const continuationLedgerStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_CONTINUATION_LEDGER_STAGE candidate_unbound_failed"] })
     expect(continuationLedgerStage).toContain("continuationLedgerStage=candidate_unbound_failed")
+    expect(continuationLedgerStage).toContain("continuationLedgerHistory=candidate_unbound_failed")
     const unknownContinuationLedgerStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_CONTINUATION_LEDGER_STAGE private-stage"] })
     expect(unknownContinuationLedgerStage).toContain("continuationLedgerStage=unavailable")
     expect(unknownContinuationLedgerStage).not.toContain("private-stage")
+    const continuationLedgerHistory = fixtureFailureDiagnostic({ output: [], errors: [
+      "ROOT_CONTINUATION_LEDGER_STAGE private-stage",
+      ...Array.from({ length: 8 }, (_, index) => `ROOT_CONTINUATION_LEDGER_STAGE ${index % 2 ? "candidate_rows_returned" : "candidate_unbound_streaming"}`),
+    ] })
+    expect(continuationLedgerHistory).toContain(`continuationLedgerHistory=${Array.from({ length: 8 }, (_, index) => index % 2 ? "candidate_rows_returned" : "candidate_unbound_streaming").join(">")}`)
+    expect(continuationLedgerHistory).not.toContain("private-stage")
     const stateLoadPhase = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_PHASE wait_consumption"], errors: [] })
     expect(stateLoadPhase).toContain("stateLoadPhase=wait_consumption")
     const unknownStateLoadPhase = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_PHASE private-phase-id"], errors: [] })
