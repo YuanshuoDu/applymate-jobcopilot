@@ -705,6 +705,15 @@ function safeOptionalStatus(status: unknown, errorCode: unknown): string {
   return status == null ? "none" : `${safeTerminalStatus(status)}/${safeTerminalFailureFamily(errorCode)}`
 }
 
+function safeRootWakeCandidateErrorCode(value: unknown): string {
+  if (value == null) return "none"
+  return value === "root_budget_wait_turn_fenced" || value === "lease_lost" ? value : "other"
+}
+
+function safeRootWakeCandidateStatus(status: unknown, errorCode: unknown): string {
+  return status == null ? "none" : `${safeTerminalStatus(status)}/${safeRootWakeCandidateErrorCode(errorCode)}`
+}
+
 function safeTurnFailureSummary(rows: readonly SafeTurnFailureRow[]): string {
   if (rows.length === 0) return "none"
   if (rows.length > 8) return "many"
@@ -734,7 +743,7 @@ function projectSafeWorkerTwoWaitSnapshot(input: WorkerTwoWaitSnapshot): string 
     + `/consumed:${safeBoolean(input.waitConsumed)}/targets:${safeTerminalCount(input.waitTargetCount)}`
     + `/matched:${safeTerminalCount(input.waitMatchedCount)}`
     + `;waitStep=${safeOptionalStatus(input.waitStepStatus, input.waitStepError)}`
-    + `;candidate=${safeTerminalCount(input.candidateRows)}/${safeOptionalStatus(input.candidateStatus, input.candidateError)}`
+    + `;candidate=${safeTerminalCount(input.candidateRows)}/${safeRootWakeCandidateStatus(input.candidateStatus, input.candidateError)}`
     + `;binding=${safeTerminalCount(input.bindingRows)}/${safeTerminalCount(input.bindingMatchesCandidate)}`
     + `;resume=${safeTerminalCount(input.resumedEvents)}/${safeTerminalCount(input.exactResumedEvents)}`
     + `;turnFailed=${safeTerminalCount(input.failedEvents)}/${safeTerminalCount(input.exactFailedEvents)}`
@@ -1117,6 +1126,10 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(diagnostic).toBe("phase=root_plan; stages=worker_ready_one>root_plan_model_request_1; category=wait_resolver; resumeGateStage=proof_rejected; resumeProofStage=wait_anchor; stderrLines=6; resumeGateStages=fence_validation_entered>proof_started>proof_rejected")
     expect(diagnostic).not.toContain("private-id")
     expect(diagnostic).not.toContain("private stderr")
+    expect(safeRootWakeCandidateErrorCode("root_budget_wait_turn_fenced")).toBe("root_budget_wait_turn_fenced")
+    expect(safeRootWakeCandidateErrorCode("lease_lost")).toBe("lease_lost")
+    expect(safeRootWakeCandidateErrorCode("private-error-id")).toBe("other")
+    expect(safeRootWakeCandidateErrorCode(null)).toBe("none")
     const postProof = fixtureFailureDiagnostic({
       output: ["ROOT_WAIT_POST_PROOF_STAGE state_load_entered", "ROOT_WAIT_POST_PROOF_STAGE state_load_returned",
         "ROOT_WAIT_POST_PROOF_STAGE root_step_or_wait_entered", "ROOT_WAIT_POST_PROOF_STAGE unknownstage",
