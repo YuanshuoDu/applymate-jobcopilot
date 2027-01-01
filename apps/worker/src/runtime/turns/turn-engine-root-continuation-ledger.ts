@@ -14,7 +14,10 @@ type Phase = "none" | "wait_and_wake" | "wait_pending" | "wake_pending" | "wake_
 type ContinuationLedgerStage = "wait_rows_entered" | "wait_rows_returned" | "wait_shape_validated" | "wait_anchor_entered"
   | "wait_anchor_returned" | "wait_anchor_validated" | "candidate_rows_entered" | "candidate_rows_returned"
   | "binding_rows_entered" | "binding_rows_returned" | "candidate_identity_validated" | "binding_consumption_validated"
-  | "exact_binding_entered" | "exact_binding_returned" | "candidate_unbound_not_queued" | "candidate_accepted"
+  | "exact_binding_entered" | "exact_binding_returned" | "candidate_unbound_wait_pending" | "candidate_unbound_streaming"
+  | "candidate_unbound_waiting_for_tool" | "candidate_unbound_waiting_for_approval" | "candidate_unbound_waiting_for_user"
+  | "candidate_unbound_waiting_for_dependency" | "candidate_unbound_completed" | "candidate_unbound_failed"
+  | "candidate_unbound_interrupted" | "candidate_unbound_other" | "candidate_accepted"
 type Input = Readonly<{ owner: Owner; anchor?: Anchor; activeTaskRows: number; totalTaskRows: number }>
 export type RootContinuationLedger = Readonly<{ remaining: number; phase: Phase; waitId?: string; stepId?: string;
   terminalResults?: RootAllTerminalResultProjection }>
@@ -23,6 +26,21 @@ type Row = Record<string, unknown>
 function reportContinuationLedgerStage(stage: ContinuationLedgerStage): void {
   if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS !== "1") return
   try { process.stderr.write(`ROOT_CONTINUATION_LEDGER_STAGE ${stage}\n`) } catch { /* Diagnostics cannot affect ledger behavior. */ }
+}
+
+function unboundCandidateFailureStage(waitStatus: unknown, candidateStatus: unknown): ContinuationLedgerStage {
+  if (waitStatus === "waiting") return "candidate_unbound_wait_pending"
+  switch (candidateStatus) {
+    case "streaming": return "candidate_unbound_streaming"
+    case "waiting_for_tool": return "candidate_unbound_waiting_for_tool"
+    case "waiting_for_approval": return "candidate_unbound_waiting_for_approval"
+    case "waiting_for_user": return "candidate_unbound_waiting_for_user"
+    case "waiting_for_dependency": return "candidate_unbound_waiting_for_dependency"
+    case "completed": return "candidate_unbound_completed"
+    case "failed": return "candidate_unbound_failed"
+    case "interrupted": return "candidate_unbound_interrupted"
+    default: return "candidate_unbound_other"
+  }
 }
 
 function invalid(): never { throw new Error("root_step_budget_history_invalid") }
@@ -145,7 +163,7 @@ export async function readRootContinuationLedger(client: QueryClient, input: Inp
     reportContinuationLedgerStage("exact_binding_returned")
     if (!bindingValid) return invalid()
   } else if (row.status === "waiting" || candidate.status !== "queued") {
-    reportContinuationLedgerStage("candidate_unbound_not_queued")
+    reportContinuationLedgerStage(unboundCandidateFailureStage(row.status, candidate.status))
     return invalid()
   }
   reportContinuationLedgerStage("candidate_accepted")

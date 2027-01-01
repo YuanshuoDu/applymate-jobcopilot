@@ -229,7 +229,10 @@ const SAFE_ROOT_CONTINUATION_LEDGER_STAGES = new Set([
   "wait_rows_entered", "wait_rows_returned", "wait_shape_validated", "wait_anchor_entered", "wait_anchor_returned",
   "wait_anchor_validated", "candidate_rows_entered", "candidate_rows_returned", "binding_rows_entered", "binding_rows_returned",
   "candidate_identity_validated", "binding_consumption_validated", "exact_binding_entered", "exact_binding_returned",
-  "candidate_unbound_not_queued", "candidate_accepted",
+  "candidate_unbound_wait_pending", "candidate_unbound_streaming", "candidate_unbound_waiting_for_tool",
+  "candidate_unbound_waiting_for_approval", "candidate_unbound_waiting_for_user", "candidate_unbound_waiting_for_dependency",
+  "candidate_unbound_completed", "candidate_unbound_failed", "candidate_unbound_interrupted", "candidate_unbound_other",
+  "candidate_accepted",
 ])
 const SAFE_ROOT_BUDGET_WAIT_RESUME_GATE_STAGES = new Set([
   "fence_validation_entered", "current_fence", "steer_resume_accepted", "ordinary_scope_missing",
@@ -1162,8 +1165,8 @@ describe("Root budget disposable queue pause ownership", () => {
     const unknownReservationReadStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_STEP_RESERVATION_PHASE private-stage entered"] })
     expect(unknownReservationReadStage).toContain("reservationReadStage=unavailable")
     expect(unknownReservationReadStage).not.toContain("private-stage")
-    const continuationLedgerStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_CONTINUATION_LEDGER_STAGE candidate_unbound_not_queued"] })
-    expect(continuationLedgerStage).toContain("continuationLedgerStage=candidate_unbound_not_queued")
+    const continuationLedgerStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_CONTINUATION_LEDGER_STAGE candidate_unbound_failed"] })
+    expect(continuationLedgerStage).toContain("continuationLedgerStage=candidate_unbound_failed")
     const unknownContinuationLedgerStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_CONTINUATION_LEDGER_STAGE private-stage"] })
     expect(unknownContinuationLedgerStage).toContain("continuationLedgerStage=unavailable")
     expect(unknownContinuationLedgerStage).not.toContain("private-stage")
