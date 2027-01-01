@@ -1,8 +1,8 @@
 import type pg from "pg"
 import type { PolicyRole } from "@jobcopilot/agent-protocol"
 import type { PolicyEngine } from "@jobcopilot/agent-policy"
-import { loadWorkerAiConfig, type AiConfig } from "@jobcopilot/shared/llm"
-import { createHarnessModelRuntime, type HarnessModelRuntime } from "./harness-model.js"
+import type { AiConfig } from "@jobcopilot/shared/llm"
+import type { HarnessModelRuntime } from "./harness-model.js"
 import { createPgInputClaimStore } from "./context/input-claim-store.js"
 import { createCanonicalTurnContextBuilder } from "./canonical-turn-context-builder.js"
 import { withObjectiveLastSlotRepairContext } from "./turns/task-graph-last-slot-repair-guidance.js"
@@ -31,7 +31,9 @@ import { finishCanonicalTurnProjections, noopCanonicalExecutionProjection, type 
 import { noopCanonicalSessionProjection, type CanonicalSessionProjection } from "./canonical-session-projection.js"
 import type { ProductionAgentFlags } from "./production-agent-flags.js"
 import { assertCanonicalQuestionStore, classifyToolCallRecovery, durableLifecycleSink, durablePolicyDecisionRecorder, isResumableRootResult } from "./turns/canonical-runtime-tool-recovery.js"
-import { defaultAuthorization, modelWithUsage, type UsageAuthorizer } from "./canonical-turn-runtime-model.js"
+import type { UsageAuthorizer } from "./canonical-turn-runtime-model.js"
+import { createCanonicalRootModel } from "./root-model-settings-refresh.js"
+import { objectiveLocationRenewalControl } from "./turns/turn-question-runtime-support.js"
 import { selectedJobArtifactCompletionGateWithWitness } from "./selected-job-completion-gate.js"
 import { selectedJobArtifactFinalizationGuard } from "./selected-job-finalization-guard.js"
 import { createAgentArtifactRepository, findCurrentDraftHeadWithClient, findReviewReceiptWithClient, type AgentArtifactDraftHead, type AgentArtifactDraftHeadScope } from "../db/agent-artifact-repo.js"
@@ -77,17 +79,13 @@ export type CanonicalTurnRuntimeOptions = {
   readonly rootTaskStore?: RootTaskStore
   readonly turnEngineStoreFactory?: (pool: pg.Pool, terminalGuard?: Parameters<typeof createPgTurnEngineStore>[1]) => TurnEngineStore
   /** Process-local opt-in. Certified reads require the native context and terminal paths. */
-  readonly privateTerminalHistoryMaintenance?: true | "certified" | "certified-explicit"
-  readonly privateObjectiveHistoryBuildIntent?: true | "explicit-v3"
-  readonly turnBoundaryCompactionRunner?: (input: Parameters<typeof runTurnBoundaryContextCompaction>[0]) => Promise<{ readonly status: string }>
-  readonly contextBuilderFactory?: (input: { pool: pg.Pool; scope: { userId: string } }) => TurnEngineOptions["contextBuilder"]
+  readonly privateTerminalHistoryMaintenance?: true | "certified" | "certified-explicit"; readonly privateObjectiveHistoryBuildIntent?: true | "explicit-v3"
+  readonly turnBoundaryCompactionRunner?: (input: Parameters<typeof runTurnBoundaryContextCompaction>[0]) => Promise<{ readonly status: string }>; readonly contextBuilderFactory?: (input: { pool: pg.Pool; scope: { userId: string } }) => TurnEngineOptions["contextBuilder"]
   readonly lifecycleSinkFactory?: (input: { lease: TurnLease; store: TurnEngineStore; owner: ExecutionOwnerFence }) => ToolLifecycleSink
   /** Test seams for the scheduled-only, persisted-evidence handoff. */ readonly scheduledPipelineBridge?: (scope: ScheduledAutomationPipelineBridgeScope) => Promise<ScheduledAutomationPipelineBridgeResult>; readonly scheduledPipelineFetch?: typeof fetch
   readonly scheduledPipelineCandidateStoreFactory?: (input: { pool: Pick<pg.Pool, "connect">; eventStore: Pick<TurnEngineStore, "appendEvent"> }) => ScheduledPipelineCandidateStore
   /** Optional server-owned automation control projection; ordinary sessions are ignored by its SQL scope. */
-  readonly executionProjection?: CanonicalExecutionProjection
-  /** Optional server-owned automation session projection; ordinary sessions are ignored by its SQL scope. */
-  readonly sessionProjection?: CanonicalSessionProjection
+  readonly executionProjection?: CanonicalExecutionProjection; /** Optional server-owned automation session projection; ordinary sessions are ignored by its SQL scope. */ readonly sessionProjection?: CanonicalSessionProjection
   readonly now?: () => Date
 }
 export async function createCanonicalTurnRuntime(pool: pg.Pool, options: CanonicalTurnRuntimeOptions) {
@@ -95,11 +93,9 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
   const { productionFlags, turnEngineStoreFactory, contextBuilderFactory } = options
   const { crossSessionRootTaskHistoryEnabled, terminalLocatorOptions, turnStoreOptions, certifiedObjectiveSnapshot } = objectiveHistoryRuntimeOptions(options)
   const now = options.now ?? (() => new Date())
-  const manager = options.manager ?? new AgentTreeManager(new PgSubagentTaskStore(pool), { now })
-  const rootTasks = options.rootTaskStore ?? createPgRootTaskStore(pool)
+  const manager = options.manager ?? new AgentTreeManager(new PgSubagentTaskStore(pool), { now }), rootTasks = options.rootTaskStore ?? createPgRootTaskStore(pool)
   const artifactRepository = createAgentArtifactRepository(pool)
-  const executionProjection = options.executionProjection ?? noopCanonicalExecutionProjection
-  const sessionProjection = options.sessionProjection ?? noopCanonicalSessionProjection
+  const executionProjection = options.executionProjection ?? noopCanonicalExecutionProjection, sessionProjection = options.sessionProjection ?? noopCanonicalSessionProjection
   const scheduledPipeline = createCanonicalTurnScheduledPipeline(pool, {
     ...(options.taskGraphCommandPort ? { commandPort: options.taskGraphCommandPort } : {}),
     ...(options.scheduledPipelineBridge ? { bridge: options.scheduledPipelineBridge } : {}),
@@ -176,13 +172,16 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     lifecycle.owner = { kind: "turn", taskId: root.id, lease }
     lifecycle.sink = options.lifecycleSinkFactory?.({ lease, store: turnStore, owner }) ?? durableLifecycleSink(turnStore, owner)
     lifecycle.policyDecisionRecorder = durablePolicyDecisionRecorder(turnStore, owner, root.attemptCount)
-    const config = options.modelRuntimeFactory ? undefined : await loadWorkerAiConfig(lease.userId)
-    const { turnInput: internalTurnInput, ...modelState } = state; void internalTurnInput
-    const modelRuntime = await (options.modelRuntimeFactory?.({ userId: lease.userId, config, state: modelState }) ?? createHarnessModelRuntime({ primary: config, fallbacks: [], allowEnvironmentFallbacks: false }))
-    const authorize = options.authorizeUsage ?? defaultAuthorization
-    const model = modelWithUsage(modelRuntime, lease, authorize)
-    const discoveryPersonaMemoryEnabled = state.source === "user" && state.automationRunMode !== "scheduled" && interactiveDiscoveryMode && taskGraphPlanningEnabled && !selectedJobRootMode
-    const objectivePlanningPersonaMemoryEnabled = shouldLoadObjectivePlanningPersonaMemory({ ordinaryObjectiveContextBinding: state.ordinaryObjectiveContextBinding === true, source: state.source, automationRunMode: state.automationRunMode, taskGraphPlanningEnabled, objectiveTaskGraphMode, interactiveDiscoveryMode, selectedJobMode: selectedJobRootMode, scheduledDraftMode })
+    const model = await createCanonicalRootModel({ lease, state, rootTaskId: root.id, factory: options.modelRuntimeFactory, authorize: options.authorizeUsage,
+      ordinaryObjective: objectiveTaskGraphMode && !selectedJobRootMode && !scheduledDraftMode && !interactiveDiscoveryMode,
+      pendingLocationRenewal: objectiveLocationRenewalControl(state.scope, owner) !== undefined })
+    const discoveryPersonaMemoryEnabled = state.source === "user" && state.automationRunMode !== "scheduled"
+      && interactiveDiscoveryMode && taskGraphPlanningEnabled && !selectedJobRootMode
+    const objectivePlanningPersonaMemoryEnabled = shouldLoadObjectivePlanningPersonaMemory({
+      ordinaryObjectiveContextBinding: state.ordinaryObjectiveContextBinding === true, source: state.source,
+      automationRunMode: state.automationRunMode, taskGraphPlanningEnabled, objectiveTaskGraphMode,
+      interactiveDiscoveryMode, selectedJobMode: selectedJobRootMode, scheduledDraftMode,
+    })
     const preparedContext = await prepareNativeVerificationRootContext({
       state, selectedJobMode: selectedJobRootMode, taskGraphPlanningEnabled, ...nativeRootContext,
       ...(recoveredScheduledCandidate === undefined ? {} : { nativeRecovery: { ...nativeRootContext.nativeRecovery, candidateText: recoveredScheduledCandidate?.candidateText } }),

@@ -8,11 +8,14 @@ import {
   type ModelStreamEvent,
 } from "@jobcopilot/agent-model"
 import { estimateSharedAiCost } from "@jobcopilot/shared"
-import type { WorkerUsageSettlementInput } from "../queue/ai-usage-bridge.js"
+import { createWorkerUsageAuthorizer, type WorkerUsageSettlementInput } from "../queue/ai-usage-bridge.js"
+import { bindModelUsageSettingsVersion } from "./model-usage-settings-version.js"
 import type { HarnessModelRuntime } from "./harness-model.js"
 import { defaultAuthorization, modelWithUsage as createModelWithUsage, type UsageAuthorization, type UsageAuthorizer } from "./canonical-turn-runtime-model.js"
 import { createHarnessModelRuntime, type HarnessFetch } from "./harness-model.js"
+import { armRefreshedRootOutputFit } from "./harness-model-admission.js"
 import type { TurnLease } from "./turns/lease.js"
+import { estimateModelRequestAdmission } from "./turns/model-request-admission.js"
 
 const lease: TurnLease = {
   turnId: "turn-1",
@@ -119,6 +122,21 @@ function oversizedRequest(): HarnessModelRequest {
   return { ...request(), maxOutputTokens: 64, messages: [{ role: "user", content: [{ type: "text", text: "x".repeat(9000) }] }] }
 }
 
+function fittedOutputScenario(fetcher: HarnessFetch, authorize: UsageAuthorizer, fallback = false) {
+  const taskId = "root-task"
+  const request = { ...oversizedRequest(), maxOutputTokens: undefined,
+    metadata: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, taskId, stepId: "refreshed-step" } }
+  const runtime = harnessRuntime(fetcher, fallback ? [5000, 5000] : [5000])
+  bindModelUsageSettingsVersion(runtime.adapter, { settingsVersion: "739" })
+  const candidate = runtime.registry.resolve(runtime.candidates[0]!.target)
+  const estimate = estimateModelRequestAdmission(request, candidate.profile)
+  if (estimate.status !== "known") throw new Error("fixture estimate must be known")
+  setRouteContextWindow(runtime, "minimax", estimate.estimatedInputTokens + 10)
+  const model = createModelWithUsage(runtime, lease, authorize)
+  armRefreshedRootOutputFit(model, { ...request.metadata, rejectedStepId: "denied-step" })
+  return { model, request }
+}
+
 function fittingFallbackResponse(): Response {
   return new Response([
     'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":3}}}',
@@ -153,6 +171,27 @@ function expectedCost(provider: string, model: string, inputTokens: number, outp
 }
 
 describe("canonical turn runtime usage model", () => {
+  it("keeps a versioned Root out of the provider when an old broker grants without an echo", async () => {
+    const providerFetch = vi.fn<HarnessFetch>()
+    const runtime = harnessRuntime(providerFetch, [100_000])
+    bindModelUsageSettingsVersion(runtime.adapter, {
+      settingsVersion: "739",
+    })
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({
+      status: "authorized", operationId: "old-broker-reservation", startProtocolVersion: 1,
+      outputReservationRequired: false, maxOutputTokens: null,
+    })).mockResolvedValueOnce(Response.json({ status: "released" }))
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://applymate.example/usage", secret: "fixture", fetch })
+    const wrapped = modelWithUsage(runtime, lease, authorize)
+
+    await expect(collect(wrapped.stream(request()))).rejects.toMatchObject({ code: "usage_model_settings_unconfirmed" })
+    expect(providerFetch).not.toHaveBeenCalled()
+    const bodies = fetch.mock.calls.map(([, options]) => JSON.parse(String(options.body)))
+    expect(bodies.map(body => body.operation)).toEqual(["authorize", "release"])
+    expect(bodies[0].input.modelSettingsVersion).toBe("739")
+    expect(bodies[1].input).not.toHaveProperty("modelSettingsVersion")
+  })
+
   it("authorizes against the lease identity, autoApply feature, adapter route, and request step", async () => {
     const order: string[] = []
     const events = [{ type: "completed", finishReason: "stop" } satisfies ModelStreamEvent]
@@ -347,6 +386,75 @@ describe("canonical turn runtime usage model", () => {
     expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ requestedOutputTokens: 64 }))
     const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { max_completion_tokens?: number }
     expect(body.max_completion_tokens).toBe(23)
+  })
+
+  it("releases an unreserved HTTP authorization before start for a locally fitted request", async () => {
+    const fetcher = vi.fn<HarnessFetch>(async () => new Response("unavailable", { status: 503 }))
+    const operations: Array<{ operation: string; input: Record<string, unknown> }> = []
+    const authorize = createWorkerUsageAuthorizer({ endpointUrl: "https://fixture.invalid/usage", secret: "fixture", fetch: async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as typeof operations[number]
+      operations.push(body)
+      const unreserved = { outputReservationRequired: false, maxOutputTokens: null, startProtocolVersion: body.input.startProtocolVersion }
+      if (body.operation === "authorize") return Response.json({ status: "authorized", operationId: "fixture-unreserved:" + body.input.stepId,
+        modelSettingsVersion: body.input.modelSettingsVersion, ...unreserved })
+      if (body.operation === "start") return Response.json({ status: "started", ...unreserved })
+      return Response.json({ status: body.operation === "release" ? "released" : "settled" })
+    } })
+    const { model, request } = fittedOutputScenario(fetcher, authorize)
+
+    await expect(collect(model.stream(request))).rejects.toMatchObject({ message: "output_reservation_unknown" })
+    await expect(collect(model.stream(request))).rejects.toMatchObject({ code: "context_estimate_exceeded" })
+    expect(operations.map(({ operation }) => operation)).toEqual(["authorize", "release"])
+    expect(operations[0]?.input).toMatchObject({ requestedOutputTokens: 10, stepId: request.metadata.stepId, startProtocolVersion: 2 })
+    const { modelSettingsVersion: _version, ...identity } = operations[0]!.input
+    expect(operations[1]?.input).toEqual({ ...identity, startProtocolVersion: 1 })
+    expect(fetcher).not.toHaveBeenCalled()
+
+    const ordinary = createModelWithUsage(harnessRuntime(fetcher, [5000]), lease, authorize)
+    await expect(collect(ordinary.stream({ ...request, metadata: { ...request.metadata, stepId: "ordinary-step" } })))
+      .rejects.toMatchObject({ code: "provider_error" })
+    expect(operations.slice(2).map(({ operation }) => operation)).toEqual(["authorize", "start", "settle"])
+    expect(fetcher).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    { cap: 11, started: 11, mustStart: false, error: "usage_start_conflict" },
+    { cap: null, started: null, mustStart: false, error: "output_reservation_unknown" },
+    { cap: 5, started: null, mustStart: true, error: "output_reservation_unknown" },
+    { cap: 5, started: 4, mustStart: true, error: "usage_start_conflict" },
+    { cap: 5, started: 6, mustStart: true, error: "usage_start_conflict" },
+  ])("rejects cap $cap and start echo $started on a locally fitted route", async ({ cap, started, mustStart, error }) => {
+    const fetcher = vi.fn<HarnessFetch>(), start = vi.fn(async () => started), release = vi.fn(), settle = vi.fn()
+    const authorize = vi.fn(async () => ({ outputReservationRequired: true, maxOutputTokens: cap, start, release, settle }))
+    const { model, request } = fittedOutputScenario(fetcher, authorize)
+
+    await expect(collect(model.stream(request))).rejects.toMatchObject({ message: error })
+    expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ requestedOutputTokens: 10 }))
+    expect(start).toHaveBeenCalledTimes(mustStart ? 1 : 0)
+    expect(release).toHaveBeenCalledTimes(mustStart ? 0 : 1)
+    expect(fetcher).not.toHaveBeenCalled()
+    expect(settle).not.toHaveBeenCalled()
+  })
+
+  it("releases an authorization with no start operation for a locally fitted request", async () => {
+    const fetcher = vi.fn<HarnessFetch>(), release = vi.fn()
+    const authorize = vi.fn(async () => ({ outputReservationRequired: true, maxOutputTokens: 5, settle: vi.fn(), release }))
+    const { model, request } = fittedOutputScenario(fetcher, authorize)
+    await expect(collect(model.stream(request))).rejects.toMatchObject({ message: "usage_start_unavailable" })
+    expect(release).toHaveBeenCalledOnce()
+    expect(fetcher).not.toHaveBeenCalled()
+  })
+
+  it("settles a fitted provider failure without authorizing an alternate route on v1", async () => {
+    const fetcher = vi.fn<HarnessFetch>(async () => new Response("unavailable", { status: 503 }))
+    const settleUnknown = vi.fn()
+    const authorize = vi.fn(async () => ({ outputReservationRequired: true, maxOutputTokens: 5, start: async () => 5, settle: vi.fn(), settleUnknown }))
+    const { model, request } = fittedOutputScenario(fetcher, authorize, true)
+    await expect(collect(model.stream(request))).rejects.toMatchObject({ message: "usage_attempt_conflict" })
+    expect(authorize).toHaveBeenCalledOnce()
+    expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ provider: "minimax", startProtocolVersion: 2, requestedOutputTokens: 10 }))
+    expect(fetcher).toHaveBeenCalledOnce()
+    expect(settleUnknown).toHaveBeenCalledOnce()
   })
 
   it("rejects invalid strict output admission before stream or complete provider calls", async () => {

@@ -6670,8 +6670,8 @@ const SCOUT_HISTORY_RESUME_FAILURE_PREFIX = "P3_DISCOVERY_SCOUT_RESUME_FAILURE "
 const SCOUT_POOL_NONCE_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_NONCE"
 const SCOUT_POOL_PROCESS_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_PROCESS"
 const SCOUT_POOL_NONCE_PATTERN = /^[a-f0-9]{12}$/
-const SCOUT_BLOCKER_POOL_ORIGINS = new Set(["fixture_parent", "fixture_worker", "fixture_diagnostic",
-  "fixture_worker_one", "fixture_worker_two", "fixture_worker_three", "unattributed"])
+const SCOUT_BLOCKER_POOL_ORIGINS = new Set(["fixture_parent", "fixture_worker", "fixture_worker_one", "fixture_worker_two",
+  "fixture_worker_three", "fixture_diagnostic", "unattributed"])
 function scoutPoolApplicationName(role: "parent" | "worker" | "diagnostic", nonce: string): string {
   return `applymate-p3-${role}-${nonce}`
 }

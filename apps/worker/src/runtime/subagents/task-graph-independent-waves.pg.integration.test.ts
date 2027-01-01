@@ -17,6 +17,8 @@ const REDIS_URL = "redis://127.0.0.1:6379/15"
 const objective = "Find and analyze one current software engineering role in Dublin"
 type RootStage = "initial_plan" | "initial_wait" | "after_initial_wait" | "repair1_wait" | "after_repair1_wait"
   | "repair2_wait" | "after_repair2_wait" | "after_mixed_denial" | "fresh_wait" | "after_fresh_wait" | "final_repeat"
+type InitialWaitDiagnosticStage = "not_entered" | "read_wait_receipt" | "validate_scout_task" | "verify_scout" | "read_graph"
+  | "validate_analyst_dependency" | "read_pending_analyst" | "check_analyst_dispatch" | "prepare_repair_plan"
 type AcceptancePhase = "service_probe" | "seed_user" | "objective_start" | "load_runtime" | "create_runtime"
   | "create_child_executor" | "create_bootstrap" | "wait_for_terminal" | "verify_terminal" | "read_graph"
   | "read_children" | "read_child_receipts" | "read_dispatches" | "read_final_events" | "cleanup_bootstrap"
@@ -172,6 +174,7 @@ const ROOT_DIAGNOSTIC_STEP_STATUSES = new Set([
 ])
 const ROOT_DIAGNOSTIC_FINISH_REASONS = new Set(["stop", "tool_calls", "length", "error"])
 const ROOT_DIAGNOSTIC_TOOL_NAMES = new Set(["agent.plan", "agent.wait"])
+const ROOT_WAIT_TOOL_NAMES = new Set(["agent.wait"])
 const ROOT_DIAGNOSTIC_RESULT_STATUSES = new Set(["accepted", "duplicate", "rejected", "ready", "waiting", "timed_out", "failed", "error"])
 const ROOT_DIAGNOSTIC_ERROR_CODES = new Set([
   "task_graph_plan_invalid", "task_graph_repair_retry_exhausted", "tool_execution_failed", "tool_result_storage_failed",
@@ -198,9 +201,32 @@ const ROOT_DIAGNOSTIC_TERMINAL_ERRORS = new Map([
   ["Initial Scout did not durably fail", "scripted_initial_wait_invalid"],
   ["Root model request escaped its exact synthetic Turn scope", "synthetic_scope_mismatch"],
 ])
+const INITIAL_WAIT_DIAGNOSTIC_STAGES = new Set([
+  "not_entered", "read_wait_receipt", "validate_scout_task", "verify_scout", "read_graph",
+  "validate_analyst_dependency", "read_pending_analyst", "check_analyst_dispatch", "prepare_repair_plan",
+])
+type ChildDiagnosticNodeKey = "original-scout" | "independent-scout" | "independent-analyst"
+const INITIAL_SCOUT_DIAGNOSTIC_NODE_KEYS = ["original-scout"] as const
 const FRESH_WAIT_DIAGNOSTIC_STAGES = new Set([
   "read_wait", "inspect_wait", "read_graph", "validate_wait", "verify_scout", "verify_analyst",
   "verify_projected_graph", "complete",
+])
+const FRESH_ANALYST_STREAM_STAGES = new Set([
+  "not_started", "request_scope_check", "request_scope_rejected", "round_started", "dependency_context_read", "dependency_context_ready",
+  "dependency_shape_check", "dependency_rejected", "dependency_verification_check", "dependency_verification_rejected",
+  "tool_contract_check", "tool_unavailable", "jobs_get_requested", "unexpected_round", "second_round_entered",
+  "jobs_get_receipt_check", "jobs_get_receipt_rejected", "jobs_get_receipt_accepted",
+  "final_payload_emitted", "final_completion_emitted",
+])
+const REPAIR_SCOUT_STREAM_STAGES = new Set([
+  "not_started", "request_scope_check", "request_scope_rejected", "round_started", "search_tool_contract_check",
+  "search_requested", "search_receipt_check", "search_receipt_rejected", "independent_job_check",
+  "independent_job_rejected", "independent_job_accepted", "empty_result_validated",
+  "result_payload_emitted", "completion_emitted", "unexpected_round",
+])
+const REPAIR_SCOUT_RECEIPT_STATES = new Set([
+  "not_checked", "accepted", "missing_pair", "missing_tool_use", "missing_tool_result", "result_content_invalid",
+  "result_parse_invalid", "wrong_tool", "tool_error", "page_mismatch", "has_more_invalid",
 ])
 const FRESH_WAIT_DIAGNOSTIC_STATUSES = new Set([
   "queued", "running", "retrying", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled", "closed",
@@ -240,12 +266,83 @@ const REPAIR_WAIT_DIAGNOSTIC_PROJECTIONS = new Set([
 const REPAIR_WAIT_DIAGNOSTIC_REPORT_STATUSES = new Set(["passed", "failed"])
 const REPAIR_WAIT_DIAGNOSTIC_REASONS = new Set(["criteria_met", "criterion_not_met"])
 const REPAIR_WAIT_DIAGNOSTIC_CRITERION_STATUSES = new Set(["passed", "failed"])
+const FRESH_WAIT_VERIFICATION_STATUSES = new Set(["passed", "failed", "unverified"])
+const FRESH_WAIT_VERIFICATION_REASONS = new Set([
+  "criteria_met", "criterion_not_met", "reported_score_below_minimum", "contract_invalid", "projection_invalid",
+  "role_mismatch", "canonical_evidence_missing", "canonical_evidence_invalid", "canonical_evidence_ambiguous",
+  "result_invalid", "result_ambiguous", "result_evidence_unbound", "repair_target_unresolved",
+])
+const FRESH_WAIT_VERIFIER_VERSIONS = new Set([
+  "agent-harness.v2.task-graph-verifier.v1", "agent-harness.v2.task-graph-verifier.v2",
+])
+const FRESH_WAIT_FAILURE_REASONS = new Set([
+  "task_graph_verification_failed", "task_graph_verification_unverified", "tool_execution_failed", "turn_execution_failed",
+  "lease_lost", "attempt_limit_exhausted", "deadline_exceeded", "budget_exhausted", "invalid_structured_result",
+])
 
 function safeDiagnosticEnum(value: unknown, allowed: ReadonlySet<string>): string {
   return typeof value === "string" && allowed.has(value) ? value : value == null ? "missing" : "other"
 }
 function safeDiagnosticInteger(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) ? value : null
+}
+function safeDiagnosticDigestClass(value: unknown): string {
+  if (value === null) return "null"
+  if (typeof value !== "string") return value === undefined ? "missing" : "invalid"
+  return /^[a-f0-9]{64}$/.test(value) ? "sha256" : "invalid"
+}
+function initialWaitDiagnosticStage(value: unknown): string {
+  return safeDiagnosticEnum(value, INITIAL_WAIT_DIAGNOSTIC_STAGES)
+}
+function childTaskFailureProjection(nodeKey: ChildDiagnosticNodeKey, task: Row | undefined, steps: readonly Row[]) {
+  const result = record(task?.result)
+  const report = record(result?.taskGraphVerificationReport ?? result?.verificationReport)
+  const expectedRole = nodeKey === "independent-analyst" ? "analyst" : "scout"
+  return {
+    taskRowPresent: task !== undefined,
+    role: safeDiagnosticEnum(task?.role, FRESH_WAIT_DIAGNOSTIC_ROLES),
+    roleMatchesNode: task ? task.role === expectedRole : null,
+    status: safeDiagnosticEnum(task?.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
+    failureReason: safeDiagnosticEnum(task?.failureReason, FRESH_CHILD_DIAGNOSTIC_FAILURE_REASONS),
+    resultPresent: task?.result !== null && task?.result !== undefined,
+    resultStatus: safeDiagnosticEnum(result?.status, FRESH_CHILD_DIAGNOSTIC_RESULT_STATUSES),
+    structuredResultPresent: result !== null && Object.hasOwn(result, "structuredResult"),
+    verificationReportPresent: report !== null,
+    verificationStatus: safeDiagnosticEnum(report?.status, FRESH_CHILD_DIAGNOSTIC_VERIFICATION_STATUSES),
+    verificationReason: safeDiagnosticEnum(report?.reasonCode, FRESH_CHILD_DIAGNOSTIC_VERIFICATION_REASONS),
+    stepCount: Math.min(3, steps.length),
+    steps: steps.slice(0, 3).map(step => ({
+      status: safeDiagnosticEnum(step.status, ROOT_DIAGNOSTIC_STEP_STATUSES),
+      errorCode: safeDiagnosticEnum(step.errorCode, ROOT_DIAGNOSTIC_ERROR_CODES),
+      finishReason: safeDiagnosticEnum(step.finishReason, ROOT_DIAGNOSTIC_FINISH_REASONS),
+    })),
+  }
+}
+function freshWaitVerificationDiagnostic(result: unknown): Readonly<Record<string, unknown>> {
+  const envelope = record(result), report = record(envelope?.taskGraphVerificationReport)
+  const structured = record(envelope?.structuredResult)
+  const criteria = Array.isArray(report?.criteria) ? report.criteria : []
+  return {
+    resultStatus: safeDiagnosticEnum(envelope?.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
+    structuredResultPresent: structured !== null,
+    structuredResultRole: safeDiagnosticEnum(structured?.role, FRESH_WAIT_DIAGNOSTIC_ROLES),
+    structuredResultStatus: safeDiagnosticEnum(structured?.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
+    reportPresent: report !== null,
+    verifierVersion: safeDiagnosticEnum(report?.verifierVersion, FRESH_WAIT_VERIFIER_VERSIONS),
+    verificationStatus: safeDiagnosticEnum(report?.status, FRESH_WAIT_VERIFICATION_STATUSES),
+    verificationReason: safeDiagnosticEnum(report?.reasonCode, FRESH_WAIT_VERIFICATION_REASONS),
+    criterionCount: Math.min(criteria.length, 8),
+    criteriaTruncated: criteria.length > 8,
+    criteria: criteria.slice(0, 8).map(value => {
+      const criterion = record(value)
+      return {
+        status: safeDiagnosticEnum(criterion?.status, FRESH_WAIT_VERIFICATION_STATUSES),
+        reason: safeDiagnosticEnum(criterion?.reasonCode, FRESH_WAIT_VERIFICATION_REASONS),
+      }
+    }),
+    evidenceDigestClass: safeDiagnosticDigestClass(report?.evidenceDigest),
+    resultDigestClass: safeDiagnosticDigestClass(report?.resultDigest),
+  }
 }
 function graphEventShapeDiagnostic(rows: readonly Readonly<{
   type: string; taskId: string | null; body: Row | null
@@ -348,8 +445,13 @@ async function rootTerminalFailureDiagnostic(pool: Pool, input: Readonly<{
       type, Math.min(64, events.rows.filter(row => row.type === type).length),
     ]))
     const root = rootTask.rows[0]
+    const initialScoutDetails = input.rootStage === "after_initial_wait"
+      ? await boundedChildFailureDiagnostic(pool, input, INITIAL_SCOUT_DIAGNOSTIC_NODE_KEYS)
+        .catch(() => ({ available: false, reason: "initial_scout_projection_unavailable" }))
+      : undefined
     const freshChildDetails = input.rootStage === "after_fresh_wait"
-      ? await freshChildFailureDiagnostic(pool, input).catch(() => ({ available: false, reason: "fresh_child_projection_unavailable" }))
+      ? await boundedChildFailureDiagnostic(pool, input, FRESH_CHILD_DIAGNOSTIC_NODE_KEYS)
+        .catch(() => ({ available: false, reason: "fresh_child_projection_unavailable" }))
       : undefined
     return {
       available: true,
@@ -374,15 +476,16 @@ async function rootTerminalFailureDiagnostic(pool: Pool, input: Readonly<{
       eventCounts,
       eventWindowCapped: events.rows.length === 64,
       itemWindowCapped: items.rows.length === 32,
+      ...(initialScoutDetails ? { initialScoutDetails } : {}),
       ...(freshChildDetails ? { freshChildDetails } : {}),
     }
   } catch {
     return { available: false, reason: "exact_root_projection_unavailable" }
   }
 }
-async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
+async function boundedChildFailureDiagnostic(pool: Pool, input: Readonly<{
   sessionId: string; turnId: string; rootTaskId: string; userId: string; freshScoutScriptFailureCategory?: string
-}>): Promise<Readonly<Record<string, unknown>>> {
+}>, nodeKeys: readonly ChildDiagnosticNodeKey[]): Promise<Readonly<Record<string, unknown>>> {
   const graphQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
     text: `SELECT CASE WHEN octet_length(item."content"::text) <= $6 THEN item."content" ELSE NULL END AS "content",
          octet_length(item."content"::text) > $6 AS "oversized"
@@ -400,7 +503,7 @@ async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
   const graphRow = graphResult.rows[0]
   const graph = record(graphRow?.content)
   const graphNodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record).filter((node): node is Row => node !== null) : []
-  const nodeMatches = FRESH_CHILD_DIAGNOSTIC_NODE_KEYS.map(nodeKey => ({
+  const nodeMatches = nodeKeys.map(nodeKey => ({
     nodeKey,
     matches: graphNodes.filter(node => node.key === nodeKey),
   }))
@@ -411,7 +514,8 @@ async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
   const uniqueTaskIds = [...taskIdCounts].filter(([, count]) => count === 1).map(([taskId]) => taskId)
   if (uniqueTaskIds.length === 0) return {
     available: true, graphPresent: graph !== null, graphOversized: graphRow?.oversized === true,
-    scoutScriptFailureCategory: safeDiagnosticEnum(input.freshScoutScriptFailureCategory, FRESH_SCOUT_SCRIPT_FAILURE_CATEGORIES),
+    ...(nodeKeys.includes("independent-scout") ? { scoutScriptFailureCategory:
+      safeDiagnosticEnum(input.freshScoutScriptFailureCategory, FRESH_SCOUT_SCRIPT_FAILURE_CATEGORIES) } : {}),
     childNodes: nodeMatches.map(({ nodeKey, matches }) => ({ nodeKey, nodePresent: matches.length === 1,
       taskIdPresent: matches.length === 1 && typeof matches[0]?.taskId === "string", taskIdentityUnique: false })),
   }
@@ -458,40 +562,22 @@ async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
     available: true,
     graphPresent: graph !== null,
     graphOversized: graphRow?.oversized === true,
-    scoutScriptFailureCategory: safeDiagnosticEnum(input.freshScoutScriptFailureCategory, FRESH_SCOUT_SCRIPT_FAILURE_CATEGORIES),
+    ...(nodeKeys.includes("independent-scout") ? { scoutScriptFailureCategory:
+      safeDiagnosticEnum(input.freshScoutScriptFailureCategory, FRESH_SCOUT_SCRIPT_FAILURE_CATEGORIES) } : {}),
     childNodes: nodeMatches.map(({ nodeKey, matches }) => {
       const taskId = matches.length === 1 && typeof matches[0]?.taskId === "string" ? matches[0].taskId : null
       const taskIdentityUnique = taskId !== null && taskIdCounts.get(taskId) === 1
       const task = taskIdentityUnique ? taskById.get(taskId) : undefined
-      const result = record(task?.result)
-      const report = record(result?.taskGraphVerificationReport ?? result?.verificationReport)
       const childSteps = taskId ? stepRows.rows.filter(step => step.taskId === taskId).slice(0, 3) : []
       const eventCounts = Object.fromEntries(FRESH_CHILD_DIAGNOSTIC_EVENTS.map(type => [type,
         Math.min(FRESH_CHILD_DIAGNOSTIC_EVENT_LIMIT, eventRows.rows.filter(event => event.taskId === taskId && event.type === type).length),
       ]))
-      const expectedRole = nodeKey === "independent-scout" ? "scout" : "analyst"
       return {
         nodeKey,
         nodePresent: matches.length === 1,
         taskIdPresent: taskId !== null,
         taskIdentityUnique,
-        taskRowPresent: task !== undefined,
-        role: safeDiagnosticEnum(task?.role, FRESH_WAIT_DIAGNOSTIC_ROLES),
-        roleMatchesNode: task ? task.role === expectedRole : null,
-        status: safeDiagnosticEnum(task?.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
-        failureReason: safeDiagnosticEnum(task?.failureReason, FRESH_CHILD_DIAGNOSTIC_FAILURE_REASONS),
-        resultPresent: task?.result !== null && task?.result !== undefined,
-        resultStatus: safeDiagnosticEnum(result?.status, FRESH_CHILD_DIAGNOSTIC_RESULT_STATUSES),
-        structuredResultPresent: result !== null && Object.hasOwn(result, "structuredResult"),
-        verificationReportPresent: report !== null,
-        verificationStatus: safeDiagnosticEnum(report?.status, FRESH_CHILD_DIAGNOSTIC_VERIFICATION_STATUSES),
-        verificationReason: safeDiagnosticEnum(report?.reasonCode, FRESH_CHILD_DIAGNOSTIC_VERIFICATION_REASONS),
-        stepCount: Math.min(3, childSteps.length),
-        steps: childSteps.map(step => ({
-          status: safeDiagnosticEnum(step.status, ROOT_DIAGNOSTIC_STEP_STATUSES),
-          errorCode: safeDiagnosticEnum(step.errorCode, ROOT_DIAGNOSTIC_ERROR_CODES),
-          finishReason: safeDiagnosticEnum(step.finishReason, ROOT_DIAGNOSTIC_FINISH_REASONS),
-        })),
+        ...childTaskFailureProjection(nodeKey, task, childSteps),
         eventCounts,
         eventWindowCapped: eventRows.rows.length === FRESH_CHILD_DIAGNOSTIC_EVENT_LIMIT,
       }
@@ -527,6 +613,66 @@ function passedVerificationIsValid(value: unknown, criteria: readonly string[]):
     && typeof report.evidenceDigest === "string" && /^[a-f0-9]{64}$/.test(report.evidenceDigest)
     && typeof report.resultDigest === "string" && /^[a-f0-9]{64}$/.test(report.resultDigest)
 }
+function repairWaitFailureProjection(request: HarnessModelRequest, callId: string, repairNodeKey: "repair-one" | "repair-two"): Readonly<Record<string, unknown>> {
+  const waitPair = latestPair(request, callId)
+  const waitReceipt = record(waitPair?.result)
+  const waitIdPresent = typeof waitReceipt?.waitId === "string"
+  const resolverPair = waitIdPresent ? latestPair(request, `wait:${waitReceipt.waitId as string}`) : null
+  const resolverReceipt = record(resolverPair?.result)
+  const effectiveWait = waitReceipt?.status === "ready" ? waitReceipt : resolverReceipt
+  const tasksRaw = Array.isArray(effectiveWait?.tasks) ? effectiveWait.tasks : []
+  const graph = graphFromRequest(request)
+  const nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record).filter((node): node is Row => node !== null) : []
+  const original = nodes.find(node => node.key === "original-scout")
+  const repair = nodes.find(node => node.key === repairNodeKey)
+  const tasks = tasksRaw.slice(0, 3).map(record).map(task => {
+    const taskResult = record(task?.result)
+    const report = waitVerificationReport(task)
+    const criteria = Array.isArray(report?.criteria) ? report.criteria.map(record).filter((row): row is Row => row !== null) : []
+    const candidateCount = criteria.find(row => row.criterionId === "candidate-count")
+    const reportProjection = task?.taskGraphVerificationReport !== undefined && task.taskGraphVerificationReport !== null
+      ? "task_taskGraphVerificationReport"
+      : task?.verificationReport !== undefined && task.verificationReport !== null ? "task_verificationReport"
+      : taskResult?.taskGraphVerificationReport !== undefined && taskResult.taskGraphVerificationReport !== null
+        ? "task_result_taskGraphVerificationReport" : "missing"
+    return {
+      role: safeDiagnosticEnum(task?.role, FRESH_WAIT_DIAGNOSTIC_ROLES),
+      status: safeDiagnosticEnum(task?.status, ROOT_DIAGNOSTIC_STATUSES),
+      failureReason: safeDiagnosticEnum(task?.failureReason, ROOT_DIAGNOSTIC_ERROR_CODES),
+      taskIdPresent: typeof task?.taskId === "string",
+      matchesRepairGraphTask: typeof task?.taskId === "string" && typeof repair?.taskId === "string"
+        ? task.taskId === repair.taskId : null,
+      reportProjection: safeDiagnosticEnum(reportProjection, REPAIR_WAIT_DIAGNOSTIC_PROJECTIONS),
+      verificationStatus: safeDiagnosticEnum(report?.status, REPAIR_WAIT_DIAGNOSTIC_REPORT_STATUSES),
+      verificationReason: safeDiagnosticEnum(report?.reasonCode, REPAIR_WAIT_DIAGNOSTIC_REASONS),
+      verificationCriteriaCount: Math.min(8, criteria.length),
+      candidateCountCriterionPresent: criteria.some(row => row.criterionId === "candidate-count"),
+      candidateCountStatus: safeDiagnosticEnum(candidateCount?.status, REPAIR_WAIT_DIAGNOSTIC_CRITERION_STATUSES),
+      evidenceDigestPresent: typeof report?.evidenceDigest === "string",
+      resultDigestPresent: typeof report?.resultDigest === "string",
+    }
+  })
+  return {
+    waitPairPresent: waitPair !== null,
+    waitPairName: safeDiagnosticEnum(waitPair?.name, new Set(["agent.wait"])),
+    waitPairErrored: waitPair ? waitPair.isError : null,
+    waitReceiptStatus: safeDiagnosticEnum(waitReceipt?.status, ROOT_DIAGNOSTIC_RESULT_STATUSES),
+    waitReceiptCode: safeDiagnosticEnum(waitReceipt?.code, ROOT_DIAGNOSTIC_ERROR_CODES),
+    waitIdPresent,
+    resolverPairPresent: resolverPair !== null,
+    resolverPairErrored: resolverPair ? resolverPair.isError : null,
+    resolverStatus: safeDiagnosticEnum(resolverReceipt?.status, ROOT_DIAGNOSTIC_RESULT_STATUSES),
+    resolverCode: safeDiagnosticEnum(resolverReceipt?.code, ROOT_DIAGNOSTIC_ERROR_CODES),
+    effectiveWaitStatus: safeDiagnosticEnum(effectiveWait?.status, ROOT_DIAGNOSTIC_RESULT_STATUSES),
+    taskCount: Math.min(16, tasksRaw.length),
+    tasks,
+    graphPresent: graph !== null,
+    graphRevision: safeDiagnosticInteger(graph?.revision),
+    originalScoutStatus: safeDiagnosticEnum(original?.status, ROOT_DIAGNOSTIC_STATUSES),
+    repairNodeStatus: safeDiagnosticEnum(repair?.status, ROOT_DIAGNOSTIC_STATUSES),
+  }
+}
+
 function freshWaitFailureProjection(request: HarnessModelRequest, callId: string, stage: unknown): Readonly<Record<string, unknown>> {
   const waitPair = latestPair(request, callId)
   const waitReceipt = record(waitPair?.result)
@@ -582,7 +728,94 @@ function freshWaitFailureProjection(request: HarnessModelRequest, callId: string
     independentAnalystCompleted: analyst?.status === "completed",
   }
 }
-function repairWaitFailureProjection(request: HarnessModelRequest, callId: string, stage: unknown): Readonly<Record<string, unknown>> {
+function initialWaitReceiptProjection(request: HarnessModelRequest, callId: string): Readonly<Record<string, unknown>> {
+  const waitPair = latestPair(request, callId)
+  const waitReceipt = record(waitPair?.result)
+  const waitIdPresent = typeof waitReceipt?.waitId === "string"
+  const resolverPair = waitIdPresent ? latestPair(request, `wait:${waitReceipt.waitId as string}`) : null
+  const resolverReceipt = record(resolverPair?.result)
+  const effectiveWait = waitReceipt?.status === "ready" ? waitReceipt : resolverReceipt
+  const tasksRaw = Array.isArray(effectiveWait?.tasks) ? effectiveWait.tasks : []
+  const scouts = tasksRaw.map(record).filter((task): task is Row => task?.role === "scout")
+  const scout = scouts.length === 1 ? scouts[0] : undefined
+  const report = waitVerificationReport(scout)
+  return {
+    waitPairPresent: waitPair !== null,
+    waitPairName: safeDiagnosticEnum(waitPair?.name, ROOT_WAIT_TOOL_NAMES),
+    waitPairErrored: waitPair ? waitPair.isError : null,
+    waitReceiptStatus: safeDiagnosticEnum(waitReceipt?.status, ROOT_DIAGNOSTIC_RESULT_STATUSES),
+    waitReceiptCode: safeDiagnosticEnum(waitReceipt?.code, ROOT_DIAGNOSTIC_ERROR_CODES),
+    waitIdPresent,
+    resolverPairPresent: resolverPair !== null,
+    resolverPairErrored: resolverPair ? resolverPair.isError : null,
+    resolverStatus: safeDiagnosticEnum(resolverReceipt?.status, ROOT_DIAGNOSTIC_RESULT_STATUSES),
+    resolverCode: safeDiagnosticEnum(resolverReceipt?.code, ROOT_DIAGNOSTIC_ERROR_CODES),
+    effectiveWaitStatus: safeDiagnosticEnum(effectiveWait?.status, ROOT_DIAGNOSTIC_RESULT_STATUSES),
+    taskCount: Math.min(16, tasksRaw.length),
+    scoutTaskCount: Math.min(16, scouts.length),
+    scoutStatus: scouts.length === 1 ? safeDiagnosticEnum(scout?.status, FRESH_WAIT_DIAGNOSTIC_STATUSES)
+      : scouts.length === 0 ? "missing" : "ambiguous",
+    scoutFailureReason: safeDiagnosticEnum(scout?.failureReason, FRESH_CHILD_DIAGNOSTIC_FAILURE_REASONS),
+    scoutResultPresent: scout?.result !== null && scout?.result !== undefined,
+    scoutVerificationPresent: report !== null,
+    scoutVerificationStatus: safeDiagnosticEnum(report?.status, FRESH_CHILD_DIAGNOSTIC_VERIFICATION_STATUSES),
+    scoutVerificationReason: safeDiagnosticEnum(report?.reasonCode, FRESH_CHILD_DIAGNOSTIC_VERIFICATION_REASONS),
+  }
+}
+async function freshWaitDurableChildDiagnostic(pool: Pool, request: HarnessModelRequest, scope: Readonly<{
+  sessionId: string; turnId: string; rootTaskId: string; userId: string
+}>): Promise<Readonly<Record<string, unknown>>> {
+  try {
+    const graph = graphFromRequest(request)
+    const nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record).filter((node): node is Row => node !== null) : []
+    const taskIds = ["independent-scout", "independent-analyst"].map(key => {
+      const taskId = nodes.find(node => node.key === key)?.taskId
+      return typeof taskId === "string" && taskId.length > 0 ? taskId : null
+    })
+    if (taskIds.some(taskId => taskId === null)) return { available: false, reason: "graph_task_binding_missing" }
+    const query: QueryConfig<unknown[]> & { query_timeout: number } = {
+      text: `SELECT task."role", task."status", task."failureReason", task."result",
+           latest."status" AS "latestStepStatus", latest."errorCode" AS "latestStepErrorCode",
+           latest."finishReason" AS "latestStepFinishReason"
+         FROM "sub_agent_tasks" AS task
+         JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
+         JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+         LEFT JOIN LATERAL (
+           SELECT step."status", step."errorCode", step."finishReason"
+           FROM "agent_steps" AS step
+           WHERE step."sessionId" = task."sessionId" AND step."turnId" = task."turnId" AND step."taskId" = task."id"
+           ORDER BY step."ordinal" DESC, step."attempt" DESC LIMIT 1
+         ) AS latest ON true
+         WHERE task."id" = ANY($1::text[]) AND task."sessionId" = $2 AND task."turnId" = $3
+           AND task."rootTaskId" = $4 AND task."parentTaskId" = $4 AND task."role" = ANY($6::text[])
+           AND turn."rootTaskId" = $4 AND session."userId" = $5 AND turn."userId" = $5
+         ORDER BY task."role" LIMIT 3`,
+      values: [taskIds, scope.sessionId, scope.turnId, scope.rootTaskId, scope.userId, [...FRESH_WAIT_DIAGNOSTIC_ROLES]],
+      query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+    }
+    const result = await pool.query<{
+      role: string; status: string; failureReason: string | null; result: unknown
+      latestStepStatus: string | null; latestStepErrorCode: string | null; latestStepFinishReason: string | null
+    }, unknown[]>(query)
+    return {
+      available: true,
+      reportedTaskCount: result.rows.length,
+      tasks: result.rows.map(task => ({
+        role: safeDiagnosticEnum(task.role, FRESH_WAIT_DIAGNOSTIC_ROLES),
+        status: safeDiagnosticEnum(task.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
+        failureReason: task.failureReason === null ? "none" : safeDiagnosticEnum(task.failureReason, FRESH_WAIT_FAILURE_REASONS),
+        resultPresent: task.result !== null,
+        verification: freshWaitVerificationDiagnostic(task.result),
+        latestStepStatus: safeDiagnosticEnum(task.latestStepStatus, ROOT_DIAGNOSTIC_STATUSES),
+        latestStepErrorCode: safeDiagnosticEnum(task.latestStepErrorCode, ROOT_DIAGNOSTIC_ERROR_CODES),
+        latestStepFinishReason: safeDiagnosticEnum(task.latestStepFinishReason, ROOT_DIAGNOSTIC_FINISH_REASONS),
+      })),
+    }
+  } catch {
+    return { available: false, reason: "exact_child_projection_unavailable" }
+  }
+}
+function repairTwoWaitFailureProjection(request: HarnessModelRequest, callId: string, stage: unknown): Readonly<Record<string, unknown>> {
   const waitPair = latestPair(request, callId)
   const waitReceipt = record(waitPair?.result)
   const waitIdPresent = typeof waitReceipt?.waitId === "string"
@@ -641,9 +874,56 @@ function repairWaitFailureProjection(request: HarnessModelRequest, callId: strin
     candidateCountStatus: safeDiagnosticEnum(candidateCount?.status, REPAIR_WAIT_DIAGNOSTIC_CRITERION_STATUSES),
     candidateCountFailed: candidateCount?.status === "failed" && candidateCount.reasonCode === "criterion_not_met",
     evidenceDigestValid: typeof report?.evidenceDigest === "string" && /^[a-f0-9]{64}$/.test(report.evidenceDigest),
-    resultDigestValid: typeof report?.resultDigest === "string" && /^[a-f0-9]{64}$/.test(report.resultDigest),
+      resultDigestValid: typeof report?.resultDigest === "string" && /^[a-f0-9]{64}$/.test(report.resultDigest),
   }
 }
+
+describe("bounded initial Scout failure diagnostics", () => {
+  it("keeps script stages and child failure fields inside closed categories", () => {
+    expect(initialWaitDiagnosticStage("read_wait_receipt")).toBe("read_wait_receipt")
+    expect(initialWaitDiagnosticStage("private worker exception text")).toBe("other")
+
+    const projection = childTaskFailureProjection("original-scout", {
+      id: "private-task-identity", role: "unexpected-role", status: "failed", failureReason: "private failure text",
+      result: { status: "completed", structuredResult: { summary: "private result prose" },
+        taskGraphVerificationReport: { status: "failed", reasonCode: "private verifier detail" } },
+    }, [{ status: "failed", errorCode: "private error text", finishReason: "error" }])
+    expect(projection).toMatchObject({ taskRowPresent: true, role: "other", roleMatchesNode: false,
+      status: "failed", failureReason: "other", resultPresent: true, resultStatus: "completed",
+      structuredResultPresent: true, verificationReportPresent: true, verificationStatus: "failed",
+      verificationReason: "other", stepCount: 1,
+      steps: [{ status: "failed", errorCode: "other", finishReason: "error" }] })
+    const serialized = JSON.stringify(projection)
+    expect(serialized).not.toContain("private-task-identity")
+    expect(serialized).not.toContain("private failure text")
+    expect(serialized).not.toContain("private result prose")
+    expect(serialized).not.toContain("private verifier detail")
+    expect(serialized).not.toContain("private error text")
+  })
+
+  it("projects only closed Wait and Scout receipt fields", () => {
+    const request = { messages: [
+      { role: "assistant", content: [{ type: "tool_use", id: "private-call-id", name: "agent.wait", input: { taskIds: ["private-task-id"] } }] },
+      { role: "user", content: [{ type: "tool_result", toolUseId: "private-call-id", isError: false,
+        content: JSON.stringify({ status: "ready", waitId: "private-wait-id", tasks: [{ taskId: "private-task-id",
+          role: "scout", status: "failed", failureReason: "private child detail",
+          result: { status: "failed", taskGraphVerificationReport: { status: "failed", reasonCode: "criterion_not_met",
+            evidenceDigest: "private-hash" }, text: "private result prose" } }] }) }] },
+    ] } as unknown as HarnessModelRequest
+    const projection = initialWaitReceiptProjection(request, "private-call-id")
+    expect(projection).toMatchObject({ waitPairPresent: true, waitPairName: "agent.wait", waitPairErrored: false,
+      waitReceiptStatus: "ready", waitIdPresent: true, effectiveWaitStatus: "ready", taskCount: 1,
+      scoutTaskCount: 1, scoutStatus: "failed", scoutFailureReason: "other", scoutResultPresent: true,
+      scoutVerificationPresent: true, scoutVerificationStatus: "failed", scoutVerificationReason: "criterion_not_met" })
+    const serialized = JSON.stringify(projection)
+    expect(serialized).not.toContain("private-call-id")
+    expect(serialized).not.toContain("private-task-id")
+    expect(serialized).not.toContain("private-wait-id")
+    expect(serialized).not.toContain("private child detail")
+    expect(serialized).not.toContain("private result prose")
+    expect(serialized).not.toContain("private-hash")
+  })
+})
 
 describeWithServices("independent TaskGraph waves through production child Workers", () => {
   it("executes only the fresh Scout-to-Analyst branch after durable repair exhaustion", async () => {
@@ -671,8 +951,19 @@ describeWithServices("independent TaskGraph waves through production child Worke
     const acceptedPlanRevisions: number[] = []
     let rootWaitRead = false
     let freshWaitFailure: Readonly<Record<string, unknown>> | undefined
-    let repairWaitFailure: Readonly<Record<string, unknown>> | undefined
+    let independentAnalystStage = "not_started"
+    let independentAnalystRound = 0
+    let repair1WaitFailure: Readonly<Record<string, unknown>> | undefined
+    let repair2WaitFailure: Readonly<Record<string, unknown>> | undefined
+    let repairScoutStage = "not_started"
+    let repairScoutRound = 0
+    let repairScoutReceiptState = "not_checked"
+    let freshScoutStage = "not_started"
+    let freshScoutRound = 0
+    let freshScoutReceiptState = "not_checked"
     let freshScoutScriptFailureCategory: string | undefined
+    let initialWaitStage: InitialWaitDiagnosticStage = "not_entered"
+    let initialWaitReceipt: Readonly<Record<string, unknown>> | undefined
     let childToolsSeen = new Set<string>()
     let rootStage: RootStage = "initial_plan"
     let phase: AcceptancePhase = "service_probe"
@@ -698,8 +989,20 @@ describeWithServices("independent TaskGraph waves through production child Worke
       console.error("INDEPENDENT_WAVES_DIAGNOSTIC " + JSON.stringify({ kind, phase, rootStage,
         rootTaskObserved: rootTaskId !== undefined, deniedPlanReadback: deniedBefore !== undefined && deniedAfter !== undefined,
         selectedWaveCount: selectedWaveKeys.length, childToolCount: childToolsSeen.size, rootWaitRead, runtimeImports,
-        ...(kind === "failure" && repairWaitFailure ? { repairWait: repairWaitFailure } : {}),
-        ...(kind === "failure" && freshWaitFailure ? { freshWait: freshWaitFailure } : {}) }))
+        ...(kind === "failure" && rootStage === "after_initial_wait"
+          ? { initialWaitScriptStage: initialWaitDiagnosticStage(initialWaitStage), initialWaitReceipt } : {}),
+        ...(kind === "failure" && freshWaitFailure ? { freshWait: freshWaitFailure } : {}),
+        ...(kind === "failure" && repair1WaitFailure ? { repair1Wait: repair1WaitFailure } : {}),
+        ...(kind === "failure" && repair2WaitFailure ? { repair2Wait: repair2WaitFailure } : {}),
+        ...(kind === "failure" && freshScoutScriptFailureCategory
+          ? { freshScoutScriptFailureCategory: safeDiagnosticEnum(freshScoutScriptFailureCategory, FRESH_SCOUT_SCRIPT_FAILURE_CATEGORIES) }
+          : {}),
+        ...(kind === "failure" ? { repairScout: { stage: safeDiagnosticEnum(repairScoutStage, REPAIR_SCOUT_STREAM_STAGES),
+          round: Math.min(3, Math.max(0, repairScoutRound)),
+          receipt: safeDiagnosticEnum(repairScoutReceiptState, REPAIR_SCOUT_RECEIPT_STATES) },
+          freshScout: { stage: safeDiagnosticEnum(freshScoutStage, REPAIR_SCOUT_STREAM_STAGES),
+            round: Math.min(3, Math.max(0, freshScoutRound)),
+            receipt: safeDiagnosticEnum(freshScoutReceiptState, REPAIR_SCOUT_RECEIPT_STATES) } } : {}) }))
     }
     const diagnosticTimer = setTimeout(() => emitDiagnostic("watchdog"), 150_000)
     let testFailureObserved = false
@@ -803,17 +1106,24 @@ describeWithServices("independent TaskGraph waves through production child Worke
                 yield { type: "completed", finishReason: "tool_calls" }; return
               }
               if (rootStage === "after_initial_wait") {
+                initialWaitStage = "read_wait_receipt"
+                initialWaitReceipt = initialWaitReceiptProjection(request, rootCall("initial-wait"))
                 const wait = waitResult(request, rootCall("initial-wait"))
                 const task = record(Array.isArray(wait.tasks) ? wait.tasks[0] : null)
+                initialWaitStage = "read_graph"
                 const graph = graphFromRequest(request), nodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record) : []
+                initialWaitStage = "validate_scout_task"
                 if (wait.status !== "ready" || task?.status !== "failed" || nodes.find(node => node?.key === "original-scout")?.status !== "failed") {
                   throw new Error("Initial Scout did not durably fail its typed criterion")
                 }
+                initialWaitStage = "verify_scout"
                 expectFailedVerification(task, "candidate-count")
+                initialWaitStage = "validate_analyst_dependency"
                 const initialAnalyst = nodes.find(node => node?.key === "original-analyst")
                 expect(initialAnalyst).toMatchObject({ status: "waiting", dependsOn: ["original-scout"] })
                 const initialAnalystTaskId = typeof initialAnalyst?.taskId === "string" ? initialAnalyst.taskId : ""
                 expect(initialAnalystTaskId).not.toBe("")
+                initialWaitStage = "read_pending_analyst"
                 const pendingAnalyst = await db.query<{ status: string; result: unknown; failureReason: string | null }>(
                   'SELECT task."status", task."result", task."failureReason" FROM "sub_agent_tasks" AS task ' +
                   'JOIN "agent_sessions" AS session ON session."id" = task."sessionId" ' +
@@ -822,12 +1132,14 @@ describeWithServices("independent TaskGraph waves through production child Worke
                   'AND task."rootTaskId" = $4 AND task."parentTaskId" = $4 AND session."userId" = $5 AND turn."userId" = $5',
                   [initialAnalystTaskId, sessionId, turnId, rootTaskId, userId])
                 expect(pendingAnalyst.rows).toEqual([{ status: "waiting", result: null, failureReason: null }])
+                initialWaitStage = "check_analyst_dispatch"
                 const noAnalystDispatch = await db.query('SELECT "id" FROM "agent_outbox" WHERE "aggregateId" = $1 AND "topic" = $2 AND "idempotencyKey" = $3',
                   [sessionId, "agent.subagent.dispatch", "subagent-dispatch:" + initialAnalystTaskId])
                 expect(noAnalystDispatch.rowCount).toBe(0)
                 const originalTaskId = task?.taskId
                 const revision = graph?.revision
                 if (typeof originalTaskId !== "string" || !Number.isSafeInteger(revision)) throw new Error("Original Scout identity was absent")
+                initialWaitStage = "prepare_repair_plan"
                 rootStage = "repair1_wait"
                 yield { type: "tool_call_completed", callId: rootCall("repair1-plan"), name: "agent.plan", arguments: {
                   expectedRevision: revision, nodes: [{ key: "repair-one", templateId: "scout",
@@ -848,6 +1160,8 @@ describeWithServices("independent TaskGraph waves through production child Worke
                 yield { type: "completed", finishReason: "tool_calls" }; return
               }
               if (rootStage === "after_repair1_wait") {
+                try { repair1WaitFailure = repairWaitFailureProjection(request, rootCall("repair1-wait"), "repair-one") }
+                catch { repair1WaitFailure = { available: false } }
                 const wait = waitResult(request, rootCall("repair1-wait")), task = record(Array.isArray(wait.tasks) ? wait.tasks[0] : null)
                 const graph = graphFromRequest(request), originalTaskId = (Array.isArray(graph?.nodes) ? graph.nodes.map(record) : [])
                   .find(node => node?.key === "original-scout")?.taskId
@@ -874,6 +1188,8 @@ describeWithServices("independent TaskGraph waves through production child Worke
                 yield { type: "completed", finishReason: "tool_calls" }; return
               }
               if (rootStage === "after_repair2_wait") {
+                try { repair2WaitFailure = repairWaitFailureProjection(request, rootCall("repair2-wait"), "repair-two") }
+                catch { repair2WaitFailure = { available: false } }
                 let checkStage = "read_wait"
                 try {
                   const wait = waitResult(request, rootCall("repair2-wait"))
@@ -912,8 +1228,13 @@ describeWithServices("independent TaskGraph waves through production child Worke
                   yield { type: "tool_call_completed", callId: rootCall("mixed-plan"), name: "agent.plan", arguments: mixed }
                   yield { type: "completed", finishReason: "tool_calls" }; return
                 } catch (error) {
-                  try { repairWaitFailure = repairWaitFailureProjection(request, rootCall("repair2-wait"), checkStage) }
-                  catch { repairWaitFailure = { available: false, stage: safeDiagnosticEnum(checkStage, AFTER_REPAIR2_WAIT_STAGE_STAGES) } }
+                  try {
+                    repair2WaitFailure = { ...repair2WaitFailure,
+                      stageProjection: repairTwoWaitFailureProjection(request, rootCall("repair2-wait"), checkStage) }
+                  } catch {
+                    repair2WaitFailure = { ...repair2WaitFailure,
+                      stageProjection: { available: false, stage: safeDiagnosticEnum(checkStage, AFTER_REPAIR2_WAIT_STAGE_STAGES) } }
+                  }
                   throw error
                 }
               }
@@ -997,7 +1318,17 @@ describeWithServices("independent TaskGraph waves through production child Worke
                   yield { type: "text_delta", text: "The independent Scout and Analyst completed, but the original candidate-count criterion remains failed; the Objective is unresolved." }
                   yield { type: "completed", finishReason: "stop" }; return
                 } catch (error) {
-                  try { freshWaitFailure = freshWaitFailureProjection(request, rootCall("fresh-wait"), checkStage) }
+                  try {
+                    const projection = freshWaitFailureProjection(request, rootCall("fresh-wait"), checkStage)
+                    const durableChildren = rootTaskId && turnId
+                      ? await freshWaitDurableChildDiagnostic(db, request, { sessionId, turnId, rootTaskId, userId })
+                      : { available: false, reason: "root_scope_missing" }
+                    freshWaitFailure = { ...projection, durableChildren,
+                      analystStream: {
+                        stage: safeDiagnosticEnum(independentAnalystStage, FRESH_ANALYST_STREAM_STAGES),
+                        round: Math.min(3, Math.max(0, independentAnalystRound)),
+                      } }
+                  }
                   catch { freshWaitFailure = { available: false, stage: safeDiagnosticEnum(checkStage, FRESH_WAIT_DIAGNOSTIC_STAGES) } }
                   throw error
                 }
@@ -1018,81 +1349,160 @@ describeWithServices("independent TaskGraph waves through production child Worke
             || task.rootTaskId !== rootTaskId || task.parentTaskId !== rootTaskId
             || (task.role !== "scout" && task.role !== "analyst")) throw new Error("Child Worker escaped exact synthetic owner/Root scope")
           let round = 0
+          const repairOneScout = task.role === "scout" && task.goal === "Retry the original Dublin search once"
+          const freshIndependentScout = task.role === "scout" && task.goal === "Search synthetic Dublin roles independently"
           const searchInput = { target: "Software Engineer", location: "Dublin", page: 1, limit: 10 }
           const callId = `p3-1854-read:${task.id}:${task.attemptCount}`
           const adapter: ModelAdapter = {
             id: `p3-1854-scripted-${task.role}`, profile,
             async *stream(request: HarnessModelRequest) {
+              if (repairOneScout) repairScoutStage = "request_scope_check"
+              if (freshIndependentScout) freshScoutStage = "request_scope_check"
+              if (task.role === "analyst") independentAnalystStage = "request_scope_check"
               if (request.metadata.userId !== userId || request.metadata.sessionId !== sessionId
                 || request.metadata.turnId !== turnId || request.metadata.taskId !== task.id) {
+                if (repairOneScout) repairScoutStage = "request_scope_rejected"
+                if (freshIndependentScout) freshScoutStage = "request_scope_rejected"
+                if (task.role === "analyst") independentAnalystStage = "request_scope_rejected"
                 throw new Error("Child model request escaped its exact task scope")
               }
               round += 1
+              if (repairOneScout) {
+                repairScoutRound = Math.min(3, round)
+                repairScoutStage = "round_started"
+              }
+              if (freshIndependentScout) {
+                freshScoutRound = Math.min(3, round)
+                freshScoutStage = "round_started"
+              }
+              if (task.role === "analyst") {
+                independentAnalystRound = Math.min(3, round)
+                independentAnalystStage = "round_started"
+              }
               if (task.role === "scout") {
                 if (round === 1) {
+                  if (repairOneScout) repairScoutStage = "search_tool_contract_check"
+                  if (freshIndependentScout) freshScoutStage = "search_tool_contract_check"
                   const searchVisible = request.tools.some(tool => record(tool)?.name === "jobs.search")
                   if (task.goal === "Search synthetic Dublin roles independently" && !searchVisible) {
                     freshScoutScriptFailureCategory = "missing_search_tool"
                   }
                   expect(request.tools.map(tool => record(tool)?.name)).toContain("jobs.search")
                   childToolsSeen.add(`jobs.search:${task.id}`)
+                  if (repairOneScout) repairScoutStage = "search_requested"
+                  if (freshIndependentScout) freshScoutStage = "search_requested"
                   yield { type: "tool_call_completed", callId, name: "jobs.search", arguments: searchInput }
+                  if (repairOneScout) repairScoutStage = "completion_emitted"
+                  if (freshIndependentScout) freshScoutStage = "completion_emitted"
                   yield { type: "completed", finishReason: "tool_calls" }; return
                 }
                 if (round !== 2) {
+                  if (repairOneScout) repairScoutStage = "unexpected_round"
+                  if (freshIndependentScout) freshScoutStage = "unexpected_round"
                   if (task.goal === "Search synthetic Dublin roles independently") {
                     freshScoutScriptFailureCategory = "unexpected_scout_round"
                   }
                   throw new Error("Scout Worker received an unexpected model round")
                 }
+                if (repairOneScout) repairScoutStage = "search_receipt_check"
+                if (freshIndependentScout) freshScoutStage = "search_receipt_check"
                 const pair = latestPair(request, callId), output = record(pair?.result)
                 const jobs = Array.isArray(output?.jobs) ? output.jobs.map(record) : []
-                if (pair?.name !== "jobs.search" || pair.isError || output?.page !== 1 || typeof output.hasMore !== "boolean") {
+                const hasToolUse = request.messages.some(message => message.role === "assistant"
+                  && message.content.some(part => part.type === "tool_use" && part.id === callId))
+                const hasToolResult = request.messages.some(message =>
+                  message.content.some(part => part.type === "tool_result" && part.toolUseId === callId))
+                const hasStringToolResult = request.messages.some(message =>
+                  message.content.some(part => part.type === "tool_result" && part.toolUseId === callId
+                    && typeof part.content === "string"))
+                const receiptIssue = !hasToolUse ? "missing_tool_use"
+                  : !hasToolResult ? "missing_tool_result"
+                    : !hasStringToolResult ? "result_content_invalid"
+                      : !pair ? "result_parse_invalid"
+                        : pair.name !== "jobs.search" ? "wrong_tool"
+                          : pair.isError ? "tool_error"
+                            : output?.page !== 1 ? "page_mismatch"
+                              : typeof output?.hasMore !== "boolean" ? "has_more_invalid" : null
+                if (repairOneScout) repairScoutReceiptState = receiptIssue ?? "accepted"
+                if (freshIndependentScout) freshScoutReceiptState = receiptIssue ?? "accepted"
+                if (receiptIssue || !pair || !output) {
+                  if (repairOneScout) repairScoutStage = "search_receipt_rejected"
+                  if (freshIndependentScout) freshScoutStage = "search_receipt_rejected"
                   if (task.goal === "Search synthetic Dublin roles independently") {
                     freshScoutScriptFailureCategory = "search_receipt_invalid"
                   }
                   throw new Error("Scout did not observe the actual jobs.search result")
                 }
                 if (task.goal.includes("independently")) {
+                  if (freshIndependentScout) freshScoutStage = "independent_job_check"
                   const job = jobs.find(item => item?.id === jobId)
                   if (!job || output.hasMore !== false) {
+                    if (freshIndependentScout) freshScoutStage = "independent_job_rejected"
                     if (task.goal === "Search synthetic Dublin roles independently") {
                       freshScoutScriptFailureCategory = "synthetic_job_missing"
                     }
                     throw new Error("Independent Scout missed the synthetic owner job")
                   }
+                  if (freshIndependentScout) freshScoutStage = "independent_job_accepted"
                   const evidence = { id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "greenhouse" }
+                  if (freshIndependentScout) freshScoutStage = "result_payload_emitted"
                   yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
                     candidates: [{ jobId, source: "greenhouse", url: null, evidenceIds: [evidence.id] }], evidence: [evidence],
                     summary: "Found one synthetic owner-scoped Dublin role" }) }
                 } else {
                   if (jobs.length !== 0 || output.hasMore !== false) throw new Error("Exhausted Scout unexpectedly found a candidate")
+                  if (repairOneScout) repairScoutStage = "empty_result_validated"
+                  if (repairOneScout) repairScoutStage = "result_payload_emitted"
                   yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
                     candidates: [], evidence: [], summary: "No matching result on the synthetic first search page" }) }
                 }
+                if (repairOneScout) repairScoutStage = "completion_emitted"
+                if (freshIndependentScout) freshScoutStage = "completion_emitted"
                 yield { type: "completed", finishReason: "stop" }; return
               }
               if (round === 1) {
+                independentAnalystStage = "dependency_context_read"
                 const deps = dependencyContext(request), items = deps.items as unknown[]
+                independentAnalystStage = "dependency_context_ready"
                 const source = items.map(record).find(item => item?.dependencyKey === "independent-scout")
                 const result = record(source?.result), candidates = Array.isArray(result?.candidates) ? result.candidates.map(record) : []
+                independentAnalystStage = "dependency_shape_check"
                 if (source?.role !== "scout" || source.taskStatus !== "completed" || candidates.length !== 1
-                  || candidates[0]?.jobId !== jobId) throw new Error("Analyst did not receive the persisted Scout result")
-                expectPassedVerification({ taskGraphVerificationReport: source.verification }, ["independent-candidate-count"])
-                expect(request.tools.map(tool => record(tool)?.name)).toContain("jobs.get")
+                  || candidates[0]?.jobId !== jobId) {
+                  independentAnalystStage = "dependency_rejected"
+                  throw new Error("Analyst did not receive the persisted Scout result")
+                }
+                independentAnalystStage = "dependency_verification_check"
+                try { expectPassedVerification({ taskGraphVerificationReport: source.verification }, ["independent-candidate-count"]) }
+                catch (error) { independentAnalystStage = "dependency_verification_rejected"; throw error }
+                independentAnalystStage = "tool_contract_check"
+                if (!request.tools.map(tool => record(tool)?.name).includes("jobs.get")) {
+                  independentAnalystStage = "tool_unavailable"
+                  throw new Error("Analyst did not receive the jobs.get tool")
+                }
                 childToolsSeen.add(`jobs.get:${task.id}`)
+                independentAnalystStage = "jobs_get_requested"
                 yield { type: "tool_call_completed", callId, name: "jobs.get", arguments: { jobId } }
                 yield { type: "completed", finishReason: "tool_calls" }; return
               }
-              if (round !== 2) throw new Error("Analyst Worker received an unexpected model round")
+              if (round !== 2) {
+                independentAnalystStage = "unexpected_round"
+                throw new Error("Analyst Worker received an unexpected model round")
+              }
+              independentAnalystStage = "second_round_entered"
               const pair = latestPair(request, callId), output = record(pair?.result), job = record(output?.job)
+              independentAnalystStage = "jobs_get_receipt_check"
               if (pair?.name !== "jobs.get" || pair.isError || job?.id !== jobId || job.source !== "greenhouse") {
+                independentAnalystStage = "jobs_get_receipt_rejected"
                 throw new Error("Analyst did not observe the actual jobs.get result")
               }
+              independentAnalystStage = "jobs_get_receipt_accepted"
               const evidence = { id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "greenhouse" }
+              independentAnalystStage = "final_payload_emitted"
               yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "analyst", status: "completed",
                 findings: [{ jobId, score: 8.5, evidenceIds: [evidence.id] }], evidence: [evidence],
                 summary: "Analyzed the synthetic Scout result using the job record" }) }
+              independentAnalystStage = "final_completion_emitted"
               yield { type: "completed", finishReason: "stop" }
             },
           }
