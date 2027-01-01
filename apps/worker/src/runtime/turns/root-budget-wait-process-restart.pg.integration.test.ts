@@ -246,6 +246,8 @@ const SAFE_ROOT_WAIT_POST_PROOF_FAILURES = new Set([
   "step_insert", "manifest_invalid", "wait_insert", "terminal_projection", "terminal_step_insert", "terminal_step_start",
   "terminal_step_replay", "terminal_unknown_result", "terminal_input_fence", "database_lock_unavailable", "database_deadlock",
   "database_serialization", "database_unique_conflict", "database_reference_conflict", "database_permission", "database_other", "other",
+  "context_snapshot_missing", "steering_marker_invalid", "wait_turn_fenced", "wait_outcome_invalid", "wait_verification_invalid",
+  "wait_repair_receipt_invalid", "persistence_conflict",
 ])
 
 function safeRootBudgetWaitResumeFailureStage(errors: readonly string[]): string {
@@ -1126,6 +1128,10 @@ describe("Root budget disposable queue pause ownership", () => {
       ["root_objective_history_projection_failed", "history_projection"],
       ["turn_goal_missing", "state_objective_invalid"], ["committed_agenda_resume_fence_invalid", "agenda_resume_invalid"],
       ["committed_agenda_commit_unconfirmed", "agenda_commit_unconfirmed"], ["question_recovery_history_collision", "question_recovery_invalid"],
+      ["context_snapshot_missing", "context_snapshot_missing"], ["steering_marker_state_invalid", "steering_marker_invalid"],
+      ["wait_consume_turn_fenced", "wait_turn_fenced"], ["wait_consume_outcome_invalid", "wait_outcome_invalid"],
+      ["wait_consume_verification_report_invalid", "wait_verification_invalid"],
+      ["wait_consume_repair_receipt_invalid", "wait_repair_receipt_invalid"], ["persistence_conflict", "persistence_conflict"],
     ])
     expect(rootBudgetWaitResumeFailureCategory(new Error("root_budget_wait_candidate_fence_invalid"), safeErrors)).toBe("candidate_fence")
     expect(rootBudgetWaitResumeFailureCategory(new Error("root_budget_wait_candidate_root_invalid"), safeErrors)).toBe("candidate_root")
@@ -1136,6 +1142,7 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(rootBudgetWaitResumeFailureCategory(new Error("committed_agenda_resume_fence_invalid"), safeErrors)).toBe("agenda_resume_invalid")
     expect(rootBudgetWaitResumeFailureCategory(new Error("committed_agenda_commit_unconfirmed"), safeErrors)).toBe("agenda_commit_unconfirmed")
     expect(rootBudgetWaitResumeFailureCategory(new Error("question_recovery_history_collision"), safeErrors)).toBe("question_recovery_invalid")
+    expect(rootBudgetWaitResumeFailureCategory(new Error("wait_consume_verification_report_invalid"), safeErrors)).toBe("wait_verification_invalid")
     expect(rootBudgetWaitResumeFailureCategory(Object.assign(new Error("private database text"), { code: "55P03" }), safeErrors))
       .toBe("database_lock_unavailable")
     expect(rootBudgetWaitResumeFailureCategory(Object.assign(new Error("private database text"), { code: "XY999" }), safeErrors))
