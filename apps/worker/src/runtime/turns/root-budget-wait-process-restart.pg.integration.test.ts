@@ -222,6 +222,9 @@ const SAFE_ROOT_BUDGET_WAIT_RESUME_STAGES = new Set([
   "wait_row", "wait_anchor", "wait_outcome", "reservation_after", "handoff_events", "completed_sequence", "candidate_phase",
   "prior_step_start", "prior_agenda", "wait_step_start", "wait_step_outbox", "resume_event",
 ])
+const SAFE_ROOT_STEP_RESERVATION_READ_STAGES = new Set([
+  "isolation", "root_budget", "family_rows", "used_steps", "child_reservations", "pending_plan", "continuation_ledger",
+])
 const SAFE_ROOT_BUDGET_WAIT_RESUME_GATE_STAGES = new Set([
   "fence_validation_entered", "current_fence", "steer_resume_accepted", "ordinary_scope_missing",
   "resume_capability_missing", "root_step_pair_missing", "prior_root_step_invalid", "prior_close_missing", "candidate_phase_detected",
@@ -264,6 +267,14 @@ function safeRootBudgetWaitResumeOperationStage(errors: readonly string[]): stri
   const match = /^ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE ([a-z_]+) (entered|returned)$/.exec(marker)
   const stage = match?.[1], phase = match?.[2]
   return stage && SAFE_ROOT_BUDGET_WAIT_RESUME_STAGES.has(stage) && phase ? `${stage}:${phase}` : "unavailable"
+}
+
+function safeRootStepReservationReadStage(errors: readonly string[]): string {
+  const marker = errors.filter(line => line.startsWith("ROOT_STEP_RESERVATION_PHASE ")).at(-1)
+  if (!marker) return "none"
+  const match = /^ROOT_STEP_RESERVATION_PHASE ([a-z_]+) (entered|returned)$/.exec(marker)
+  const stage = match?.[1], phase = match?.[2]
+  return stage && SAFE_ROOT_STEP_RESERVATION_READ_STAGES.has(stage) && phase ? `${stage}:${phase}` : "unavailable"
 }
 
 function safeRootBudgetWaitResumeGateStage(errors: readonly string[]): string {
@@ -372,7 +383,9 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const stateLoadPhase = safeRootWaitStateLoadPhase(child.output)
   const stateQueryTrace = safeRootWaitStateQueryTrace(child.output)
   const resumeProofOperationStage = safeRootBudgetWaitResumeOperationStage(child.errors)
+  const reservationReadStage = safeRootStepReservationReadStage(child.errors)
   return `${base}${resumeProofOperationStage === "none" ? "" : `; resumeProofOperationStage=${resumeProofOperationStage}`}`
+    + (reservationReadStage === "none" ? "" : `; reservationReadStage=${reservationReadStage}`)
     + (resumeGateStages === "none" ? "" : `; resumeGateStages=${resumeGateStages}`)
     + (postProofStages === "none" && postProofFailure === "none" ? "" : `; postProofStages=${postProofStages}; postProofFailure=${postProofFailure}`)
     + (stateLoadFailure === "none" ? "" : `; stateLoadFailure=${stateLoadFailure}`)
@@ -1129,6 +1142,11 @@ describe("Root budget disposable queue pause ownership", () => {
     const unknownOperationStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE private-operation-id entered"] })
     expect(unknownOperationStage).toContain("resumeProofOperationStage=unavailable")
     expect(unknownOperationStage).not.toContain("private-operation-id")
+    const reservationReadStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_STEP_RESERVATION_PHASE continuation_ledger entered"] })
+    expect(reservationReadStage).toContain("reservationReadStage=continuation_ledger:entered")
+    const unknownReservationReadStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_STEP_RESERVATION_PHASE private-stage entered"] })
+    expect(unknownReservationReadStage).toContain("reservationReadStage=unavailable")
+    expect(unknownReservationReadStage).not.toContain("private-stage")
     const stateLoadPhase = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_PHASE wait_consumption"], errors: [] })
     expect(stateLoadPhase).toContain("stateLoadPhase=wait_consumption")
     const unknownStateLoadPhase = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_PHASE private-phase-id"], errors: [] })

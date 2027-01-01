@@ -50,6 +50,12 @@ function sequence(value: unknown): bigint | null {
   return parsed <= MAX_BIGINT ? parsed : null
 }
 function enabled(): boolean { return process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] === "true" }
+type ReservationReadStage = "isolation" | "root_budget" | "family_rows" | "used_steps" | "child_reservations" | "pending_plan" | "continuation_ledger"
+function tracedReservationRead<T>(stage: ReservationReadStage, operation: () => T | Promise<T>): T | Promise<T> {
+  const report = (phase: "entered" | "returned") => { if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS === "1") try { process.stderr.write(`ROOT_STEP_RESERVATION_PHASE ${stage} ${phase}\n`) } catch { /* Diagnostics cannot affect reservation behavior. */ } }
+  if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS !== "1") return operation(); report("entered")
+  return Promise.resolve(operation()).then(value => { report("returned"); return value })
+}
 
 export function rootChildSharedStepBudgetEnabled(): boolean { return enabled() }
 
@@ -211,17 +217,17 @@ async function rootContinuations(client: QueryClient, owner: Owner, rootTaskId: 
 
 export async function readRootStepReservations(client: QueryClient, owner: Owner,
   pendingPlanAuthority?: PendingRootTaskGraphPlanBudgetAuthority): Promise<RootStepReservations> {
-  const isolation = await client.query(`SELECT current_setting('transaction_isolation') AS "isolation"`)
+  const isolation = await tracedReservationRead("isolation", () => client.query(`SELECT current_setting('transaction_isolation') AS "isolation"`))
   if (record(isolation.rows[0])?.isolation !== "read committed") invalidHistory()
   const rootTaskId = rootId(owner)
-  const budget = await rootBudget(client, owner, rootTaskId)
-  await assertFamilyRows(client, owner, rootTaskId)
-  const usedSteps = await familyStepCount(client, owner, rootTaskId)
-  const children = await readRootChildReservations(client, owner, rootTaskId, pendingPlanAuthority !== undefined)
-  const pending = pendingPlanAuthority ? await pendingRootTaskGraphPlanBudget(client, pendingPlanAuthority, {
+  const budget = await tracedReservationRead("root_budget", () => rootBudget(client, owner, rootTaskId))
+  await tracedReservationRead("family_rows", () => assertFamilyRows(client, owner, rootTaskId))
+  const usedSteps = await tracedReservationRead("used_steps", () => familyStepCount(client, owner, rootTaskId))
+  const children = await tracedReservationRead("child_reservations", () => readRootChildReservations(client, owner, rootTaskId, pendingPlanAuthority !== undefined))
+  const pending = pendingPlanAuthority ? await tracedReservationRead("pending_plan", () => pendingRootTaskGraphPlanBudget(client, pendingPlanAuthority, {
     userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId,
-  }) : undefined
-  const continuations = await rootContinuations(client, owner, rootTaskId, children, pending !== undefined)
+  })) : undefined
+  const continuations = await tracedReservationRead("continuation_ledger", () => rootContinuations(client, owner, rootTaskId, children, pending !== undefined))
   const childFirstSteps = pending?.childFirstSteps ?? children.count
   return { stepLimit: budget.limit, usedSteps, childFirstSteps,
     rootWaitableTargetRoots: pending?.waitableTargetRoots ?? children.waitableTargetRoots, currentChildFirstStep: children.current,

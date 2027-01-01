@@ -92,6 +92,16 @@ function nativeEvent(sequence: string, revision = 1, previousNodes: readonly Rec
 }
 
 describe("shared Root and child Step reservation projection", () => {
+  it("reports only fixed reservation-read phases when test diagnostics are enabled", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "false")
+    vi.stubEnv("AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS", "1")
+    const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true)
+    try {
+      await expect(readRootStepReservations(client() as never, rootOwner)).resolves.toMatchObject({ stepLimit: 4 })
+      expect(write).toHaveBeenLastCalledWith("ROOT_STEP_RESERVATION_PHASE continuation_ledger returned\n")
+    } finally { vi.unstubAllEnvs(); write.mockRestore() }
+  })
+
   it("keeps the default-off path from reading the new child-attempt ledger", async () => {
     vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "false")
     try {
