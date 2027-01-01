@@ -67,15 +67,25 @@ import { NATIVE_SEMANTIC_NO_PROGRESS, NATIVE_SEMANTIC_REJECTION, RESET_NATIVE_SE
   type TurnEngineCompletionGate } from "./turn-execution-types.js"
 import { STEERING_RECONCILIATION_BLOCKER, STEERING_RECONCILIATION_FEEDBACK,
   type SteeringReconciliationState } from "../subagents/steering-reconciliation-contract.js"
-import { OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE } from "@jobcopilot/agent-protocol"
+import { AGENT_STREAM_SCHEMA_VERSION, OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE, OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+  TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA } from "@jobcopilot/agent-protocol"
 import { STEERING_RECONCILIATION_EVENT_TYPE } from "../subagents/steering-reconciliation-contract.js"
 import { assertSessionTerminalAdmission } from "../session-gate.js"
 import { assertCompletionAllowed, checkTaskGraphTerminalVerification, completionRecoverySnapshot, repairReportState, TASK_GRAPH_VERIFICATION_BLOCKER } from "./turn-execution-completion-gate.js"
-import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest } from "../subagents/task-graph-pg-verification.js"
-import { TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId } from "../subagents/task-graph-snapshot.js"
+import { TASK_GRAPH_VERIFIER_VERSION, taskGraphResultDigest, verifyCompletedTaskGraphNodeEvidence,
+  verifyTaskGraphNodeEvidence } from "../subagents/task-graph-pg-verification.js"
+import { parseTaskGraphSnapshot, TASK_GRAPH_SNAPSHOT_VERSION, taskGraphItemId, taskGraphProposalKey, taskGraphState,
+  type StoredTaskGraphNode } from "../subagents/task-graph-snapshot.js"
+import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-templates.js"
+import { proveAnalystCoverageRepair } from "../subagents/task-graph-analyst-coverage-repair.js"
+import { verifyCompletedScoutDependencies } from "../subagents/task-graph-pg-completed-dependency-verification.js"
+import type { GraphTaskRow, LoadedGraph } from "../subagents/task-graph-pg-state.js"
 import { applyCompletionRecovery, tagTaskGraphRepairRecovery, SCHEDULED_POST_GATE_PLAN_REQUIRED_RECOVERY } from "./completion-recovery-context.js"
 import { TASK_GRAPH_FINAL_SUMMARY_BINDING } from "../subagents/task-graph-final-summary-binding.js"
 import { buildGroundedTaskGraphFinalResponse } from "../subagents/task-graph-final-response.js"
+import { formatTaskGraphFinalSummary } from "../subagents/task-graph-final-summary-format.js"
+import { buildTaskGraphFinalSourceManifest } from "../subagents/task-graph-final-source-manifest.js"
+import { taskGraphFinalSummaryCopiesMatch } from "../finalizer.js"
 import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA } from "./task-graph-terminal-assessment.js"
 import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
 import type { StepContextSnapshot } from "../context/step-context-builder.js"
@@ -632,6 +642,224 @@ function findingAnalystTask(taskId: string, jobId: string) {
       evidenceDigest: digest, resultDigest: taskGraphResultDigest(structured) },
   } }
 }
+
+type ReplacementTestRow = Record<string, unknown>
+
+async function runVerifiedReplacementFixture(options: { missingCurrentGroup?: boolean; wrongPlanStep?: boolean; unrelatedReport?: boolean } = {}) {
+  const scope = { userId: graphLease.userId, sessionId: graphLease.sessionId, turnId: graphLease.turnId, rootTaskId: "root-1", parentTaskId: "root-1" }
+  const graphItemId = taskGraphItemId(scope.rootTaskId)
+  const turnInput = { intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, verificationRequirements: {
+    schemaVersion: "agent-harness.v2.objective-requirements.v1", requirements: [{ id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }],
+  } }
+  const scoutKeys = ["first-scout", "second-scout"], firstJob = "ca00000000000000000000001", secondJob = "cb00000000000000000000001"
+  const each = { id: "each-scout", check: { kind: "findings_cover_each_scout_candidates_gte", dependencyNodeKeys: scoutKeys, minimumPercent: 100 } }
+  const findingCount = { id: "finding-count", check: { kind: "finding_count_gte", minimum: 1 } }
+  const graphNode = (key: string, role: "scout" | "analyst", criteria: unknown[], dependsOn: string[] = []) => ({
+    key, taskId: key + "-task", templateId: role, depth: dependsOn.length ? 2 : 1, dependsOn,
+    goal: "Use scoped evidence", successCriteria: ["Verify current group coverage"], verificationDisposition: "typed",
+    verification: { schemaVersion: contract.schemaVersion, role, criteria },
+  })
+  const original = graphNode("old-analyst", "analyst", [each, findingCount], scoutKeys)
+  const repair = { ...graphNode("historical-repair", "analyst", [each], scoutKeys), repairOf: {
+    graphRootTaskId: scope.rootTaskId, nodeKey: original.key, taskId: original.taskId, criterionIds: [each.id],
+  } }
+  const fresh = graphNode("fresh-analyst", "analyst", [each, findingCount], scoutKeys)
+  const unrelated = graphNode("unrelated-analyst", "analyst", [{ id: "other", check: { kind: "finding_count_gte", minimum: 1 } }])
+  const initial = parseTaskGraphSnapshot({ schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [
+    ...scoutKeys.map(key => graphNode(key, "scout", [contract.criteria[0]])), original,
+  ] })
+  const historical = parseTaskGraphSnapshot({ ...initial, nodes: [...initial.nodes, repair] })
+  const current = parseTaskGraphSnapshot({ ...historical, nodes: [...historical.nodes, fresh, ...(options.unrelatedReport ? [unrelated] : [])] })
+  const tasks = new Map<string, GraphTaskRow & ReplacementTestRow>(), items: ReplacementTestRow[] = [], events: ReplacementTestRow[] = []
+  const acceptedId = "current-steer", currentStep = "current-plan"
+  function plan(snapshot: typeof initial, revision: number, stepId: string, nodes: readonly StoredTaskGraphNode[]) {
+    const created = nodes.map(({ key, taskId }) => ({ key, taskId, status: "queued" }))
+    const receipt = { status: "accepted", revision, nodes: created, readyTaskIds: created.map(node => node.taskId) }
+    return { id: "fixture-plan-" + revision, type: revision === 1 ? "item.started" : "item.delta", actor: "orchestrator",
+      sequence: String(20 + revision), eventSequence: String(20 + revision), itemId: graphItemId, taskId: scope.rootTaskId,
+      correlationId: scope.turnId, causationId: stepId, idempotencyKey: taskGraphProposalKey(scope.rootTaskId, revision - 1),
+      payload: { kind: "proposal", fingerprint: digest, revision, receipt, ...(revision > 1 ? { content: snapshot } : {}),
+        item: { schemaVersion: AGENT_STREAM_SCHEMA_VERSION, id: graphItemId, taskId: scope.rootTaskId, type: "task_graph",
+          sessionId: scope.sessionId, turnId: scope.turnId, stepId, revision, content: snapshot } },
+    }
+  }
+  const priorPlans = [plan(initial, 1, "initial-plan", initial.nodes), plan(historical, 2, "repair-plan", historical.nodes.slice(-1))]
+  const currentPlan = plan(current, 4, currentStep, [current.nodes[4]!])
+  let steered = false
+  const rows = (values: unknown[]) => ({ rows: values, rowCount: values.length })
+  const client = { query: vi.fn(async (sql: string, params: readonly unknown[] = []) => {
+    if (sql.includes('AS "consumed"')) {
+      expect(params).toEqual([scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, graphItemId,
+        JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT), JSON.stringify([{ key: fresh.key, taskId: fresh.taskId }]),
+        graphLease.ownerId, graphLease.leaseVersion, acceptedId, "10", "10"])
+      return rows([{ ...currentPlan, cursor: "10", consumed: true, input: turnInput,
+        ...(options.wrongPlanStep ? { causationId: "unrelated-step" } : {}) }])
+    }
+    if (sql.includes('AS "turnInputDigest"')) {
+      expect(params.slice(0, 7)).toEqual([scope.userId, scope.sessionId, scope.turnId, scope.rootTaskId, graphItemId,
+        steered ? 5 : 2, JSON.stringify(OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT)])
+      return rows(priorPlans.map(value => ({ ...value, inputCursor: "3", consumedInputIds: [], turnInputDigest: digest, newerInput: steered })))
+    }
+    if (sql.startsWith("WITH current_candidates AS MATERIALIZED")) {
+      return rows((params[0] as string[]).map(id => ({
+        ...scope, id, taskId: scope.rootTaskId, turnUserId: scope.userId, attempt: 1, checkpointInputsValid: true, inputThroughSequence: "3",
+        consumedInputIds: [], sessionEventSequence: "30",
+      })))
+    }
+    if (sql.startsWith('SELECT turn."input"')) return rows([{ input: turnInput }])
+    if (sql.startsWith('SELECT session."id"') && sql.includes("pause_request")) return rows([{ id: scope.sessionId }])
+    if (sql.startsWith('SELECT task."id", task."sessionId"')) return rows(tasks.has(String(params[0])) ? [tasks.get(String(params[0]))] : [])
+    if (sql.startsWith('SELECT item."id", item."sessionId"')) {
+      return rows(items.filter(item => item.taskId === params[0] && item.attempt === params[6]
+        && !(steered && options.missingCurrentGroup && item.taskId === fresh.taskId && item.ordinal === 1)))
+    }
+    if (sql.startsWith('SELECT event."id"') && Array.isArray(params[3])) {
+      const itemIds = new Set(params[3])
+      return rows(events.filter(event => itemIds.has(event.itemId)))
+    }
+    if (sql.startsWith('SELECT 1 FROM "agent_events"')) {
+      return rows(steered && (params[3] === STEERING_RECONCILIATION_EVENT_TYPE || params[3] === OBJECTIVE_LOCATION_STEER_ACCEPTED_EVENT_TYPE)
+        ? [{ id: "owner-event" }] : [])
+    }
+    if (sql.startsWith("WITH marks AS") || sql.includes('AS "published"') || sql.includes('WITH task_attempt_steps AS')) return rows([])
+    throw new Error("Unexpected terminal replacement fixture query")
+  }) } as unknown as import("pg").PoolClient
+  async function finish(snapshot: typeof initial, node: StoredTaskGraphNode, jobIds: readonly string[], seal = true) {
+    const role = node.templateId === "scout" ? "scout" : "analyst", template = TASK_GRAPH_TEMPLATES[role], taskId = node.taskId
+    const task = { ...scope, id: taskId, turnRootTaskId: scope.rootTaskId, role, taskType: template.taskType, attemptCount: 1,
+      status: "running" as const, failureReason: null, allowedActions: template.allowedActions, expectedOutputSchema: template.expectedOutputSchema,
+      result: null, context: {} }
+    tasks.set(taskId, task)
+    for (const [ordinal, jobId] of jobIds.entries()) {
+      const callId = taskId + "-call-" + ordinal, itemId = callId + "-item", stepId = callId + "-step"
+      const owned = { ...scope, taskId, turnRootTaskId: scope.rootTaskId, stepId, joinedStepId: stepId,
+        status: "completed", stepStatus: "completed", attempt: 1, ordinal }
+      items.push({ ...owned, id: itemId, type: "tool_call", revision: 2,
+        content: { toolCallId: callId, toolName: "jobs.get", toolVersion: "1", status: "completed", input: { jobId }, errorCode: null } },
+      { ...owned, id: callId + "-result", type: "tool_result", revision: 1,
+        content: { toolCallId: callId, output: { job: { id: jobId, source: "greenhouse", location: "Dublin" } }, errorCode: null } })
+      const event = { taskId, itemId, correlationId: callId, payload: { taskId, toolCallId: callId, toolName: "jobs.get" } }
+      events.push({ ...event, id: itemId + "-start", sequence: 2 * ordinal + 1, type: "tool_call.started" },
+        { ...event, id: itemId + "-finish", sequence: 2 * ordinal + 2, type: "tool_call.completed",
+          payload: { ...event.payload, status: "completed", errorCode: null } })
+    }
+    const evidence = jobIds.map(jobId => ({ id: "model-" + jobId, kind: "job", ref: jobId, source: "greenhouse" }))
+    const structuredResult = { schemaVersion: "agent-harness.v2.subagent.result", role, status: "completed", evidence, summary: "Fixture evidence",
+      ...(role === "scout" ? { candidates: jobIds.map(jobId => ({ jobId, source: "greenhouse", url: null, evidenceIds: ["model-" + jobId] })) }
+        : { findings: jobIds.map(jobId => ({ jobId, score: 8, evidenceIds: ["model-" + jobId] })) }) }
+    const scouts = role === "analyst" ? await verifyCompletedScoutDependencies(client, scope, snapshot, node) : undefined
+    const verification = await verifyTaskGraphNodeEvidence(client, { scope: { ...scope, taskId, attemptCount: 1 }, snapshot, node,
+      structuredResult, dependencies: scouts?.projections, dependencyBindings: scouts?.bindings })
+    const envelope = { status: "completed", finalItemId: null, finalText: "", stepCount: 1, toolCallCount: jobIds.length,
+      structuredResult: verification.structuredResult, taskGraphVerificationReport: {
+        ...verification.report, ...(verification.verified && scouts?.bindings.length ? { dependencyBindings: scouts.bindings } : {}),
+      } }
+    if (seal) tasks.set(taskId, { ...task, status: verification.verified ? "completed" : "failed",
+      failureReason: verification.verified ? null : "task_graph_verification_failed", result: envelope })
+    return { task, envelope, scouts, verification }
+  }
+  function load(snapshot: typeof initial, revision: number): LoadedGraph {
+    return { rootTaskId: scope.rootTaskId, discoveryTurnEligibility: "ordinary", snapshot, tasks,
+      item: { id: graphItemId, revision, content: snapshot, createdAt: nowValue }, state: taskGraphState(snapshot, revision, tasks, []) }
+  }
+  expect((await finish(initial, initial.nodes[0]!, [firstJob])).verification.verified).toBe(true)
+  expect((await finish(initial, initial.nodes[1]!, [secondJob])).verification.verified).toBe(true)
+  expect((await finish(initial, initial.nodes[2]!, [firstJob])).verification.report.status).toBe("failed")
+  const repairNode = historical.nodes[3]!, delta = await finish(historical, repairNode, [secondJob], false)
+  const repairProof = await proveAnalystCoverageRepair(client, { phase: "finish", scope, graph: load(historical, 2), node: repairNode,
+    attemptCount: 1, delta: delta.verification, scouts: delta.scouts! })
+  if (!repairProof?.current) throw new Error("Fixture repair did not prove the missing group")
+  const storedDigest = repairProof.evidence.report.evidenceDigest
+  tasks.set(repair.taskId, { ...delta.task, status: "completed", result: { ...delta.envelope,
+    taskGraphVerificationReport: { ...repairProof.evidence.report, dependencyBindings: delta.scouts!.bindings },
+    taskGraphRepairReceipt: { schemaVersion: "agent-harness.v2.task-graph-repair-receipt.v1", verifierVersion: TASK_GRAPH_VERIFIER_VERSION,
+      graphRootTaskId: scope.rootTaskId, targetNodeKey: original.key, targetTaskId: original.taskId, repairNodeKey: repair.key,
+      repairTaskId: repair.taskId, criterionIds: [each.id], evidenceDigest: storedDigest },
+  } })
+  expect((await finish(current, current.nodes[4]!, [firstJob, secondJob])).verification.verified).toBe(true)
+  if (options.unrelatedReport) tasks.set(unrelated.taskId, { id: unrelated.taskId, role: "analyst",
+    taskType: "job_analysis", attemptCount: 1, status: "completed", failureReason: null, result: null })
+  steered = true
+  const boundary = load(current, 5)
+  const retainedDelta = await verifyCompletedTaskGraphNodeEvidence(client, { scope: { ...scope, taskId: repair.taskId, attemptCount: 1 },
+    snapshot: current, node: repairNode, structuredResult: delta.envelope.structuredResult, dependencies: delta.scouts!.projections })
+  const historicalProof = await proveAnalystCoverageRepair(client, { phase: "readback", scope, graph: boundary, node: repairNode,
+    attemptCount: 1, delta: retainedDelta, scouts: delta.scouts! })
+  expect(historicalProof?.current).toBe(false)
+  expect(historicalProof?.evidence.report.evidenceDigest).toBe(storedDigest)
+  // Model the output of the locked C3 graph read, after the actual historical verifier succeeds.
+  const loaded = { ...boundary, state: { ...boundary.state!, unavailableResultNodeKeys: new Set([original.key, repair.key]) },
+    sourceInputCheckpointByNodeKey: new Map(current.nodes.map(item => [item.key, { inputThroughSequence: item.key === fresh.key || item.key === unrelated.key ? 10n : 3n }])),
+  }
+  const reconciliation: SteeringReconciliationState = { originalInputId: "initial-objective", currentRevision: 5, decisionStepId: null,
+    decisionStepOrdinal: null, decisionStepAttempt: null, decisionInputThroughSequence: null, agendaPlanRevision: null,
+    unresolvedInputs: [], lastReconciledInputThroughSequence: 10n, latestUserRevision: { resultingRevision: 4, stepId: currentStep,
+      inputThroughSequence: 10n, soleSteerSequence: 10n, acceptedSteerInputs: [{ id: acceptedId, acceptedSequence: 10n }] } }
+  graphLoadHarness.enabled = true
+  graphLoadHarness.value = loaded
+  reconciliationHarness.enabled = true
+  reconciliationHarness.value = reconciliation
+  retirementHarness.enabled = true
+  retirementHarness.value = new Map()
+  locationReaderHarness.enabled = true
+  locationReaderHarness.value = { kind: "confirmed", acceptedInputId: acceptedId, acceptedInputSequence: 10n, locations: ["dublin"] }
+  return { client, loaded, scope, original, repair, fresh, unrelated, tasks }
+}
+
+describe("verified same-contract Analyst replacement at the terminal gate", () => {
+  it("verifies the current pair of Scout groups, binds only current sources and recomputes the private final", async () => {
+    const { client, loaded, scope, original, repair, fresh, tasks } = await runVerifiedReplacementFixture()
+    const old = [structuredClone(tasks.get(original.taskId)), structuredClone(tasks.get(repair.taskId))]
+    const decision = await checkTaskGraphTerminalVerification(client, graphLease, scope.rootTaskId, false, true)
+    expect(decision).toMatchObject({ ok: true })
+    if (!decision.ok || !(TASK_GRAPH_FINAL_SUMMARY_BINDING in decision)) throw new Error("Current proof did not bind the final")
+    const binding = decision[TASK_GRAPH_FINAL_SUMMARY_BINDING]!
+    expect(binding.members?.map(member => [member.taskId, member.kind, member.taskStatus]).slice(-3)).toEqual([
+      [original.taskId, "historical", "failed"], [repair.taskId, "historical", "completed"], [fresh.taskId, "business", "completed"],
+    ])
+    expect(binding.summary.analyzedJobs.flatMap(item => item.findings.map(finding => finding.taskId))).toEqual([fresh.taskId, fresh.taskId])
+    const finalItemId = "final-item", manifest = buildTaskGraphFinalSourceManifest(binding, finalItemId)
+    expect(manifest).toMatchObject({ schemaVersion: TASK_GRAPH_FINAL_ANALYST_REPLACEMENT_STORAGE_SCHEMA, historicalNodeIndices: [2, 3] })
+    expect(manifest?.sources.map(source => source.nodeIndex)).toEqual([0, 1, 4])
+
+    graphLoadHarness.value = structuredClone(loaded)
+    const admission = await assertSessionTerminalAdmission(client, { ...scope, source: "user", executionMode: "canonical_task_graph" })
+    const reread = await checkTaskGraphTerminalVerification(client, graphLease, scope.rootTaskId, false, true, admission)
+    if (!reread.ok || !(TASK_GRAPH_FINAL_SUMMARY_BINDING in reread)) throw new Error("Terminal recheck lost the exact binding")
+    const final = { response: buildGroundedTaskGraphFinalResponse(binding), summary: formatTaskGraphFinalSummary(binding.summary) }
+    expect(taskGraphFinalSummaryCopiesMatch(binding, reread[TASK_GRAPH_FINAL_SUMMARY_BINDING],
+      { text: final.response, final, taskGraphSources: manifest }, JSON.stringify(final), finalItemId)).toBe(true)
+    expect(graphLoadHarness.calls.every(args => args[0] === client && args[2] === true)).toBe(true)
+    expect(reconciliationHarness.terminalCalls[0]?.[0]).toBe(client)
+    expect([tasks.get(original.taskId), tasks.get(repair.taskId)]).toEqual(old)
+  })
+
+  it.each([{ missingCurrentGroup: true }, { wrongPlanStep: true }])("rejects %j before omitting either historical Analyst", async options => {
+    const { client, scope } = await runVerifiedReplacementFixture(options)
+    await expect(checkTaskGraphTerminalVerification(client, graphLease, scope.rootTaskId, false, true))
+      .resolves.toMatchObject({ ok: false, blocker: TASK_GRAPH_VERIFICATION_BLOCKER, feedback: expect.stringContaining("issue=result_applicability") })
+  })
+
+  it("still denies a missing report on an unrelated current typed node", async () => {
+    const { client, scope, unrelated, tasks } = await runVerifiedReplacementFixture({ unrelatedReport: true })
+    const before = structuredClone(tasks.get(unrelated.taskId))
+    await expect(checkTaskGraphTerminalVerification(client, graphLease, scope.rootTaskId, false, true))
+      .resolves.toMatchObject({ ok: false, blocker: TASK_GRAPH_VERIFICATION_BLOCKER, feedback: expect.stringContaining("issue=verification_report") })
+    expect(tasks.get(unrelated.taskId)).toEqual(before)
+  })
+
+  it("requires the current issued binding even when the proof and both new groups pass", async () => {
+    const { client, scope } = await runVerifiedReplacementFixture()
+    const valid = await checkTaskGraphTerminalVerification(client, graphLease, scope.rootTaskId, false, true)
+    if (!valid.ok || !(TASK_GRAPH_FINAL_SUMMARY_BINDING in valid)) throw new Error("Fixture did not bind")
+    bindingHarness.enabled = true
+    for (const wrong of [null, structuredClone(valid[TASK_GRAPH_FINAL_SUMMARY_BINDING])]) {
+      bindingHarness.value = wrong
+      await expect(checkTaskGraphTerminalVerification(client, graphLease, scope.rootTaskId, false, true))
+        .resolves.toMatchObject({ ok: false, blocker: TASK_GRAPH_VERIFICATION_BLOCKER, feedback: expect.stringContaining("issue=result_applicability") })
+    }
+  })
+})
 
 describe("TaskGraph terminal verification gate", () => {
   it("carries the gate's owner-scoped graph revision into recovery after recording original feedback", async () => {

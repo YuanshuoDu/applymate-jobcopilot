@@ -70,6 +70,18 @@ function record(value: unknown): Row | null {
   try { const prototype = Object.getPrototypeOf(value); return prototype === Object.prototype || prototype === null ? value as Row : null }
   catch { return null }
 }
+function waitVerificationReport(value: unknown): Row | null {
+  const task = record(value), result = record(task?.result)
+  return record(task?.taskGraphVerificationReport ?? task?.verificationReport ?? result?.taskGraphVerificationReport)
+}
+function assertWaitVerificationReportProjections(): void {
+  const report = { status: "failed", reasonCode: "criterion_not_met", criteria: [
+    { criterionId: "candidate-count", status: "failed", reasonCode: "criterion_not_met" },
+  ], evidenceDigest: "a".repeat(64), resultDigest: "b".repeat(64) }
+
+  expect(waitVerificationReport({ status: "failed", result: { taskGraphVerificationReport: report } })).toEqual(report)
+  expect(waitVerificationReport({ status: "failed", verificationReport: report })).toEqual(report)
+}
 function latestPair(request: HarnessModelRequest, callId: string): Readonly<{ name: string; input: unknown; result: unknown; isError: boolean }> | null {
   let use: { name: string; input: unknown } | undefined
   let result: { content: string; isError: boolean } | undefined
@@ -219,6 +231,12 @@ const AFTER_REPAIR2_WAIT_STAGE_RECEIPT_STATUSES = new Set(["ready", "waiting", "
 const AFTER_REPAIR2_WAIT_STAGE_GRAPH_KINDS = new Set(["task_graph_current"])
 const AFTER_REPAIR2_WAIT_STAGE_VERIFICATION_STATUSES = new Set(["passed", "failed"])
 const AFTER_REPAIR2_WAIT_STAGE_VERIFICATION_REASONS = new Set(["criteria_met", "criterion_not_met"])
+const REPAIR_WAIT_DIAGNOSTIC_PROJECTIONS = new Set([
+  "task_result_taskGraphVerificationReport", "task_verificationReport", "task_taskGraphVerificationReport", "missing",
+])
+const REPAIR_WAIT_DIAGNOSTIC_REPORT_STATUSES = new Set(["passed", "failed"])
+const REPAIR_WAIT_DIAGNOSTIC_REASONS = new Set(["criteria_met", "criterion_not_met"])
+const REPAIR_WAIT_DIAGNOSTIC_CRITERION_STATUSES = new Set(["passed", "failed"])
 
 function safeDiagnosticEnum(value: unknown, allowed: ReadonlySet<string>): string {
   return typeof value === "string" && allowed.has(value) ? value : value == null ? "missing" : "other"
@@ -476,7 +494,7 @@ async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
 }
 function expectFailedVerification(value: unknown, criterionId: string): void {
   const task = record(value)
-  const report = record(task?.taskGraphVerificationReport ?? task?.verificationReport)
+  const report = waitVerificationReport(task)
   expect(report).toMatchObject({ status: "failed", reasonCode: "criterion_not_met", criteria: [
     { criterionId, status: "failed", reasonCode: "criterion_not_met" },
   ] })
@@ -485,7 +503,7 @@ function expectFailedVerification(value: unknown, criterionId: string): void {
 }
 function expectPassedVerification(value: unknown, criteria: readonly string[]): void {
   const task = record(value)
-  const report = record(task?.taskGraphVerificationReport ?? task?.verificationReport)
+  const report = waitVerificationReport(task)
   expect(report).toMatchObject({ status: "passed", reasonCode: "criteria_met", criteria: criteria.map(criterionId => ({
     criterionId, status: "passed", reasonCode: "criteria_met",
   })) })
@@ -494,7 +512,7 @@ function expectPassedVerification(value: unknown, criteria: readonly string[]): 
 }
 function passedVerificationIsValid(value: unknown, criteria: readonly string[]): boolean {
   const task = record(value)
-  const report = record(task?.taskGraphVerificationReport ?? task?.verificationReport)
+  const report = waitVerificationReport(task)
   const rows = Array.isArray(report?.criteria) ? report.criteria.map(record) : []
   return report?.status === "passed" && report.reasonCode === "criteria_met"
     && rows.length === criteria.length
@@ -521,7 +539,7 @@ function freshWaitFailureProjection(request: HarnessModelRequest, callId: string
     const graphNode = expectedNodeKey ? nodeFor(expectedNodeKey) : undefined
     const expectedCriteria = role === "scout" ? ["independent-candidate-count"]
       : role === "analyst" ? ["finding-count", "findings-from-scout"] : null
-    const report = record(task?.taskGraphVerificationReport ?? task?.verificationReport)
+    const report = waitVerificationReport(task)
     return {
       role,
       status: safeDiagnosticEnum(task?.status, FRESH_WAIT_DIAGNOSTIC_STATUSES),
@@ -558,7 +576,7 @@ function freshWaitFailureProjection(request: HarnessModelRequest, callId: string
     independentAnalystCompleted: analyst?.status === "completed",
   }
 }
-function afterRepair2WaitStageProjection(request: HarnessModelRequest, callId: string, stage: unknown): Readonly<Record<string, unknown>> {
+function repairWaitFailureProjection(request: HarnessModelRequest, callId: string, stage: unknown): Readonly<Record<string, unknown>> {
   const waitPair = latestPair(request, callId)
   const waitReceipt = record(waitPair?.result)
   const waitIdPresent = typeof waitReceipt?.waitId === "string"
@@ -566,16 +584,21 @@ function afterRepair2WaitStageProjection(request: HarnessModelRequest, callId: s
   const resolverReceipt = record(resolverPair?.result)
   const effectiveWait = waitReceipt?.status === "ready" ? waitReceipt : resolverReceipt
   const tasksRaw = Array.isArray(effectiveWait?.tasks) ? effectiveWait.tasks : []
-  const task = record(tasksRaw[0])
-  const report = record(task?.taskGraphVerificationReport ?? task?.verificationReport)
+  const task = record(tasksRaw[0]), taskResult = record(task?.result)
+  const report = waitVerificationReport(task)
   const criteria = Array.isArray(report?.criteria) ? report.criteria.map(record).filter((row): row is Row => row !== null) : []
-  const matchingCriterion = criteria.find(row => row.criterionId === "candidate-count")
+  const candidateCount = criteria.find(row => row.criterionId === "candidate-count")
   const graph = graphFromRequest(request)
   const graphNodes = Array.isArray(graph?.nodes) ? graph.nodes.map(record).filter((node): node is Row => node !== null) : []
   const original = graphNodes.find(node => node.key === "original-scout")
   const repair = graphNodes.find(node => node.key === "repair-two")
   const taskIdMatchesRepairNode = typeof task?.taskId === "string" && typeof repair?.taskId === "string"
     ? task.taskId === repair.taskId : null
+  const reportProjection = task?.taskGraphVerificationReport !== undefined && task.taskGraphVerificationReport !== null
+    ? "task_taskGraphVerificationReport"
+    : task?.verificationReport !== undefined && task.verificationReport !== null ? "task_verificationReport"
+    : taskResult?.taskGraphVerificationReport !== undefined && taskResult.taskGraphVerificationReport !== null
+      ? "task_result_taskGraphVerificationReport" : "missing"
   return {
     stage: safeDiagnosticEnum(stage, AFTER_REPAIR2_WAIT_STAGE_STAGES),
     waitPairPresent: waitPair !== null,
@@ -591,6 +614,7 @@ function afterRepair2WaitStageProjection(request: HarnessModelRequest, callId: s
     repairTaskPresent: task !== null,
     repairTaskRole: safeDiagnosticEnum(task?.role, FRESH_WAIT_DIAGNOSTIC_ROLES),
     repairTaskStatus: safeDiagnosticEnum(task?.status, AFTER_REPAIR2_WAIT_STAGE_TASK_STATUSES),
+    repairTaskFailureReason: safeDiagnosticEnum(task?.failureReason, FRESH_CHILD_DIAGNOSTIC_FAILURE_REASONS),
     taskIdMatchesRepairNode,
     graphPresent: graph !== null,
     graphKind: safeDiagnosticEnum(graph?.kind, AFTER_REPAIR2_WAIT_STAGE_GRAPH_KINDS),
@@ -601,11 +625,15 @@ function afterRepair2WaitStageProjection(request: HarnessModelRequest, callId: s
     repairNodePresent: repair !== undefined,
     repairNodeStatus: safeDiagnosticEnum(repair?.status, AFTER_REPAIR2_WAIT_STAGE_TASK_STATUSES),
     verificationPresent: report !== null,
+    reportProjection: safeDiagnosticEnum(reportProjection, REPAIR_WAIT_DIAGNOSTIC_PROJECTIONS),
     verificationStatus: safeDiagnosticEnum(report?.status, AFTER_REPAIR2_WAIT_STAGE_VERIFICATION_STATUSES),
     verificationReason: safeDiagnosticEnum(report?.reasonCode, AFTER_REPAIR2_WAIT_STAGE_VERIFICATION_REASONS),
     verificationCriterionCount: Math.min(8, criteria.length),
-    expectedCriterionPresent: matchingCriterion !== undefined,
-    expectedCriterionFailed: matchingCriterion?.status === "failed" && matchingCriterion.reasonCode === "criterion_not_met",
+    reportStatus: safeDiagnosticEnum(report?.status, REPAIR_WAIT_DIAGNOSTIC_REPORT_STATUSES),
+    reportReason: safeDiagnosticEnum(report?.reasonCode, REPAIR_WAIT_DIAGNOSTIC_REASONS),
+    criteriaCount: Math.min(8, criteria.length),
+    candidateCountStatus: safeDiagnosticEnum(candidateCount?.status, REPAIR_WAIT_DIAGNOSTIC_CRITERION_STATUSES),
+    candidateCountFailed: candidateCount?.status === "failed" && candidateCount.reasonCode === "criterion_not_met",
     evidenceDigestValid: typeof report?.evidenceDigest === "string" && /^[a-f0-9]{64}$/.test(report.evidenceDigest),
     resultDigestValid: typeof report?.resultDigest === "string" && /^[a-f0-9]{64}$/.test(report.resultDigest),
   }
@@ -613,6 +641,7 @@ function afterRepair2WaitStageProjection(request: HarnessModelRequest, callId: s
 
 describeWithServices("independent TaskGraph waves through production child Workers", () => {
   it("executes only the fresh Scout-to-Analyst branch after durable repair exhaustion", async () => {
+    assertWaitVerificationReportProjections()
     expect(independentScoutVerification.criteria[0]?.id).not.toBe(scoutVerification.criteria[0]?.id)
     expect(independentScoutVerification.criteria[0]?.check).toEqual(scoutVerification.criteria[0]?.check)
     const suffix = randomUUID()
@@ -636,7 +665,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
     const acceptedPlanRevisions: number[] = []
     let rootWaitRead = false
     let freshWaitFailure: Readonly<Record<string, unknown>> | undefined
-    let afterRepair2WaitStageFailure: Readonly<Record<string, unknown>> | undefined
+    let repairWaitFailure: Readonly<Record<string, unknown>> | undefined
     let childToolsSeen = new Set<string>()
     let rootStage: RootStage = "initial_plan"
     let phase: AcceptancePhase = "service_probe"
@@ -662,7 +691,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
       console.error("INDEPENDENT_WAVES_DIAGNOSTIC " + JSON.stringify({ kind, phase, rootStage,
         rootTaskObserved: rootTaskId !== undefined, deniedPlanReadback: deniedBefore !== undefined && deniedAfter !== undefined,
         selectedWaveCount: selectedWaveKeys.length, childToolCount: childToolsSeen.size, rootWaitRead, runtimeImports,
-        ...(kind === "failure" && afterRepair2WaitStageFailure ? { afterRepair2WaitStage: afterRepair2WaitStageFailure } : {}),
+        ...(kind === "failure" && repairWaitFailure ? { repairWait: repairWaitFailure } : {}),
         ...(kind === "failure" && freshWaitFailure ? { freshWait: freshWaitFailure } : {}) }))
     }
     const diagnosticTimer = setTimeout(() => emitDiagnostic("watchdog"), 150_000)
@@ -876,8 +905,8 @@ describeWithServices("independent TaskGraph waves through production child Worke
                   yield { type: "tool_call_completed", callId: rootCall("mixed-plan"), name: "agent.plan", arguments: mixed }
                   yield { type: "completed", finishReason: "tool_calls" }; return
                 } catch (error) {
-                  try { afterRepair2WaitStageFailure = afterRepair2WaitStageProjection(request, rootCall("repair2-wait"), checkStage) }
-                  catch { afterRepair2WaitStageFailure = { available: false, stage: safeDiagnosticEnum(checkStage, AFTER_REPAIR2_WAIT_STAGE_STAGES) } }
+                  try { repairWaitFailure = repairWaitFailureProjection(request, rootCall("repair2-wait"), checkStage) }
+                  catch { repairWaitFailure = { available: false, stage: safeDiagnosticEnum(checkStage, AFTER_REPAIR2_WAIT_STAGE_STAGES) } }
                   throw error
                 }
               }

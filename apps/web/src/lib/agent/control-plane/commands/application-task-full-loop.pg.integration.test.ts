@@ -595,7 +595,7 @@ const SETTLED_TERMINAL_DIAGNOSTIC_ENUMS = {
   root: ["pending", "running", "waiting", "waiting_for_dependency", "waiting_for_user", "completed", "failed", "cancelled"],
   step: ["pending", "streaming", "completed", "failed", "interrupted", "cancelled"],
   task: ["pending", "filling", "waiting_for_authorization", "submitted", "failed", "cancelled", "submission_uncertain"],
-  checkpoint: ["form_filled", "submission_request_started", "submission_verified", "submission_uncertain"],
+  checkpoint: ["form_filled", "submission_authorized", "submission_request_started", "submission_verified", "submission_uncertain"],
   attempt: ["reserved", "started", "submitted", "failed", "cancelled", "uncertain"],
   approval: ["pending", "approved", "consumed", "revoked", "expired"],
   result: ["completed", "waiting_for_dependency", "waiting_for_user", "waiting_for_approval", "failed", "interrupted", "skipped", "requeued", "dead_lettered"],
@@ -1690,6 +1690,27 @@ const MULTIPART_WAKE_UNAVAILABLE = "unavailable" as const
 function multipartDiagnosticState(value: unknown, allowed: readonly string[]): string {
   if (value == null) return "missing"
   return typeof value === "string" && allowed.includes(value) ? value : "other"
+}
+
+type MultipartApplicationTaskStateDiagnostic = { read: "read" | "missing" | "unavailable" | "timeout"; status: string; checkpoint: string }
+async function multipartApplicationTaskStateDiagnostic(input: {
+  id: string; userId: string; sessionId: string; jobId: string; fillTurnId: string
+}): Promise<MultipartApplicationTaskStateDiagnostic> {
+  const query = testDb.applicationTask.findFirst({ where: input, select: { status: true, checkpoint: true } })
+    .then(row => ({ kind: "read" as const, row })).catch(() => ({ kind: "unavailable" as const }))
+  const timeout = new Promise<{ kind: "timeout" }>(resolve => setTimeout(() => resolve({ kind: "timeout" }), 1_000))
+  const result = await Promise.race([query, timeout])
+  if (result.kind === "timeout") return { read: "timeout", status: "missing", checkpoint: "missing" }
+  if (result.kind === "unavailable") return { read: "unavailable", status: "missing", checkpoint: "missing" }
+  if (!result.row) return { read: "missing", status: "missing", checkpoint: "missing" }
+  return {
+    read: "read",
+    status: multipartDiagnosticState(result.row.status, ["discovered", "queued", "running", "waiting_for_user", "filling",
+      "waiting_for_authorization", "submitted", "failed", "cancelled"]),
+    checkpoint: multipartDiagnosticState(result.row.checkpoint, ["prepare", "materials_ready", "form_answer_required",
+      "taskgraph_fill_queued", "form_filled", "submission_authorized", "submission_request_started", "submission_verified",
+      "submission_uncertain"]),
+  }
 }
 
 function multipartRootFailureProjection(input: {
@@ -4200,6 +4221,13 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
             stalledCounter: job.stalledCounter, returnValue: job.returnvalue } : { state: "absent" }
         } catch { queue = { state: "unavailable" } }
         try { snapshot = await readSettledSnapshot() } catch { snapshot = undefined }
+        const applicationTask = await multipartApplicationTaskStateDiagnostic({
+          id: applicationTaskId, userId, sessionId, jobId, fillTurnId,
+        })
+        const wake = await captureMultipartWakeDiagnostic({
+          userId, sessionId, jobId, applicationTaskId, fillTurnId, rootTaskId, approvalId,
+          priorLeaseVersion: pendingFill.leaseVersion,
+        }, undefined, submitWorker)
         try {
           submitWorkerCommands.write("report-reviewed-settled-admission\n")
           await waitLine(submitWorker, "REVIEWED_MULTIPART_ADMISSION_TRACE", 5_000)
@@ -4208,6 +4236,8 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
           admission: settledTerminalAdmissionDiagnostic(submitWorker),
           runtimeThrow: settledTerminalRuntimeThrowProjection(submitWorker),
           guard: settledTerminalGuardProjection(submitWorker),
+          applicationTask,
+          wake,
           runtimeObservation: multipartRuntimeObservationProjection(submitWorker.runtimeObservationLines) }
       }
       submitWorkerCommands.write(`arm-reviewed-settled-terminal ${fillTurnId}\n`)
