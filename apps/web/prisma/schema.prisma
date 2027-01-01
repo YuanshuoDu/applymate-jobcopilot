@@ -126,6 +126,7 @@ model User {
   broadcastDeliveries         AdminBroadcastDelivery[]
   aiUsageEvents               AiUsageEvent[]               @relation("AiUsageUser")
   agentRootUsageReservations  AgentRootUsageReservation[]
+  agentOrphanModelOutcomes   AgentOrphanModelOutcome[]
   harnessMetricEvents         HarnessMetricEvent[]         @relation("HarnessMetricEventUser")
   usageEvents                 UsageEvent[]                 @relation("UsageEventUser")
   jobApiUsageEvents           JobApiUsageEvent[]           @relation("JobApiUsageUser")
@@ -1967,6 +1968,7 @@ model AgentSession {
   waitConditions     AgentWaitCondition[]
   treeBudgetReservations AgentTreeBudgetReservation[]
   rootUsageReservations AgentRootUsageReservation[]
+  orphanModelOutcomes AgentOrphanModelOutcome[]
   nativeSemanticRejections AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionSession")
   mailboxHydrationCheckpoints AgentMailboxHydrationCheckpoint[]
   execution          AgentExecution?
@@ -2036,6 +2038,7 @@ model AgentTurn {
   waitConditions AgentWaitCondition[] @relation("AgentWaitConditionTurn")
   treeBudgetReservations AgentTreeBudgetReservation[] @relation("AgentTreeBudgetReservationTurn")
   rootUsageReservations AgentRootUsageReservation[] @relation("AgentRootUsageReservationTurn")
+  orphanModelOutcomes AgentOrphanModelOutcome[]
   mailboxHydrationCheckpoints AgentMailboxHydrationCheckpoint[]
   nativeSemanticRejections AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionTurn")
 
@@ -2096,6 +2099,7 @@ model AgentStep {
   waitConditions AgentWaitCondition[] @relation("AgentWaitConditionStep")
   treeBudgetReservations AgentTreeBudgetReservation[]
   rootUsageReservations AgentRootUsageReservation[]
+  orphanModelOutcome AgentOrphanModelOutcome?
   mailboxHydrationCheckpoints AgentMailboxHydrationCheckpoint[]
   nativeSemanticRejections AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionStep")
 
@@ -2313,6 +2317,7 @@ model SubAgentTask {
   treeBudgetReservationsAsTask AgentTreeBudgetReservation[] @relation("AgentTreeBudgetReservationTask")
   rootUsageReservationsAsRoot AgentRootUsageReservation[] @relation("AgentRootUsageReservationRootTask")
   rootUsageReservationsAsTask AgentRootUsageReservation[] @relation("AgentRootUsageReservationTask")
+  orphanModelOutcomesAsRoot AgentOrphanModelOutcome[] @relation("AgentOrphanModelOutcomeRootTask")
   nativeSemanticRejectionsAsRoot AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionRootTask")
   nativeSemanticRejectionsAsControl AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionControlTask")
 
@@ -2324,6 +2329,7 @@ model SubAgentTask {
   @@index([sessionId, rootTaskId, path])
   @@index([sessionId, parentTaskId, createdAt])
   @@unique([id, sessionId])
+  @@unique([id, turnId, sessionId], map: "sub_agent_tasks_id_turnId_sessionId_key")
   @@map("sub_agent_tasks")
 }
 
@@ -2399,6 +2405,32 @@ model AgentRootUsageReservation {
   @@index([userId, sessionId, turnId, rootTaskId, status])
   @@index([rootTaskId, status, createdAt])
   @@map("agent_root_usage_reservations")
+}
+
+// Encrypted model outcomes are retained only for the exact closed effect.
+model AgentOrphanModelOutcome {
+  userId               String
+  sessionId            String
+  turnId               String
+  rootTaskId           String
+  stepId               String   @id
+  attempt              Int
+  modelStartedEventId  String
+  leaseOwnerId         String
+  leaseVersion         Int
+  leaseStartedAt       String   @db.VarChar(64)
+  sealedOutcome        Json     @db.JsonB
+  createdAt            DateTime @default(now())
+
+  user     User         @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  session  AgentSession @relation(fields: [sessionId, userId], references: [id, userId], onDelete: Cascade, onUpdate: NoAction)
+  turn     AgentTurn    @relation(fields: [turnId, sessionId, userId], references: [id, sessionId, userId], onDelete: Cascade, onUpdate: NoAction)
+  rootTask SubAgentTask @relation("AgentOrphanModelOutcomeRootTask", fields: [rootTaskId, turnId, sessionId], references: [id, turnId, sessionId], onDelete: Cascade, onUpdate: NoAction)
+  step     AgentStep    @relation(fields: [stepId, turnId, sessionId], references: [id, turnId, sessionId], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([userId, turnId, rootTaskId])
+  @@unique([stepId, turnId, sessionId], map: "agent_orphan_model_outcomes_step_turn_session_key")
+  @@map("agent_orphan_model_outcomes")
 }
 
 // Private immutable record of a strict native Root semantic rejection.
