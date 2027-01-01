@@ -18,6 +18,7 @@ import { parseTurnJobPayload, renewTurnLease } from "./lease.js"
 import { sameRootBudgetWaitJsonSnapshot } from "./root-budget-wait-wake-store.js"
 import { toRepositoryJson } from "./turn-engine-types.js"
 import { createPgRootTaskStore } from "../subagents/root-task-store.js"
+// @ts-expect-error The test-only MJS fixture helper has no TypeScript declaration file.
 import { rootBudgetWaitResumeFailureCategory } from "../../queue/root-budget-wait-process-restart.fixture-support.mjs"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
