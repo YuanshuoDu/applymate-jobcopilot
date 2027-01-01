@@ -43,9 +43,9 @@ export function reportCanonicalRootBudgetWaitResumeFailure(stage: CanonicalRootB
   catch { /* Test diagnostics must not change the proof's fail-closed behavior. */ }
 }
 function reject(input: Readonly<{ onFailure?: (stage: CanonicalRootBudgetWaitResumeFailureStage) => void }>, stage: CanonicalRootBudgetWaitResumeFailureStage): false { input.onFailure?.(stage); return false }
-function traced<T>(stage: CanonicalRootBudgetWaitResumeFailureStage, operation: () => Promise<T>): Promise<T> {
-  if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS === "1") try { process.stderr.write(`ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE ${stage}\n`) } catch { /* Diagnostics cannot affect proof behavior. */ }
-  return operation()
+async function traced<T>(stage: CanonicalRootBudgetWaitResumeFailureStage, operation: () => Promise<T>): Promise<T> {
+  const report = (phase: "entered" | "returned") => { if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS === "1") try { process.stderr.write(`ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE ${stage} ${phase}\n`) } catch { /* Diagnostics cannot affect proof behavior. */ } }
+  report("entered"); const value = await operation(); report("returned"); return value
 }
 export function canonicalRootBudgetWaitResumeCapability(input: Readonly<{
   eligibleRootScope: boolean; consumeWaitOutcomes: boolean; featureEnabled: boolean; lease: TurnLease; now: Date

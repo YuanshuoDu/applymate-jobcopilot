@@ -341,7 +341,7 @@ describe("canonical Root budget Wait agenda resume", () => {
     try {
       await expect(validatesCanonicalRootBudgetWaitAgendaResume(input().request)).rejects.toThrow("private proof failure")
       expect(write).toHaveBeenCalledTimes(1)
-      expect(write).toHaveBeenCalledWith("ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE owner_fence\n")
+      expect(write).toHaveBeenCalledWith("ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE owner_fence entered\n")
     } finally {
       vi.unstubAllEnvs()
       write.mockRestore()

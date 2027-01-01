@@ -261,8 +261,9 @@ function safeRootBudgetWaitResumeFailureStage(errors: readonly string[]): string
 function safeRootBudgetWaitResumeOperationStage(errors: readonly string[]): string {
   const marker = errors.filter(line => line.startsWith("ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE ")).at(-1)
   if (!marker) return "none"
-  const stage = /^ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE ([a-z_]+)$/.exec(marker)?.[1]
-  return stage && SAFE_ROOT_BUDGET_WAIT_RESUME_STAGES.has(stage) ? stage : "unavailable"
+  const match = /^ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE ([a-z_]+) (entered|returned)$/.exec(marker)
+  const stage = match?.[1], phase = match?.[2]
+  return stage && SAFE_ROOT_BUDGET_WAIT_RESUME_STAGES.has(stage) && phase ? `${stage}:${phase}` : "unavailable"
 }
 
 function safeRootBudgetWaitResumeGateStage(errors: readonly string[]): string {
@@ -1123,9 +1124,9 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(allowedStateLoadFailure).toContain("stateLoadFailure=root_terminal/turn_engine_error")
     const databaseStateLoadFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_FAILURE database_lock_unavailable error"], errors: [] })
     expect(databaseStateLoadFailure).toContain("stateLoadFailure=database_lock_unavailable/error")
-    const operationStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE wait_row"] })
-    expect(operationStage).toContain("resumeProofOperationStage=wait_row")
-    const unknownOperationStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE private-operation-id"] })
+    const operationStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE wait_row returned"] })
+    expect(operationStage).toContain("resumeProofOperationStage=wait_row:returned")
+    const unknownOperationStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE private-operation-id entered"] })
     expect(unknownOperationStage).toContain("resumeProofOperationStage=unavailable")
     expect(unknownOperationStage).not.toContain("private-operation-id")
     const stateLoadPhase = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_PHASE wait_consumption"], errors: [] })
