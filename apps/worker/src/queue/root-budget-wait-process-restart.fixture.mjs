@@ -12,7 +12,7 @@ import { postgresRootBudgetWaitScanCapability, startRootBudgetWaitResolver } fro
 import { startProductionAgentRuntime as startProductionAgentRuntimeHelper } from "./production-bootstrap.ts"
 import { startProductionWorkerRuntime } from "./production-worker-runtime.ts"
 import { assertRootWaitContext, createProcessFixtureIO, fixtureModelAdapter, rootBudgetPlanFailureCategory,
-  rootBudgetWaitResumeFailureCategory } from "./root-budget-wait-process-restart.fixture-support.mjs"
+  rootBudgetWaitResumeFailureCategory, rootBudgetWaitStateLoadQueryPhase } from "./root-budget-wait-process-restart.fixture-support.mjs"
 
 const [, , mode, rawIds] = process.argv
 const ids = JSON.parse(rawIds)
@@ -170,16 +170,36 @@ async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bo
       if (resumeDiagnostics) {
         const baseStateLoader = merged.stateLoader ?? loadCanonicalTurnState
         merged.stateLoader = async (targetPool, lease, now, options) => {
+          const queryTrace = []
+          const observedPool = {
+            async connect() {
+              const client = await targetPool.connect()
+              return new Proxy(client, { get(target, property) {
+                if (property === "query") return async (...args) => {
+                  const phase = rootBudgetWaitStateLoadQueryPhase(args[0])
+                  const record = suffix => { queryTrace.push(`${phase}_${suffix}`); if (queryTrace.length > 32) queryTrace.shift() }
+                  record("entered")
+                  try { const result = await target.query.apply(target, args); record("returned"); return result }
+                  catch (error) { record("failed"); throw error }
+                }
+                const value = Reflect.get(target, property, target)
+                return typeof value === "function" ? value.bind(target) : value
+              }})
+            },
+          }
           resumeStage("state_load_entered")
           try {
-            const state = await baseStateLoader(targetPool, lease, now, options)
+            const state = await baseStateLoader(observedPool, lease, now, options)
             resumeStage("state_load_returned")
             if (mode === "worker-three" && process.env.ROOT_WAIT_CANDIDATE_RECOVERY_BARRIER === "1") {
               say("ROOT_WAIT_CANDIDATE_STATE_READY")
               await waitForCommand("continue-state")
             }
             return state
-          } catch (error) { resumeStage("state_load_failed"); resumeFailure(error); throw error }
+          } catch (error) {
+            if (queryTrace.length > 0) say(`ROOT_WAIT_STATE_QUERY_TRACE ${queryTrace.slice(-12).join(">")}`)
+            resumeStage("state_load_failed"); resumeFailure(error); throw error
+          }
         }
         const baseStoreFactory = merged.turnEngineStoreFactory
         merged.turnEngineStoreFactory = function (targetPool, terminalGuard, storeOptions) {

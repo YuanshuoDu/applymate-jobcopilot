@@ -55,6 +55,24 @@ export function rootBudgetWaitResumeFailureCategory(error, allowedFailures = new
   } catch { return "other" }
 }
 
+const ROOT_STATE_LOAD_QUERY_TABLES = [
+  ["sub_agent_tasks", "root_candidate"], ["agent_turns", "turn"], ["agent_sessions", "session"],
+  ["agent_steps", "steps"], ["agent_wait_conditions", "waits"], ["agent_items", "items"],
+  ["agent_events", "events"], ["agent_inputs", "inputs"], ["agent_context_snapshots", "snapshot"],
+]
+
+export function rootBudgetWaitStateLoadQueryPhase(query) {
+  try {
+    const text = typeof query === "string" ? query : query && typeof query === "object" && typeof query.text === "string" ? query.text : null
+    if (!text) return "unavailable"
+    const normalized = text.replace(/\s+/g, " ").toLowerCase()
+    for (const [table, phase] of ROOT_STATE_LOAD_QUERY_TABLES) {
+      if (normalized.includes('"' + table + '"')) return phase
+    }
+    return "unavailable"
+  } catch { return "unavailable" }
+}
+
 export function createProcessFixtureIO() {
   let buffer = ""
   const queued = []

@@ -19,7 +19,7 @@ import { sameRootBudgetWaitJsonSnapshot } from "./root-budget-wait-wake-store.js
 import { toRepositoryJson } from "./turn-engine-types.js"
 import { createPgRootTaskStore } from "../subagents/root-task-store.js"
 // @ts-expect-error The test-only MJS fixture helper has no TypeScript declaration file.
-import { rootBudgetWaitResumeFailureCategory } from "../../queue/root-budget-wait-process-restart.fixture-support.mjs"
+import { rootBudgetWaitResumeFailureCategory, rootBudgetWaitStateLoadQueryPhase } from "../../queue/root-budget-wait-process-restart.fixture-support.mjs"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const fixturePath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture.mjs", import.meta.url))
@@ -295,6 +295,18 @@ function safeRootWaitPostProofFailure(output: readonly string[]): string {
   return category && SAFE_ROOT_WAIT_POST_PROOF_FAILURES.has(category) ? category : "unavailable"
 }
 
+const SAFE_ROOT_STATE_QUERY_PHASES = new Set(["session", "turn", "steps", "root_candidate", "waits", "items", "events", "inputs", "snapshot", "unavailable"])
+function safeRootWaitStateQueryTrace(output: readonly string[]): string {
+  const marker = output.filter(line => line.startsWith("ROOT_WAIT_STATE_QUERY_TRACE ")).at(-1)
+  if (!marker) return "none"
+  return marker.slice("ROOT_WAIT_STATE_QUERY_TRACE ".length).split(">")
+    .slice(-12).map(token => {
+      const match = /^([a-z_]+)_(entered|returned|failed)$/.exec(token)
+      const phase = match?.[1]
+      return phase && SAFE_ROOT_STATE_QUERY_PHASES.has(phase) ? token : "unavailable_entered"
+    }).join(">") || "none"
+}
+
 function safeFixturePhase(progress: string): string {
   if (progress.includes("root_turn_completed")) return "completed"
   if (progress.includes("root_wait_context_verified")) return "post_restart_evaluation"
@@ -323,8 +335,10 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
     + `; resumeProofStage=${safeRootBudgetWaitResumeFailureStage(child.errors)}; stderrLines=${child.errors.length}`
   const resumeGateStages = safeRootBudgetWaitResumeGateStages(child.errors)
   const postProofStages = safeRootWaitPostProofStages(child.output), postProofFailure = safeRootWaitPostProofFailure(child.output)
+  const stateQueryTrace = safeRootWaitStateQueryTrace(child.output)
   return `${base}${resumeGateStages === "none" ? "" : `; resumeGateStages=${resumeGateStages}`}`
     + (postProofStages === "none" && postProofFailure === "none" ? "" : `; postProofStages=${postProofStages}; postProofFailure=${postProofFailure}`)
+    + (stateQueryTrace === "none" ? "" : `; stateQueryTrace=${stateQueryTrace}`)
 }
 
 function safeWorkerOneWaitFailureCategory(error: unknown): "timeout" | "worker_exit" | "other" {
@@ -1052,6 +1066,11 @@ describe("Root budget disposable queue pause ownership", () => {
     const unknownPostProofFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_POST_PROOF_FAILURE private-error-id"], errors: [] })
     expect(unknownPostProofFailure).toContain("postProofFailure=unavailable")
     expect(unknownPostProofFailure).not.toContain("private-error-id")
+    const stateQueryDiagnostic = fixtureFailureDiagnostic({ output: [
+      "ROOT_WAIT_STATE_QUERY_TRACE turn_entered>turn_returned>steps_entered>steps_returned>root_candidate_entered>root_candidate_failed>private_id",
+    ], errors: [] })
+    expect(stateQueryDiagnostic).toContain("stateQueryTrace=turn_entered>turn_returned>steps_entered>steps_returned>root_candidate_entered>root_candidate_failed>unavailable_entered")
+    expect(stateQueryDiagnostic).not.toContain("private_id")
     expect(rootBudgetPlanFailureCategory(new Error("root_child_step_reservation_history_invalid"))).toBe("reservation_history")
     expect(rootBudgetPlanFailureCategory(Object.assign(new Error("private message"), { code: "task_graph_continuation_budget_required" })))
       .toBe("continuation_budget")
@@ -1070,6 +1089,10 @@ describe("Root budget disposable queue pause ownership", () => {
   })
 
   it("maps unknown process errors and output to bounded placeholders", () => {
+    expect(rootBudgetWaitStateLoadQueryPhase('SELECT "id" FROM "agent_steps" WHERE "turnId" = $1')).toBe("steps")
+    expect(rootBudgetWaitStateLoadQueryPhase('SELECT root."id" FROM "sub_agent_tasks" AS root JOIN "agent_turns" AS turn ON true'))
+      .toBe("root_candidate")
+    expect(rootBudgetWaitStateLoadQueryPhase("SELECT private_value FROM private_table")).toBe("unavailable")
     const safeErrors = new Map([
       ["root_budget_wait_candidate_fence_invalid", "candidate_fence"],
       ["root_budget_wait_candidate_root_invalid", "candidate_root"],
