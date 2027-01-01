@@ -8,6 +8,7 @@ const common = { source: "user", rootTaskId: "root-1", lease, now: new Date("202
   consumeWaitOutcomes: true, featureEnabled: true }
 const content = [{ type: "text", text: "Find the matching roles" }]
 const genericInput = { goal: "Find the matching roles", content, clientMessageId: "message-1" }
+const sponsorshipTargetCountry = { schemaVersion: "agent-harness.v2.objective-sponsorship-target-country.v1", countryCode: "IE" }
 
 describe("canonical Turn resume scope classification", () => {
   it("keeps an exact ordinary Objective scope separate and eligible for the gated Root Wait proof", () => {
@@ -24,6 +25,29 @@ describe("canonical Turn resume scope classification", () => {
     expect(result.ordinaryEnvelope).toBe(false)
     expect(result.ordinaryObjective).toBeUndefined()
     expect(result.rootBudgetWaitScope?.rootTaskId).toBe("root-1")
+  })
+
+  it.each([
+    { name: "absent", value: undefined, expected: true },
+    { name: "valid", value: sponsorshipTargetCountry, expected: true },
+    { name: "unsupported country", value: { ...sponsorshipTargetCountry, countryCode: "XK" }, expected: false },
+    { name: "unknown version", value: { ...sponsorshipTargetCountry, schemaVersion: "v2" }, expected: false },
+    { name: "extra country field", value: { ...sponsorshipTargetCountry, extra: true }, expected: false },
+  ])("retains only absent or validated sponsorship country in the ordinary resume scope ($name)", ({ value, expected }) => {
+    const turnInput = { ...genericInput, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT,
+      ...(value === undefined ? {} : { sponsorshipTargetCountry: value }) }
+    const result = resolveCanonicalTurnResumeScopes({ ...common, executionMode: "canonical_task_graph", turnInput })
+    expect(result.ordinaryEnvelope).toBe(expected)
+    expect(result.ordinaryObjective !== undefined).toBe(expected)
+  })
+
+  it("rejects accessor-backed sponsorship country before granting an ordinary resume scope", () => {
+    const turnInput = { ...genericInput, intent: OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT }
+    Object.defineProperty(turnInput, "sponsorshipTargetCountry", { enumerable: true, get: () => sponsorshipTargetCountry })
+    const result = resolveCanonicalTurnResumeScopes({ ...common, executionMode: "canonical_task_graph", turnInput })
+    expect(result.ordinaryEnvelope).toBe(false)
+    expect(result.ordinaryObjective).toBeUndefined()
+    expect(result.rootBudgetWaitScope).toBeUndefined()
   })
 
   it.each([

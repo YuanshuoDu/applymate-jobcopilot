@@ -22,8 +22,8 @@ describe('Workbench graph snapshot with pinned Root criteria', () => {
     expect(readWorkbenchTaskGraphSnapshot(pinned)).toEqual({ content: plain, snapshot })
     expect(readWorkbenchTaskGraphSnapshot(original)).toEqual({ content: plain, snapshot })
     expect(JSON.stringify(pinned)).toBe(original)
-    expect(parseTaskGraphSnapshot(pinned)).toBeNull()
-    expect(parseTaskGraphSnapshot(pinned, WORKBENCH_TASK_GRAPH_READ_OPTIONS)).toBeNull()
+    expect(parseTaskGraphSnapshot(pinned)).toEqual(snapshot)
+    expect(parseTaskGraphSnapshot(pinned, WORKBENCH_TASK_GRAPH_READ_OPTIONS)).toEqual(snapshot)
   })
 
   it.each([

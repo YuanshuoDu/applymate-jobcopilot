@@ -356,6 +356,9 @@ const SAFE_TERMINAL_EVENT_NAMES = new Map<string, string>([
   ["model.failed", "modelFailed"], ["model.usage", "modelUsage"],
 ])
 const SAFE_VERIFICATION_STATUSES = new Set(["passed", "failed", "unverified"])
+const SAFE_STRUCTURED_OUTPUT_FAILURE_CATEGORIES = new Set([
+  "missing_final_output", "result_too_large", "result_shape_invalid", "evidence_binding_invalid",
+])
 const SAFE_VERIFICATION_REASONS = new Set([
   "criteria_met", "criterion_not_met", "reported_score_below_minimum", "contract_invalid", "projection_invalid",
   "role_mismatch", "canonical_evidence_missing", "canonical_evidence_invalid", "canonical_evidence_ambiguous",
@@ -369,7 +372,9 @@ type SafeTurnDlqRow = Readonly<{ reasonCategory: string; errorCategory: string; 
 type WorkerTwoWaitSnapshot = Readonly<{
   turnStatus: unknown; turnError: unknown; turnLeaseCleared: unknown; rootStatus: unknown; rootFailure: unknown;
   rootLeaseCleared: unknown; rootLeaseMatchesTurn: unknown; childStatus: unknown; childFailure: unknown;
-  childVerificationReport: unknown; waitStatus: unknown; waitStatusCount: unknown; waitErrorCode: unknown;
+  childVerificationReport: unknown; childEnvelopeStatus: unknown; childStructuredOutputFailureCategory: unknown;
+  childHasFinalText: unknown; childHasStructuredResult: unknown; childResultStepCount: unknown; childResultToolCallCount: unknown;
+  waitStatus: unknown; waitStatusCount: unknown; waitErrorCode: unknown;
   waitResolved: unknown; waitSuspended: unknown; waitConsumed: unknown; waitTargetCount: unknown; waitMatchedCount: unknown;
   waitStepStatus: unknown; waitStepError: unknown; candidateRows: unknown; candidateStatus: unknown; candidateError: unknown;
   bindingRows: unknown; bindingMatchesCandidate: unknown; resumedEvents: unknown; exactResumedEvents: unknown;
@@ -396,6 +401,21 @@ function safeTerminalStatus(value: unknown): string {
   return typeof value === "string" && SAFE_TERMINAL_STATUSES.has(value) ? value : "other"
 }
 
+function safeResultEnvelopeStatus(value: unknown): string {
+  return value == null ? "missing" : safeTerminalStatus(value)
+}
+
+function safeStructuredOutputFailureCategory(value: unknown): string {
+  return value == null ? "none"
+    : typeof value === "string" && SAFE_STRUCTURED_OUTPUT_FAILURE_CATEGORIES.has(value) ? value : "other"
+}
+
+function safeVerificationStatus(value: unknown): string {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "unavailable"
+  const status = (value as Record<string, unknown>).status
+  return typeof status === "string" && SAFE_VERIFICATION_STATUSES.has(status) ? status : "other"
+}
+
 function safeTerminalFailureFamily(value: unknown): string {
   if (value == null) return "none"
   return typeof value === "string" ? SAFE_TERMINAL_FAILURE_FAMILIES.get(value) ?? "other" : "other"
@@ -404,6 +424,8 @@ function safeTerminalFailureFamily(value: unknown): string {
 function safeTerminalCount(value: unknown): string {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 1_000 ? String(value) : "many"
 }
+
+function safeOptionalCount(value: unknown): string { return value == null ? "missing" : safeTerminalCount(value) }
 
 function safeOptionalTerminalCount(value: unknown): string { return value == null ? "none" : safeTerminalCount(value) }
 
@@ -557,14 +579,37 @@ function safeVerificationSummary(value: unknown): string {
   } catch { return "unavailable" }
 }
 
+function safeChildResultBoundary(input: {
+  childStatus: unknown; resultStatus: unknown; structuredResultPresent: unknown; verificationReport: unknown
+}): string {
+  const childStatus = safeTerminalStatus(input.childStatus)
+  const resultStatus = safeResultEnvelopeStatus(input.resultStatus)
+  const verificationStatus = safeVerificationStatus(input.verificationReport)
+  if (childStatus === "failed" && resultStatus === "completed"
+    && (verificationStatus === "failed" || verificationStatus === "unverified")) return "completed_result_not_verified"
+  if (childStatus === "failed" && (resultStatus === "failed" || resultStatus === "missing")
+    && input.structuredResultPresent === false
+    && (verificationStatus === "unavailable" || verificationStatus === "unverified")) {
+    return "failed_without_structured_result"
+  }
+  return "undetermined"
+}
+
 function projectSafeTerminalSnapshot(input: {
   turnStatus: unknown; turnError: unknown; rootStatus: unknown; rootFailure: unknown;
   childStatus: unknown; childFailure: unknown; childVerificationReport: unknown; rootTaskId: string; childTaskId: string;
+  childEnvelopeStatus: unknown; childStructuredOutputFailureCategory: unknown; childHasFinalText: unknown;
+  childHasStructuredResult: unknown; childResultStepCount: unknown; childResultToolCallCount: unknown;
   steps: readonly TerminalStepSummary[]; events: readonly TerminalEventSummary[]
 }): string {
   return `terminal_snapshot=turn:${safeTerminalStatus(input.turnStatus)}/${safeTerminalFailureFamily(input.turnError)}`
     + `;root:${safeTerminalStatus(input.rootStatus)}/${safeTerminalFailureFamily(input.rootFailure)}`
     + `;child:${safeTerminalStatus(input.childStatus)}/${safeTerminalFailureFamily(input.childFailure)}`
+    + `;childEnvelope=${safeResultEnvelopeStatus(input.childEnvelopeStatus)}/${safeStructuredOutputFailureCategory(input.childStructuredOutputFailureCategory)}`
+    + `;childBoundary=${safeChildResultBoundary({ childStatus: input.childStatus, resultStatus: input.childEnvelopeStatus,
+      structuredResultPresent: input.childHasStructuredResult, verificationReport: input.childVerificationReport })}`
+    + `;childFields=finalText:${safeBoolean(input.childHasFinalText)},structuredResult:${safeBoolean(input.childHasStructuredResult)}`
+    + `;resultCounts=steps:${safeOptionalCount(input.childResultStepCount)},toolCalls:${safeOptionalCount(input.childResultToolCallCount)}`
     + `;childVerification=${safeVerificationSummary(input.childVerificationReport)}`
     + `;rootSteps=${safeTaskStepSummary(input.rootTaskId, input.steps)}`
     + `;childSteps=${safeTaskStepSummary(input.childTaskId, input.steps)}`
@@ -594,6 +639,11 @@ function projectSafeWorkerTwoWaitSnapshot(input: WorkerTwoWaitSnapshot): string 
     + `/${safeTerminalFailureFamily(input.rootFailure)}/leaseCleared:${safeBoolean(input.rootLeaseCleared)}`
     + `/leaseMatchesTurn:${safeBoolean(input.rootLeaseMatchesTurn)}`
     + `;child:${safeTerminalStatus(input.childStatus)}/${safeTerminalFailureFamily(input.childFailure)}`
+    + `;childEnvelope=${safeResultEnvelopeStatus(input.childEnvelopeStatus)}/${safeStructuredOutputFailureCategory(input.childStructuredOutputFailureCategory)}`
+    + `;childBoundary=${safeChildResultBoundary({ childStatus: input.childStatus, resultStatus: input.childEnvelopeStatus,
+      structuredResultPresent: input.childHasStructuredResult, verificationReport: input.childVerificationReport })}`
+    + `;childFields=finalText:${safeBoolean(input.childHasFinalText)},structuredResult:${safeBoolean(input.childHasStructuredResult)}`
+    + `;resultCounts=steps:${safeOptionalCount(input.childResultStepCount)},toolCalls:${safeOptionalCount(input.childResultToolCallCount)}`
     + `;childVerification=${safeVerificationSummary(input.childVerificationReport)}`
     + `;wait=${safeRootWaitStatus(input.waitStatus, input.waitStatusCount)}/${safeTerminalFailureFamily(input.waitErrorCode)}`
     + `/resolved:${safeBoolean(input.waitResolved)}/suspended:${safeBoolean(input.waitSuspended)}`
@@ -651,6 +701,16 @@ async function safeWorkerTwoTerminalSnapshot(ids: FixtureIds): Promise<string> {
         root."leaseOwner" IS NOT NULL AND root."leaseOwner" = turn."leaseOwnerId" AS "rootLeaseMatchesTurn",
         child."status" AS "childStatus", child."failureReason" AS "childFailure",
         child."result"->'taskGraphVerificationReport' AS "childVerificationReport",
+        child."result"->>'status' AS "childEnvelopeStatus",
+        child."result"->>'structuredOutputFailureCategory' AS "childStructuredOutputFailureCategory",
+        COALESCE(child."result" ? 'finalText', false) AS "childHasFinalText",
+        COALESCE(child."result" ? 'structuredResult', false) AS "childHasStructuredResult",
+        CASE WHEN jsonb_typeof(child."result"->'stepCount') = 'number'
+          AND (child."result"->>'stepCount') ~ '^(0|[1-9][0-9]{0,2}|1000)$'
+          THEN (child."result"->>'stepCount')::int ELSE NULL END AS "childResultStepCount",
+        CASE WHEN jsonb_typeof(child."result"->'toolCallCount') = 'number'
+          AND (child."result"->>'toolCallCount') ~ '^(0|[1-9][0-9]{0,2}|1000)$'
+          THEN (child."result"->>'toolCallCount')::int ELSE NULL END AS "childResultToolCallCount",
         wait."status" AS "waitStatus", CASE WHEN wait."id" IS NULL THEN 0 ELSE 1 END::int AS "waitStatusCount",
         wait."errorCode" AS "waitErrorCode", wait."resolvedAt" IS NOT NULL AS "waitResolved",
         wait."suspendedAt" IS NOT NULL AS "waitSuspended", wait."consumedAt" IS NOT NULL AS "waitConsumed",
@@ -1041,12 +1101,17 @@ describe("Root budget disposable queue pause ownership", () => {
       childFailure: "task_graph_verification_failed", childVerificationReport: {
         status: "failed", reasonCode: "criterion_not_met",
         criteria: [{ criterionId: "private-criterion", status: "failed", reasonCode: "criterion_not_met" }],
-      }, rootTaskId: "private-root-id", childTaskId: "private-child-id",
+      }, childEnvelopeStatus: null, childStructuredOutputFailureCategory: null, childHasFinalText: null,
+      childHasStructuredResult: null, childResultStepCount: null, childResultToolCallCount: null,
+      rootTaskId: "private-root-id", childTaskId: "private-child-id",
       steps: [{ taskId: "private-child-id", status: "failed", errorCode: "private-step-error", count: 1 }],
       events: [{ taskId: "private-child-id", type: "model.started", count: 1 },
         { taskId: "private-child-id", type: "private.event", count: 1 }],
     })
-    expect(snapshot).toBe("terminal_snapshot=turn:failed/other;root:waiting/none;child:running/verification_failed;childVerification=failed/criterion_not_met:0p1f0u;rootSteps=none;childSteps=failed:1/other;rootEvents=none;childEvents=modelStarted:1")
+    expect(snapshot).toBe("terminal_snapshot=turn:failed/other;root:waiting/none;child:running/verification_failed"
+      + ";childEnvelope=missing/none;childBoundary=undetermined;childFields=finalText:unknown,structuredResult:unknown"
+      + ";resultCounts=steps:missing,toolCalls:missing;childVerification=failed/criterion_not_met:0p1f0u"
+      + ";rootSteps=none;childSteps=failed:1/other;rootEvents=none;childEvents=modelStarted:1")
     expect(snapshot).not.toContain("private")
     const waitSnapshot = projectSafeWorkerOneWaitSnapshot({ turnStatus: "failed", turnError: "private turn error",
       turnLeaseCleared: false, rootStatus: "running", rootFailure: null, childStatus: "queued", childFailure: null,
@@ -1071,7 +1136,9 @@ describe("Root budget disposable queue pause ownership", () => {
       rootStatus: "waiting", rootFailure: null, rootLeaseCleared: true, rootLeaseMatchesTurn: false,
       childStatus: "completed", childFailure: null, childVerificationReport: {
         status: "passed", reasonCode: "criteria_met", criteria: [{ status: "passed" }],
-      }, waitStatus: "ready", waitStatusCount: 1, waitErrorCode: "private wait code", waitResolved: true,
+      }, childEnvelopeStatus: "completed", childStructuredOutputFailureCategory: null,
+      childHasFinalText: true, childHasStructuredResult: true, childResultStepCount: 2, childResultToolCallCount: 1,
+      waitStatus: "ready", waitStatusCount: 1, waitErrorCode: "private wait code", waitResolved: true,
       waitSuspended: true, waitConsumed: false, waitTargetCount: 1, waitMatchedCount: 1,
       waitStepStatus: "completed", waitStepError: null, candidateRows: 1, candidateStatus: "running", candidateError: null,
       bindingRows: 0, bindingMatchesCandidate: 0, resumedEvents: 1, exactResumedEvents: 1,
@@ -1086,7 +1153,8 @@ describe("Root budget disposable queue pause ownership", () => {
       rootTaskId: "root", childTaskId: "child",
     })
     expect(workerTwoSnapshot).toBe("terminal_snapshot=turn:failed/other/leaseCleared:yes;root:waiting/none/leaseCleared:yes/leaseMatchesTurn:no"
-      + ";child:completed/none;childVerification=passed/criteria_met:1p0f0u;wait=ready/other/resolved:yes/suspended:yes/consumed:no/targets:1/matched:1"
+      + ";child:completed/none;childEnvelope=completed/none;childBoundary=undetermined;childFields=finalText:yes,structuredResult:yes;resultCounts=steps:2,toolCalls:1"
+      + ";childVerification=passed/criteria_met:1p0f0u;wait=ready/other/resolved:yes/suspended:yes/consumed:no/targets:1/matched:1"
       + ";waitStep=completed/none;candidate=1/running/none;binding=0/0;resume=1/1;turnFailed=1/1/completion_gate:1,other:1;dispatch=1/1/1/1"
       + ";rootSteps=completed:2/none,waiting_for_dependency:1/none;childSteps=completed:2/none;rootEvents=modelStarted:2;childEvents=modelCompleted:2")
     expect(workerTwoSnapshot).not.toContain("private")
@@ -1116,6 +1184,16 @@ describe("Root budget disposable queue pause ownership", () => {
       .toBe("worker_one_snapshot=turn:other/other/leaseCleared:unknown;root:other/other;child:other/other"
         + ";wait:mixed/many/many/many/many/0;rootStep1=none;rootStepOrdinals=other:other/other:many"
         + ";finalRejected=many/other/other;finalRejectedOrdinals=other:many/other/other;rootSteps=none;rootEvents=none;budget=unavailable")
+  })
+
+  it("distinguishes child failure without structured output from TaskGraph rejection of a completed result", () => {
+    expect(safeChildResultBoundary({ childStatus: "failed", resultStatus: "failed",
+      structuredResultPresent: false, verificationReport: null })).toBe("failed_without_structured_result")
+    expect(safeChildResultBoundary({ childStatus: "failed", resultStatus: "completed",
+      structuredResultPresent: false, verificationReport: { status: "unverified" } }))
+      .toBe("completed_result_not_verified")
+    expect(safeChildResultBoundary({ childStatus: "failed", resultStatus: "private",
+      structuredResultPresent: "private", verificationReport: "private" })).toBe("undetermined")
   })
 })
 

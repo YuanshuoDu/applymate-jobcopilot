@@ -61,7 +61,7 @@ function locationSourceFixture() {
     taskStatus: 'completed', resultState: 'valid', roleResultStatus: 'completed',
   }))
   const graph = { id: canonicalTaskGraphItemId(rootTaskId), sessionId, turnId, taskId: rootTaskId, type: 'task_graph',
-    revision: 4, content: { schemaVersion: 'agent-harness.v2.task-graph', nodes } }
+    revision: 4, content: { schemaVersion: 'agent-harness.v2.task-graph', nodes, rootSuccessCriteria: ['Research roles'] } }
   const finalItem = { id: itemId, sessionId, turnId, taskId: rootTaskId, type: 'agent_message', status: 'completed', phase: 'final_answer',
     content: { taskGraphSources: { schemaVersion: 'agent-harness.v2.task-graph-sources.v1', graphRevision: 4, sources } } }
 
@@ -101,6 +101,56 @@ function useLocationSources(fixture: ReturnType<typeof locationSourceFixture>) {
   mocks.taskFindMany.mockResolvedValue(fixture.taskRows)
 }
 
+function objectiveFixture() {
+  const sourceNodes = [
+    { key: 'wave-scout', templateId: 'scout', goal: 'Find roles', successCriteria: ['Return evidence'], dependsOn: [], depth: 1,
+      taskId: 'wave-scout-task', verification: { schemaVersion: 'agent-harness.v2.task-graph-verification.v1', role: 'scout',
+        criteria: [{ id: 'candidate-count', check: { kind: 'candidate_count_gte', minimum: 1 } }] }, verificationDisposition: 'typed' },
+    { key: 'wave-analyst', templateId: 'analyst', goal: 'Assess roles', successCriteria: ['Return evidence'], dependsOn: ['wave-scout'], depth: 2,
+      taskId: 'wave-analyst-task', verification: { schemaVersion: 'agent-harness.v2.task-graph-verification.v1', role: 'analyst',
+        criteria: [{ id: 'finding-count', check: { kind: 'finding_count_gte', minimum: 1 } }] }, verificationDisposition: 'typed' },
+  ]
+  const slots = Array.from({ length: 8 }, (_, index) => ({ slotId: `tailor-${index + 1}`,
+    sourceAnalystNodeKey: 'wave-analyst', writerNodeKey: `wave-writer-${index + 1}`, reviewerNodeKey: `wave-reviewer-${index + 1}` }))
+  const suffix = slots.flatMap(slot => [
+    { key: slot.writerNodeKey, templateId: 'cover_letter_writer', goal: 'Draft material', successCriteria: ['Use evidence'],
+      dependsOn: [slot.sourceAnalystNodeKey], depth: 3, taskId: `task-${slot.writerNodeKey}`, verificationDisposition: 'specialized' },
+    { key: slot.reviewerNodeKey, templateId: 'cover_letter_reviewer', goal: 'Review material', successCriteria: ['Check material'],
+      dependsOn: [slot.writerNodeKey], depth: 4, taskId: `task-${slot.reviewerNodeKey}`, verificationDisposition: 'specialized' },
+  ])
+  const graph = { schemaVersion: 'agent-harness.v2.task-graph', rootSuccessCriteria: ['Complete the Objective'],
+    nodes: [...sourceNodes, ...suffix], objectiveTailor: {
+      schemaVersion: 'agent-harness.v2.objective-tailor-graph.v1', sourceNodeCount: sourceNodes.length, slots,
+    } }
+  const sources = sourceNodes.map((node, nodeIndex) => ({ sourceKey: canonicalTaskGraphSourceKey(itemId, 4, nodeIndex), nodeIndex,
+    role: node.templateId, taskStatus: 'completed', resultState: 'valid', roleResultStatus: 'completed' }))
+  const finalContent = { text: 'Verified source answer', final: { schemaVersion: 'agent-harness.v2.final', response: 'Verified source answer' },
+    taskGraphSources: { schemaVersion: 'agent-harness.v2.task-graph-sources.v1', graphRevision: 4, sources },
+    objectiveTailorFinalOutcomes: { schemaVersion: 'agent-harness.v2.objective-tailor-final-outcomes.v1',
+      slots: slots.map((_, index) => ({ ordinal: index + 1, status: 'ready' })) } }
+  const jobId = 'source-job-1'
+  const childResult = (role: 'scout' | 'analyst') => {
+    const evidenceId = `${role}-job-evidence`
+    const structuredResult = role === 'scout'
+      ? { schemaVersion: 'agent-harness.v2.subagent.result', role, status: 'completed', summary: 'Found roles',
+        candidates: [{ jobId, source: 'greenhouse', url: 'https://jobs.example/1', evidenceIds: [evidenceId] }],
+        evidence: [{ id: evidenceId, kind: 'job', ref: jobId, source: 'greenhouse' }] }
+      : { schemaVersion: 'agent-harness.v2.subagent.result', role, status: 'completed', summary: 'Assessed roles',
+        findings: [{ jobId, score: 8, evidenceIds: [evidenceId] }], evidence: [{ id: evidenceId, kind: 'job', ref: jobId, source: 'greenhouse' }] }
+    return { status: 'completed', stepCount: 1, toolCallCount: 1, finalItemId: `private-${role}-final`, finalText: 'Private model text', structuredResult }
+  }
+  const updatedAt = new Date('2026-10-01T00:00:00Z')
+  const tasks = [
+    { id: rootTaskId, sessionId, turnId, rootTaskId, parentTaskId: null, role: 'orchestrator', taskType: 'root',
+      status: 'completed', goal: 'Research roles', result: null, updatedAt },
+    { id: 'wave-scout-task', sessionId, turnId, rootTaskId, parentTaskId: rootTaskId, role: 'scout', taskType: 'job_discovery',
+      status: 'completed', goal: 'Find roles', result: childResult('scout'), updatedAt },
+    { id: 'wave-analyst-task', sessionId, turnId, rootTaskId, parentTaskId: rootTaskId, role: 'analyst', taskType: 'job_analysis',
+      status: 'completed', goal: 'Assess roles', result: childResult('analyst'), updatedAt },
+  ]
+  return { graph, finalContent, tasks, analystKey: canonicalTaskGraphSourceKey(itemId, 4, 1) }
+
+}
 function pinnedLocationSourceFixture() {
   const base = locationSourceFixture()
   const [scout, analyst] = base.graph.content.nodes
@@ -145,7 +195,7 @@ function pinnedLocationSourceFixture() {
   const detailInput = { ...owner, finalItemId: itemId, session: { ...owner, id: sessionId },
     turn: { ...owner, id: turnId, status: 'completed', rootTaskId }, finalItem, graphRows: [graph], taskRows }
   const versionRow = { ...artifactRef, ...owner, jobId, taskId: writer.taskId, artifactType: 'cover_letter' }
-  return { graph, finalItem, taskRows, scoutSource: sources[0]!, reviewerSource: sources[3]!, owner, detailInput, artifactRef, versionRow }
+  return { graph, finalItem, taskRows, scoutSource: sources[0]!, analystSource: sources[1]!, reviewerSource: sources[3]!, owner, detailInput, artifactRef, versionRow }
 }
 
 describe('final TaskGraph source detail API', () => {
@@ -203,6 +253,69 @@ describe('final TaskGraph source detail API', () => {
     const serialized = JSON.stringify(body)
     for (const privateValue of ['user_1', sessionId, turnId, rootTaskId, 'child_1', canonicalTaskGraphItemId(rootTaskId), 'PRIVATE_RAW_RESULT', 'PRIVATE_FINAL_TEXT', 'alex@example.test']) {
       expect(serialized).not.toContain(privateValue)
+    }
+  })
+
+  it('opens the current verified Scout on a pinned graph and keeps historical and foreign requests closed', async () => {
+    const currentKey = canonicalTaskGraphSourceKey(itemId, 4, 1)
+    const currentParams = { params: Promise.resolve({ id: sessionId, itemId, sourceKey: currentKey }) }
+    const node = { templateId: 'scout', successCriteria: ['Collect verified evidence'], dependsOn: [], depth: 1, verificationDisposition: 'typed',
+      verification: { schemaVersion: 'agent-harness.v2.task-graph-verification.v1', role: 'scout',
+        criteria: [{ id: 'candidate-count', check: { kind: 'candidate_count_gte', minimum: 1 } }] } }
+    const nodes = [{ ...node, key: 'old', taskId: 'old_scout', goal: 'PRIVATE_OLD_SCOPE' },
+      { ...node, key: 'current', taskId: 'current_scout', goal: 'Find current roles' }]
+    const pinnedGraph = { id: canonicalTaskGraphItemId(rootTaskId), sessionId, turnId, taskId: rootTaskId, type: 'task_graph', revision: 4,
+      content: { schemaVersion: 'agent-harness.v2.task-graph', nodes, rootSuccessCriteria: ['Research roles', 'PRIVATE_PINNED_CRITERION'] } }
+    mocks.graphFindMany.mockResolvedValue([pinnedGraph])
+    mocks.finalItemFindFirst.mockResolvedValue({
+      id: itemId, sessionId, turnId, taskId: rootTaskId, type: 'agent_message', status: 'completed', phase: 'final_answer',
+      content: { taskGraphSources: { schemaVersion: 'agent-harness.v2.task-graph-sources.v2', graphRevision: 4, historicalNodeIndices: [0],
+        sources: [{ sourceKey: currentKey, nodeIndex: 1, role: 'scout', taskStatus: 'completed', resultState: 'valid', roleResultStatus: 'completed' }] } },
+    })
+    const updatedAt = new Date('2026-10-01T00:00:00Z')
+    const jobId = 'private-job-id', evidenceId = 'private-evidence-id'
+    const result = {
+      status: 'completed', stepCount: 1, toolCallCount: 1, finalItemId: null, finalText: 'Private text',
+      structuredResult: { schemaVersion: 'agent-harness.v2.subagent.result', role: 'scout', status: 'completed', summary: 'Private summary',
+        evidence: [{ id: evidenceId, kind: 'job', ref: jobId, source: 'greenhouse' }],
+        candidates: [{ jobId, source: 'greenhouse', url: null, evidenceIds: [evidenceId] }] },
+      taskGraphVerificationReport: { verifierVersion: 'agent-harness.v2.task-graph-verifier.v1', status: 'passed', reasonCode: 'criteria_met',
+        criteria: [{ criterionId: 'candidate-count', status: 'passed', reasonCode: 'criteria_met' }],
+        evidenceDigest: 'a'.repeat(64), resultDigest: 'b'.repeat(64) },
+    }
+    mocks.taskFindMany.mockResolvedValue([
+      { id: rootTaskId, sessionId, turnId, rootTaskId, parentTaskId: null, role: 'orchestrator', taskType: 'root', status: 'completed',
+        goal: 'Research roles', result: null, updatedAt },
+      ...nodes.map(({ taskId, goal }) => ({ id: taskId, sessionId, turnId, rootTaskId, parentTaskId: rootTaskId, role: 'scout',
+        taskType: 'job_discovery', status: 'completed', attemptCount: 1, failureReason: null, goal, result, updatedAt })),
+    ])
+    const { GET } = await import('./route')
+    const response = await GET(request(currentKey) as never, currentParams)
+    expect(response.status).toBe(200)
+    expect(response.headers.get('Cache-Control')).toBe('private, no-store')
+    const body = await response.json()
+    expect(body.task).toMatchObject({ goal: 'Find current roles', role: 'scout',
+      verification: { status: 'passed', checks: [{ kind: 'candidate_count_gte', minimum: 1, status: 'passed' }] } })
+    expect(JSON.stringify(body)).not.toMatch(/PRIVATE_|old_scout|current_scout|private-job-id|private-evidence-id/)
+    expect(mocks.taskFindMany).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      where: { sessionId, turnId, rootTaskId, id: { in: [rootTaskId, 'old_scout', 'current_scout'] } },
+    }))
+
+    mocks.graphFindMany.mockResolvedValueOnce([{ ...pinnedGraph, content: { ...pinnedGraph.content, rootSuccessCriteria: ['Goal', 'Goal'] } }])
+    const malformed = await GET(request(currentKey) as never, currentParams)
+    const historical = await GET(request() as never, params)
+    mocks.requireAuth.mockResolvedValueOnce({ userId: 'foreign-user' })
+    mocks.sessionFindFirst.mockResolvedValueOnce(null)
+    const foreign = await GET(request(currentKey) as never, currentParams)
+    expect(mocks.sessionFindFirst).toHaveBeenLastCalledWith({
+      where: { id: sessionId, userId: 'foreign-user' }, select: { id: true, userId: true },
+    })
+    expect(mocks.finalItemFindFirst).toHaveBeenCalledTimes(3)
+    expect(mocks.graphFindMany).toHaveBeenCalledTimes(2)
+    expect(mocks.taskFindMany).toHaveBeenCalledTimes(1)
+    for (const rejected of [malformed, historical, foreign]) {
+      expect(rejected.status).toBe(404)
+      expect(await rejected.json()).toMatchObject({ error: { code: 'task_graph_source_unavailable' } })
     }
   })
 
@@ -266,6 +379,12 @@ describe('final TaskGraph source detail API', () => {
       where: { sessionId, turnId, rootTaskId, id: { in: [rootTaskId, ...graph.content.nodes.map(node => node.taskId)] } }, take: 8,
     }))
     expect(mocks.artifactVersionFindMany).not.toHaveBeenCalled()
+
+    const analyst = await fetchSource(fixture.analystSource.sourceKey)
+    expect(analyst.status).toBe(200)
+    expect(parseFinalTaskGraphSourceDetailResponse(await analyst.json())).toMatchObject({
+      role: 'analyst', taskStatus: 'completed', resultState: 'valid',
+    })
 
     const reviewer = await fetchSource(fixture.reviewerSource.sourceKey)
     expect(reviewer.status).toBe(200)
@@ -489,6 +608,27 @@ describe('final TaskGraph source detail API', () => {
     const { GET } = await import('./route')
     const response = await GET(request() as never, params)
     expect(response.status).toBe(404)
+  })
+
+  it('resolves an authenticated Objective source from the bounded prefix of a larger graph', async () => {
+    const fixture = objectiveFixture()
+    mocks.finalItemFindFirst.mockResolvedValue({
+      id: itemId, sessionId, turnId, taskId: rootTaskId, type: 'agent_message', status: 'completed', phase: 'final_answer', content: fixture.finalContent,
+    })
+    mocks.graphFindMany.mockResolvedValue([{
+      id: canonicalTaskGraphItemId(rootTaskId), sessionId, turnId, taskId: rootTaskId, type: 'task_graph', revision: 4, content: fixture.graph,
+    }])
+    mocks.taskFindMany.mockResolvedValue(fixture.tasks)
+    const { GET } = await import('./route')
+    const response = await GET(request() as never, { params: Promise.resolve({ id: sessionId, itemId, sourceKey: fixture.analystKey }) })
+    const body = await response.json()
+
+    expect(response.status).toBe(200)
+    expect(body.task).toMatchObject({ role: 'analyst', taskStatus: 'completed', resultState: 'valid', roleResultStatus: 'completed' })
+    expect(mocks.taskFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { sessionId, turnId, rootTaskId, id: { in: [rootTaskId, 'wave-scout-task', 'wave-analyst-task'] } }, take: 4,
+    }))
+    expect(JSON.stringify(body)).not.toContain('task-wave-writer-1')
   })
 
   it('does not query protected data when authentication fails', async () => {

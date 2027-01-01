@@ -29,7 +29,7 @@ export type TurnEngineStep = { readonly id: string; /** Stored order allocated w
 export type TurnEngineItem = { readonly id: string; readonly revision: number }
 /** Private Scout jobs.get proof carried only to the result-item database write. */
 export type JobSourceProofCompletion = Readonly<{
-  readonly schemaVersion: "agent-harness.v2.scout-job-source-proof.v1"
+  readonly schemaVersion: "agent-harness.v2.scout-job-source-proof.v1" | "agent-harness.v2.analyst-job-source-proof.v1"
   readonly jobId: string
   readonly materialDigest: string
   readonly callItemId: string
@@ -206,7 +206,7 @@ export type TurnEngineOptions = {
   /** Server-classified restart repair for persisted tool calls, applied before another model request. */
   readonly toolCallRecovery?: readonly ToolCallRecovery[]
   readonly steeringMarkerState?: { readonly active: readonly SteeringMarkerPayload[] }
-} & Pick<TurnExecutionOptions, "ordinaryObjectiveContextBinding" | "refreshTaskGraphBeforeStep" | "refreshTaskGraphAfterReadyWait" | "refreshTaskGraphAfterPlan" | "recoveredFinalCandidate" | "nativeSemanticProgressMode" | "durableWaitControlReader" | "recoveredWaitControl">
+} & Pick<TurnExecutionOptions, "ordinaryObjectiveContextBinding" | "refreshTaskGraphBeforeStep" | "refreshTaskGraphAfterReadyWait" | "refreshTaskGraphAfterPlan" | "recoveredFinalCandidate" | "nativeSemanticProgressMode" | "durableWaitControlReader" | "recoveredWaitControl" | "toolVersionForCall">
 
 export type TurnResumeState = {
   readonly nextOrdinal: number

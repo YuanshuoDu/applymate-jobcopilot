@@ -1,6 +1,8 @@
 import type { TaskGraphProposal, TaskGraphReadiness, TaskGraphRepairOf } from "../planning/task-graph.js"
 import type { SubagentTaskStatus } from "./types.js"
-import type { TaskGraphExecutionScope } from "./task-graph-schedule-input.js"
+import type { TaskGraphExecutionScope, TaskGraphScheduleReceipt } from "./task-graph-schedule-input.js"
+import type { TaskGraphCommandPort } from "./task-graph-command-port-contract.js"
+import type { ObjectiveTailorWaveCandidateCatalog } from "./objective-tailor-candidate-v2.js"
 import {
   TASK_GRAPH_VERIFIER_VERSION,
   parseStoredTaskGraphVerificationReport,
@@ -33,6 +35,11 @@ export type {
 } from "./task-graph-native-command.js"
 export type { TaskGraphNativeCommandInput, TaskGraphNativeFollowupRequest, TaskGraphNativeRequest, TaskGraphNativeReplacementRequest } from "./task-graph-native-request.js"
 export type { TaskGraphCommandPort, TaskGraphKeepReconciliationReceipt } from "./task-graph-command-port-contract.js"
+export type ObjectiveTailorWaveCommandPort = TaskGraphCommandPort & Readonly<{
+  readObjectiveTailorWaveCatalog?(scope: TaskGraphReadScope): Promise<ObjectiveTailorWaveCandidateCatalog | undefined>
+  appendObjectiveTailorWave?(input: Readonly<{ scope: TaskGraphExecutionScope; expectedRevision: number; candidateRefs: readonly string[] }>): Promise<TaskGraphScheduleReceipt>
+  appendObjectiveTailorCorrection?(input: Readonly<{ scope: TaskGraphExecutionScope; expectedRevision: number; correctionSlotId: string }>): Promise<TaskGraphScheduleReceipt>
+}>
 export { TASK_GRAPH_VERIFIER_VERSION, parseStoredTaskGraphVerificationReport, publicTaskGraphVerificationReport } from "./task-graph-verification-report.js"
 export type { TaskGraphVerificationReport } from "./task-graph-verification-report.js"
 export { TASK_GRAPH_RESULT_PROJECTION_SCHEMA } from "./task-graph-result-projection-contract.js"
@@ -69,7 +76,6 @@ export function parseTaskGraphVerificationReport(value: unknown, criterionIds: r
   const stored = parseStoredTaskGraphVerificationReport(value, criterionIds)
   return stored ? publicTaskGraphVerificationReport(stored) : undefined
 }
-
 export function parseTaskGraphRepairOf(value: unknown): TaskGraphRepairOf | undefined {
   if (!exactRecord(value, "criterionIds,graphRootTaskId,nodeKey,taskId") || !boundedString(value.graphRootTaskId, 128)
     || !boundedString(value.nodeKey, 128) || !boundedString(value.taskId, 128)) return undefined
@@ -179,8 +185,8 @@ export type TaskGraphCurrentState = Readonly<{
   activeChildDeadlines?: Readonly<{ revision: number; observedAt: string; entries: readonly Readonly<{ nodeKey: string; deadlineAt: string }>[] }>
   rootSuccessCriteria?: readonly string[]
   planningFacts?: import("./task-graph-planning-facts.js").TaskGraphPlanningFacts
-  /** Internal owner-read provenance; stripped before model-facing observation construction. */
-  discoveryTurnEligibility?: "ordinary"
+  objectiveTailor?: import("@jobcopilot/agent-protocol").ObjectiveTailorGraph
+  /** Internal owner-read provenance; stripped before model-facing observation construction. */ discoveryTurnEligibility?: "ordinary"
 }>
 /** Private planning read; checkpoint data stays outside the model-facing state. */
 export type TaskGraphPlanningCurrentState = Readonly<{

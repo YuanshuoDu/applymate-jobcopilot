@@ -5,6 +5,7 @@ import { loadTaskGraph, type GraphIdentityScope } from "./task-graph-pg-state.js
 import { parseTaskGraphVerificationReport } from "./task-graph-command-port.js"
 import { parseStoredTaskGraphVerificationReport, publicTaskGraphVerificationReport } from "./task-graph-verification-report.js"
 import { canonicalTaskGraphJson, parseTaskGraphSnapshot, taskGraphItemId, type TaskGraphSnapshot } from "./task-graph-snapshot.js"
+import { omitUnavailableTaskGraphWaitResults, recordRefreshedWaitProjection, taskGraphResultLineageKeys, unavailableTaskGraphResultIds } from "./task-graph-repair-applicability.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 export type DurableWaitTarget = Record<string, unknown>
@@ -13,6 +14,7 @@ export type DurableWaitGraph = Readonly<{
   snapshot: TaskGraphSnapshot | null
   targets: readonly DurableWaitTarget[]
   dependencyTaskIds: ReadonlySet<string>
+  unavailableTaskIds?: ReadonlySet<string>
 }>
 
 export async function readDurableWaitSnapshot(client: Queryable, scope: GraphIdentityScope): Promise<TaskGraphSnapshot | null> {
@@ -21,11 +23,16 @@ export async function readDurableWaitSnapshot(client: Queryable, scope: GraphIde
   try { return parseTaskGraphSnapshot(row.content) } catch { return null }
 }
 
-export function projectDurableWaitOutcome(waitId: string, prepared: { readonly value: RepositoryJsonValue; readonly taskIds: readonly string[]; readonly mode: "any" | "all" }): DurableWaitProjection {
-  return { id: `wait-result:${waitId}`, content: {
+export function projectDurableWaitOutcome(waitId: string, prepared: { readonly value: RepositoryJsonValue; readonly taskIds: readonly string[]; readonly mode: "any" | "all" },
+  unavailableTaskIds?: ReadonlySet<string>,
+): DurableWaitProjection {
+  const output = omitUnavailableTaskGraphWaitResults(prepared.value, unavailableTaskIds)
+  const projection = { id: `wait-result:${waitId}`, content: {
     toolCallId: `wait:${waitId}`, toolName: "agent.wait", input: { taskIds: [...prepared.taskIds], mode: prepared.mode },
-    status: "completed", output: prepared.value, errorCode: null,
+    status: "completed", output, errorCode: null,
   } }
+  if (output !== prepared.value) recordRefreshedWaitProjection(projection)
+  return projection
 }
 
 function object(value: unknown): Record<string, unknown> | null {
@@ -59,7 +66,7 @@ export async function revalidateDurableWaitDependencies(
   targets: readonly DurableWaitTarget[],
 ): Promise<DurableWaitGraph> {
   const dependencyTaskIds = durableWaitDependencyTaskIds(snapshot, targets)
-  if (dependencyTaskIds.size === 0) return { snapshot, targets, dependencyTaskIds }
+  if (dependencyTaskIds.size === 0 && !hasAnalystCoverageRepairTarget(snapshot, targets)) return { snapshot, targets, dependencyTaskIds }
   const current = await loadTaskGraph(client, scope, false)
   if (!current.item || !current.snapshot) throw new Error("task_graph_verification_report_invalid")
   return {
@@ -69,7 +76,18 @@ export async function revalidateDurableWaitDependencies(
       return task ? { ...target, status: task.status, role: task.role, result: task.result, failureReason: task.failureReason } : target
     }),
     dependencyTaskIds,
+    unavailableTaskIds: unavailableTaskGraphResultIds(current),
   }
+}
+
+function hasAnalystCoverageRepairTarget(snapshot: TaskGraphSnapshot | null, targets: readonly DurableWaitTarget[]): boolean {
+  if (!snapshot) return false
+  const sources = snapshot.nodes.flatMap(node => node.templateId === "analyst" && node.repairOf
+    && node.verification?.criteria.some(criterion => criterion.check.kind === "findings_cover_each_scout_candidates_gte")
+    ? [node.key, node.repairOf.nodeKey] : [])
+  if (!sources.length) return false
+  const lineage = taskGraphResultLineageKeys(snapshot, sources)
+  return snapshot.nodes.some(node => lineage.has(node.key) && targets.some(target => target.id === node.taskId))
 }
 
 /** Confirms an archived wait report is the current public view of its freshly validated proof. */

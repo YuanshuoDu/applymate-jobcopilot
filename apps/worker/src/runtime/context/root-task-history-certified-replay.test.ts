@@ -1,6 +1,7 @@
 import type pg from "pg"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import { describe, expect, it, vi } from "vitest"
+import { TurnEngineError } from "../turns/turn-engine-output.js"
 import { acquireRootTaskHistoryChronologyLock } from "./root-task-history-chronology-witness.js"
 import { revalidateRootTaskHistoryCertifiedReplay } from "./root-task-history-certified-replay.js"
 import { rootTaskHistoryEligibleScopeKey } from "./root-task-history-eligible-window-scope.js"
@@ -27,6 +28,7 @@ const request: RootTaskHistoryFenceInput = {
 const fence: RootTaskHistoryFence = { currentStartSequence: 4n, currentStartWitness: { eventId: "start-witness", xid8: "18446744073709551613" },
   objectiveDigest: rootTaskHistoryObjectiveDigest(objective, { goal, successCriteria })!, currentOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN }
 const semanticsVersion = EXPLICIT_OBJECTIVE_HISTORY_COVERAGE_SEMANTICS_VERSION
+const replaySavepoint = "root_task_history_certified_replay_source"
 const scopeKey = rootTaskHistoryEligibleScopeKey({ objectiveDigest: fence.objectiveDigest, canonicalOrigin: EXPLICIT_OBJECTIVE_HISTORY_ORIGIN,
   scheduledCriteria: null, semanticsVersion })
 type Row = Record<string, unknown>
@@ -59,18 +61,44 @@ type Retained = ReturnType<typeof retained>
 
 async function fixture(sources: Retained[]) {
   const state = { locator: [] as string[], deleted: new Set<string>(), queryFailure: new Set<string>(), missingScope: new Set<string>(),
-    badRollback: false, badRelease: false, transactionXid8: xid8 }
+    lockTimeoutSource: new Set<string>(), lockTimeout: "23ms", badRollback: false, badSourceLockRollback: false,
+    badRelease: false, badTimeoutRestore: false, sourceSetupFailure: null as Error | null,
+    queryFailureError: new Error("fixture SQL failure"), transactionXid8: xid8 }
+  const savepointTimeouts = new Map<string, string>()
   let aborted = false
   const query = vi.fn(async (sql: string, args: readonly unknown[] = []) => {
     const reply = (rows: Row[], command = "SELECT") => ({ rows, rowCount: rows.length, command })
     if (sql.startsWith("ROLLBACK TO SAVEPOINT")) {
-      if (state.badRollback) return reply([], "SELECT")
+      const sourceLock = sql === "ROLLBACK TO SAVEPOINT root_task_history_certified_source_lock"
+      if (state.badRollback || (sourceLock && state.badSourceLockRollback)) return reply([], "SELECT")
+      const savepoint = sql.slice("ROLLBACK TO SAVEPOINT ".length)
       aborted = false
+      state.lockTimeout = savepointTimeouts.get(savepoint) ?? state.lockTimeout
       return reply([], "ROLLBACK")
     }
     if (aborted) throw new Error("transaction aborted")
-    if (sql.startsWith("SAVEPOINT")) return reply([], "SAVEPOINT")
-    if (sql.startsWith("RELEASE SAVEPOINT")) return reply([], state.badRelease ? "SELECT" : "RELEASE")
+    if (sql.startsWith("SAVEPOINT ")) {
+      savepointTimeouts.set(sql.slice("SAVEPOINT ".length), state.lockTimeout)
+      return reply([], "SAVEPOINT")
+    }
+    if (sql.startsWith("RELEASE SAVEPOINT ")) {
+      const savepoint = sql.slice("RELEASE SAVEPOINT ".length)
+      if (savepoint === "root_task_history_certified_source_lock" && state.badRelease) return reply([], "SELECT")
+      savepointTimeouts.delete(savepoint)
+      return reply([], "RELEASE")
+    }
+    if (sql.includes("current_setting('lock_timeout')")) return reply([{ lockTimeout: state.lockTimeout }])
+    if (sql.includes("set_config('lock_timeout'")) {
+      const requested = String(args[0])
+      if (state.sourceSetupFailure && requested === "1ms") {
+        aborted = true
+        throw state.sourceSetupFailure
+      }
+      if (state.badTimeoutRestore && requested === "23ms") return reply([{ lockTimeout: "0" }])
+      state.lockTimeout = requested
+      return reply([{ lockTimeout: state.lockTimeout }])
+    }
+    if (sql === "SELECT ordinary follow-up") return reply([{ usable: true }])
     if (sql.startsWith("SELECT pg_advisory_xact_lock")) return reply([])
     if (sql.startsWith("SELECT pg_current_xact_id()")) return reply([{ xid8: state.transactionXid8 }])
     if (sql.includes('AS "retainedSourceSessionId"')) {
@@ -79,6 +107,10 @@ async function fixture(sources: Retained[]) {
       const source = match.source
       expect(args).toEqual([source.turnId, source.rootTaskId, owner, session, match.outcome.terminalWitnessEventId, match.outcome.terminalXid8])
       state.locator.push(source.turnId)
+      if (state.lockTimeoutSource.has(source.turnId)) {
+        aborted = true
+        throw Object.assign(new Error("fixture lock timeout"), { code: "55P03" })
+      }
       return reply(state.deleted.has(source.turnId) ? [] : [
         { retainedSourceSessionId: source.sessionId, retainedTerminalEventId: source.terminalEventId },
       ])
@@ -87,7 +119,7 @@ async function fixture(sources: Retained[]) {
       const match = sources.find(item => item.source.terminalEventId === args[5])!
       if (state.queryFailure.has(match.source.turnId)) {
         aborted = true
-        throw new Error("fixture SQL failure")
+        throw state.queryFailureError
       }
       return reply([match.projection])
     }
@@ -126,6 +158,8 @@ describe("certified Objective history replay source proof", () => {
     expect(sql).toContain('turn."rootTaskId" = $2 AND turn."userId" = $3 AND turn."sessionId" <> $4')
     expect(sql).toContain('session."userId" = $3')
     expect(sql).toContain('turn."terminalWitnessEventId" = $5 AND turn."terminalWitnessXid8" = $6::xid8 LIMIT 2')
+    expect(db.state.lockTimeout).toBe("23ms")
+    await expect(db.query("SELECT ordinary follow-up")).resolves.toMatchObject({ rows: [{ usable: true }] })
     expect(db.query.mock.calls.every(([sql]) => !/^(?:INSERT|UPDATE|DELETE)|agent_root_history_eligible_candidates/u.test(sql))).toBe(true)
   })
 
@@ -158,6 +192,65 @@ describe("certified Objective history replay source proof", () => {
     const first = retained(0), db = await fixture([first])
     db.state.badRelease = true
     await expect(db.read()).rejects.toMatchObject({ code: "persistence_conflict" })
+    expect(db.state.locator).toEqual([first.source.turnId])
+    expect(db.query.mock.calls.some(([sql]) => sql === `ROLLBACK TO SAVEPOINT ${replaySavepoint}`)).toBe(false)
+  })
+
+  it("continues after a bounded historical-source lock timeout and preserves later sources", async () => {
+    const first = retained(0), second = retained(1), db = await fixture([first, second])
+    db.state.lockTimeoutSource.add(first.source.turnId)
+    await expect(db.read()).resolves.toEqual([second.outcome])
+    expect(db.state.locator).toEqual([first.source.turnId, second.source.turnId])
+    expect(db.state.lockTimeout).toBe("23ms")
+    expect(db.query.mock.calls.some(([sql, args]) => sql.includes("set_config('lock_timeout'") && args?.[0] === "1ms")).toBe(true)
+    expect(db.query.mock.calls.some(([sql, args]) => sql.includes("set_config('lock_timeout'") && args?.[0] === "23ms")).toBe(true)
+    expect(db.query.mock.calls.filter(([sql]) => sql.startsWith("ROLLBACK TO SAVEPOINT"))).toHaveLength(2)
+    await expect(db.query("SELECT ordinary follow-up")).resolves.toMatchObject({ rows: [{ usable: true }] })
+  })
+
+  it.each(["source lock rollback", "source lock release", "lock timeout restoration"])(
+    "fails closed when %s cannot be confirmed", async cleanup => {
+      const first = retained(0), second = retained(1), db = await fixture([first, second])
+      if (cleanup === "source lock rollback") {
+        db.state.lockTimeoutSource.add(first.source.turnId)
+        db.state.badSourceLockRollback = true
+      } else if (cleanup === "source lock release") db.state.badRelease = true
+      else db.state.badTimeoutRestore = true
+
+      await expect(db.read()).rejects.toMatchObject({ code: "persistence_conflict" })
+      expect(db.state.locator).toEqual([first.source.turnId])
+      expect(db.query.mock.calls.some(([sql]) => sql === `ROLLBACK TO SAVEPOINT ${replaySavepoint}`)).toBe(false)
+    },
+  )
+
+  it("keeps the original timeout and transaction usable after an ordinary source SQL failure", async () => {
+    const first = retained(0), second = retained(1), db = await fixture([first, second])
+    db.state.queryFailure.add(first.source.turnId)
+    await expect(db.read()).resolves.toEqual([second.outcome])
+    expect(db.state.lockTimeout).toBe("23ms")
+    await expect(db.query("SELECT ordinary follow-up")).resolves.toMatchObject({ rows: [{ usable: true }] })
+  })
+
+  it("uses callback error identity rather than cleanup text when preserving per-source fallback", async () => {
+    const first = retained(0), second = retained(1), db = await fixture([first, second])
+    const callbackError = new TurnEngineError("persistence_conflict", "Certified root history lock cleanup could not be verified.")
+    db.state.queryFailure.add(first.source.turnId)
+    db.state.queryFailureError = callbackError
+
+    await expect(db.read()).resolves.toEqual([second.outcome])
+    expect(db.state.locator).toEqual([first.source.turnId, second.source.turnId])
+    expect(db.query.mock.calls.some(([sql]) => sql === `ROLLBACK TO SAVEPOINT ${replaySavepoint}`)).toBe(true)
+  })
+
+  it("propagates a native lock-timeout setup error after the inner source savepoint is restored", async () => {
+    const first = retained(0), db = await fixture([first]), setupError = new Error("fixture lock timeout setup failure")
+    db.state.sourceSetupFailure = setupError
+
+    await expect(db.read()).rejects.toBe(setupError)
+    expect(db.state.locator).toEqual([])
+    expect(db.state.lockTimeout).toBe("23ms")
+    expect(db.query.mock.calls.some(([sql]) => sql === "ROLLBACK TO SAVEPOINT root_task_history_certified_source_lock")).toBe(true)
+    expect(db.query.mock.calls.some(([sql]) => sql === `ROLLBACK TO SAVEPOINT ${replaySavepoint}`)).toBe(false)
   })
 
   it("requires the same branded owner transaction before looking up any retained source", async () => {

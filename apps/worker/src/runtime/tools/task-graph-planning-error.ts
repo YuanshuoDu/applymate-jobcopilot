@@ -66,8 +66,9 @@ function dataRecord(value: unknown): Record<string, unknown> | undefined {
 /** Projects the exhausted-repair witness or the existing narrow plan error DTOs. */
 export function projectTaskGraphPlanningError(
   error: unknown, code: string, proposal: TaskGraphProposal, observe?: RepairRepetitionObserver,
+  allowIndependentWaves = false,
 ): SafePlanError {
-  if (code === TASK_GRAPH_REPAIR_RETRY_EXHAUSTED) return takeTaskGraphRepairRetryFeedback(error, proposal, observe)
+  if (code === TASK_GRAPH_REPAIR_RETRY_EXHAUSTED) return takeTaskGraphRepairRetryFeedback(error, proposal, observe, allowIndependentWaves)
   if (!error || typeof error !== "object") return { code }
   if (code === "task_graph_objective_coverage_incomplete") {
     let descriptor: PropertyDescriptor | undefined

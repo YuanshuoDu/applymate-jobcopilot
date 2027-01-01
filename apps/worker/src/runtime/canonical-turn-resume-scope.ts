@@ -1,6 +1,7 @@
 import type pg from "pg"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, TurnIntentSchema, validate } from "@jobcopilot/agent-protocol"
 import type { TurnLease } from "./turns/lease.js"
+import { resolveRootTaskSponsorshipTargetCountry } from "./context/root-task-sponsorship-country.js"
 import { canonicalRootBudgetWaitResumeCapability, isCanonicalGenericRootBudgetWaitUserEnvelope } from "./canonical-root-budget-wait-agenda-resume.js"
 import { restoreTaskGraphDenialState } from "./turns/task-graph-denial-resume.js"
 import { buildCanonicalTurnResumeState } from "./canonical-turn-wait-resume-accounting.js"
@@ -9,7 +10,7 @@ import type { RecoveredArchivedWaitControl } from "./turns/turn-execution-wait.j
 type Row = Record<string, unknown>
 type Scope = Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>
 type QueryClient = Pick<pg.PoolClient, "query">
-const ORDINARY_OBJECTIVE_INPUT_KEYS = new Set(["goal", "content", "clientMessageId", "intent", "verificationRequirements"])
+const ORDINARY_OBJECTIVE_INPUT_KEYS = new Set(["goal", "content", "clientMessageId", "intent", "verificationRequirements", "sponsorshipTargetCountry"])
 
 function object(value: unknown): Row {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Row : {}
@@ -20,10 +21,12 @@ export function resolveCanonicalTurnResumeScopes(input: Readonly<{
   lease: TurnLease; now: Date; consumeWaitOutcomes: boolean; featureEnabled: boolean
 }>) {
   const turnInput = object(input.turnInput), intent = object(turnInput.intent)
+  const sponsorshipCountry = resolveRootTaskSponsorshipTargetCountry(input.turnInput)
   const ordinaryEnvelope = input.source === "user" && input.executionMode === "canonical_task_graph"
     && typeof turnInput.goal === "string" && !!turnInput.goal.trim()
     && typeof turnInput.clientMessageId === "string" && !!turnInput.clientMessageId.trim()
     && Array.isArray(turnInput.content) && turnInput.content.length > 0
+    && (sponsorshipCountry.status === "absent" || sponsorshipCountry.status === "valid")
     && Object.keys(turnInput).every(key => ORDINARY_OBJECTIVE_INPUT_KEYS.has(key))
     && intent.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind && validate(TurnIntentSchema, intent)
   const ordinaryObjective = ordinaryEnvelope && input.rootTaskId

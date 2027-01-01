@@ -4,18 +4,17 @@ import { NextRequest } from 'next/server'
 import { isErrorResponse, ok, requireAuth } from '@/lib/api-helpers'
 import { db } from '@/lib/db'
 import { runWithTenantContext } from '@/lib/db/tenant-store'
-import { readWorkbenchTaskGraphSnapshot } from '@/lib/task-graph-workbench-snapshot'
 import {
   canonicalTaskGraphItemId,
   isCanonicalTaskGraphSourceManifest,
   projectFinalTaskGraphSourceDetail,
+  readFinalTaskGraphSourceSnapshotForWorkbench,
 } from '@/lib/agent/session/final-task-graph-source-detail'
 import { parseFinalTaskGraphSourceManifest } from '@/lib/agent/session/final-task-graph-source-manifest'
 import { finalTaskGraphSourceArtifactCandidate, verifiedFinalTaskGraphSourceArtifactRef } from '@/lib/agent/session/final-task-graph-source-artifact'
 
 export const dynamic = 'force-dynamic'
 
-const MAX_TASK_GRAPH_NODES = 11
 const FINAL_ITEM_SELECT = {
   id: true, sessionId: true, turnId: true, taskId: true, type: true, status: true, phase: true, content: true,
 } as const
@@ -66,8 +65,9 @@ async function resolveSource(userId: string, sessionId: string, finalItemId: str
   }) as unknown[]
   if (graphRows.length !== 1) return unavailable()
   const graph = record(graphRows[0])
-  const snapshot = readWorkbenchTaskGraphSnapshot(graph?.content)?.snapshot
-  if (!snapshot || snapshot.nodes.length < 1 || snapshot.nodes.length > MAX_TASK_GRAPH_NODES) return unavailable()
+  const sourceGraph = graph ? readFinalTaskGraphSourceSnapshotForWorkbench(graph.content, finalItem.content, graph.revision) : null
+  const snapshot = sourceGraph?.snapshot
+  if (!snapshot || snapshot.nodes.length < 1) return unavailable()
   const taskIds = [turn.rootTaskId, ...snapshot.nodes.map(node => node.taskId)]
   if (new Set(taskIds).size !== taskIds.length) return unavailable()
   const taskRows = await db.subAgentTask.findMany({
