@@ -1962,6 +1962,9 @@ describeWithPostgres("PostgreSQL TaskGraph command port (P3 acceptance slice)", 
     await seed(adminPool!, value)
     await adminPool!.query(`UPDATE "agent_turns" SET "executionMode" = 'canonical_task_graph' WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
       [value.turnId, value.sessionId, value.userId])
+    await adminPool!.query(`UPDATE "sub_agent_tasks" SET "maxAttempts" = 1
+      WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $1 AND "parentTaskId" IS NULL
+        AND "role" = 'orchestrator' AND "taskType" = 'root'`, [value.rootTaskId, value.sessionId, value.turnId])
     const templates = { scout: TASK_GRAPH_TEMPLATES.scout }
     const node = { key: "setup-scout", templateId: "scout", goal: "Find current roles",
       successCriteria: ["Return grounded candidates"], verification: SCHEDULED_DRAFT_SCOUT_VERIFICATION, dependsOn: [] } as const
