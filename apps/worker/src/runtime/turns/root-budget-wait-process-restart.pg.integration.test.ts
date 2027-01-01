@@ -295,7 +295,8 @@ function safeRootWaitPostProofFailure(output: readonly string[]): string {
   return category && SAFE_ROOT_WAIT_POST_PROOF_FAILURES.has(category) ? category : "unavailable"
 }
 
-const SAFE_ROOT_STATE_QUERY_PHASES = new Set(["session", "turn", "steps", "root_candidate", "waits", "items", "events", "inputs", "snapshot", "unavailable"])
+const SAFE_ROOT_STATE_QUERY_PHASES = new Set(["session", "turn", "steps", "root_candidate", "root_wait", "root_binding", "waits", "items",
+  "events", "inputs", "snapshot", "transaction", "session_config", "advisory_lock", "unavailable"])
 function safeRootWaitStateQueryTrace(output: readonly string[]): string {
   const marker = output.filter(line => line.startsWith("ROOT_WAIT_STATE_QUERY_TRACE ")).at(-1)
   if (!marker) return "none"

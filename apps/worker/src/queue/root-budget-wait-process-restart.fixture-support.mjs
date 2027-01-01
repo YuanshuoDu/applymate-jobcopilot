@@ -56,9 +56,11 @@ export function rootBudgetWaitResumeFailureCategory(error, allowedFailures = new
 }
 
 const ROOT_STATE_LOAD_QUERY_TABLES = [
+  ["agent_root_budget_wait_bindings", "root_binding"], ["agent_root_budget_waits", "root_wait"],
   ["sub_agent_tasks", "root_candidate"], ["agent_turns", "turn"], ["agent_sessions", "session"],
   ["agent_steps", "steps"], ["agent_wait_conditions", "waits"], ["agent_items", "items"],
   ["agent_events", "events"], ["agent_inputs", "inputs"], ["agent_context_snapshots", "snapshot"],
+  ["agent_turn_context_snapshots", "snapshot"],
 ]
 
 export function rootBudgetWaitStateLoadQueryPhase(query) {
@@ -66,8 +68,11 @@ export function rootBudgetWaitStateLoadQueryPhase(query) {
     const text = typeof query === "string" ? query : query && typeof query === "object" && typeof query.text === "string" ? query.text : null
     if (!text) return "unavailable"
     const normalized = text.replace(/\s+/g, " ").toLowerCase()
+    if (/^(begin|commit|rollback)\b/.test(normalized)) return "transaction"
+    if (normalized.includes("set_config(")) return "session_config"
+    if (normalized.includes("pg_advisory_xact_lock")) return "advisory_lock"
     for (const [table, phase] of ROOT_STATE_LOAD_QUERY_TABLES) {
-      if (normalized.includes('"' + table + '"')) return phase
+      if (normalized.includes(table)) return phase
     }
     return "unavailable"
   } catch { return "unavailable" }
