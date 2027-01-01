@@ -225,6 +225,12 @@ const SAFE_ROOT_BUDGET_WAIT_RESUME_STAGES = new Set([
 const SAFE_ROOT_STEP_RESERVATION_READ_STAGES = new Set([
   "isolation", "root_budget", "family_rows", "used_steps", "child_reservations", "pending_plan", "continuation_ledger",
 ])
+const SAFE_ROOT_CONTINUATION_LEDGER_STAGES = new Set([
+  "wait_rows_entered", "wait_rows_returned", "wait_shape_validated", "wait_anchor_entered", "wait_anchor_returned",
+  "wait_anchor_validated", "candidate_rows_entered", "candidate_rows_returned", "binding_rows_entered", "binding_rows_returned",
+  "candidate_identity_validated", "binding_consumption_validated", "exact_binding_entered", "exact_binding_returned",
+  "candidate_unbound_not_queued", "candidate_accepted",
+])
 const SAFE_ROOT_BUDGET_WAIT_RESUME_GATE_STAGES = new Set([
   "fence_validation_entered", "current_fence", "steer_resume_accepted", "ordinary_scope_missing",
   "resume_capability_missing", "root_step_pair_missing", "prior_root_step_invalid", "prior_close_missing", "candidate_phase_detected",
@@ -275,6 +281,13 @@ function safeRootStepReservationReadStage(errors: readonly string[]): string {
   const match = /^ROOT_STEP_RESERVATION_PHASE ([a-z_]+) (entered|returned)$/.exec(marker)
   const stage = match?.[1], phase = match?.[2]
   return stage && SAFE_ROOT_STEP_RESERVATION_READ_STAGES.has(stage) && phase ? `${stage}:${phase}` : "unavailable"
+}
+
+function safeRootContinuationLedgerStage(errors: readonly string[]): string {
+  const marker = errors.filter(line => line.startsWith("ROOT_CONTINUATION_LEDGER_STAGE ")).at(-1)
+  if (!marker) return "none"
+  const stage = /^ROOT_CONTINUATION_LEDGER_STAGE ([a-z_]+)$/.exec(marker)?.[1]
+  return stage && SAFE_ROOT_CONTINUATION_LEDGER_STAGES.has(stage) ? stage : "unavailable"
 }
 
 function safeRootBudgetWaitResumeGateStage(errors: readonly string[]): string {
@@ -384,8 +397,10 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const stateQueryTrace = safeRootWaitStateQueryTrace(child.output)
   const resumeProofOperationStage = safeRootBudgetWaitResumeOperationStage(child.errors)
   const reservationReadStage = safeRootStepReservationReadStage(child.errors)
+  const continuationLedgerStage = safeRootContinuationLedgerStage(child.errors)
   return `${base}${resumeProofOperationStage === "none" ? "" : `; resumeProofOperationStage=${resumeProofOperationStage}`}`
     + (reservationReadStage === "none" ? "" : `; reservationReadStage=${reservationReadStage}`)
+    + (continuationLedgerStage === "none" ? "" : `; continuationLedgerStage=${continuationLedgerStage}`)
     + (resumeGateStages === "none" ? "" : `; resumeGateStages=${resumeGateStages}`)
     + (postProofStages === "none" && postProofFailure === "none" ? "" : `; postProofStages=${postProofStages}; postProofFailure=${postProofFailure}`)
     + (stateLoadFailure === "none" ? "" : `; stateLoadFailure=${stateLoadFailure}`)
@@ -1147,6 +1162,11 @@ describe("Root budget disposable queue pause ownership", () => {
     const unknownReservationReadStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_STEP_RESERVATION_PHASE private-stage entered"] })
     expect(unknownReservationReadStage).toContain("reservationReadStage=unavailable")
     expect(unknownReservationReadStage).not.toContain("private-stage")
+    const continuationLedgerStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_CONTINUATION_LEDGER_STAGE candidate_unbound_not_queued"] })
+    expect(continuationLedgerStage).toContain("continuationLedgerStage=candidate_unbound_not_queued")
+    const unknownContinuationLedgerStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_CONTINUATION_LEDGER_STAGE private-stage"] })
+    expect(unknownContinuationLedgerStage).toContain("continuationLedgerStage=unavailable")
+    expect(unknownContinuationLedgerStage).not.toContain("private-stage")
     const stateLoadPhase = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_PHASE wait_consumption"], errors: [] })
     expect(stateLoadPhase).toContain("stateLoadPhase=wait_consumption")
     const unknownStateLoadPhase = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_PHASE private-phase-id"], errors: [] })
