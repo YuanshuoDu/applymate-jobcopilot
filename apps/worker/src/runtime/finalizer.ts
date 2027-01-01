@@ -2,7 +2,7 @@ import { parseAnswerEvidence, type AnswerEvidence } from "@jobcopilot/agent-prot
 import type { FinalVerification } from "./verifier.js"
 import type { TurnUsage } from "./budget.js"
 import { formatTaskGraphFinalSummary } from "./subagents/task-graph-final-summary-format.js"
-import { buildGroundedTaskGraphFinalResponse } from "./subagents/task-graph-final-response.js"
+import { buildGroundedTaskGraphFinalResponse, type TaskGraphFinalResponseOutcome } from "./subagents/task-graph-final-response.js"
 import { TASK_GRAPH_FINAL_SUMMARY_BINDING, sameTaskGraphFinalSummaryBinding, type TaskGraphFinalSummaryBinding } from "./subagents/task-graph-final-summary-binding.js"
 import { buildTaskGraphFinalSourceManifest } from "./subagents/task-graph-final-source-manifest.js"
 import { objectiveTailorFinalOutcomeSidecarMatches, readObjectiveTailorFinalOutcomeSidecar } from "./subagents/objective-tailor-final-sidecar.js"
@@ -79,7 +79,7 @@ export function nativeFinalCandidateMatches(terminal: NativeFinalCandidateTermin
 }
 
 export function taskGraphFinalSummaryCopiesMatch(expected: TaskGraphFinalSummaryBinding | undefined, current: TaskGraphFinalSummaryBinding | undefined,
-  finalContent: unknown, response: string, finalItemId: string): boolean {
+  finalContent: unknown, response: string, finalItemId: string, outcome?: TaskGraphFinalResponseOutcome): boolean {
   const content = record(finalContent)
   if (!expected || !current) return expected === undefined && current === undefined
     && !Object.hasOwn(content, "taskGraphSources") && !Object.hasOwn(content, "objectiveTailorFinalOutcomes")
@@ -95,7 +95,7 @@ export function taskGraphFinalSummaryCopiesMatch(expected: TaskGraphFinalSummary
   let saved: unknown
   try { saved = JSON.parse(response) as unknown } catch { return false }
   let projectedResponse: string
-  try { projectedResponse = buildGroundedTaskGraphFinalResponse(expected) } catch { return false }
+  try { projectedResponse = buildGroundedTaskGraphFinalResponse(expected, outcome) } catch { return false }
   if (content.text !== projectedResponse || record(content.final).response !== projectedResponse || record(saved).response !== projectedResponse) return false
   let manifest: ReturnType<typeof buildTaskGraphFinalSourceManifest>
   try { manifest = buildTaskGraphFinalSourceManifest(expected, finalItemId) } catch { return false }

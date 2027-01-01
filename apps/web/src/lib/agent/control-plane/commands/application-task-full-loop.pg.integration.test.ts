@@ -3472,7 +3472,11 @@ describeWithServices("ApplicationTask production full-loop PostgreSQL integratio
     expect(final?.schemaVersion === "agent-harness.v2.final" && final.completed === true && final.terminalReason === "goal_satisfied"
       && final.stepCount === stepCount && final.toolCallCount === rootResult?.toolCallCount
       && isDeepStrictEqual(final.evidenceRefs, [expectedEvidence])
-      && response?.startsWith("Task-reported results:") === true && itemContent?.text === response
+      && response?.startsWith("Task-reported results:") === true
+      && (order === "settled" ? response.endsWith("ApplyMate's durable records verify that this application was submitted. Employer receipt is not confirmed.")
+        && !response.includes("Prepared materials do not confirm that an application was submitted")
+        : !response.includes("ApplyMate's durable records verify that this application was submitted"))
+      && itemContent?.text === response
       && isDeepStrictEqual(itemContent?.final, final), "grounded Fill receipt matches the persisted final Item").toBe(true)
 
     expect(wakeEvents.map(event => event.type)).toEqual(["approval.resolved", "turn.wakeup", "turn.resumed"])

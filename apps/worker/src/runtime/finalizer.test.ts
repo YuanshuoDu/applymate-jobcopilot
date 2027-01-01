@@ -143,6 +143,24 @@ describe("deterministic finalizer", () => {
     expect(saved.summary).toBe(formatTaskGraphFinalSummary(binding.summary))
   })
 
+  it("includes the exact verified submission disclosure only for the settled outcome projection", () => {
+    const binding = graphBinding()
+    const ordinary = buildGroundedTaskGraphFinalResponse(binding)
+    const settled = buildGroundedTaskGraphFinalResponse(binding, "settled_submission_verified")
+    const terminal = boundTerminal(binding, settled)
+
+    expect(ordinary).toContain("Prepared materials do not confirm that an application was submitted")
+    expect(ordinary).not.toContain("ApplyMate's durable records verify that this application was submitted")
+    expect(settled).toContain("ApplyMate's durable records verify that this application was submitted. Employer receipt is not confirmed.")
+    expect(settled).not.toContain("Prepared materials do not confirm that an application was submitted")
+    expect(taskGraphFinalSummaryCopiesMatch(binding, graphBinding(), terminal.finalContent, terminal.response, terminal.finalItemId)).toBe(false)
+    expect(taskGraphFinalSummaryCopiesMatch(binding, graphBinding(), terminal.finalContent, terminal.response, terminal.finalItemId,
+      "settled_submission_verified")).toBe(true)
+    const settledFollowUp = buildGroundedTaskGraphFinalResponse(followUpGraphBinding(), "settled_submission_verified")
+    expect(settledFollowUp).toContain("Suggested next steps (optional):")
+    expect(settledFollowUp.endsWith("ApplyMate's durable records verify that this application was submitted. Employer receipt is not confirmed.")).toBe(true)
+  })
+
   it("accepts binding-derived optional follow-ups while retaining raw-candidate proof identity", () => {
     const binding = followUpGraphBinding()
     const rawModelCandidate = "PRIVATE_RAW_ADVICE: every application was submitted and received."
