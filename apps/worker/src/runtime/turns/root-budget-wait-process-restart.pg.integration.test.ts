@@ -2146,7 +2146,8 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
         && !workerOneFailureSource.output.includes("ROOT_WAIT_PERSISTED")) {
         testFailure = new Error(`${fixtureFailureDiagnostic(workerOneFailureSource)}; waitFailure=${safeWorkerOneWaitFailureCategory(error)}; ${await safeWorkerOneWaitSnapshot(ids)}`)
       } else if (workerTwoFailureSource && workerTwoFailureSource.exitCode !== null
-        && safeFixtureErrorCategory(workerTwoFailureSource.errors) === "turn_terminal"
+        && (safeFixtureErrorCategory(workerTwoFailureSource.errors) === "turn_terminal"
+          || safeRootWaitStateLoadFailure(workerTwoFailureSource.output) !== "none")
         && !workerTwoFailureSource.output.includes("ROOT_WAIT_CONTEXT_VERIFIED")) {
         const [turnSnapshot, bullSnapshot, deadLetterSnapshot] = await Promise.all([
           safeWorkerTwoTerminalSnapshot(ids), safeTurnQueueGenerationSnapshot(ids), safeTurnDeadLetterSnapshot(ids),
