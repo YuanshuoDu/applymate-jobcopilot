@@ -244,7 +244,8 @@ const SAFE_ROOT_WAIT_POST_PROOF_FAILURES = new Set([
   "binding_insert", "consume_conflict", "wait_step_complete", "candidate_start", "step_intent", "session_fenced", "step_corrupt",
   "wait_stopped", "deadline_scope", "deadline_invalid", "target_deadline", "target_limit", "step_replay", "step_ordinal", "cause_missing",
   "step_insert", "manifest_invalid", "wait_insert", "terminal_projection", "terminal_step_insert", "terminal_step_start",
-  "terminal_step_replay", "terminal_unknown_result", "terminal_input_fence", "other",
+  "terminal_step_replay", "terminal_unknown_result", "terminal_input_fence", "database_lock_unavailable", "database_deadlock",
+  "database_serialization", "database_unique_conflict", "database_reference_conflict", "database_permission", "database_other", "other",
 ])
 
 function safeRootBudgetWaitResumeFailureStage(errors: readonly string[]): string {
@@ -295,6 +296,13 @@ function safeRootWaitPostProofFailure(output: readonly string[]): string {
   return category && SAFE_ROOT_WAIT_POST_PROOF_FAILURES.has(category) ? category : "unavailable"
 }
 
+function safeRootWaitStateLoadFailure(output: readonly string[]): string {
+  const marker = output.filter(line => line.startsWith("ROOT_WAIT_STATE_LOAD_FAILURE ")).at(-1)
+  if (!marker) return "none"
+  const category = /^ROOT_WAIT_STATE_LOAD_FAILURE ([a-z_]+)$/.exec(marker)?.[1]
+  return category && SAFE_ROOT_WAIT_POST_PROOF_FAILURES.has(category) ? category : "unavailable"
+}
+
 const SAFE_ROOT_STATE_QUERY_PHASES = new Set(["client_release", "session", "turn", "steps", "root_candidate", "root_wait", "root_binding", "waits", "items",
   "events", "inputs", "snapshot", "transaction", "session_config", "advisory_lock", "unavailable"])
 function safeRootWaitStateQueryTrace(output: readonly string[]): string {
@@ -336,9 +344,11 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
     + `; resumeProofStage=${safeRootBudgetWaitResumeFailureStage(child.errors)}; stderrLines=${child.errors.length}`
   const resumeGateStages = safeRootBudgetWaitResumeGateStages(child.errors)
   const postProofStages = safeRootWaitPostProofStages(child.output), postProofFailure = safeRootWaitPostProofFailure(child.output)
+  const stateLoadFailure = safeRootWaitStateLoadFailure(child.output)
   const stateQueryTrace = safeRootWaitStateQueryTrace(child.output)
   return `${base}${resumeGateStages === "none" ? "" : `; resumeGateStages=${resumeGateStages}`}`
     + (postProofStages === "none" && postProofFailure === "none" ? "" : `; postProofStages=${postProofStages}; postProofFailure=${postProofFailure}`)
+    + (stateLoadFailure === "none" ? "" : `; stateLoadFailure=${stateLoadFailure}`)
     + (stateQueryTrace === "none" ? "" : `; stateQueryTrace=${stateQueryTrace}`)
 }
 
@@ -1076,6 +1086,16 @@ describe("Root budget disposable queue pause ownership", () => {
       "ROOT_WAIT_STATE_QUERY_TRACE transaction_entered>transaction_returned>client_release_entered>client_release_failed",
     ], errors: [] })
     expect(releaseDiagnostic).toContain("stateQueryTrace=transaction_entered>transaction_returned>client_release_entered>client_release_failed")
+    const stateLoadFailure = fixtureFailureDiagnostic({ output: [
+      "ROOT_WAIT_POST_PROOF_STAGE state_load_entered", "ROOT_WAIT_STATE_LOAD_FAILURE turn_not_owned",
+      "ROOT_WAIT_STATE_LOAD_FAILURE private-error-id",
+    ], errors: [] })
+    expect(stateLoadFailure).toContain("stateLoadFailure=unavailable")
+    expect(stateLoadFailure).not.toContain("private-error-id")
+    const allowedStateLoadFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_FAILURE root_terminal"], errors: [] })
+    expect(allowedStateLoadFailure).toContain("stateLoadFailure=root_terminal")
+    const databaseStateLoadFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_FAILURE database_lock_unavailable"], errors: [] })
+    expect(databaseStateLoadFailure).toContain("stateLoadFailure=database_lock_unavailable")
     expect(rootBudgetPlanFailureCategory(new Error("root_child_step_reservation_history_invalid"))).toBe("reservation_history")
     expect(rootBudgetPlanFailureCategory(Object.assign(new Error("private message"), { code: "task_graph_continuation_budget_required" })))
       .toBe("continuation_budget")

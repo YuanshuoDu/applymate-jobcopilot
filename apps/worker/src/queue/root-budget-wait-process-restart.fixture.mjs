@@ -214,7 +214,10 @@ async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bo
             return state
           } catch (error) {
             if (queryTrace.length > 0) say(`ROOT_WAIT_STATE_QUERY_TRACE ${queryTrace.slice(-12).join(">")}`)
-            resumeStage("state_load_failed"); resumeFailure(error); throw error
+            resumeStage("state_load_failed")
+            if (resumeDiagnostics) say(`ROOT_WAIT_STATE_LOAD_FAILURE ${rootBudgetWaitResumeFailureCategory(error, SAFE_RESUME_FAILURES)}`)
+            resumeFailure(error)
+            throw error
           }
         }
         const baseStoreFactory = merged.turnEngineStoreFactory
