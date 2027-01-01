@@ -12,7 +12,7 @@ import { postgresRootBudgetWaitScanCapability, startRootBudgetWaitResolver } fro
 import { startProductionAgentRuntime as startProductionAgentRuntimeHelper } from "./production-bootstrap.ts"
 import { startProductionWorkerRuntime } from "./production-worker-runtime.ts"
 import { assertRootWaitContext, createProcessFixtureIO, fixtureModelAdapter, rootBudgetPlanFailureCategory,
-  rootBudgetWaitResumeFailureCategory, rootBudgetWaitStateLoadQueryPhase } from "./root-budget-wait-process-restart.fixture-support.mjs"
+  rootBudgetWaitResumeErrorNameCategory, rootBudgetWaitResumeFailureCategory, rootBudgetWaitStateLoadQueryPhase } from "./root-budget-wait-process-restart.fixture-support.mjs"
 
 const [, , mode, rawIds] = process.argv
 const ids = JSON.parse(rawIds)
@@ -219,7 +219,7 @@ async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bo
           } catch (error) {
             if (queryTrace.length > 0) say(`ROOT_WAIT_STATE_QUERY_TRACE ${queryTrace.slice(-12).join(">")}`)
             resumeStage("state_load_failed")
-            if (resumeDiagnostics) say(`ROOT_WAIT_STATE_LOAD_FAILURE ${rootBudgetWaitResumeFailureCategory(error, SAFE_RESUME_FAILURES)}`)
+            if (resumeDiagnostics) say(`ROOT_WAIT_STATE_LOAD_FAILURE ${rootBudgetWaitResumeFailureCategory(error, SAFE_RESUME_FAILURES)} ${rootBudgetWaitResumeErrorNameCategory(error)}`)
             resumeFailure(error)
             throw error
           }

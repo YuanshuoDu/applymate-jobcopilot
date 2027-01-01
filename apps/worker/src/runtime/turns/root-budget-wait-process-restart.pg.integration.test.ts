@@ -19,7 +19,7 @@ import { sameRootBudgetWaitJsonSnapshot } from "./root-budget-wait-wake-store.js
 import { toRepositoryJson } from "./turn-engine-types.js"
 import { createPgRootTaskStore } from "../subagents/root-task-store.js"
 // @ts-expect-error The test-only MJS fixture helper has no TypeScript declaration file.
-import { rootBudgetWaitResumeFailureCategory, rootBudgetWaitStateLoadQueryPhase } from "../../queue/root-budget-wait-process-restart.fixture-support.mjs"
+import { rootBudgetWaitResumeErrorNameCategory, rootBudgetWaitResumeFailureCategory, rootBudgetWaitStateLoadQueryPhase } from "../../queue/root-budget-wait-process-restart.fixture-support.mjs"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const fixturePath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture.mjs", import.meta.url))
@@ -301,8 +301,12 @@ function safeRootWaitPostProofFailure(output: readonly string[]): string {
 function safeRootWaitStateLoadFailure(output: readonly string[]): string {
   const marker = output.filter(line => line.startsWith("ROOT_WAIT_STATE_LOAD_FAILURE ")).at(-1)
   if (!marker) return "none"
-  const category = /^ROOT_WAIT_STATE_LOAD_FAILURE ([a-z_]+)$/.exec(marker)?.[1]
-  return category && SAFE_ROOT_WAIT_POST_PROOF_FAILURES.has(category) ? category : "unavailable"
+  const parsed = /^ROOT_WAIT_STATE_LOAD_FAILURE ([a-z_]+) ([a-z_]+)$/.exec(marker)
+  const category = parsed?.[1], name = parsed?.[2]
+  const safeNames = new Set(["error", "type_error", "range_error", "reference_error", "syntax_error", "aggregate_error",
+    "steering_marker_error", "turn_engine_error", "state_refresh_retry", "prepared_question_retry", "orphan_pause_usage_recovered", "non_error", "other"])
+  return category && name && SAFE_ROOT_WAIT_POST_PROOF_FAILURES.has(category) && safeNames.has(name)
+    ? `${category}/${name}` : "unavailable"
 }
 
 const SAFE_ROOT_STATE_QUERY_PHASES = new Set(["client_release", "session", "turn", "steps", "root_candidate", "root_wait", "root_binding", "waits", "items",
@@ -1089,15 +1093,15 @@ describe("Root budget disposable queue pause ownership", () => {
     ], errors: [] })
     expect(releaseDiagnostic).toContain("stateQueryTrace=transaction_entered>transaction_returned>client_release_entered>client_release_failed")
     const stateLoadFailure = fixtureFailureDiagnostic({ output: [
-      "ROOT_WAIT_POST_PROOF_STAGE state_load_entered", "ROOT_WAIT_STATE_LOAD_FAILURE turn_not_owned",
-      "ROOT_WAIT_STATE_LOAD_FAILURE private-error-id",
+      "ROOT_WAIT_POST_PROOF_STAGE state_load_entered", "ROOT_WAIT_STATE_LOAD_FAILURE turn_not_owned error",
+      "ROOT_WAIT_STATE_LOAD_FAILURE private-error-id private-name",
     ], errors: [] })
     expect(stateLoadFailure).toContain("stateLoadFailure=unavailable")
     expect(stateLoadFailure).not.toContain("private-error-id")
-    const allowedStateLoadFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_FAILURE root_terminal"], errors: [] })
-    expect(allowedStateLoadFailure).toContain("stateLoadFailure=root_terminal")
-    const databaseStateLoadFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_FAILURE database_lock_unavailable"], errors: [] })
-    expect(databaseStateLoadFailure).toContain("stateLoadFailure=database_lock_unavailable")
+    const allowedStateLoadFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_FAILURE root_terminal turn_engine_error"], errors: [] })
+    expect(allowedStateLoadFailure).toContain("stateLoadFailure=root_terminal/turn_engine_error")
+    const databaseStateLoadFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_FAILURE database_lock_unavailable error"], errors: [] })
+    expect(databaseStateLoadFailure).toContain("stateLoadFailure=database_lock_unavailable/error")
     expect(rootBudgetPlanFailureCategory(new Error("root_child_step_reservation_history_invalid"))).toBe("reservation_history")
     expect(rootBudgetPlanFailureCategory(Object.assign(new Error("private message"), { code: "task_graph_continuation_budget_required" })))
       .toBe("continuation_budget")
@@ -1143,6 +1147,9 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(rootBudgetWaitResumeFailureCategory(new Error("committed_agenda_commit_unconfirmed"), safeErrors)).toBe("agenda_commit_unconfirmed")
     expect(rootBudgetWaitResumeFailureCategory(new Error("question_recovery_history_collision"), safeErrors)).toBe("question_recovery_invalid")
     expect(rootBudgetWaitResumeFailureCategory(new Error("wait_consume_verification_report_invalid"), safeErrors)).toBe("wait_verification_invalid")
+    expect(rootBudgetWaitResumeErrorNameCategory(new Error("private message"))).toBe("error")
+    expect(rootBudgetWaitResumeErrorNameCategory(new TypeError("private message"))).toBe("type_error")
+    expect(rootBudgetWaitResumeErrorNameCategory({ name: "PrivateError" })).toBe("other")
     expect(rootBudgetWaitResumeFailureCategory(Object.assign(new Error("private database text"), { code: "55P03" }), safeErrors))
       .toBe("database_lock_unavailable")
     expect(rootBudgetWaitResumeFailureCategory(Object.assign(new Error("private database text"), { code: "XY999" }), safeErrors))

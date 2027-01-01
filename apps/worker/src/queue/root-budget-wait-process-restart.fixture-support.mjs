@@ -41,6 +41,12 @@ const ROOT_WAIT_RESUME_SQLSTATE_CATEGORIES = new Map([
   ["40001", "database_serialization"], ["23505", "database_unique_conflict"],
   ["23503", "database_reference_conflict"], ["42501", "database_permission"],
 ])
+const ROOT_WAIT_RESUME_ERROR_NAMES = new Map([
+  ["Error", "error"], ["TypeError", "type_error"], ["RangeError", "range_error"], ["ReferenceError", "reference_error"],
+  ["SyntaxError", "syntax_error"], ["AggregateError", "aggregate_error"], ["CanonicalSteeringMarkerError", "steering_marker_error"],
+  ["TurnEngineError", "turn_engine_error"], ["TurnStateRefreshRetryError", "state_refresh_retry"],
+  ["PreparedQuestionRetryError", "prepared_question_retry"], ["OrphanPauseUsageRecoveredError", "orphan_pause_usage_recovered"],
+])
 
 export function rootBudgetWaitResumeFailureCategory(error, allowedFailures = new Map()) {
   try {
@@ -52,6 +58,18 @@ export function rootBudgetWaitResumeFailureCategory(error, allowedFailures = new
     const code = ownString("code"), message = ownString("message")
     return allowedFailures.get(message) ?? allowedFailures.get(code) ?? ROOT_WAIT_RESUME_SQLSTATE_CATEGORIES.get(code)
       ?? (code && /^[0-9A-Z]{5}$/.test(code) ? "database_other" : "other")
+  } catch { return "other" }
+}
+
+export function rootBudgetWaitResumeErrorNameCategory(error) {
+  try {
+    if (!error || typeof error !== "object") return "non_error"
+    const ownName = Object.getOwnPropertyDescriptor(error, "name")
+    const ownValue = ownName && "value" in ownName ? ownName.value : undefined
+    const prototype = Object.getPrototypeOf(error)
+    const inheritedName = prototype && Object.getOwnPropertyDescriptor(prototype, "name")
+    const value = typeof ownValue === "string" ? ownValue : inheritedName && "value" in inheritedName ? inheritedName.value : undefined
+    return typeof value === "string" ? ROOT_WAIT_RESUME_ERROR_NAMES.get(value) ?? "other" : "other"
   } catch { return "other" }
 }
 
