@@ -209,6 +209,9 @@ const FRESH_WAIT_DIAGNOSTIC_ROLES = new Set(["scout", "analyst"])
 const FRESH_WAIT_DIAGNOSTIC_RECEIPT_STATUSES = new Set(["ready", "waiting", "timed_out", "failed", "error"])
 const FRESH_WAIT_DIAGNOSTIC_GRAPH_KINDS = new Set(["task_graph_current"])
 const FRESH_CHILD_DIAGNOSTIC_NODE_KEYS = ["independent-scout", "independent-analyst"] as const
+const FRESH_SCOUT_SCRIPT_FAILURE_CATEGORIES = new Set([
+  "missing_search_tool", "search_receipt_invalid", "synthetic_job_missing", "unexpected_scout_round",
+])
 const FRESH_CHILD_DIAGNOSTIC_FAILURE_REASONS = new Set([
   ...ROOT_DIAGNOSTIC_ERROR_CODES, "budget_exhausted", "invalid_structured_result", "turn_execution_failed",
   "child_resume_unavailable", "child_resume_evidence_unavailable",
@@ -276,6 +279,7 @@ function terminalErrorCategory(value: unknown): string {
 }
 async function rootTerminalFailureDiagnostic(pool: Pool, input: Readonly<{
   sessionId: string; turnId: string; rootTaskId: string; userId: string; rootStage: RootStage; terminal: Row
+  freshScoutScriptFailureCategory?: string
 }>): Promise<Readonly<Record<string, unknown>>> {
   try {
     const rootTaskQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
@@ -377,7 +381,7 @@ async function rootTerminalFailureDiagnostic(pool: Pool, input: Readonly<{
   }
 }
 async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
-  sessionId: string; turnId: string; rootTaskId: string; userId: string
+  sessionId: string; turnId: string; rootTaskId: string; userId: string; freshScoutScriptFailureCategory?: string
 }>): Promise<Readonly<Record<string, unknown>>> {
   const graphQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
     text: `SELECT CASE WHEN octet_length(item."content"::text) <= $6 THEN item."content" ELSE NULL END AS "content",
@@ -407,6 +411,7 @@ async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
   const uniqueTaskIds = [...taskIdCounts].filter(([, count]) => count === 1).map(([taskId]) => taskId)
   if (uniqueTaskIds.length === 0) return {
     available: true, graphPresent: graph !== null, graphOversized: graphRow?.oversized === true,
+    scoutScriptFailureCategory: safeDiagnosticEnum(input.freshScoutScriptFailureCategory, FRESH_SCOUT_SCRIPT_FAILURE_CATEGORIES),
     childNodes: nodeMatches.map(({ nodeKey, matches }) => ({ nodeKey, nodePresent: matches.length === 1,
       taskIdPresent: matches.length === 1 && typeof matches[0]?.taskId === "string", taskIdentityUnique: false })),
   }
@@ -453,6 +458,7 @@ async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
     available: true,
     graphPresent: graph !== null,
     graphOversized: graphRow?.oversized === true,
+    scoutScriptFailureCategory: safeDiagnosticEnum(input.freshScoutScriptFailureCategory, FRESH_SCOUT_SCRIPT_FAILURE_CATEGORIES),
     childNodes: nodeMatches.map(({ nodeKey, matches }) => {
       const taskId = matches.length === 1 && typeof matches[0]?.taskId === "string" ? matches[0].taskId : null
       const taskIdentityUnique = taskId !== null && taskIdCounts.get(taskId) === 1
@@ -666,6 +672,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
     let rootWaitRead = false
     let freshWaitFailure: Readonly<Record<string, unknown>> | undefined
     let repairWaitFailure: Readonly<Record<string, unknown>> | undefined
+    let freshScoutScriptFailureCategory: string | undefined
     let childToolsSeen = new Set<string>()
     let rootStage: RootStage = "initial_plan"
     let phase: AcceptancePhase = "service_probe"
@@ -945,6 +952,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
                   VALUES ($1, $2, 'Synthetic Independent Wave', 'Software Engineer', 'Dublin', 'saved',
                     'https://jobs.example.invalid/p3-1854-synthetic', 'Synthetic role for local Worker tools', 'greenhouse', CURRENT_TIMESTAMP)`,
                 [jobId, userId])
+                freshScoutScriptFailureCategory = undefined
                 rootStage = "fresh_wait"
                 yield { type: "tool_call_completed", callId: rootCall("fresh-plan"), name: "agent.plan", arguments: {
                   expectedRevision: persistedMixedRevision, nodes: selected,
@@ -1022,20 +1030,37 @@ describeWithServices("independent TaskGraph waves through production child Worke
               round += 1
               if (task.role === "scout") {
                 if (round === 1) {
+                  const searchVisible = request.tools.some(tool => record(tool)?.name === "jobs.search")
+                  if (task.goal === "Search synthetic Dublin roles independently" && !searchVisible) {
+                    freshScoutScriptFailureCategory = "missing_search_tool"
+                  }
                   expect(request.tools.map(tool => record(tool)?.name)).toContain("jobs.search")
                   childToolsSeen.add(`jobs.search:${task.id}`)
                   yield { type: "tool_call_completed", callId, name: "jobs.search", arguments: searchInput }
                   yield { type: "completed", finishReason: "tool_calls" }; return
                 }
-                if (round !== 2) throw new Error("Scout Worker received an unexpected model round")
+                if (round !== 2) {
+                  if (task.goal === "Search synthetic Dublin roles independently") {
+                    freshScoutScriptFailureCategory = "unexpected_scout_round"
+                  }
+                  throw new Error("Scout Worker received an unexpected model round")
+                }
                 const pair = latestPair(request, callId), output = record(pair?.result)
                 const jobs = Array.isArray(output?.jobs) ? output.jobs.map(record) : []
                 if (pair?.name !== "jobs.search" || pair.isError || output?.page !== 1 || typeof output.hasMore !== "boolean") {
+                  if (task.goal === "Search synthetic Dublin roles independently") {
+                    freshScoutScriptFailureCategory = "search_receipt_invalid"
+                  }
                   throw new Error("Scout did not observe the actual jobs.search result")
                 }
                 if (task.goal.includes("independently")) {
                   const job = jobs.find(item => item?.id === jobId)
-                  if (!job || output.hasMore !== false) throw new Error("Independent Scout missed the synthetic owner job")
+                  if (!job || output.hasMore !== false) {
+                    if (task.goal === "Search synthetic Dublin roles independently") {
+                      freshScoutScriptFailureCategory = "synthetic_job_missing"
+                    }
+                    throw new Error("Independent Scout missed the synthetic owner job")
+                  }
                   const evidence = { id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "greenhouse" }
                   yield { type: "text_delta", text: JSON.stringify({ schemaVersion: ROLE_RESULT_SCHEMA, role: "scout", status: "completed",
                     candidates: [{ jobId, source: "greenhouse", url: null, evidenceIds: [evidence.id] }], evidence: [evidence],
@@ -1086,7 +1111,8 @@ describeWithServices("independent TaskGraph waves through production child Worke
       phase = "verify_terminal"
       expect(terminal.status).toBe("failed")
       if (!rootWaitRead && rootTaskId) {
-        const diagnostic = await rootTerminalFailureDiagnostic(db, { sessionId, turnId, rootTaskId, userId, rootStage, terminal })
+        const diagnostic = await rootTerminalFailureDiagnostic(db, { sessionId, turnId, rootTaskId, userId, rootStage, terminal,
+          freshScoutScriptFailureCategory })
         console.error("INDEPENDENT_WAVES_ROOT_TERMINAL_FAILURE " + JSON.stringify(diagnostic))
       }
       expect(rootWaitRead).toBe(true)
