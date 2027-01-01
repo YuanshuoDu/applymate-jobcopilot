@@ -237,7 +237,7 @@ const SAFE_ROOT_WAIT_POST_PROOF_STAGES = new Set([
 ])
 const SAFE_ROOT_WAIT_POST_PROOF_FAILURES = new Set([
   "all_terminal_evidence", "child_pending", "continuation_missing", "anchor_missing", "turn_fenced", "root_fenced", "lease_expired",
-  "turn_not_owned", "lease_lost", "lease_not_available", "state_objective_invalid", "agenda_resume_invalid", "agenda_commit_unconfirmed", "question_recovery_invalid",
+  "turn_not_owned", "lease_lost", "lease_not_available", "state_objective_invalid", "agenda_resume_invalid", "agenda_commit_unconfirmed", "question_recovery_invalid", "root_terminal", "terminal_receipt", "history_projection",
   "wait_ambiguous", "wait_invalid", "step_start_missing", "candidate_input", "candidate_identity", "candidate_wait", "candidate_step",
   "candidate_consumed", "candidate_ordinal", "candidate_insert", "candidate_outcome", "candidate_cause", "remaining_steps",
   "context_invalid", "binding_scope", "candidate_fence", "candidate_root", "binding_outcome", "context_mismatch", "binding_replay", "binding_consumed",
@@ -1102,12 +1102,16 @@ describe("Root budget disposable queue pause ownership", () => {
       ["root_budget_wait_candidate_fence_invalid", "candidate_fence"],
       ["root_budget_wait_candidate_root_invalid", "candidate_root"],
       ["root_task_lease_snapshot_invalid", "root_lease_snapshot"],
+      ["root_turn_not_owned", "turn_not_owned"], ["root_task_terminal", "root_terminal"], ["root_task_terminal_receipt_conflict", "terminal_receipt"],
+      ["root_objective_history_projection_failed", "history_projection"],
       ["turn_goal_missing", "state_objective_invalid"], ["committed_agenda_resume_fence_invalid", "agenda_resume_invalid"],
       ["committed_agenda_commit_unconfirmed", "agenda_commit_unconfirmed"], ["question_recovery_history_collision", "question_recovery_invalid"],
     ])
     expect(rootBudgetWaitResumeFailureCategory(new Error("root_budget_wait_candidate_fence_invalid"), safeErrors)).toBe("candidate_fence")
     expect(rootBudgetWaitResumeFailureCategory(new Error("root_budget_wait_candidate_root_invalid"), safeErrors)).toBe("candidate_root")
     expect(rootBudgetWaitResumeFailureCategory(new Error("root_task_lease_snapshot_invalid"), safeErrors)).toBe("root_lease_snapshot")
+    expect(rootBudgetWaitResumeFailureCategory(new Error("root_turn_not_owned"), safeErrors)).toBe("turn_not_owned")
+    expect(rootBudgetWaitResumeFailureCategory(new Error("root_task_terminal"), safeErrors)).toBe("root_terminal")
     expect(rootBudgetWaitResumeFailureCategory(new Error("turn_goal_missing"), safeErrors)).toBe("state_objective_invalid")
     expect(rootBudgetWaitResumeFailureCategory(new Error("committed_agenda_resume_fence_invalid"), safeErrors)).toBe("agenda_resume_invalid")
     expect(rootBudgetWaitResumeFailureCategory(new Error("committed_agenda_commit_unconfirmed"), safeErrors)).toBe("agenda_commit_unconfirmed")
