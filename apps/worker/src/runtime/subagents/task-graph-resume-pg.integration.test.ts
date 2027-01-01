@@ -27691,7 +27691,7 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         throw new Error("Coverage advisory fixture sequence changed")
       }
       const acceptedSequence = BigInt(acceptedSequenceValue)
-      const acceptedItemId = `p3-coverage-advisory-item-${value.suffix}`
+      const acceptedItemId = value.suffix
       const acceptedEventId = `p3-coverage-advisory-event-${value.suffix}`
       const acceptedOutboxId = `p3-coverage-advisory-outbox-${value.suffix}`
       const disposition = "started"
