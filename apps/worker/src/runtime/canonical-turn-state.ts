@@ -26,34 +26,24 @@ import { TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE } from "./turns/task-graph-deni
 import { prepareCanonicalTurnResumeState, resolveCanonicalTurnResumeScopes } from "./canonical-turn-resume-scope.js"
 import { rootChildSharedStepBudgetEnabled } from "./turns/turn-engine-root-step-reservations.js"
 export type CanonicalTurnState = {
-  readonly scope: TenantScope
-  readonly source?: TurnSource; readonly ordinaryObjectiveContextBinding?: true
-  readonly automationRunMode?: "scheduled" | "manual"
-  readonly goal: string
+  readonly scope: TenantScope; readonly source?: TurnSource; readonly ordinaryObjectiveContextBinding?: true
+  readonly automationRunMode?: "scheduled" | "manual"; readonly goal: string
   /** Original persisted Turn payload for canonical objective resolution only; never model context. */
-  readonly turnInput?: unknown
-  readonly modelProfileSnapshot: RepositoryJsonValue
-  readonly toolPolicySnapshot: unknown
-  readonly budgetSnapshot: unknown
-  readonly rootTaskId?: string
-  readonly rootInputId?: string
+  readonly turnInput?: unknown; readonly modelProfileSnapshot: RepositoryJsonValue; readonly toolPolicySnapshot: unknown
+  readonly budgetSnapshot: unknown; readonly rootTaskId?: string; readonly rootInputId?: string
   /** Exact server-owned supported intent restored from the Turn envelope. */
   readonly intent?: CanonicalTurnIntent
   /** Loaded Turns always provide this; optional for existing injected stateLoader fixtures. */
-  readonly contextSnapshotPinned?: boolean
-  readonly snapshot: StepContextSnapshot
+  readonly contextSnapshotPinned?: boolean; readonly snapshot: StepContextSnapshot
   /** Bounded server-owned TaskGraph projection; only an exact selected-job Turn may expose it to the model. */
   readonly selectedJobMemories?: readonly SelectedJobMemoryRecord[]
-  readonly steeringMarkers?: SteeringMarkerState
-  readonly pendingToolCalls?: readonly PersistedToolCallRecovery[]
+  readonly steeringMarkers?: SteeringMarkerState; readonly pendingToolCalls?: readonly PersistedToolCallRecovery[]
   /** Latest validated agenda receipt; audit state only, never model context. */
   readonly cognitiveAgendaReceipt?: CognitiveAgendaReceipt
   readonly resume?: TurnResumeState
   readonly recoveredWaitControl?: import("./turns/turn-execution-wait.js").RecoveredArchivedWaitControl
 }
-export type CanonicalTurnIntent = TurnIntent
-export const INTERACTIVE_DISCOVERY_INTENT: Extract<TurnIntent, { kind: "interactive_discovery_shortlist" }> = Object.freeze({ kind: "interactive_discovery_shortlist", version: 1 })
-type Row = Record<string, unknown>
+export type CanonicalTurnIntent = TurnIntent; type Row = Record<string, unknown>; export const INTERACTIVE_DISCOVERY_INTENT: Extract<TurnIntent, { kind: "interactive_discovery_shortlist" }> = Object.freeze({ kind: "interactive_discovery_shortlist", version: 1 })
 // The flat server-owned ObjectiveStart envelope does not carry a preparation or automation binding.
 function turnSource(value: unknown): TurnSource | undefined { return value === "user" || value === "automation" || value === "system" ? value : undefined }
 function automationRunMode(value: unknown): "scheduled" | "manual" | undefined { return value === "scheduled" || value === "manual" ? value : undefined }
@@ -64,31 +54,31 @@ function json(value: unknown): RepositoryJsonValue {
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).filter(([, child]) => child !== undefined).map(([key, child]) => [key, json(child)]))
   return null
 }
-function turnGoal(value: unknown): string {
-  const root = object(value), input = object(root.input), source = Object.keys(input).length > 0 ? input : root, goal = source.goal ?? source.content
+function turnGoal(value: unknown): string { const root = object(value), input = object(root.input), source = Object.keys(input).length > 0 ? input : root, goal = source.goal ?? source.content
   if (typeof goal !== "string" || !goal.trim()) throw new Error("turn_goal_missing")
   return goal.trim()
 }
 function turnIntent(value: unknown): CanonicalTurnIntent | undefined {
   const root = object(value), input = object(root.input), source = Object.keys(input).length > 0 ? input : root
   if (!Object.hasOwn(source, "intent")) return undefined
-  const intent = source.intent
-  if (!validate(TurnIntentSchema, intent)) throw new Error("turn_intent_invalid")
-  const parsed = intent as TurnIntent
-  if (parsed.kind === INTERACTIVE_DISCOVERY_INTENT.kind) return INTERACTIVE_DISCOVERY_INTENT
+  const intent = source.intent; if (!validate(TurnIntentSchema, intent)) throw new Error("turn_intent_invalid")
+  const parsed = intent as TurnIntent; if (parsed.kind === INTERACTIVE_DISCOVERY_INTENT.kind) return INTERACTIVE_DISCOVERY_INTENT
   if (parsed.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind) return OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT
   if (parsed.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind) return SELECTED_JOB_BATCH_PREPARATION_INTENT
   throw new Error("turn_intent_invalid")
 }
-export type CanonicalTurnStateLoadOptions = { readonly consumeWaitOutcomes?: boolean; readonly durableWaitControlReader?: import("./tools/coordination-types.js").DurableWaitControlReader; readonly onAgendaResumeRejected?: (reason: import("./turns/turn-committed-agenda-resume.js").CommittedAgendaResumeRejection) => void }
+export type CanonicalTurnStateLoadDiagnosticPhase = "turn_lock" | "turn_lease" | "root_steps" | "root_candidate" | "wait_consumption" | "turn_projection" | "context_snapshot" | "intent_projection" | "question_context" | "historical_advisories" | "archived_wait_control" | "resume_accounting" | "agenda_resume" | "commit" | "post_commit"
+export type CanonicalTurnStateLoadOptions = { readonly consumeWaitOutcomes?: boolean; readonly durableWaitControlReader?: import("./tools/coordination-types.js").DurableWaitControlReader; readonly onAgendaResumeRejected?: (reason: import("./turns/turn-committed-agenda-resume.js").CommittedAgendaResumeRejection) => void; readonly onTestDiagnosticPhase?: (phase: CanonicalTurnStateLoadDiagnosticPhase) => void }
 export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lease: TurnLease, now = new Date(), options: CanonicalTurnStateLoadOptions = {}): Promise<CanonicalTurnState> {
   const client = await pool.connect()
-  let committed = false, discard = false
+  let committed = false, discard = false, diagnosticPhase: CanonicalTurnStateLoadDiagnosticPhase = "turn_lock"
+  const reportFailurePhase = () => { try { options.onTestDiagnosticPhase?.(diagnosticPhase) } catch { /* test diagnostics must not affect recovery */ } }
   try {
     await client.query("BEGIN")
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", lease.userId])
     const scope = { userId: lease.userId } satisfies TenantScope
     const proofHint = await lockCandidateAgendaSession(client, lease, options.consumeWaitOutcomes === true)
+    diagnosticPhase = "turn_lock"
     const turnResult = await client.query<Row>(
       `SELECT "id", "sessionId", "userId", "source", "status", "leaseOwnerId", "leaseVersion", "leaseExpiresAt", "createdAt",
               "input", "rootTaskId", "contextSnapshotId", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "executionMode"
@@ -99,23 +89,28 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     )
     const turn = turnResult.rows[0]
     if (!turn) throw new Error("turn_not_owned")
+    diagnosticPhase = "turn_lease"
     if (options.consumeWaitOutcomes && !await isCanonicalTurnLeaseLiveAfterLock({ client, lease, now })) throw new Error("turn_not_owned")
     const persistedInput = object(turn.input)
     if (Object.hasOwn(persistedInput, "verifiedShortlistSelection")) {
       const intent = object(persistedInput.intent)
       if (!validate(TurnIntentSchema, intent) || intent.kind !== SELECTED_JOB_BATCH_PREPARATION_INTENT.kind || intent.version !== SELECTED_JOB_BATCH_PREPARATION_INTENT.version) throw new Error("turn_intent_invalid")
     }
+    diagnosticPhase = "root_steps"
     const stepsResult = await client.query<Row>(
       `SELECT "id", "taskId", "ordinal", "attempt", "status", "finishReason", "errorCode", "inputThroughSequence", "consumedInputIds", "inputTokens", "outputTokens", "estimatedCostUsd"
        FROM "agent_steps" WHERE "turnId" = $1 AND "sessionId" = $2 AND ("taskId" IS NULL OR "taskId" = $3)
        ORDER BY "ordinal" ASC, "attempt" ASC`, [lease.turnId, lease.sessionId, turn.rootTaskId],
     )
+    diagnosticPhase = "root_candidate"
     if (options.consumeWaitOutcomes && rootChildSharedStepBudgetEnabled() && typeof turn.rootTaskId === "string"
       && !await lockCanonicalRootBudgetWakeCandidateRoot({ client, lease,
         scope: { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: turn.rootTaskId }, steps: stepsResult.rows, now })) {
       throw new Error("root_budget_wait_candidate_root_invalid")
     }
+    diagnosticPhase = "wait_consumption"
     const consumedWaits = options.consumeWaitOutcomes ? await consumeDurableWaitOutcomes({ client, lease, turn, now }) : []
+    diagnosticPhase = "turn_projection"
     const itemsResult = await client.query<Row>(
       `SELECT "id", "stepId", "taskId", "type", "status", "revision", "content" FROM "agent_items" WHERE "turnId" = $1 AND "sessionId" = $2
        AND ("taskId" IS NULL OR "taskId" = $3) AND "type" IN ('tool_call', 'tool_result') ORDER BY "createdAt" ASC, "id" ASC`, [lease.turnId, lease.sessionId, turn.rootTaskId],
@@ -151,6 +146,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     let snapshot: StepContextSnapshot = { system: [{ id: "canonical-runtime", content: "Use only scoped, policy-approved tools and continue until the stated goal is verifiably complete." }], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] }
     let selectedJobMemories: readonly SelectedJobMemoryRecord[] | undefined
     let snapshotThroughSequence: bigint | null = null
+    diagnosticPhase = "context_snapshot"
     const restoredSnapshot = await loadCanonicalTurnSnapshot(client, {
       scope, sessionId: lease.sessionId, pinnedSnapshotId: turn.contextSnapshotId,
     })
@@ -159,6 +155,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       selectedJobMemories = restoredSnapshot.selectedJobMemories
       snapshotThroughSequence = restoredSnapshot.throughSequence
     }
+    diagnosticPhase = "intent_projection"
     const goal = turnGoal(turn.input), source = turnSource(turn.source), runMode = automationRunMode(object(turn.input).automationRunMode)
     const rootTaskId = typeof turn.rootTaskId === "string" ? turn.rootTaskId : null, steeringMarkers = restoreCanonicalSteeringMarkers(eventsResult.rows, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId })
     const restoredAgenda = readCanonicalAgendaReceipt(eventsResult.rows, lease, turn.rootTaskId), restored = restoreToolCallState(itemsResult.rows, eventsResult.rows)
@@ -176,18 +173,22 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
         if (right.sequence === null) return -1
         return left.sequence < right.sequence ? -1 : left.sequence > right.sequence ? 1 : left.id.localeCompare(right.id)
       })
+    diagnosticPhase = "question_context"
     snapshot = await recoverCanonicalTurnQuestionContext({ client, lease, rootTaskId, steps: stepsResult.rows,
       toolItems: itemsResult.rows, snapshot, snapshotThroughSequence, priorHistory: history, locationRenewalLease: lease, renewalScope: scope })
+    diagnosticPhase = "historical_advisories"
     snapshot = {
       ...snapshot,
       goal: { id: `turn-goal:${lease.turnId}`, content: goal },
       steerHistory: await hydrateNativeVerificationHistoricalAdvisories(client, { lease, currentTurnCreatedAt: turn.createdAt as Date, currentInput: turn.input, currentRootTaskId: rootTaskId, existingHistory: snapshot.steerHistory, additionalHistory: history }),
       toolObservations: mergeRevalidatedWaitProjections(snapshot.toolObservations, restoredNew, consumedWaits, seen),
     }
+    diagnosticPhase = "archived_wait_control"
     const recoveredWaitControl = rootTaskId ? await recoverCanonicalArchivedWaitControlForRoot({
       lease, rootTaskId, steps: stepsResult.rows, items: itemsResult.rows, events: eventsResult.rows, observations: snapshot.toolObservations, snapshot,
       reader: options.durableWaitControlReader, now,
     }) : undefined
+    diagnosticPhase = "resume_accounting"
     const last = stepsResult.rows[stepsResult.rows.length - 1], persistedIntent = object(persistedInput.intent)
     const resumeScopes = resolveCanonicalTurnResumeScopes({ source, executionMode: turn.executionMode, turnInput: persistedInput,
       rootTaskId, lease, now, consumeWaitOutcomes: options.consumeWaitOutcomes === true,
@@ -198,6 +199,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     const retiredSuccessor = ordinaryObjective ? await prepareRetiredStartedSuccessorCandidate({ client,
       owner: executionOwnerFence({ kind: "turn", taskId: ordinaryObjective.rootTaskId, lease }), ordinaryObjective, proofHint,
       steps: stepsResult.rows, events: eventsResult.rows, receipt: restoredAgenda, nextOrdinal: baseResume?.nextOrdinal }) : null
+    diagnosticPhase = "agenda_resume"
     const agendaScope = await validateCanonicalAgendaResumeFence({ client, receipt: restoredAgenda,
       steps: stepsResult.rows, events: eventsResult.rows, ordinaryObjective, rootBudgetWaitScope, rootBudgetWaitResume,
       retiredStartedSuccessor: !!retiredSuccessor })
@@ -225,10 +227,12 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
       ...(selectedJobMemories ? { selectedJobMemories } : {}),
     }
     discard = !!staged || !!retired || !!retiredSuccessor
+    diagnosticPhase = "commit"
     const commitResult = await client.query("COMMIT")
     if ((staged || retired || retiredSuccessor) && commitResult.command !== "COMMIT") throw new Error("committed_agenda_commit_unconfirmed")
     discard = false
     committed = true
+    diagnosticPhase = "post_commit"
     staged?.afterCommit()
     retired?.afterCommit()
     retiredSuccessor?.afterCommit()
@@ -239,6 +243,7 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     }
     return result
   } catch (error: unknown) {
+    reportFailurePhase()
     if (!committed) await client.query("ROLLBACK").catch(() => undefined)
     throw error
   } finally { client.release(discard ? true : undefined) }

@@ -310,6 +310,15 @@ function safeRootWaitStateLoadFailure(output: readonly string[]): string {
     ? `${category}/${name}` : "unavailable"
 }
 
+const SAFE_ROOT_STATE_LOAD_PHASES = new Set(["turn_lock", "turn_lease", "root_steps", "root_candidate", "wait_consumption", "turn_projection", "context_snapshot",
+  "intent_projection", "question_context", "historical_advisories", "archived_wait_control", "resume_accounting", "agenda_resume", "commit", "post_commit"])
+function safeRootWaitStateLoadPhase(output: readonly string[]): string {
+  const marker = output.filter(line => line.startsWith("ROOT_WAIT_STATE_LOAD_PHASE ")).at(-1)
+  if (!marker) return "none"
+  const phase = /^ROOT_WAIT_STATE_LOAD_PHASE ([a-z_]+)$/.exec(marker)?.[1]
+  return phase && SAFE_ROOT_STATE_LOAD_PHASES.has(phase) ? phase : "unavailable"
+}
+
 const SAFE_ROOT_STATE_QUERY_PHASES = new Set(["client_release", "session", "turn", "steps", "root_candidate", "root_wait", "root_binding", "waits", "items",
   "events", "inputs", "snapshot", "transaction", "session_config", "advisory_lock", "unavailable"])
 function safeRootWaitStateQueryTrace(output: readonly string[]): string {
@@ -352,10 +361,12 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const resumeGateStages = safeRootBudgetWaitResumeGateStages(child.errors)
   const postProofStages = safeRootWaitPostProofStages(child.output), postProofFailure = safeRootWaitPostProofFailure(child.output)
   const stateLoadFailure = safeRootWaitStateLoadFailure(child.output)
+  const stateLoadPhase = safeRootWaitStateLoadPhase(child.output)
   const stateQueryTrace = safeRootWaitStateQueryTrace(child.output)
   return `${base}${resumeGateStages === "none" ? "" : `; resumeGateStages=${resumeGateStages}`}`
     + (postProofStages === "none" && postProofFailure === "none" ? "" : `; postProofStages=${postProofStages}; postProofFailure=${postProofFailure}`)
     + (stateLoadFailure === "none" ? "" : `; stateLoadFailure=${stateLoadFailure}`)
+    + (stateLoadPhase === "none" ? "" : `; stateLoadPhase=${stateLoadPhase}`)
     + (stateQueryTrace === "none" ? "" : `; stateQueryTrace=${stateQueryTrace}`)
 }
 
@@ -1103,6 +1114,11 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(allowedStateLoadFailure).toContain("stateLoadFailure=root_terminal/turn_engine_error")
     const databaseStateLoadFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_FAILURE database_lock_unavailable error"], errors: [] })
     expect(databaseStateLoadFailure).toContain("stateLoadFailure=database_lock_unavailable/error")
+    const stateLoadPhase = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_PHASE wait_consumption"], errors: [] })
+    expect(stateLoadPhase).toContain("stateLoadPhase=wait_consumption")
+    const unknownStateLoadPhase = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_PHASE private-phase-id"], errors: [] })
+    expect(unknownStateLoadPhase).toContain("stateLoadPhase=unavailable")
+    expect(unknownStateLoadPhase).not.toContain("private-phase-id")
     expect(rootBudgetPlanFailureCategory(new Error("root_child_step_reservation_history_invalid"))).toBe("reservation_history")
     expect(rootBudgetPlanFailureCategory(Object.assign(new Error("private message"), { code: "task_graph_continuation_budget_required" })))
       .toBe("continuation_budget")

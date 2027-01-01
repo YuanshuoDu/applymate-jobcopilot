@@ -223,7 +223,8 @@ async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bo
           }
           resumeStage("state_load_entered")
           try {
-            const state = await baseStateLoader(observedPool, lease, now, options)
+            const stateLoadOptions = { ...(options ?? {}), ...(resumeDiagnostics ? { onTestDiagnosticPhase: phase => say(`ROOT_WAIT_STATE_LOAD_PHASE ${phase}`) } : {}) }
+            const state = await baseStateLoader(observedPool, lease, now, stateLoadOptions)
             resumeStage("state_load_returned")
             if (mode === "worker-three" && process.env.ROOT_WAIT_CANDIDATE_RECOVERY_BARRIER === "1") {
               say("ROOT_WAIT_CANDIDATE_STATE_READY")

@@ -281,6 +281,14 @@ function nativeHistoryControl(goal = "Find jobs", requirement = "Use verified jo
 }
 
 describe("loadCanonicalTurnState", () => {
+  it("reports a fixed test-only failure phase without changing the loader error", async () => {
+    const observed: string[] = [], fake = pool({})
+    await expect(loadCanonicalTurnState(fake, lease, new Date("2026-09-09T12:00:00.000Z"), {
+      onTestDiagnosticPhase: phase => { observed.push(phase); throw new Error("private diagnostic failure") },
+    })).rejects.toThrow("turn_not_owned")
+    expect(observed).toEqual(["turn_lock"])
+  })
+
   it("rechecks the Turn lease at statement time after acquiring its row lock only when Wait outcomes may be consumed", async () => {
     const expired = pool({ turn: { input: { goal: "Continue" }, rootTaskId: null, contextSnapshotId: null,
       modelProfileSnapshot: {}, toolPolicySnapshot: {}, budgetSnapshot: {} }, liveTurnRows: [{ id: "turn-1", leaseLive: false }] })
