@@ -240,7 +240,7 @@ const SAFE_ROOT_WAIT_POST_PROOF_FAILURES = new Set([
   "turn_not_owned", "lease_lost", "lease_not_available",
   "wait_ambiguous", "wait_invalid", "step_start_missing", "candidate_input", "candidate_identity", "candidate_wait", "candidate_step",
   "candidate_consumed", "candidate_ordinal", "candidate_insert", "candidate_outcome", "candidate_cause", "remaining_steps",
-  "context_invalid", "binding_scope", "candidate_fence", "binding_outcome", "context_mismatch", "binding_replay", "binding_consumed",
+  "context_invalid", "binding_scope", "candidate_fence", "candidate_root", "binding_outcome", "context_mismatch", "binding_replay", "binding_consumed",
   "binding_insert", "consume_conflict", "wait_step_complete", "candidate_start", "step_intent", "session_fenced", "step_corrupt",
   "wait_stopped", "deadline_scope", "deadline_invalid", "target_deadline", "target_limit", "step_replay", "step_ordinal", "cause_missing",
   "step_insert", "manifest_invalid", "wait_insert", "terminal_projection", "terminal_step_insert", "terminal_step_start",
@@ -1072,9 +1072,11 @@ describe("Root budget disposable queue pause ownership", () => {
   it("maps unknown process errors and output to bounded placeholders", () => {
     const safeErrors = new Map([
       ["root_budget_wait_candidate_fence_invalid", "candidate_fence"],
+      ["root_budget_wait_candidate_root_invalid", "candidate_root"],
       ["root_task_lease_snapshot_invalid", "root_lease_snapshot"],
     ])
     expect(rootBudgetWaitResumeFailureCategory(new Error("root_budget_wait_candidate_fence_invalid"), safeErrors)).toBe("candidate_fence")
+    expect(rootBudgetWaitResumeFailureCategory(new Error("root_budget_wait_candidate_root_invalid"), safeErrors)).toBe("candidate_root")
     expect(rootBudgetWaitResumeFailureCategory(new Error("root_task_lease_snapshot_invalid"), safeErrors)).toBe("root_lease_snapshot")
     expect(rootBudgetWaitResumeFailureCategory(Object.assign(new Error("private database text"), { code: "55P03" }), safeErrors))
       .toBe("database_lock_unavailable")
