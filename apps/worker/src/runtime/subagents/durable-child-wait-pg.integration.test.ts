@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url"
 import { Queue, Worker } from "bullmq"
 import { Pool, type PoolClient } from "pg"
 import { Redis } from "ioredis"
+import type { HarnessModelRequest, ModelAdapter } from "@jobcopilot/agent-model"
 import { canonicalJson } from "@jobcopilot/shared"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { AgentTreeManager } from "./manager.js"
@@ -52,9 +53,14 @@ import { historicalSourceStepCallChainDiagnosticSql } from "./pg-store-expiry-hi
 import { CHILD_WAIT_STEP_TOOL_CHAIN_EXCEPTION_SQL } from "./pg-store-expiry-step-completion-proof.js"
 import { MAX_STEP_CHAIN_EVENTS, MAX_STEP_TOOL_CALLS, readCanonicalWaitStepToolChain } from "./pg-store-expiry-step-tool-chain-proof.js"
 import { safeSubagentWaitJson } from "./subagent-wait-structural-ids.js"
+import { createProductionChildExecutor } from "./production-child-runtime.js"
+import { SCOUT_JOB_SOURCE_PROOF_SCHEMA, jobSourceMaterialDigest } from "../tools/job-source-proof.js"
+import { ROLE_RESULT_SCHEMA } from "./role-results.js"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const FINAL_MARKER = "parent-resumed-from-durable-child-result"
+const SPONSORSHIP_PRIVATE_FIELDS = ["binding", "bindingDigest", "materialDigest", "descriptionExcerpt", "descriptionExcerptStartByte",
+  "sourceContext", "sourceReceipt", "sourceReceiptDigest", "reviewProof", "roleDigest", "targetCountryCode", "claimDigest", "citationDigest", "claim", "citation"] as const
 const PHONE_SHAPED_WAIT_TOOL_CALL_ID = "child-wait-call:415-555-0134"
 const SOURCE_WAIT_SECRET_IDEMPOTENCY_KEY = (taskId: string) => `api_key=source-wait-secret-${taskId}-attempt-1`
 const HIGH_PRECISION_WAIT_MODEL_COST_USD = 0.123456789
@@ -62,7 +68,7 @@ const LOOP_FIXTURE_MODEL_PROFILE_SNAPSHOT = {
   provider: "fixture", model: "durable-child-wait-fixture", nativeTools: true, structuredOutput: true,
   streaming: true, continuationCursor: false, supportsParallelTools: true, supportsStreamingToolArgs: true,
   supportsReasoningSummary: true, supportsResponseContinuation: false, supportsProviderConversation: false,
-  supportsBackgroundResponse: false, maxContextTokens: null, maxOutputTokens: null, costClass: "low",
+  supportsBackgroundResponse: false, maxContextTokens: null, maxOutputTokens: null, costClass: "low" as const,
 }
 const REISSUED_WAIT_TOOL_CALL_PREFIX = "child-wait-reissue:"
 const TARGET_RESULT_TEXT = "durable-child-result-after-process-restart; phone +1 (415) 555-0134; email child-wait@example.invalid"
@@ -504,6 +510,7 @@ function expectSqlBindings(sql: string, parameterCount: number): void {
 }
 type FixtureIds = { userId: string; sessionId: string; turnId: string; rootTaskId: string; waiterTaskId: string; targetTaskId: string;
   secondTargetTaskId?: string; waitScopedClaimCallIds?: boolean;
+  sponsorshipWitness?: boolean; sponsorshipJobId?: string; sponsorshipListingSentinel?: string;
   holdFinalWorkerForStaleDispatch?: boolean;
   finalText?: string; loopCallPrefix?: string; recoveryTargetPageRank?: number; recoveryCandidateCount?: number;
   recoveryFixtureBlockerCount?: number; recoveryCandidateObservedAt?: string;
@@ -3448,7 +3455,7 @@ async function expectMalformedClaimOutcomeRejected(
 
 async function seedFixedWaitTarget(pool: Pool, input: {
   userId: string; sessionId: string; turnId: string; rootTaskId: string; parentTaskId: string;
-  policy: ReturnType<typeof defaultSubagentPolicy>; id?: string;
+  policy: ReturnType<typeof defaultSubagentPolicy>; id?: string; taskType?: "research" | "job_discovery";
 }): Promise<string> {
   assertRestartActive()
   const client = await pool.connect()
@@ -3483,9 +3490,10 @@ async function seedFixedWaitTarget(pool: Pool, input: {
     const id = input.id ?? `subagent-${randomUUID()}`
     const inserted = await client.query<{ id: string }>(INSERT_TASK + " RETURNING \"id\"", [
       id, parent.sessionId, parent.turnId, parent.rootTaskId, input.parentTaskId,
-      parent.path.replace(/\/$/, "") + "/" + id, depth, "scout", "research",
+      parent.path.replace(/\/$/, "") + "/" + id, depth, "scout", input.taskType ?? "research",
       "produce a direct-child result", json([], []), json([], []), json(inheritedActions, []),
-      json({}, {}), json({}, {}), json(parent.modelProfileSnapshot ?? {}, {}, "model_profile"),
+      json({}, {}), json(input.taskType === "job_discovery" ? { schemaVersion: ROLE_RESULT_SCHEMA, role: "scout" } : {}, {}),
+      json(parent.modelProfileSnapshot ?? {}, {}, "model_profile"),
       json(asObject(parent.toolPolicySnapshot), {}, "tool_policy"), json({ subagentPolicy: input.policy }, {}, "budget"),
       input.policy.maxAttempts, false,
     ])
@@ -3512,22 +3520,94 @@ async function seedLoopWaitScenario(pool: Pool, taskStore: PgSubagentTaskStore, 
     VALUES ($1, $2, $3, 'in_progress', 'system', '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, CURRENT_TIMESTAMP)`,
   [ids.turnId, ids.sessionId, ids.userId])
   const root = await taskStore.create({ userId: ids.userId, sessionId: ids.sessionId, turnId: ids.turnId,
-    role: "orchestrator", taskType: "root", goal: "real child wait loop fixture", allowedActions: ["wait_subagents"], policy })
+    role: "orchestrator", taskType: "root", goal: "real child wait loop fixture",
+    allowedActions: ids.sponsorshipWitness ? ["wait_subagents", "jobs.get"] : ["wait_subagents"], policy })
   ids.rootTaskId = root.id
   await pool.query(`UPDATE "agent_turns" SET "rootTaskId" = $2 WHERE "id" = $1 AND "sessionId" = $3`, [ids.turnId, root.id, ids.sessionId])
   const activated = await pool.query(`UPDATE "sub_agent_tasks" SET "status" = 'running' WHERE "id" = $1 AND "sessionId" = $2 RETURNING "id"`,
     [root.id, ids.sessionId])
   if (activated.rowCount !== 1) throw new Error("Loop fixture root activation failed")
   const waiter = await taskStore.create({ userId: ids.userId, sessionId: ids.sessionId, turnId: ids.turnId, parentTaskId: root.id,
-    role: "analyst", taskType: "research", goal: "wait for one direct child", allowedActions: ["wait_subagents"], policy })
+    role: "analyst", taskType: "research", goal: "wait for one direct child",
+    allowedActions: ids.sponsorshipWitness ? ["wait_subagents", "jobs.get"] : ["wait_subagents"], policy })
   ids.waiterTaskId = waiter.id
   ids.targetTaskId = await seedFixedWaitTarget(pool, { userId: ids.userId, sessionId: ids.sessionId, turnId: ids.turnId,
-    rootTaskId: root.id, parentTaskId: waiter.id, policy })
+    rootTaskId: root.id, parentTaskId: waiter.id, policy, taskType: ids.sponsorshipWitness ? "job_discovery" : "research" })
   const payload = { taskId: waiter.id, sessionId: ids.sessionId, rootTaskId: root.id, ownerId: `loop-fixture-${suffix}` }
   await pool.query(`INSERT INTO "agent_outbox" ("id", "topic", "aggregateId", "idempotencyKey", "payload")
     VALUES ($1, 'agent.subagent.dispatch', $2, $3, $4::jsonb)`, [
     `durable-child-wait-loop-dispatch-${suffix}`, ids.sessionId, `subagent-dispatch:${waiter.id}`, JSON.stringify(payload),
   ])
+}
+
+type SponsorshipWaitWitnessSummary = Readonly<{
+  oneCompletedScout: boolean
+  oneStructuredCandidate: boolean
+  oneBoundEvidence: boolean
+  frameCount: number
+  frameKeysClosed: boolean
+  observationKeysClosed: boolean
+  frameJobMatches: boolean
+  publicSchemaMatches: boolean
+  publicStatus: string
+  publicReason: string
+  sourceRefMatches: boolean
+  guidanceMatches: boolean
+  privateFieldsAbsent: boolean
+  listingTextAbsent: boolean
+}>
+
+function recordValue(value: unknown): Record<string, unknown> | null {
+  if (typeof value === "string") {
+    try { return recordValue(JSON.parse(value) as unknown) } catch { return null }
+  }
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
+}
+
+function sponsorshipWaitWitnessSummary(value: unknown, targetTaskId: string, jobId: string,
+  listingSentinel: string): SponsorshipWaitWitnessSummary {
+  const outer = recordValue(value), outcome = recordValue(outer?.outcome) ?? outer
+  const tasks = Array.isArray(outcome?.tasks) ? outcome.tasks.map(recordValue)
+    .filter((task): task is Record<string, unknown> => task !== null) : []
+  const matches = tasks.filter(task => task.taskId === targetTaskId)
+  const target = matches.length === 1 ? matches[0] : undefined
+  const result = recordValue(target?.result), structured = recordValue(result?.structuredResult)
+  const candidates = Array.isArray(structured?.candidates) ? structured.candidates.map(recordValue)
+    .filter((candidate): candidate is Record<string, unknown> => candidate !== null) : []
+  const candidate = candidates.length === 1 ? candidates[0] : undefined
+  const evidence = Array.isArray(structured?.evidence) ? structured.evidence.map(recordValue)
+    .filter((item): item is Record<string, unknown> => item !== null) : []
+  const evidenceId = Array.isArray(candidate?.evidenceIds) && candidate.evidenceIds.length === 1
+    ? candidate.evidenceIds[0] : undefined
+  const boundEvidence = typeof evidenceId === "string" && evidence.length === 1 && evidence[0]?.id === evidenceId
+    && evidence[0]?.kind === "job" && evidence[0]?.ref === jobId && evidence[0]?.source === "greenhouse"
+  const frames = Array.isArray(result?.sponsorshipObservations) ? result.sponsorshipObservations.map(recordValue)
+    .filter((frame): frame is Record<string, unknown> => frame !== null) : []
+  const frame = frames.length === 1 ? frames[0] : undefined
+  const observation = recordValue(frame?.observation)
+  const serialized = JSON.stringify(value) ?? ""
+  const privateFieldsAbsent = SPONSORSHIP_PRIVATE_FIELDS.every(field => !serialized.includes(`"${field}"`))
+  return {
+    oneCompletedScout: matches.length === 1 && target?.status === "completed" && target.role === "scout",
+    oneStructuredCandidate: structured?.schemaVersion === "agent-harness.v2.subagent.result" && structured.role === "scout"
+      && structured.status === "completed" && candidates.length === 1 && candidate?.jobId === jobId
+      && candidate.source === "greenhouse" && candidate.url === `https://jobs.example.invalid/${jobId}`,
+    oneBoundEvidence: boundEvidence,
+    frameCount: Math.min(frames.length, 51),
+    frameKeysClosed: !!frame && Object.keys(frame).sort().join(",") === "guidance,jobId,observation,sourceRef",
+    observationKeysClosed: !!observation && Object.keys(observation).sort().join(",") === "reason,schemaVersion,status",
+    frameJobMatches: frame?.jobId === jobId,
+    publicSchemaMatches: observation?.schemaVersion === "agent-harness.v2.job-sponsorship-observation-public.v1",
+    publicStatus: typeof observation?.status === "string" && ["not_checked", "unavailable", "inconclusive", "explicit"].includes(observation.status)
+      ? observation.status : "other",
+    publicReason: typeof observation?.reason === "string" && ["not_performed", "read_failed", "source_missing", "invalid_receipt",
+      "duplicate_receipt", "source_drift", "wrong_job", "interpretation_unverified", "claim_unverified", "citation_unverified"].includes(observation.reason)
+      ? observation.reason : "other",
+    sourceRefMatches: frame?.sourceRef === "saved_job_listing",
+    guidanceMatches: frame?.guidance === "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source.",
+    privateFieldsAbsent,
+    listingTextAbsent: !serialized.includes(listingSentinel),
+  }
 }
 
 async function finishLoopWaitTarget(pool: Pool, taskStore: PgSubagentTaskStore, ids: FixtureIds,
@@ -5933,6 +6013,351 @@ withServices("durable child wait across PostgreSQL/Redis Worker process restart"
       if (originalRedisUrl === undefined) delete process.env.REDIS_URL
       else process.env.REDIS_URL = originalRedisUrl
       try { await pool.query(`DELETE FROM "agent_sessions" WHERE "id" = $1`, [ids.sessionId]) } catch { /* preserve the original failure */ }
+      try { await pool.query(`DELETE FROM "User" WHERE "id" = $1`, [ids.userId]) } catch { /* preserve the original failure */ }
+      await queueRedis.quit().catch(() => queueRedis.disconnect())
+    }
+  }, 180_000)
+
+  restartCase("rehydrates a current nested Scout sponsorship status from a consumed wait after process loss", async () => {
+    const suffix = randomUUID()
+    const jobId = `c${suffix.replace(/-/g, "").slice(0, 24)}`
+    const listingSentinel = "fixture-private-listing-material-nested-scout-1420"
+    const ids: FixtureIds = {
+      userId: `durable-child-wait-scout-user-${suffix}`,
+      sessionId: `durable-child-wait-scout-session-${suffix}`,
+      turnId: `durable-child-wait-scout-turn-${suffix}`,
+      rootTaskId: "", waiterTaskId: "", targetTaskId: "",
+      sponsorshipWitness: true, sponsorshipJobId: jobId, sponsorshipListingSentinel: listingSentinel,
+      loopCallPrefix: `scout-wait-call-${suffix}`, finalText: FINAL_MARKER,
+    }
+    const queueName = `agent-child-wait-scout-${suffix}`
+    const queueRedis = new Redis(redisUrl!, { maxRetriesPerRequest: null })
+    const queue = new Queue(queueName, { connection: queueRedis, skipVersionCheck: true })
+    const policy = { ...defaultSubagentPolicy(), maxAttempts: 1 }
+    const taskStore = new PgSubagentTaskStore(pool, 30_000)
+    let workerA: WorkerProcess | undefined
+    let workerB: WorkerProcess | undefined
+    let workerC: WorkerProcess | undefined
+    const originalRedisUrl = process.env.REDIS_URL
+    let closeSharedRedisConnections: (() => Promise<void>) | undefined
+
+    try {
+      await queue.waitUntilReady()
+      process.env.REDIS_URL = redisUrl!
+      const redisRuntime = await import("../../redis.js")
+      closeSharedRedisConnections = redisRuntime.closeSharedRedisConnections
+      const { dispatchPendingSubagentOutbox } = await import("../../queue/subagent-queue.js")
+      await seedLoopWaitScenario(pool, taskStore, ids, suffix, policy)
+      await pool.query(`INSERT INTO "Job" ("id", "userId", "company", "role", "location", "status", "url", "description", "source", "updatedAt")
+        VALUES ($1, $2, 'Nested Scout Fixture', 'Software Engineer', 'Dublin', 'saved', $3, $4, 'greenhouse', CURRENT_TIMESTAMP)`,
+      [jobId, ids.userId, `https://jobs.example.invalid/${jobId}`, listingSentinel])
+
+      workerA = launchWorker("worker-a-prior-tool", queueName, ids)
+      await waitForMarker(workerA, "WORKER_A_READY")
+      await expect(dispatchPendingSubagentOutbox(pool as never, queue, 50, ids.sessionId)).resolves.toBe(1)
+      await waitForMarker(workerA, "WORKER_A_WAITING")
+      expect(workerResultStatus(workerA, "WORKER_A_WAITING")).toBe("waiting")
+      await expectCompletedSourceWaitLifecycle(pool, ids, true)
+      expect(await workerA.exited).toMatchObject({ code: 0, signal: null })
+
+      const childOwnerId = `nested-scout-source-read-${suffix}`
+      const childController = new AbortController()
+      const claimNow = new Date()
+      const claimedChild = await taskStore.claim({ taskId: ids.targetTaskId, sessionId: ids.sessionId,
+        ownerId: childOwnerId, policy, now: claimNow })
+      const leaseExpiresAt = claimedChild?.leaseExpiresAt
+      const expectedOutputSchema = asObject(claimedChild?.expectedOutputSchema)
+      if (!claimedChild || claimedChild.id !== ids.targetTaskId || claimedChild.userId !== ids.userId
+        || claimedChild.sessionId !== ids.sessionId || claimedChild.turnId !== ids.turnId
+        || claimedChild.rootTaskId !== ids.rootTaskId || claimedChild.parentTaskId !== ids.waiterTaskId
+        || claimedChild.role !== "scout" || claimedChild.taskType !== "job_discovery" || claimedChild.status !== "running"
+        || claimedChild.attemptCount !== 1 || claimedChild.interruptRequestedAt !== null
+        || claimedChild.leaseOwner !== childOwnerId || !leaseExpiresAt || leaseExpiresAt.getTime() <= claimNow.getTime()
+        || Object.keys(expectedOutputSchema).sort().join(",") !== "role,schemaVersion"
+        || expectedOutputSchema.schemaVersion !== ROLE_RESULT_SCHEMA || expectedOutputSchema.role !== "scout"
+        || !actionList(claimedChild.allowedActions).includes("jobs.get")) {
+        childController.abort()
+        throw new Error("Nested Scout lease was unavailable")
+      }
+      const childLease: SubagentLease = { ...claimedChild, ownerId: childOwnerId, leaseExpiresAt, signal: childController.signal }
+      const childTurnStore = createPgTurnEngineStore(pool, undefined, { enableJobSourceProofWrites: true })
+      const toolCallId = `nested-scout-jobs-get-${suffix}`
+      let modelRound = 0
+      let sourceReadObserved = false
+      const childExecutor = createProductionChildExecutor({
+        pool, turnStore: childTurnStore,
+        authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
+          settle: async () => undefined, settleUnknown: async () => undefined }),
+        modelRuntimeFactory: () => {
+          const adapter: ModelAdapter = {
+            id: "nested-scout-source-read-fixture",
+            profile: LOOP_FIXTURE_MODEL_PROFILE_SNAPSHOT,
+            async *stream(request: HarnessModelRequest) {
+              modelRound += 1
+              yield { type: "usage", inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0, provider: "fixture", model: "durable-child-wait-fixture" }
+              if (modelRound === 1) {
+                if (!request.tools.some(tool => asObject(tool).name === "jobs.get")) throw new Error("Nested Scout did not receive canonical jobs.get")
+                yield { type: "tool_call_completed", callId: toolCallId, name: "jobs.get", arguments: { jobId } }
+                yield { type: "completed", finishReason: "tool_calls" }
+                return
+              }
+              let callCount = 0
+              let resultCount = 0
+              let readMatchesCurrentMaterial = false
+              for (const message of request.messages) for (const part of message.content) {
+                if (message.role === "assistant" && part.type === "tool_use" && part.id === toolCallId
+                  && part.name === "jobs.get" && canonicalJson(part.input) === canonicalJson({ jobId })) callCount += 1
+                if (part.type !== "tool_result" || part.toolUseId !== toolCallId) continue
+                resultCount += 1
+                if (part.isError === true || typeof part.content !== "string") continue
+                const envelope = recordValue(part.content)
+                const job = recordValue(envelope?.job)
+                readMatchesCurrentMaterial = job?.id === jobId && job.source === "greenhouse"
+                  && job.url === `https://jobs.example.invalid/${jobId}` && job.description === listingSentinel
+              }
+              if (modelRound !== 2 || callCount !== 1 || resultCount !== 1 || !readMatchesCurrentMaterial) {
+                throw new Error("Nested Scout did not receive the exact canonical jobs.get receipt")
+              }
+              sourceReadObserved = true
+              const evidenceId = `read:job:${jobId}`
+              const structured = {
+                schemaVersion: "agent-harness.v2.subagent.result", role: "scout", status: "completed",
+                candidates: [{ jobId, source: "greenhouse", url: `https://jobs.example.invalid/${jobId}`, evidenceIds: [evidenceId] }],
+                evidence: [{ id: evidenceId, kind: "job", ref: jobId, source: "greenhouse" }],
+                summary: "Returned a current owner-scoped job candidate",
+              }
+              yield { type: "text_delta", text: JSON.stringify(structured) }
+              yield { type: "completed", finishReason: "stop" }
+            },
+          }
+          return adapter
+        },
+      })
+      try {
+        let childExecution: Awaited<ReturnType<typeof childExecutor>>
+        try { childExecution = await childExecutor({ lease: childLease }) }
+        catch { throw new Error("Nested Scout production execution failed") }
+        if (childExecution.status !== "completed" || !childExecution.result || !sourceReadObserved) {
+          throw new Error("Nested Scout did not persist its completed structured source result")
+        }
+        const childFinished = await taskStore.finish({ taskId: childLease.id, sessionId: childLease.sessionId,
+          ownerId: childLease.ownerId, attemptCount: childLease.attemptCount, status: "completed",
+          result: childExecution.result, now: new Date() })
+        if (childFinished !== "completed") throw new Error("Nested Scout result did not complete under its lease")
+      } finally { childController.abort() }
+
+      const sourceJob = await pool.query<Record<string, unknown>>(`SELECT "id", "company", "description", "keywords", "location", "role",
+          "salary", "score", "source", "status", "url" FROM "Job" WHERE "id" = $1 AND "userId" = $2`, [jobId, ids.userId])
+      const materialDigest = sourceJob.rows.length === 1 ? jobSourceMaterialDigest(sourceJob.rows[0]) : null
+      const sourceReceipts = await pool.query<{ callCount: number; resultCount: number; startEventCount: number; resultEventCount: number }>(`
+        WITH calls AS (
+          SELECT call."id", call."stepId", call."content"->>'toolCallId' AS "toolCallId"
+          FROM "agent_items" AS call
+          JOIN "sub_agent_tasks" AS task ON task."id" = call."taskId" AND task."sessionId" = call."sessionId" AND task."turnId" = call."turnId"
+          JOIN "agent_sessions" AS session ON session."id" = task."sessionId" AND session."userId" = $6
+          JOIN "agent_turns" AS turn ON turn."id" = task."turnId" AND turn."sessionId" = task."sessionId"
+            AND turn."userId" = session."userId" AND turn."rootTaskId" = task."rootTaskId"
+          JOIN "agent_steps" AS step ON step."id" = call."stepId" AND step."sessionId" = call."sessionId"
+            AND step."turnId" = call."turnId" AND step."taskId" = call."taskId" AND step."attempt" = $4
+          WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3 AND task."rootTaskId" = $7
+            AND call."type" = 'tool_call' AND call."status" = 'completed' AND call."content"->>'toolName' = 'jobs.get'
+            AND call."content"->>'toolVersion' = '1' AND call."content"->'input'->>'jobId' = $5
+            AND call."content"->>'toolCallId' = $8
+        ), results AS (
+          SELECT result."id", result."content"->>'toolCallId' AS "toolCallId"
+          FROM "agent_items" AS result JOIN calls ON result."sessionId" = $1 AND result."turnId" = $2 AND result."taskId" = $3
+            AND result."stepId" = calls."stepId" AND result."type" = 'tool_result' AND result."status" = 'completed'
+            AND result."content"->>'toolCallId' = calls."toolCallId"
+        )
+        SELECT (SELECT COUNT(*)::int FROM calls) AS "callCount",
+          (SELECT COUNT(*)::int FROM results) AS "resultCount",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event JOIN calls ON event."sessionId" = $1 AND event."turnId" = $2
+            AND event."taskId" = $3 AND event."itemId" = calls."id" AND event."correlationId" = calls."toolCallId"
+            AND event."type" = 'tool_call.started') AS "startEventCount",
+          (SELECT COUNT(*)::int FROM "agent_events" AS event JOIN results ON event."sessionId" = $1 AND event."turnId" = $2
+            AND event."taskId" = $3 AND event."itemId" = results."id" AND event."correlationId" = results."id"
+            AND event."type" = 'item.completed') AS "resultEventCount"`,
+      [ids.sessionId, ids.turnId, ids.targetTaskId, childLease.attemptCount, jobId, ids.userId, ids.rootTaskId, toolCallId])
+      const readCurrentSourceProofs = (currentMaterialDigest: string | null) => pool.query<{ proofCount: number; currentProofCount: number }>(`
+        SELECT COUNT(*)::int AS "proofCount",
+          COUNT(*) FILTER (WHERE proof."proofSchemaVersion" = $9 AND proof."jobId" = $7 AND proof."materialDigest" = $8
+            AND EXISTS (SELECT 1 FROM "agent_steps" AS step
+              JOIN "agent_items" AS call ON call."sessionId" = step."sessionId" AND call."turnId" = step."turnId"
+                AND call."taskId" = step."taskId" AND call."stepId" = step."id" AND call."type" = 'tool_call'
+                AND call."status" = 'completed' AND call."content"->>'toolName' = 'jobs.get'
+                AND call."content"->>'toolVersion' = '1' AND call."content"->'input'->>'jobId' = proof."jobId"
+                AND call."content"->>'toolCallId' = proof."toolCallId"
+              JOIN "agent_items" AS result ON result."id" = proof."resultItemId" AND result."sessionId" = proof."sessionId"
+                AND result."turnId" = proof."turnId" AND result."taskId" = proof."taskId" AND result."stepId" = step."id"
+                AND result."type" = 'tool_result' AND result."status" = 'completed' AND result."revision" = proof."resultItemRevision"
+                AND result."content"->>'toolCallId' = proof."toolCallId"
+              WHERE step."id" = proof."stepId" AND step."sessionId" = proof."sessionId" AND step."turnId" = proof."turnId"
+                AND step."taskId" = proof."taskId" AND step."attempt" = proof."attemptCount"))::int AS "currentProofCount"
+        FROM "agent_tool_source_proofs" AS proof
+        WHERE proof."userId" = $1 AND proof."sessionId" = $2 AND proof."turnId" = $3 AND proof."rootTaskId" = $4
+          AND proof."taskId" = $5 AND proof."attemptCount" = $6 AND proof."toolCallId" = $10`,
+      [ids.userId, ids.sessionId, ids.turnId, ids.rootTaskId, ids.targetTaskId, childLease.attemptCount, jobId,
+        currentMaterialDigest ?? "", SCOUT_JOB_SOURCE_PROOF_SCHEMA, toolCallId])
+      const sourceProofs = await readCurrentSourceProofs(materialDigest)
+      expect(materialDigest !== null).toBe(true)
+      expect(sourceReceipts.rows[0]).toEqual({ callCount: 1, resultCount: 1, startEventCount: 1, resultEventCount: 1 })
+      expect(sourceProofs.rows[0]).toEqual({ proofCount: 1, currentProofCount: 1 })
+
+      const resolved = await reconcileDurableSubagentWaits(pool)
+      expect(resolved.woken).toBeGreaterThan(0)
+      const readWaitState = async () => {
+        const rows = await pool.query<{ status: string; resolvedAt: Date | null; suspendedAt: Date | null; consumedAt: Date | null; result: unknown }>(`
+          SELECT "status", "resolvedAt", "suspendedAt", "consumedAt", "result" FROM "agent_wait_conditions"
+          WHERE "userId" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "parentTaskId" = $4 AND "targetTaskIds" = $5::jsonb
+          ORDER BY "createdAt" DESC, "id" DESC LIMIT 2`,
+        [ids.userId, ids.sessionId, ids.turnId, ids.waiterTaskId, JSON.stringify([ids.targetTaskId])])
+        if (rows.rows.length !== 1) throw new Error("Nested Scout wait persistence was not uniquely bound")
+        const row = rows.rows[0]!
+        return {
+          status: row.status, resolved: row.resolvedAt !== null, suspended: row.suspendedAt !== null, consumed: row.consumedAt !== null,
+          projection: sponsorshipWaitWitnessSummary(row.result, ids.targetTaskId, jobId, listingSentinel),
+        }
+      }
+      const expectedProjection: SponsorshipWaitWitnessSummary = {
+        oneCompletedScout: true, oneStructuredCandidate: true, oneBoundEvidence: true,
+        frameCount: 1, frameKeysClosed: true, observationKeysClosed: true, frameJobMatches: true,
+        publicSchemaMatches: true, publicStatus: "inconclusive", publicReason: "interpretation_unverified",
+        sourceRefMatches: true, guidanceMatches: true, privateFieldsAbsent: true, listingTextAbsent: true,
+      }
+      const persistedWait = await readWaitState()
+      expect(persistedWait).toEqual({ status: "ready", resolved: true, suspended: true, consumed: false, projection: expectedProjection })
+
+      await expect(dispatchPendingSubagentOutbox(pool as never, queue, 50, ids.sessionId)).resolves.toBe(1)
+      const beforeWorkerB = await pool.query<{ status: string; attemptCount: number; leaseOwner: string | null; leaseExpiresAt: Date | null }>(`
+        SELECT task."status", task."attemptCount", task."leaseOwner", task."leaseExpiresAt"
+        FROM "sub_agent_tasks" AS task JOIN "agent_sessions" AS session
+          ON session."id" = task."sessionId" AND session."userId" = $5
+        WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND task."rootTaskId" = $4`,
+      [ids.waiterTaskId, ids.sessionId, ids.turnId, ids.rootTaskId, ids.userId])
+      expect(beforeWorkerB.rows).toEqual([{ status: "queued", attemptCount: 1, leaseOwner: null, leaseExpiresAt: null }])
+      workerB = launchWorker("worker-b-loop-multi-complete-cut", queueName, ids)
+      await waitForMarker(workerB, "WORKER_B_READY")
+      await waitForMarker(workerB, "WORKER_B_SPONSORSHIP_WAIT_RESTORED")
+      await waitForMarker(workerB, "WORKER_B_SPONSORSHIP_MODEL_CONTEXT")
+      await waitForMarker(workerB, "WORKER_B_LOOP_MULTI_STEP_DURABLE")
+      const safeMarker = (worker: WorkerProcess, prefix: string) => {
+        const line = worker.stdoutText.split(/\r?\n/).find(candidate => candidate.startsWith(prefix))
+        if (!line) throw new Error("Nested Scout safe restart marker was not emitted")
+        const parsed = recordValue(line.slice(prefix.length))
+        if (!parsed) throw new Error("Nested Scout safe restart marker was invalid")
+        return parsed
+      }
+      const expectRestored = (marker: Record<string, unknown>, state: "unconsumed" | "consumed") => {
+        expect(marker).toMatchObject({ state, currentAttemptMatches: true, ...expectedProjection })
+      }
+      const expectModelContext = (marker: Record<string, unknown>) => {
+        expect(marker).toEqual({ publicFrameVisible: true, privateFieldsAbsent: true, listingTextAbsent: true,
+          nestedPrivateFieldProbeDetected: true })
+      }
+      expect(safeMarker(workerB, "WORKER_B_RECOVERED ")).toEqual({ targetRecovered: false })
+      expectRestored(safeMarker(workerB, "WORKER_B_SPONSORSHIP_WAIT_RESTORED "), "unconsumed")
+      expectModelContext(safeMarker(workerB, "WORKER_B_SPONSORSHIP_MODEL_CONTEXT "))
+      const consumedWait = await readWaitState()
+      expect(consumedWait).toEqual({ status: "ready", resolved: true, suspended: true, consumed: true, projection: expectedProjection })
+
+      const continuationStepId = `task:${ids.waiterTaskId}:step:1:attempt:1`
+      const readContinuationCallChain = async () => {
+        const rows = await pool.query<{ toolName: string; status: string; revision: number; callCount: number; resultCount: number }>(`
+          SELECT call."content"->>'toolName' AS "toolName", call."status", call."revision",
+            (SELECT COUNT(*)::int FROM "agent_events" AS event WHERE event."sessionId" = call."sessionId" AND event."turnId" = call."turnId"
+              AND event."taskId" = call."taskId" AND event."itemId" = call."id" AND event."type" = 'tool_call.started') AS "callCount",
+            (SELECT COUNT(*)::int FROM "agent_items" AS result WHERE result."sessionId" = call."sessionId" AND result."turnId" = call."turnId"
+              AND result."taskId" = call."taskId" AND result."stepId" = call."stepId" AND result."type" = 'tool_result'
+              AND result."content"->>'toolCallId' = call."content"->>'toolCallId') AS "resultCount"
+          FROM "agent_items" AS call WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3
+            AND call."stepId" = $4 AND call."type" = 'tool_call' ORDER BY call."content"->>'toolName'`,
+        [ids.sessionId, ids.turnId, ids.waiterTaskId, continuationStepId])
+        return rows.rows
+      }
+      const callChainBeforeLoss = await readContinuationCallChain()
+      expect(callChainBeforeLoss).toEqual([
+        { toolName: "fixture_noop", status: "completed", revision: 1, callCount: 1, resultCount: 1 },
+        { toolName: "wait_subagents", status: "completed", revision: 1, callCount: 1, resultCount: 1 },
+      ])
+      await stopWorker(workerB)
+      expect(await workerB.exited).toMatchObject({ code: null, signal: "SIGKILL" })
+      expect(await readWaitState()).toEqual(consumedWait)
+      const interrupted = await pool.query<{ status: string; attemptCount: number; leaseOwner: string | null }>(`
+        SELECT "status", "attemptCount", "leaseOwner" FROM "sub_agent_tasks"
+        WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $4`,
+      [ids.waiterTaskId, ids.sessionId, ids.turnId, ids.rootTaskId])
+      const interruptedOwner = interrupted.rows[0]?.leaseOwner
+      expect({ status: interrupted.rows[0]?.status, attemptCount: interrupted.rows[0]?.attemptCount, ownerPresent: Boolean(interruptedOwner) })
+        .toEqual({ status: "running", attemptCount: 1, ownerPresent: true })
+      const expired = await pool.query(`UPDATE "sub_agent_tasks" SET "leaseExpiresAt" = CURRENT_TIMESTAMP - interval '1 second'
+        WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "status" = 'running' AND "attemptCount" = 1 AND "leaseOwner" = $4 RETURNING "id"`,
+      [ids.waiterTaskId, ids.sessionId, ids.turnId, interruptedOwner])
+      expect(expired.rowCount).toBe(1)
+
+      workerC = launchWorker("worker-b-loop-final", queueName, ids)
+      await waitForMarker(workerC, "WORKER_B_RECOVERED")
+      expect(safeMarker(workerC, "WORKER_B_RECOVERED ")).toEqual({ targetRecovered: true })
+      const recovered = await pool.query<{ status: string; attemptCount: number; leaseOwner: string | null }>(`
+        SELECT "status", "attemptCount", "leaseOwner" FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2`,
+      [ids.waiterTaskId, ids.sessionId])
+      expect({ status: recovered.rows[0]?.status, attemptCount: recovered.rows[0]?.attemptCount, ownerCleared: recovered.rows[0]?.leaseOwner === null })
+        .toEqual({ status: "queued", attemptCount: 1, ownerCleared: true })
+      const dispatch = await pool.query<{ publishedAt: Date | null }>(`SELECT "publishedAt" FROM "agent_outbox"
+        WHERE "topic" = 'agent.subagent.dispatch' AND "aggregateId" = $1 AND "idempotencyKey" = $2`,
+      [ids.sessionId, `subagent-dispatch:${ids.waiterTaskId}`])
+      expect(dispatch.rows[0]?.publishedAt).toBeNull()
+      await expect(dispatchPendingSubagentOutbox(pool as never, queue, 50, ids.sessionId)).resolves.toBe(1)
+      await queueRedis.set(workerStartGateKey(ids), "start", "EX", 60)
+      await waitForMarker(workerC, "WORKER_B_PROCESSING_RELEASED")
+      await waitForMarker(workerC, "WORKER_B_SPONSORSHIP_WAIT_RESTORED")
+      await waitForMarker(workerC, "WORKER_B_SPONSORSHIP_MODEL_CONTEXT")
+      await waitForMarker(workerC, "WORKER_B_SPONSORSHIP_RESUMED")
+      expectRestored(safeMarker(workerC, "WORKER_B_SPONSORSHIP_WAIT_RESTORED "), "consumed")
+      expectModelContext(safeMarker(workerC, "WORKER_B_SPONSORSHIP_MODEL_CONTEXT "))
+      expect(safeMarker(workerC, "WORKER_B_SPONSORSHIP_RESUMED ")).toEqual({ status: "completed", attemptCount: 1, modelCalls: 1, dispatcherCalls: 0 })
+      expect(await readWaitState()).toEqual(consumedWait)
+      expect(await readContinuationCallChain()).toEqual(callChainBeforeLoss)
+      const sourceReceiptsAfterResume = await pool.query<{ receiptCount: number; proofCount: number }>(`
+        SELECT (SELECT COUNT(*)::int FROM "agent_items" AS call WHERE call."sessionId" = $1 AND call."turnId" = $2 AND call."taskId" = $3
+          AND call."type" = 'tool_call' AND call."content"->>'toolName' = 'jobs.get' AND call."content"->'input'->>'jobId' = $4
+          AND call."content"->>'toolCallId' = $5) AS "receiptCount",
+          (SELECT COUNT(*)::int FROM "agent_tool_source_proofs" AS proof WHERE proof."userId" = $6 AND proof."sessionId" = $1
+            AND proof."turnId" = $2 AND proof."taskId" = $3 AND proof."attemptCount" = $7 AND proof."jobId" = $4
+            AND proof."toolCallId" = $8) AS "proofCount"`,
+      [ids.sessionId, ids.turnId, ids.targetTaskId, jobId, toolCallId, ids.userId, childLease.attemptCount, toolCallId])
+      expect(sourceReceiptsAfterResume.rows[0]).toEqual({ receiptCount: 1, proofCount: 1 })
+      const resumedJob = await pool.query<Record<string, unknown>>(`SELECT "id", "company", "description", "keywords", "location", "role",
+          "salary", "score", "source", "status", "url" FROM "Job" WHERE "id" = $1 AND "userId" = $2`, [jobId, ids.userId])
+      const resumedMaterialDigest = resumedJob.rows.length === 1 ? jobSourceMaterialDigest(resumedJob.rows[0]) : null
+      expect(resumedMaterialDigest).toBe(materialDigest)
+      const resumedProofs = await readCurrentSourceProofs(resumedMaterialDigest)
+      expect(resumedProofs.rows).toEqual([{ proofCount: 1, currentProofCount: 1 }])
+      await waitForMarker(workerC, "WORKER_B_RESUMED")
+      const completedParent = await pool.query<{ status: string; attemptCount: number; leaseOwner: string | null }>(`
+        SELECT "status", "attemptCount", "leaseOwner" FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2`,
+      [ids.waiterTaskId, ids.sessionId])
+      expect({ status: completedParent.rows[0]?.status, attemptCount: completedParent.rows[0]?.attemptCount,
+        ownerCleared: completedParent.rows[0]?.leaseOwner === null }).toEqual({ status: "completed", attemptCount: 1, ownerCleared: true })
+      const restartOutput = `${workerA.stdoutText}\n${workerA.stderrText}\n${workerB.stdoutText}\n${workerB.stderrText}\n${workerC.stdoutText}\n${workerC.stderrText}`
+      const privateKeysAbsentFromLogs = SPONSORSHIP_PRIVATE_FIELDS.every(field => !restartOutput.includes(`"${field}"`))
+      const privateIdsAbsentFromLogs = [ids.userId, ids.sessionId, ids.turnId, ids.rootTaskId, ids.waiterTaskId,
+        ids.targetTaskId, jobId, toolCallId, PHONE_SHAPED_WAIT_TOOL_CALL_ID, SOURCE_WAIT_SECRET_IDEMPOTENCY_KEY(ids.waiterTaskId)]
+        .every(value => !restartOutput.includes(value))
+      expect({ listingAbsent: !restartOutput.includes(listingSentinel), privateKeysAbsentFromLogs, privateIdsAbsentFromLogs }).toEqual({
+        listingAbsent: true, privateKeysAbsentFromLogs: true, privateIdsAbsentFromLogs: true,
+      })
+      expect(await workerC.exited).toMatchObject({ code: 0, signal: null })
+    } finally {
+      await stopWorker(workerA)
+      await stopWorker(workerB)
+      await stopWorker(workerC)
+      await queue.obliterate({ force: true }).catch(() => undefined)
+      await queue.close().catch(() => undefined)
+      if (closeSharedRedisConnections) await closeSharedRedisConnections().catch(() => undefined)
+      if (originalRedisUrl === undefined) delete process.env.REDIS_URL
+      else process.env.REDIS_URL = originalRedisUrl
+      try { await pool.query(`DELETE FROM "agent_sessions" WHERE "id" = $1`, [ids.sessionId]) } catch { /* preserve the original failure */ }
+      try { await pool.query(`DELETE FROM "Job" WHERE "id" = $1 AND "userId" = $2`, [jobId, ids.userId]) } catch { /* preserve the original failure */ }
       try { await pool.query(`DELETE FROM "User" WHERE "id" = $1`, [ids.userId]) } catch { /* preserve the original failure */ }
       await queueRedis.quit().catch(() => queueRedis.disconnect())
     }
