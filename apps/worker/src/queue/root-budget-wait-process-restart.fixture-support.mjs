@@ -36,6 +36,25 @@ export function rootBudgetPlanFailureCategory(error) {
   } catch { return "other" }
 }
 
+const ROOT_WAIT_RESUME_SQLSTATE_CATEGORIES = new Map([
+  ["55P03", "database_lock_unavailable"], ["40P01", "database_deadlock"],
+  ["40001", "database_serialization"], ["23505", "database_unique_conflict"],
+  ["23503", "database_reference_conflict"], ["42501", "database_permission"],
+])
+
+export function rootBudgetWaitResumeFailureCategory(error, allowedFailures = new Map()) {
+  try {
+    if (!error || typeof error !== "object") return "other"
+    const ownString = key => {
+      const descriptor = Object.getOwnPropertyDescriptor(error, key)
+      return descriptor && "value" in descriptor && typeof descriptor.value === "string" ? descriptor.value : null
+    }
+    const code = ownString("code"), message = ownString("message")
+    return allowedFailures.get(message) ?? allowedFailures.get(code) ?? ROOT_WAIT_RESUME_SQLSTATE_CATEGORIES.get(code)
+      ?? (code && /^[0-9A-Z]{5}$/.test(code) ? "database_other" : "other")
+  } catch { return "other" }
+}
+
 export function createProcessFixtureIO() {
   let buffer = ""
   const queued = []

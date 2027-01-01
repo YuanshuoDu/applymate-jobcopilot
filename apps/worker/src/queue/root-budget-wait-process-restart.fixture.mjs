@@ -11,7 +11,8 @@ import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, validateTaskGraphVerificationCo
 import { postgresRootBudgetWaitScanCapability, startRootBudgetWaitResolver } from "../runtime/subagents/root-budget-wait-resolver-scheduler.ts"
 import { startProductionAgentRuntime as startProductionAgentRuntimeHelper } from "./production-bootstrap.ts"
 import { startProductionWorkerRuntime } from "./production-worker-runtime.ts"
-import { assertRootWaitContext, createProcessFixtureIO, fixtureModelAdapter, rootBudgetPlanFailureCategory } from "./root-budget-wait-process-restart.fixture-support.mjs"
+import { assertRootWaitContext, createProcessFixtureIO, fixtureModelAdapter, rootBudgetPlanFailureCategory,
+  rootBudgetWaitResumeFailureCategory } from "./root-budget-wait-process-restart.fixture-support.mjs"
 
 const [, , mode, rawIds] = process.argv
 const ids = JSON.parse(rawIds)
@@ -53,10 +54,7 @@ const SAFE_RESUME_FAILURES = new Map([
 function resumeStage(stage) { if (resumeDiagnostics) say(`ROOT_WAIT_POST_PROOF_STAGE ${stage}`) }
 function resumeFailure(error) {
   if (!resumeDiagnostics) return
-  const message = error instanceof Error ? error.message : ""
-  const code = error && typeof error === "object" && "code" in error ? error.code : null
-  const category = SAFE_RESUME_FAILURES.get(message) ?? (typeof code === "string" ? SAFE_RESUME_FAILURES.get(code) : undefined) ?? "other"
-  say(`ROOT_WAIT_POST_PROOF_FAILURE ${category}`)
+  say(`ROOT_WAIT_POST_PROOF_FAILURE ${rootBudgetWaitResumeFailureCategory(error, SAFE_RESUME_FAILURES)}`)
 }
 function observedRootWaitStore(pool, terminalGuard, storeOptions, baseFactory) {
   const store = baseFactory ? baseFactory(pool, terminalGuard, storeOptions) : createPgTurnEngineStore(pool, terminalGuard, storeOptions)
