@@ -41,6 +41,7 @@ const SAFE_RESUME_FAILURES = new Map([
   ["root_budget_wait_consume_conflict", "consume_conflict"], ["root_budget_wait_step_complete_conflict", "wait_step_complete"],
   ["root_budget_wait_candidate_start_conflict", "candidate_start"], ["root_budget_wait_step_intent_invalid", "step_intent"],
   ["root_budget_wait_session_fenced", "session_fenced"], ["root_budget_wait_step_corrupt", "step_corrupt"],
+  ["root_task_lease_snapshot_invalid", "root_lease_snapshot"],
   ["root_budget_wait_stopped", "wait_stopped"], ["root_budget_wait_deadline_scope_invalid", "deadline_scope"],
   ["root_budget_wait_deadline_invalid", "deadline_invalid"], ["root_budget_wait_target_deadline_unresolved", "target_deadline"],
   ["root_budget_wait_target_limit", "target_limit"], ["root_budget_wait_step_replay_conflict", "step_replay"],

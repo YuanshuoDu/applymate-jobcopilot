@@ -1070,8 +1070,12 @@ describe("Root budget disposable queue pause ownership", () => {
   })
 
   it("maps unknown process errors and output to bounded placeholders", () => {
-    const safeErrors = new Map([["root_budget_wait_candidate_fence_invalid", "candidate_fence"]])
+    const safeErrors = new Map([
+      ["root_budget_wait_candidate_fence_invalid", "candidate_fence"],
+      ["root_task_lease_snapshot_invalid", "root_lease_snapshot"],
+    ])
     expect(rootBudgetWaitResumeFailureCategory(new Error("root_budget_wait_candidate_fence_invalid"), safeErrors)).toBe("candidate_fence")
+    expect(rootBudgetWaitResumeFailureCategory(new Error("root_task_lease_snapshot_invalid"), safeErrors)).toBe("root_lease_snapshot")
     expect(rootBudgetWaitResumeFailureCategory(Object.assign(new Error("private database text"), { code: "55P03" }), safeErrors))
       .toBe("database_lock_unavailable")
     expect(rootBudgetWaitResumeFailureCategory(Object.assign(new Error("private database text"), { code: "XY999" }), safeErrors))
