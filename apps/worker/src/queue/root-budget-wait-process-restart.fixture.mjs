@@ -57,6 +57,7 @@ const SAFE_RESUME_FAILURES = new Map([
   ["context_snapshot_missing", "context_snapshot_missing"], ["steering_marker_state_invalid", "steering_marker_invalid"],
   ["wait_consume_turn_fenced", "wait_turn_fenced"], ["wait_consume_outcome_invalid", "wait_outcome_invalid"],
   ["wait_consume_verification_report_invalid", "wait_verification_invalid"], ["wait_consume_repair_receipt_invalid", "wait_repair_receipt_invalid"],
+  ["tool_result_replay_uncertain", "tool_result_replay"],
   ["persistence_conflict", "persistence_conflict"],
   ["root_budget_wait_stopped", "wait_stopped"], ["root_budget_wait_deadline_scope_invalid", "deadline_scope"],
   ["root_budget_wait_deadline_invalid", "deadline_invalid"], ["root_budget_wait_target_deadline_unresolved", "target_deadline"],

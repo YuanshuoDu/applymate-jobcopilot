@@ -247,7 +247,7 @@ const SAFE_ROOT_WAIT_POST_PROOF_FAILURES = new Set([
   "terminal_step_replay", "terminal_unknown_result", "terminal_input_fence", "database_lock_unavailable", "database_deadlock",
   "database_serialization", "database_unique_conflict", "database_reference_conflict", "database_permission", "database_other", "other",
   "context_snapshot_missing", "steering_marker_invalid", "wait_turn_fenced", "wait_outcome_invalid", "wait_verification_invalid",
-  "wait_repair_receipt_invalid", "persistence_conflict",
+  "wait_repair_receipt_invalid", "tool_result_replay", "persistence_conflict",
 ])
 
 function safeRootBudgetWaitResumeFailureStage(errors: readonly string[]): string {
@@ -1136,6 +1136,7 @@ describe("Root budget disposable queue pause ownership", () => {
       ["wait_consume_turn_fenced", "wait_turn_fenced"], ["wait_consume_outcome_invalid", "wait_outcome_invalid"],
       ["wait_consume_verification_report_invalid", "wait_verification_invalid"],
       ["wait_consume_repair_receipt_invalid", "wait_repair_receipt_invalid"], ["persistence_conflict", "persistence_conflict"],
+      ["tool_result_replay_uncertain", "tool_result_replay"],
     ])
     expect(rootBudgetWaitResumeFailureCategory(new Error("root_budget_wait_candidate_fence_invalid"), safeErrors)).toBe("candidate_fence")
     expect(rootBudgetWaitResumeFailureCategory(new Error("root_budget_wait_candidate_root_invalid"), safeErrors)).toBe("candidate_root")
@@ -1147,6 +1148,7 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(rootBudgetWaitResumeFailureCategory(new Error("committed_agenda_commit_unconfirmed"), safeErrors)).toBe("agenda_commit_unconfirmed")
     expect(rootBudgetWaitResumeFailureCategory(new Error("question_recovery_history_collision"), safeErrors)).toBe("question_recovery_invalid")
     expect(rootBudgetWaitResumeFailureCategory(new Error("wait_consume_verification_report_invalid"), safeErrors)).toBe("wait_verification_invalid")
+    expect(rootBudgetWaitResumeFailureCategory(new Error("tool_result_replay_uncertain"), safeErrors)).toBe("tool_result_replay")
     expect(rootBudgetWaitResumeErrorNameCategory(new Error("private message"))).toBe("error")
     expect(rootBudgetWaitResumeErrorNameCategory(new TypeError("private message"))).toBe("type_error")
     expect(rootBudgetWaitResumeErrorNameCategory({ name: "PrivateError" })).toBe("other")
