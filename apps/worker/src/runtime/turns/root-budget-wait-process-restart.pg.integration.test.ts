@@ -258,6 +258,13 @@ function safeRootBudgetWaitResumeFailureStage(errors: readonly string[]): string
   return stage && SAFE_ROOT_BUDGET_WAIT_RESUME_STAGES.has(stage) ? stage : "unavailable"
 }
 
+function safeRootBudgetWaitResumeOperationStage(errors: readonly string[]): string {
+  const marker = errors.filter(line => line.startsWith("ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE ")).at(-1)
+  if (!marker) return "none"
+  const stage = /^ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE ([a-z_]+)$/.exec(marker)?.[1]
+  return stage && SAFE_ROOT_BUDGET_WAIT_RESUME_STAGES.has(stage) ? stage : "unavailable"
+}
+
 function safeRootBudgetWaitResumeGateStage(errors: readonly string[]): string {
   const marker = errors.filter(line => line.startsWith("ROOT_WAIT_RESUME_GATE_STAGE ")).at(-1)
   if (!marker) return "none"
@@ -347,7 +354,7 @@ function safeFixturePhase(progress: string): string {
 
 function safeFixtureErrorCategory(errors: readonly string[]): string {
   const first = errors.find(line => !line.startsWith("ROOT_WAIT_RESUME_PROOF_STAGE ")
-    && !line.startsWith("ROOT_WAIT_RESUME_GATE_STAGE "))
+    && !line.startsWith("ROOT_WAIT_RESUME_GATE_STAGE ") && !line.startsWith("ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE "))
   if (!first) return "none"
   if (first.startsWith("bootstrap_close: ") || first.startsWith("redis_close: ")) return "cleanup"
   return FIXTURE_ERROR_CATEGORIES.get(first) ?? "other"
@@ -363,7 +370,9 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const stateLoadFailure = safeRootWaitStateLoadFailure(child.output)
   const stateLoadPhase = safeRootWaitStateLoadPhase(child.output)
   const stateQueryTrace = safeRootWaitStateQueryTrace(child.output)
-  return `${base}${resumeGateStages === "none" ? "" : `; resumeGateStages=${resumeGateStages}`}`
+  const resumeProofOperationStage = safeRootBudgetWaitResumeOperationStage(child.errors)
+  return `${base}${resumeProofOperationStage === "none" ? "" : `; resumeProofOperationStage=${resumeProofOperationStage}`}`
+    + (resumeGateStages === "none" ? "" : `; resumeGateStages=${resumeGateStages}`)
     + (postProofStages === "none" && postProofFailure === "none" ? "" : `; postProofStages=${postProofStages}; postProofFailure=${postProofFailure}`)
     + (stateLoadFailure === "none" ? "" : `; stateLoadFailure=${stateLoadFailure}`)
     + (stateLoadPhase === "none" ? "" : `; stateLoadPhase=${stateLoadPhase}`)
@@ -1114,6 +1123,11 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(allowedStateLoadFailure).toContain("stateLoadFailure=root_terminal/turn_engine_error")
     const databaseStateLoadFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_FAILURE database_lock_unavailable error"], errors: [] })
     expect(databaseStateLoadFailure).toContain("stateLoadFailure=database_lock_unavailable/error")
+    const operationStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE wait_row"] })
+    expect(operationStage).toContain("resumeProofOperationStage=wait_row")
+    const unknownOperationStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE private-operation-id"] })
+    expect(unknownOperationStage).toContain("resumeProofOperationStage=unavailable")
+    expect(unknownOperationStage).not.toContain("private-operation-id")
     const stateLoadPhase = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_PHASE wait_consumption"], errors: [] })
     expect(stateLoadPhase).toContain("stateLoadPhase=wait_consumption")
     const unknownStateLoadPhase = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_PHASE private-phase-id"], errors: [] })

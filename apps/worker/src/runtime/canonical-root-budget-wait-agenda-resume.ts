@@ -42,9 +42,10 @@ export function reportCanonicalRootBudgetWaitResumeFailure(stage: CanonicalRootB
   try { process.stderr.write(`ROOT_WAIT_RESUME_PROOF_STAGE ${stage}\n`) }
   catch { /* Test diagnostics must not change the proof's fail-closed behavior. */ }
 }
-function reject(input: Readonly<{ onFailure?: (stage: CanonicalRootBudgetWaitResumeFailureStage) => void }>, stage: CanonicalRootBudgetWaitResumeFailureStage): false {
-  input.onFailure?.(stage)
-  return false
+function reject(input: Readonly<{ onFailure?: (stage: CanonicalRootBudgetWaitResumeFailureStage) => void }>, stage: CanonicalRootBudgetWaitResumeFailureStage): false { input.onFailure?.(stage); return false }
+function traced<T>(stage: CanonicalRootBudgetWaitResumeFailureStage, operation: () => Promise<T>): Promise<T> {
+  if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS === "1") try { process.stderr.write(`ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE ${stage}\n`) } catch { /* Diagnostics cannot affect proof behavior. */ }
+  return operation()
 }
 export function canonicalRootBudgetWaitResumeCapability(input: Readonly<{
   eligibleRootScope: boolean; consumeWaitOutcomes: boolean; featureEnabled: boolean; lease: TurnLease; now: Date
@@ -124,23 +125,22 @@ export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readon
     || !sameRootBudgetWaitResumeFence(receipt, previous)) return reject(input, "prior_step")
   const owner = executionOwnerFence({ kind: "turn", taskId: input.scope.rootTaskId, lease: input.lease })
   if (owner.kind !== "turn" || owner.taskId !== input.scope.rootTaskId || owner.rootTaskId !== input.scope.rootTaskId) return reject(input, "owner_fence")
-  await assertSessionWorkAdmission(input.client as pg.PoolClient, input.scope)
-  const before = await readRootStepReservations(input.client, owner)
+  await traced("owner_fence", () => assertSessionWorkAdmission(input.client as pg.PoolClient, input.scope))
+  const before = await traced("reservation_before", () => readRootStepReservations(input.client, owner))
   const anchor = before.continuationAnchor
   const expectedPhase = input.candidatePhase ? "wake_candidate" : "wake_pending"
   const expectedRemaining = input.candidatePhase ? 0 : 1
   if (!anchor || anchor.kind !== "task_graph" || before.rootContinuationPhase !== expectedPhase || before.rootContinuations !== expectedRemaining
     || !before.rootContinuationWaitId || before.rootContinuationStepId !== (input.candidatePhase ? candidate?.id : undefined)
     || before.usedSteps + before.childFirstSteps + before.rootContinuations > before.stepLimit) return reject(input, "reservation_before")
-  const expectedWaitId = rootBudgetWaitIdentity(input.scope.rootTaskId, waitStep.id, anchor.receiptEventId)
-  const expectedCandidateId = expectedWaitId && rootBudgetWaitCandidateStepId(expectedWaitId)
+  const expectedWaitId = rootBudgetWaitIdentity(input.scope.rootTaskId, waitStep.id, anchor.receiptEventId), expectedCandidateId = expectedWaitId && rootBudgetWaitCandidateStepId(expectedWaitId)
   if (before.rootContinuationWaitId !== expectedWaitId || input.candidatePhase && (!expectedCandidateId || candidate?.id !== expectedCandidateId)) {
     return reject(input, input.candidatePhase ? "candidate_phase" : "wait_identity")
   }
 
-  const turnRows = await input.client.query<Row>(`SELECT "id", "userId", "sessionId", "rootTaskId", "status", "leaseOwnerId", "leaseVersion", "leaseStartedAt", "leaseExpiresAt"
+  const turnRows = await traced("turn_lease", () => input.client.query<Row>(`SELECT "id", "userId", "sessionId", "rootTaskId", "status", "leaseOwnerId", "leaseVersion", "leaseStartedAt", "leaseExpiresAt"
     FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "rootTaskId" = $4 FOR UPDATE`,
-  [input.scope.turnId, input.scope.sessionId, input.scope.userId, input.scope.rootTaskId])
+  [input.scope.turnId, input.scope.sessionId, input.scope.userId, input.scope.rootTaskId]))
   const turn = turnRows.rows[0], expiresAt = date(turn?.leaseExpiresAt), startedAt = date(turn?.leaseStartedAt)
   const expectedExpiresAt = date(input.lease.leaseExpiresAt), expectedStartedAt = date(input.lease.leaseStartedAt)
   if (turnRows.rows.length !== 1 || !turn || turn.id !== input.scope.turnId || turn.sessionId !== input.scope.sessionId || turn.userId !== input.scope.userId
@@ -148,11 +148,11 @@ export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readon
     || Number(turn.leaseVersion) !== input.lease.leaseVersion || !expiresAt || !startedAt || !expectedExpiresAt || !expectedStartedAt
     || expiresAt.getTime() < expectedExpiresAt.getTime() || startedAt.getTime() !== expectedStartedAt.getTime()
     || startedAt > input.now || expiresAt <= input.now) return reject(input, "turn_lease")
-  const rootRows = await input.client.query<Row>(`SELECT "id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "role", "taskType", "status",
+  const rootRows = await traced("root_task", () => input.client.query<Row>(`SELECT "id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "role", "taskType", "status",
       "leaseOwner", "leaseExpiresAt", "attemptCount", "maxAttempts", "interruptRequestedAt", "completedAt", "closedAt", "failureReason", "nextAttemptAt"
     FROM "sub_agent_tasks" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $1
       AND "parentTaskId" IS NULL AND "role" = 'orchestrator' AND "taskType" = 'root' AND "attemptCount" = 1 FOR UPDATE`,
-  [input.scope.rootTaskId, input.scope.sessionId, input.scope.turnId])
+  [input.scope.rootTaskId, input.scope.sessionId, input.scope.turnId]))
   const root = rootRows.rows[0]
   const rootExpiresAt = date(root?.leaseExpiresAt), rootOwner = root?.leaseOwner
   const currentRootLease = input.candidatePhase && root?.status === "running" && rootOwner === input.lease.ownerId
@@ -166,16 +166,16 @@ export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readon
     || root.rootTaskId !== input.scope.rootTaskId || root.parentTaskId !== null || root.role !== "orchestrator" || root.taskType !== "root"
     || Number(root.attemptCount) !== 1 || Number(root.maxAttempts) !== 1 || !rootLeaseValid || root.interruptRequestedAt != null
     || root.completedAt != null || root.closedAt != null || root.failureReason != null || root.nextAttemptAt != null) return reject(input, "root_task")
-  const waitRows = await input.client.query<RootBudgetWaitRow>(`SELECT * FROM "agent_root_budget_waits"
+  const waitRows = await traced("wait_row", () => input.client.query<RootBudgetWaitRow>(`SELECT * FROM "agent_root_budget_waits"
     WHERE "id" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4 AND "rootTaskId" = $5 FOR SHARE`,
-  [expectedWaitId, input.scope.userId, input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId])
+  [expectedWaitId, input.scope.userId, input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId]))
   const wait = waitRows.rows[0]
 
-  const stepRows = await input.client.query<Step>(`SELECT "id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "errorCode",
+  const stepRows = await traced("root_steps", () => input.client.query<Step>(`SELECT "id", "sessionId", "turnId", "taskId", "ordinal", "attempt", "status", "errorCode",
       "startedAt", "completedAt", "finishReason", "providerResponseId", "providerConversationId", "inputTokens", "outputTokens", "estimatedCostUsd",
       "inputThroughSequence", "consumedInputIds", "modelProfileSnapshot"
     FROM "agent_steps" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "id" = ANY($4::text[])
-    ORDER BY "ordinal", "attempt" FOR SHARE`, [input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId, [previous.id, waitStep.id]])
+    ORDER BY "ordinal", "attempt" FOR SHARE`, [input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId, [previous.id, waitStep.id]]))
   if (stepRows.rows.length !== 2) return reject(input, "root_steps")
   const [previousRow, waitRow] = stepRows.rows
   if (!previousRow || !waitRow || !matchesCanonicalRootBudgetWaitRootStepReadback({ previous: previousRow, wait: waitRow, expectedPrevious: previous,
@@ -190,24 +190,25 @@ export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readon
     || wait.consumedAt != null || !date(wait.suspendedAt) || !date(wait.resolvedAt)) return reject(input, "wait_row")
   const waitAnchor = parseRootBudgetWaitAnchor({ kind: wait.anchorKind, receiptEventId: wait.anchorReceiptEventId,
     stepId: wait.anchorStepId, stepOrdinal: Number(wait.anchorStepOrdinal), revision: wait.anchorRevision == null ? null : Number(wait.anchorRevision) })
-  if (!waitAnchor || !sameRootBudgetWaitResumeAnchor(waitAnchor, anchor) || !await validateRootBudgetWaitAnchor(input.client, wait)) return reject(input, "wait_anchor")
-  await assertLatestRootBudgetWait(input.client, wait)
+  if (!waitAnchor || !sameRootBudgetWaitResumeAnchor(waitAnchor, anchor)
+    || !await traced("wait_anchor", () => validateRootBudgetWaitAnchor(input.client, wait))) return reject(input, "wait_anchor")
+  await traced("wait_row", () => assertLatestRootBudgetWait(input.client, wait))
   const outcome = outcomeFromRootBudgetWaitRow(wait)
   if (outcome.status !== "ready" || outcome.errorCode !== null) return reject(input, "wait_outcome")
-  if (input.candidatePhase && (!candidate || !await validatesCanonicalRootBudgetWaitCandidate({
+  if (input.candidatePhase && (!candidate || !await traced("candidate_phase", () => validatesCanonicalRootBudgetWaitCandidate({
     client: input.client, scope: input.scope, waitId: expectedWaitId, previous: previousRow, waitStep: waitRow, candidate,
-  }))) return reject(input, "candidate_phase")
+  })))) return reject(input, "candidate_phase")
   const frameOrdinals = candidate ? [previousRow.ordinal, waitRow.ordinal, candidate.ordinal] : [previousRow.ordinal, waitRow.ordinal]
-  if (!await provesCanonicalRootBudgetWaitChildStepGaps({ client: input.client, sessionId: input.scope.sessionId,
-    turnId: input.scope.turnId, rootTaskId: input.scope.rootTaskId, ordinals: frameOrdinals, stepLimit: before.stepLimit })) return reject(input, "root_steps")
+  if (!await traced("root_steps", () => provesCanonicalRootBudgetWaitChildStepGaps({ client: input.client, sessionId: input.scope.sessionId,
+    turnId: input.scope.turnId, rootTaskId: input.scope.rootTaskId, ordinals: frameOrdinals, stepLimit: before.stepLimit }))) return reject(input, "root_steps")
 
-  const after = await readRootStepReservations(input.client, owner)
+  const after = await traced("reservation_after", () => readRootStepReservations(input.client, owner))
   if (!sameRootBudgetWaitReservationSnapshot(before, after) || after.rootContinuationPhase !== expectedPhase || after.rootContinuationWaitId !== expectedWaitId
     || after.rootContinuations !== expectedRemaining || after.rootContinuationStepId !== (input.candidatePhase ? expectedCandidateId : undefined) || !after.continuationAnchor
     || !sameRootBudgetWaitResumeAnchor(after.continuationAnchor, anchor)
     || after.usedSteps + after.childFirstSteps + after.rootContinuations > after.stepLimit) return reject(input, "reservation_after")
 
-  const candidates = await input.client.query<Row>(`SELECT event."id", session."userId", event."sessionId", event."turnId", event."taskId", event."itemId",
+  const candidates = await traced("handoff_events", () => input.client.query<Row>(`SELECT event."id", session."userId", event."sessionId", event."turnId", event."taskId", event."itemId",
       event."sequence", event."type", event."actor", event."correlationId", event."causationId", event."idempotencyKey", event."payload"
     FROM "agent_events" AS event JOIN "agent_sessions" AS session ON session."id" = event."sessionId"
     WHERE event."sessionId" = $1 AND event."turnId" = $2 AND event."taskId" = $3 AND session."userId" = $4
@@ -215,35 +216,35 @@ export async function validatesCanonicalRootBudgetWaitAgendaResume(input: Readon
       AND (event."correlationId" = $5 OR event."payload"->>'stepId' = $5 OR event."idempotencyKey" IN ($6, $7))
     ORDER BY event."sequence" FOR SHARE OF event, session`, [input.scope.sessionId, input.scope.turnId, input.scope.rootTaskId,
     input.scope.userId, previousRow.id, `turn:${input.scope.turnId}:event:final-rejected:${previousRow.id}`,
-    `turn:${input.scope.turnId}:event:step-completed:${previousRow.id}`])
+    `turn:${input.scope.turnId}:event:step-completed:${previousRow.id}`]))
   if (parseRootChildPendingBudgetWaitHandoffEvidence(previousRow, candidates.rows,
     { sessionId: input.scope.sessionId, turnId: input.scope.turnId, rootTaskId: input.scope.rootTaskId }, previousRow.id) !== "valid") return reject(input, "handoff_events")
   const completed = candidates.rows.find(event => event.type === "step.completed")
   const rejected = candidates.rows.find(event => event.type === "final.rejected")
   if (!completed || !rejected || !ownedRootLifecycleEvent(completed, input.scope, previousRow.id, "step.completed")
     || !ownedRootLifecycleEvent(rejected, input.scope, previousRow.id, "final.rejected")) return reject(input, "handoff_events")
-  await assertRootBudgetWaitEventOutbox(input.client, owner, rejected)
-  await assertRootBudgetWaitEventOutbox(input.client, owner, completed)
+  await traced("handoff_events", () => assertRootBudgetWaitEventOutbox(input.client, owner, rejected))
+  await traced("handoff_events", () => assertRootBudgetWaitEventOutbox(input.client, owner, completed))
   const completeSequence = sequence(completed.sequence)
   if (!completeSequence || completeSequence.toString() !== sequence(input.previousCompletedSequence)?.toString()) return reject(input, "completed_sequence")
-  const priorStarted = await readRootBudgetWaitStepStartedCause(input.client, owner, { stepId: previousRow.id, ordinal: Number(previousRow.ordinal) })
-  if (!priorStarted || !await assertStepStartedOutbox(input.client, owner, previousRow.id, priorStarted)) return reject(input, "prior_step_start")
-  const agenda = await readRootBudgetWakeAgendaEvent(input.client, owner, { stepId: previousRow.id,
-    stepStartedEventId: priorStarted.eventId, stepStartedSequence: priorStarted.sequence })
+  const priorStarted = await traced("prior_step_start", () => readRootBudgetWaitStepStartedCause(input.client, owner, { stepId: previousRow.id, ordinal: Number(previousRow.ordinal) }))
+  if (!priorStarted || !await traced("prior_step_start", () => assertStepStartedOutbox(input.client, owner, previousRow.id, priorStarted))) return reject(input, "prior_step_start")
+  const agenda = await traced("prior_agenda", () => readRootBudgetWakeAgendaEvent(input.client, owner, { stepId: previousRow.id,
+    stepStartedEventId: priorStarted.eventId, stepStartedSequence: priorStarted.sequence }))
   const agendaSequence = sequence(agenda.sequence)
   if (!text(agenda.eventId) || !agendaSequence || agendaSequence >= completeSequence) return reject(input, "prior_agenda")
-  const waitStart = await readRootBudgetWaitStepStartedCause(input.client, owner, { stepId: waitRow.id, ordinal: Number(waitRow.ordinal) })
+  const waitStart = await traced("wait_step_start", () => readRootBudgetWaitStepStartedCause(input.client, owner, { stepId: waitRow.id, ordinal: Number(waitRow.ordinal) }))
   const waitStartSequence = sequence(waitStart?.sequence)
   if (!completeSequence || !waitStart || !waitStartSequence || waitStart.causationId !== completed.id || waitStartSequence <= completeSequence) return reject(input, "wait_step_start")
-  if (!await assertStepStartedOutbox(input.client, owner, waitRow.id, waitStart)) return reject(input, "wait_step_outbox")
-  const resumed = await readRootBudgetWaitResumeEventReceipt(input.client, owner, expectedWaitId)
+  if (!await traced("wait_step_start", () => assertStepStartedOutbox(input.client, owner, waitRow.id, waitStart))) return reject(input, "wait_step_outbox")
+  const resumed = await traced("resume_event", () => readRootBudgetWaitResumeEventReceipt(input.client, owner, expectedWaitId))
   const resumeSequence = sequence(resumed.sequence)
   if (!resumeSequence || resumeSequence <= waitStartSequence) return reject(input, "resume_event")
   if (rootNeedsRebind && (!rootOwner || !rootExpiresAt || !startedAt || !expiresAt
-    || !await rebindCanonicalRootBudgetWaitCandidateRoot({ client: input.client, scope: input.scope, lease: input.lease,
-      now: input.now, turnStartedAt: startedAt, turnExpiresAt: expiresAt, priorRootOwner: rootOwner, priorRootExpiresAt: rootExpiresAt }))) {
+    || !await traced("root_task", () => rebindCanonicalRootBudgetWaitCandidateRoot({ client: input.client, scope: input.scope, lease: input.lease,
+      now: input.now, turnStartedAt: startedAt, turnExpiresAt: expiresAt, priorRootOwner: rootOwner, priorRootExpiresAt: rootExpiresAt })))) {
     return reject(input, "root_task")
   }
-  if (input.candidatePhase && !await isCanonicalTurnLeaseLiveAfterLock({ client: input.client, lease: input.lease, now: input.now })) return reject(input, "turn_lease")
+  if (input.candidatePhase && !await traced("turn_lease", () => isCanonicalTurnLeaseLiveAfterLock({ client: input.client, lease: input.lease, now: input.now }))) return reject(input, "turn_lease")
   return true
 }

@@ -334,6 +334,20 @@ describe("canonical Root budget Wait agenda resume", () => {
     expect(stages).toEqual(["turn_lease"])
   })
 
+  it("reports a fixed operation stage when an awaited proof read throws", async () => {
+    vi.stubEnv("AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS", "1")
+    const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true)
+    mocks.admission.mockRejectedValueOnce(new Error("private proof failure"))
+    try {
+      await expect(validatesCanonicalRootBudgetWaitAgendaResume(input().request)).rejects.toThrow("private proof failure")
+      expect(write).toHaveBeenCalledTimes(1)
+      expect(write).toHaveBeenCalledWith("ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE owner_fence\n")
+    } finally {
+      vi.unstubAllEnvs()
+      write.mockRestore()
+    }
+  })
+
   it("fails closed when the durable Wait wake credit is absent or not unique", async () => {
     mocks.reservations.mockResolvedValueOnce({ ...reservation, rootContinuationPhase: "none" })
     await expect(validatesCanonicalRootBudgetWaitAgendaResume(input().request)).resolves.toBe(false)
