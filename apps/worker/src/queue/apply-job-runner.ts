@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { matchesApplyTaskSubmitPayload, type ApplyTaskPayload } from "@jobcopilot/shared";
 import type { Job } from "bullmq";
 import { getPool } from "../db/apply-results.js";
-import * as legacyFillOutcomes from "./legacy-apply-outcomes.js";
 import { loadTaskContext, type TaskContext } from "../db/load-task-context.js";
+import { hasReviewedSubmissionEvidence, readReviewedApplicationSubmitSelection } from "../db/reviewed-application-submit-material.js";
 import {
   claimApplicationTask,
   finishApplicationTask,
@@ -24,9 +24,10 @@ import type { FlowType } from "../flows/index.js";
 import type { SubmissionRequestIntent } from "../flows/submission-intent.js";
 import type { HarnessResult } from "../harness/agent-harness.js";
 import { APPLY_TIMEOUT_MS, createApplyJobFinalization, finalizeApplyJob, handleApplyJobFailure, persistStoppedSubmission } from "./apply-job-finalization.js";
-import { runApplyBrowserSession } from "./apply-browser-session.js";
+import { runApplyBrowserSession, type ProtectReviewedSubmitTransport } from "./apply-browser-session.js";
 import { loadApprovedTurnScope } from "./application-submission-route-gate.js";
 import { handOffUnavailableUnattendedTask } from "./apply-job-outcomes.js";
+import { turnEngineTenantTransaction } from "../runtime/turns/turn-engine-owner-sql.js";
 
 export type ApplyJobRunState = {
   resultWritten: boolean;
@@ -71,9 +72,7 @@ export type ApplyJobLifecycle = {
   releaseSubmissionFence(commit: boolean): Promise<void>;
   markSubmissionUncertain(message: string): Promise<SubmissionUncertainTaskWrite>;
 };
-
 export type SubmissionUncertainTaskWrite = "written" | "superseded" | "failed";
-
 export type ApplyJobRunContext = {
   job: Job<ApplyTaskPayload>;
   payload: ApplyTaskPayload;
@@ -88,8 +87,10 @@ export type ApplyJobRunContext = {
   isQueuePaused(): Promise<boolean>;
   state: ApplyJobRunState;
 };
-
-export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise<boolean> }) {
+export function createApplyJobProcessor(
+  dependencies: { isQueuePaused(): Promise<boolean> },
+  reviewedTransport?: (scope: ApplicationSubmitIdentity, task: TaskContext) => ProtectReviewedSubmitTransport | undefined,
+) {
   return async (job: Job<ApplyTaskPayload>): Promise<void> => {
     const payload = job.data;
     const workerTaskId = typeof job.id === "string" ? job.id : "";
@@ -169,36 +170,46 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
       }
       const initialControl = await evaluateUnattendedApplyControl(getPool(), applyUrl, userId);
       if (!initialControl.allowed) {
-        const handedOff = await handOffUnavailableUnattendedTask({
+        state.resultWritten = await handOffUnavailableUnattendedTask({
           applicationTaskId, operation, userId, jobId, submissionIdentity: submissionIdentity ?? undefined,
           flow: initialControl.flow, startedAt: context.startedAt, jobTitle: null, jobCompany: "Application",
         });
-        if (!handedOff) { state.submissionSuperseded = true; return; }
-        state.resultWritten = true;
+        state.submissionSuperseded = !state.resultWritten;
         return;
       }
       const limit = await checkRateLimit(userId, domain);
       if (!limit.allowed) throw new Error("RATE_LIMITED:" + (limit.retryAfterMs ?? 60_000));
-
-      context.taskContext = await loadTaskContext(getPool(), userId, jobId, applyUrl, applicationTaskId);
+      const pool = getPool();
+      const approved = submissionIdentity && await loadApprovedTurnScope(submissionIdentity, executionId, workerTaskId);
+      state.approvedTurnScope = approved;
+      const reviewed = approved ? await turnEngineTenantTransaction(pool, approved.userId, async client => {
+        const task = await client.query(`SELECT "sessionId", "fillTurnId", "fillTurnSessionId", "fillTurnUserId" FROM "application_tasks"
+          WHERE "id" = $1 AND "userId" = $2 AND "jobId" = $3 AND "sessionId" = $4 AND "fillTurnId" = $5
+            AND "fillTurnSessionId" = $4 AND "fillTurnUserId" = $2 AND "workerTaskId" = $6 LIMIT 2`,
+        [approved.applicationTaskId, approved.userId, approved.jobId, approved.sessionId, approved.fillTurnId, workerTaskId]);
+        const selection = task.rows.length === 1 ? await readReviewedApplicationSubmitSelection(client, approved) : { kind: "invalid" as const };
+        if (selection.kind === "invalid" || (selection.kind === "absent" && await hasReviewedSubmissionEvidence(client, approved))) {
+          throw new Error("Reviewed application context selector is unavailable.");
+        }
+        return selection.kind === "selected" ? approved : undefined;
+      }) : undefined;
+      context.taskContext = await loadTaskContext(pool, userId, jobId, applyUrl, applicationTaskId, reviewed);
       const actualUrlControl = context.taskContext.applyUrl === applyUrl
         ? initialControl
         : await evaluateUnattendedApplyControl(getPool(), context.taskContext.applyUrl, userId);
       if (!actualUrlControl.allowed) {
-        const handedOff = await handOffUnavailableUnattendedTask({
+        state.resultWritten = await handOffUnavailableUnattendedTask({
           applicationTaskId, operation, userId, jobId, submissionIdentity: submissionIdentity ?? undefined,
           flow: actualUrlControl.flow, startedAt: context.startedAt,
           jobTitle: context.taskContext.jobTitle, jobCompany: context.taskContext.jobCompany,
         });
-        if (!handedOff) { state.submissionSuperseded = true; return; }
-        state.resultWritten = true;
+        state.submissionSuperseded = !state.resultWritten;
         return;
       }
       state.flow = actualUrlControl.flow;
 
-      if (operation === "submit" && submissionIdentity) {
-        state.approvedTurnScope = await loadApprovedTurnScope(submissionIdentity, executionId, workerTaskId);
-        if (await isApplicationSubmissionStopped(getPool(), state.approvedTurnScope)) {
+      if (submissionIdentity && approved) {
+        if (await isApplicationSubmissionStopped(pool, approved)) {
           if (!await persistStoppedSubmission({
             identity: submissionIdentity, jobTitle: context.taskContext.jobTitle,
             jobCompany: context.taskContext.jobCompany, startedAt: context.startedAt,
@@ -207,7 +218,7 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
           return;
         }
         state.stopProbe = startApplicationSubmissionStopProbe({
-          pool: getPool(), scope: state.approvedTurnScope, closePage: context.lifecycle.closeActivePage,
+          pool, scope: approved, closePage: context.lifecycle.closeActivePage,
           controller: state.stopController, hasSubmissionStarted: () => state.submissionRequestStarted,
           onStopped: () => { state.turnStopped = true; },
           onUnavailable: (error) => {
@@ -215,9 +226,7 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
             console.warn("[apply-worker] Agent turn state probe failed:", error instanceof Error ? error.message : String(error));
           },
         });
-      }
-      if (operation === "submit" && submissionIdentity) {
-        const claim = await claimUnattendedSubmission(getPool(), submissionIdentity, workerTaskId);
+        const claim = await claimUnattendedSubmission(pool, submissionIdentity, workerTaskId);
         if (claim === "superseded") { state.submissionSuperseded = true; return; }
         if (claim !== "claimed") {
           console.warn("[apply-worker] Skipping stale or duplicate submit task for job=" + jobId);
@@ -226,7 +235,7 @@ export function createApplyJobProcessor(dependencies: { isQueuePaused(): Promise
         state.submissionClaimed = true;
       }
 
-      const browserExecution = runApplyBrowserSession(context);
+      const browserExecution = runApplyBrowserSession(context, reviewed ? reviewedTransport?.(reviewed, context.taskContext) : undefined);
       state.activeBrowserExecution = browserExecution;
       await Promise.race([
         browserExecution,

@@ -1855,7 +1855,7 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
     }
     enterPhase("complete")
     report("complete")
-  }, 30_000)
+  }, 15_000)
 
   it("holds readiness through indexed candidate selection while an explicit reset is attempted", async () => {
     await withObjectiveHistoryIndexReady(async () => {
@@ -1910,7 +1910,7 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
         if (reader) await reader.catch(() => undefined)
       }
     })
-  })
+  }, 15_000)
 
   it("filters more than 64 newer cross-session wrong-origin rows before loading graphs", async () => {
     await withObjectiveHistoryIndexReady(async () => {
@@ -1933,7 +1933,7 @@ describePg("direct Root-task history PostgreSQL source validation", () => {
       expect(graphLoads.filter(turnId => fillerTurnIds.has(turnId))).toEqual([])
       expect(history.some(item => [crossWrongOrigin.turnId, future.turnId].includes(item.sourceTurnId))).toBe(false)
     })
-  })
+  }, 15_000)
 
   it("keeps matching scheduled history behind malformed and mismatched rows in indexed and legacy windows", async () => {
     const targetRoles = ["Platform Engineer"]

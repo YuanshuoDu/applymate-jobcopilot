@@ -57,27 +57,52 @@ export async function postAgentApprovalDecision(
 ): Promise<ApprovalActionResult> {
   try {
     if (request.actionRef.action === 'submit_application') return await postSubmitApplicationDecision(request, fetcher)
+    const url = `/api/agent/sessions/${encodeURIComponent(request.sessionId)}/approvals/${encodeURIComponent(request.actionRef.approvalId)}`
+    const receiptNonce = request.decision === 'approved' && isMarkedReviewedApplicationReceipt(request)
+      ? await readReviewedReceiptNonce(fetcher, url, request.actionRef.approvalId)
+      : undefined
+    const decisionBody = {
+      clientMessageId: request.clientMessageId,
+      expectedTurnId: request.actionRef.turnId,
+      expectedRevision: request.expectedRevision,
+      decision: request.decision,
+      ...(receiptNonce ? { receiptNonce } : {}),
+    }
     const response = await fetcher(
-      `/api/agent/sessions/${encodeURIComponent(request.sessionId)}/approvals/${encodeURIComponent(request.actionRef.approvalId)}`,
+      url,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Idempotency-Key': request.clientMessageId },
-        body: JSON.stringify({
-          clientMessageId: request.clientMessageId,
-          expectedTurnId: request.actionRef.turnId,
-          expectedRevision: request.expectedRevision,
-          decision: request.decision,
-        }),
+        body: JSON.stringify(decisionBody),
       },
     )
-    const body = await response.json().catch(() => null) as unknown
+    const responseBody = await response.json().catch(() => null) as unknown
     if (!response.ok || response.status !== 202) throw new AgentApprovalActionError(response.status)
-    if (!isRecord(body) || (body.disposition !== 'resolved' && body.disposition !== 'duplicate')) throw new AgentApprovalActionError(response.status)
-    return { disposition: body.disposition }
+    if (!isRecord(responseBody) || (responseBody.disposition !== 'resolved' && responseBody.disposition !== 'duplicate')) throw new AgentApprovalActionError(response.status)
+    return { disposition: responseBody.disposition }
   } catch (error: unknown) {
     if (error instanceof AgentApprovalActionError) throw error
     throw new AgentApprovalActionError(0)
   }
+}
+
+function isMarkedReviewedApplicationReceipt(request: ApprovalActionRequest): boolean {
+  const { sessionId, actionRef } = request
+  return actionRef.action === 'review_application'
+    && isNonEmptyIdentifier(sessionId)
+    && isNonEmptyIdentifier(actionRef.turnId)
+    && isNonEmptyIdentifier(actionRef.taskId)
+    && actionRef.approvalId === `reviewed-application-review:${actionRef.turnId}`
+}
+
+async function readReviewedReceiptNonce(fetcher: typeof fetch, url: string, approvalId: string): Promise<string> {
+  const response = await fetcher(url, { method: 'GET', cache: 'no-store', headers: { Accept: 'application/json' } })
+  const body = await response.json().catch(() => null) as unknown
+  if (response.status !== 200 || !isRecord(body) || body.approvalId !== approvalId
+    || !isNonEmptyIdentifier(body.receiptNonce) || body.receiptNonce.length > 512) {
+    throw new AgentApprovalActionError(response.ok ? 0 : response.status)
+  }
+  return body.receiptNonce
 }
 
 async function postSubmitApplicationDecision(request: ApprovalActionRequest, fetcher: typeof fetch): Promise<ApprovalActionResult> {
@@ -87,7 +112,7 @@ async function postSubmitApplicationDecision(request: ApprovalActionRequest, fet
   if (request.decision === 'approved') {
     const cachedNonce = readCachedSubmitNonce(key)
     try {
-      const receipt = await readReceiptNonce(fetcher, approvalUrl, request.actionRef.approvalId)
+      const receipt = await readSubmitReceiptNonce(fetcher, approvalUrl, request.actionRef.approvalId)
       cacheSubmitNonce(key, receipt.nonce, receipt.expiresAt)
       receiptNonce = receipt.nonce
     } catch (error: unknown) {
@@ -115,7 +140,7 @@ async function postSubmitApplicationDecision(request: ApprovalActionRequest, fet
   return { disposition: body.duplicate ? 'duplicate' : 'resolved' }
 }
 
-async function readReceiptNonce(fetcher: typeof fetch, url: string, approvalId: string): Promise<{ nonce: string; expiresAt: string }> {
+async function readSubmitReceiptNonce(fetcher: typeof fetch, url: string, approvalId: string): Promise<{ nonce: string; expiresAt: string }> {
   const response = await fetcher(url, { method: 'GET', cache: 'no-store', headers: { Accept: 'application/json' } })
   const body = await response.json().catch(() => null) as unknown
   if (response.status === 409 && isRecord(body) && isRecord(body.error) && body.error.code === APPROVAL_NO_LONGER_PENDING) {
@@ -147,7 +172,7 @@ function cacheSubmitNonce(key: string, nonce: string, expiresAt: string): void {
     const oldest = submitNonces.keys().next().value
     if (oldest === undefined) break
     submitNonces.delete(oldest)
-  }
+}
 }
 
 function isNonEmptyIdentifier(value: unknown): value is string {

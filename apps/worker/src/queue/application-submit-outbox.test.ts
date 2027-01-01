@@ -36,6 +36,7 @@ function makeFixture(options: FixtureOptions = {}) {
   let failAckOnce = options.failAckOnce ?? false
   let failRemoveOnce = options.failRemoveOnce ?? false
   let terminalProof: unknown
+  const terminalProofBody = "Worker observed a final terminal submit delivery"
   let jobState = options.jobState ?? "waiting"
   const jobs = new Map<string, { id: string; data: ApplyTaskSubmitPayload; attemptsMade: number; opts: { attempts: number }; getState: () => Promise<string>; retry: (state: string, opts: unknown) => Promise<void>; remove: () => Promise<void> }>()
   const makeJob = (id: string, data: ApplyTaskSubmitPayload) => ({ id, data,
@@ -101,7 +102,7 @@ function makeFixture(options: FixtureOptions = {}) {
       if (sql.includes('SELECT "accountStatus" FROM "User"')) return result([{ accountStatus: options.accountStatus ?? "active" }])
       if (sql.includes('FROM "agent_approvals"')) return options.approvalProblem ? result([], 0) : result([{ expired: options.approvalExpired ?? false }], 1)
       if (sql.includes('FROM "application_task_events"') && sql.includes("submission_terminal_observed")) {
-        return result(terminalProof ? [{ data: terminalProof }] : [])
+        return result(terminalProof ? [{ body: terminalProofBody, data: terminalProof }] : [])
       }
       if (sql.includes('FROM "application_task_events"')) return result([{ id: "queued-event" }])
       if (sql.startsWith("UPDATE application_tasks SET status = 'waiting_for_authorization'")) {

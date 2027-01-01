@@ -61,6 +61,7 @@ export interface ProductionBootstrapOptions {
   readonly turnRecoveryIntervalMs?: number
   readonly interrupts?: RootAbortControllerRegistry
   readonly turnQueueFactory?: TurnConsumerFactory
+  readonly approvedFillTerminalAdmission?: Parameters<typeof createTurnQueue>[0]["approvedFillTerminalAdmission"]
   readonly turnRecoveryFactory?: TurnRecoveryFactory
   readonly waitResolverFactory?: WaitResolverFactory
   /** Optional dependency wait reconciliation; startup keeps this disabled by default. */
@@ -175,6 +176,7 @@ export async function createProductionWorkerBootstrap(
       pool: options.pool,
       execute: options.runtime.execute,
       interrupts: options.interrupts,
+      ...(options.approvedFillTerminalAdmission ? { approvedFillTerminalAdmission: options.approvedFillTerminalAdmission } : {}),
       terminalLocatorOptions: options.runtime.terminalLocatorOptions,
       waitHandoff: async input => {
         await createPgDurableWaitPort(options.pool).suspendAndRelease(input)

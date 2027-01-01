@@ -1,16 +1,23 @@
-import type { Frame, Page, Route } from "playwright-core";
+import type { Frame, Page, Request, Route } from "playwright-core";
 import { getPool } from "../db/apply-results.js";
 import { createPgApprovalStore } from "../runtime/approval/pg-store.js";
 import type { ApplicationSubmissionStartScope } from "../db/application-task-state.js";
 import type { ApplicationSubmitIdentity } from "./application-submit-fence.js";
-import { finishApplicationTask } from "../db/application-task-state.js";
 import { UNCONFIRMED_SUBMISSION_MESSAGE } from "../db/submission-guard.js";
 import { acquireApplicationSubmissionStartFence } from "../runtime/interrupt/application-submission-probe.js";
 import { matchesSubmissionRequest, type SubmissionRequestIntent } from "../flows/submission-intent.js";
 import type { ApplyJobRunContext } from "./apply-job-runner.js";
-
-const ROUTE_CONTINUATION_ACK_TIMEOUT_MS = 8_000;
-
+import {
+  isReviewedSubmissionStartAck, reportReviewedSubmissionRoutePhase, reviewedSubmissionFenceRoutePhase, waitForSubmissionAcknowledgement,
+  type ReviewedSubmissionRelease, type ReviewedSubmissionRoutePhase, type ReviewedSubmissionRoutePhaseObserver,
+  type ReviewedSubmissionStartAck,
+} from "./application-submission-route-protocol.js";
+/** Acknowledge only dispatch of this exact paused request through the protected single hop. */
+export type { ReviewedSubmissionRelease, ReviewedSubmissionRoutePhase, ReviewedSubmissionRoutePhaseObserver, ReviewedSubmissionStartAck };
+export { waitForSubmissionAcknowledgement };
+export type SubmissionRequestProtection =
+  | Readonly<{ kind: "ordinary" }>
+  | Readonly<{ kind: "reviewed-required"; release: ReviewedSubmissionRelease; verify: ((request: Request) => boolean | Promise<boolean>) | null; attemptToken: string; afterFenceCommitted?: () => void }>;
 export async function loadApprovedTurnScope(
   identity: ApplicationSubmitIdentity,
   executionId: string,
@@ -38,34 +45,34 @@ export function createApplicationSubmissionRouteHandler(
   requestIntent: SubmissionRequestIntent,
   submissionFrame: Frame,
   pagesPresentWhenArmed: Set<Page>,
+  protection: SubmissionRequestProtection,
 ): (route: Route) => Promise<void> {
   return async (route: Route): Promise<void> => {
-    const { state, payload } = context;
+    const { state, payload, lifecycle } = context;
     const { applicationTaskId } = payload;
-    if (state.queueCatchStarted) {
-      await route.abort("aborted").catch(() => undefined);
-      return;
-    }
+    const abort = (code = "aborted") => route.abort(code).catch(() => undefined);
     const request = route.request();
+    const routeObserver = protection.kind === "reviewed-required" && typeof protection.release === "function"
+      ? protection.release.observeRoutePhase : undefined;
+    let protectedCandidate = false;
+    let requestMethod: string;
+    try {
+      requestMethod = request.method().toUpperCase();
+      protectedCandidate = protection.kind === "reviewed-required" && requestMethod === requestIntent.method && request.url() === requestIntent.url;
+    } catch { return abort(); }
+    const reportPhase = (phase: ReviewedSubmissionRoutePhase): void => {
+      if (protectedCandidate) reportReviewedSubmissionRoutePhase(routeObserver, phase);
+    };
+    if (state.queueCatchStarted) { reportPhase("queue_catch_started"); return abort(); }
     const armedIntent = state.armedSubmissionIntent;
     let requestFrame: Frame;
     let requestPage: Page;
+    let isNavigationRequest: boolean;
     try {
       requestFrame = request.frame();
       requestPage = requestFrame.page();
-    } catch {
-      await route.abort("aborted").catch(() => undefined);
-      return;
-    }
-    let requestMethod: string;
-    let isNavigationRequest: boolean;
-    try {
-      requestMethod = request.method().toUpperCase();
       isNavigationRequest = request.isNavigationRequest();
-    } catch {
-      await route.abort("aborted").catch(() => undefined);
-      return;
-    }
+    } catch { return abort(); }
     const isSafeRead = requestMethod === "GET" || requestMethod === "HEAD" || requestMethod === "OPTIONS";
     let requestTargetsArmedAction: boolean;
     try {
@@ -73,12 +80,10 @@ export function createApplicationSubmissionRouteHandler(
         url: () => request.url(),
         method: () => requestIntent.method,
       });
-    } catch {
-      await route.abort("aborted").catch(() => undefined);
-      return;
-    }
+    } catch { return abort(); }
     // A pre-existing tab is unrelated. Only the source page can start the approved write.
     if (requestPage !== page) {
+      reportPhase("foreign_page");
       if (pagesPresentWhenArmed.has(requestPage)) {
         if (requestTargetsArmedAction) await route.abort("aborted").catch(() => undefined);
         else await route.fallback().catch(() => undefined);
@@ -93,6 +98,7 @@ export function createApplicationSubmissionRouteHandler(
     }
     // An iframe may not change the armed action or navigate while submit is armed.
     if (requestFrame !== submissionFrame) {
+      reportPhase("foreign_frame");
       if (requestTargetsArmedAction || !isSafeRead || isNavigationRequest) {
         await route.abort("aborted").catch(() => undefined);
       } else {
@@ -101,101 +107,133 @@ export function createApplicationSubmissionRouteHandler(
       return;
     }
     if (state.submissionRequestStarted) {
+      reportPhase("already_started");
       if (requestTargetsArmedAction || !isSafeRead) await route.abort("aborted").catch(() => undefined);
       else await route.fallback().catch(() => undefined);
       return;
     }
+    if (requestTargetsArmedAction) reportPhase("candidate_request");
     if (!requestTargetsArmedAction) {
+      reportPhase("unmatched_request");
       if (isNavigationRequest || !isSafeRead) await route.abort("aborted").catch(() => undefined);
       else await route.fallback().catch(() => undefined);
       return;
     }
     if (!armedIntent || !matchesSubmissionRequest(armedIntent, request)) {
+      reportPhase("armed_intent_mismatch");
       await route.abort("aborted").catch(() => undefined);
       return;
     }
     if (state.submissionCandidateSeen || state.submissionRequestStarted) {
+      reportPhase("duplicate_candidate");
       await route.abort("aborted").catch(() => undefined);
       return;
     }
-
     // Hold the exact Session -> Turn -> ApplicationTask fence while the named request is paused.
+    const reviewed = protection.kind === "reviewed-required" ? { ...protection } : null;
     state.submissionCandidateSeen = true;
+    reportPhase("candidate_selected");
     if (state.submissionFenceTimer) clearTimeout(state.submissionFenceTimer);
     state.submissionFenceTimer = null;
     const work = (async () => {
       let continuationAttempted = false;
       try {
+        if (reviewed) {
+          const verified = typeof reviewed.release === "function" && isNavigationRequest && await Promise.resolve()
+            .then(() => request.redirectedFrom() === null && reviewed.verify?.(request))
+            .catch(() => false);
+          reportPhase(verified === true ? "verification_accepted" : "verification_rejected");
+          if (verified !== true) {
+            state.submissionFenceUnavailable = true;
+            await abort("failed");
+            await lifecycle!.closeActivePage().catch(() => undefined);
+            return;
+          }
+        }
         if (state.queueCatchStarted || state.stopController.signal.aborted || state.turnStopped || state.submissionFenceUnavailable) {
-          await route.abort("aborted").catch(() => undefined);
+          reportPhase("interrupted_before_fence");
+          await abort();
           return;
         }
         state.submissionExecutionStartAttempted = true;
-        const fence = await acquireApplicationSubmissionStartFence(getPool(), state.approvedTurnScope!);
+        reportPhase("fence_requested");
+        const fence = await acquireApplicationSubmissionStartFence(getPool(), state.approvedTurnScope!,
+          routeObserver ? diagnostic => reportPhase(reviewedSubmissionFenceRoutePhase(diagnostic)) : undefined);
         if (fence.state === "uncertain") {
+          reportPhase("fence_uncertain");
           state.pendingSubmissionFence = fence;
-          state.submissionRequestStarted = true;
+          if (reviewed) state.submissionAcknowledgementUncertain = true;
+          else state.submissionRequestStarted = true;
           state.submissionFenceUnavailable = true;
-          await route.abort("failed").catch(() => undefined);
-          await context.lifecycle!.releaseSubmissionFence(false).catch((releaseError: unknown) => {
+          await abort("failed");
+          await lifecycle!.releaseSubmissionFence(false).catch((releaseError: unknown) => {
             console.warn("[apply-worker] Could not release ambiguous submission start fence:", releaseError instanceof Error ? releaseError.message : String(releaseError));
           });
-          try {
-            if (await finishApplicationTask(
-              getPool(), applicationTaskId, "waiting_for_user", "submission_uncertain",
-              UNCONFIRMED_SUBMISSION_MESSAGE, "submit", context.submissionIdentity!,
-            ) === "superseded") state.submissionSuperseded = true;
-            state.applicationTaskFinalized = true;
-          } catch (stateError: unknown) {
-            console.warn("[apply-worker] Could not persist ambiguous submission start state:", stateError instanceof Error ? stateError.message : String(stateError));
+          if (await lifecycle!.markSubmissionUncertain(UNCONFIRMED_SUBMISSION_MESSAGE) === "superseded") {
+            state.submissionSuperseded = true;
           }
           return;
         }
         if (fence.state !== "ready") {
-          if (fence.state === "stopped") await context.lifecycle!.interruptStoppedTurn();
+          reportPhase(fence.state === "stopped" ? "fence_stopped" : "fence_inactive");
+          if (fence.state === "stopped") await lifecycle!.interruptStoppedTurn();
           else state.submissionTaskInactive = true;
-          await route.abort("aborted").catch(() => undefined);
+          await abort();
           return;
         }
+        reportPhase("fence_ready");
         state.pendingSubmissionFence = fence;
         if (state.stopController.signal.aborted || state.turnStopped || state.queueCatchStarted) {
-          await route.abort("aborted").catch(() => undefined);
-          await context.lifecycle!.releaseSubmissionFence(false);
+          reportPhase("interrupted_after_fence");
+          await abort();
+          await lifecycle!.releaseSubmissionFence(false);
           return;
         }
-        state.submissionRequestStarted = true;
         continuationAttempted = true;
-        const continuation = route.continue();
-        await waitForRouteContinuationAcknowledgement(continuation, state.stopController.signal);
-        await context.lifecycle!.releaseSubmissionFence(true);
+        const stop = state.stopController.signal;
+        if (reviewed) {
+          reportPhase("release_invoked");
+          const outcome = await waitForSubmissionAcknowledgement(signal => reviewed.release(request, signal), stop);
+          if (!isReviewedSubmissionStartAck(outcome, reviewed.attemptToken) || outcome.status !== "started") throw new Error("Reviewed request start was not acknowledged.");
+          state.submissionRequestStarted = true;
+        } else {
+          state.submissionRequestStarted = true;
+          await waitForSubmissionAcknowledgement(() => route.continue(), stop);
+        }
+        await lifecycle!.releaseSubmissionFence(true);
+        reviewed?.afterFenceCommitted?.();
+        // The browser route still must not send a second copy after the protected start.
+        if (reviewed) await abort();
       } catch (error: unknown) {
+        reportPhase(continuationAttempted ? "release_error" : "fence_error");
         state.submissionFenceUnavailable = true;
         if (continuationAttempted) {
           state.submissionAcknowledgementUncertain = true;
-          void context.lifecycle!.closeActiveSubmissionContext();
+          void lifecycle!.closeActiveSubmissionContext();
         }
         console.warn(
           continuationAttempted
             ? "[apply-worker] Submission continuation outcome is uncertain:"
             : "[apply-worker] Could not establish submission request fence:",
-          error instanceof Error ? error.message : String(error),
+          reviewed ? "Reviewed request release could not be verified." : error instanceof Error ? error.message : String(error),
         );
-        if (!continuationAttempted) await route.abort("failed").catch(() => undefined);
+        if (!continuationAttempted) await abort("failed");
         if (state.pendingSubmissionFence) {
-          await context.lifecycle!.releaseSubmissionFence(continuationAttempted).catch((releaseError: unknown) => {
+          await lifecycle!.releaseSubmissionFence(state.submissionRequestStarted).catch((releaseError: unknown) => {
             state.submissionFenceUnavailable = true;
             console.warn("[apply-worker] Could not release submission request fence:", releaseError instanceof Error ? releaseError.message : String(releaseError));
           });
         }
+        if (reviewed && continuationAttempted) await abort("failed");
         if (continuationAttempted && applicationTaskId && !state.applicationTaskFinalized) {
-          if (await context.lifecycle!.markSubmissionUncertain(UNCONFIRMED_SUBMISSION_MESSAGE) === "superseded") {
+          if (await lifecycle!.markSubmissionUncertain(UNCONFIRMED_SUBMISSION_MESSAGE) === "superseded") {
             state.submissionSuperseded = true;
           }
         }
-        if (!continuationAttempted) void context.lifecycle!.closeActivePage().catch(() => undefined);
+        if (!continuationAttempted) void lifecycle!.closeActivePage().catch(() => undefined);
       } finally {
         if (state.pendingSubmissionFence) {
-          await context.lifecycle!.releaseSubmissionFence(continuationAttempted).catch((error: unknown) => {
+          await lifecycle!.releaseSubmissionFence(state.submissionRequestStarted).catch((error: unknown) => {
             state.submissionFenceUnavailable = true;
             console.warn("[apply-worker] Could not finalize submission request fence:", error instanceof Error ? error.message : String(error));
           });
@@ -209,22 +247,4 @@ export function createApplicationSubmissionRouteHandler(
       if (state.submissionRouteState.work === work) state.submissionRouteState.work = null;
     }
   };
-}
-
-async function waitForRouteContinuationAcknowledgement(continuation: Promise<void>, signal: AbortSignal): Promise<void> {
-  let timeout: ReturnType<typeof setTimeout> | null = null;
-  let onAbort: (() => void) | null = null;
-  try {
-    await Promise.race([continuation, new Promise<void>((_, reject) => {
-      onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("Submission continuation was interrupted."));
-      if (signal.aborted) { onAbort(); return; }
-      signal.addEventListener("abort", onAbort, { once: true });
-      timeout = setTimeout(() => reject(new Error("Submission route acknowledgement timed out.")), ROUTE_CONTINUATION_ACK_TIMEOUT_MS);
-      timeout.unref?.();
-    })]);
-    if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("Submission continuation was interrupted.");
-  } finally {
-    if (timeout) clearTimeout(timeout);
-    if (onAbort) signal.removeEventListener("abort", onAbort);
-  }
 }
