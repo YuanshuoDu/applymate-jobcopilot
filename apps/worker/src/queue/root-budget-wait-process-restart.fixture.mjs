@@ -91,6 +91,18 @@ function resumeFailure(error) {
 function observedRootWaitStore(pool, terminalGuard, storeOptions, baseFactory) {
   const store = baseFactory ? baseFactory(pool, terminalGuard, storeOptions) : createPgTurnEngineStore(pool, terminalGuard, storeOptions)
   if (!resumeDiagnostics) return store
+  let wakeCandidateStepId = null
+  const candidateUpdateStatuses = new Set(["streaming", "completed", "failed", "interrupted", "waiting_for_tool", "waiting_for_approval", "waiting_for_user"])
+  const candidateUpdateCodes = new Map([["lease_lost", "lease_lost"], ["root_budget_wait_turn_fenced", "turn_fenced"],
+    ["root_step_budget_history_invalid", "budget_history"], ["cognitive_agenda_resume_fence_invalid", "resume_fence"], ["turn_not_owned", "turn_not_owned"]])
+  const candidateUpdatePhase = new Set(["entered", "returned", "rejected"])
+  function candidateStepUpdateStage(phase, status, code, rejection = "none") {
+    if (!candidateUpdatePhase.has(phase)) return
+    const safeStatus = candidateUpdateStatuses.has(status) ? status : "other"
+    const safeCode = code == null ? "none" : candidateUpdateCodes.get(code) ?? "other"
+    const safeRejection = rejection === "none" ? "none" : candidateUpdateCodes.get(rejection) ?? "other"
+    try { say(`ROOT_WAIT_CANDIDATE_STEP_UPDATE ${phase} ${safeStatus} ${safeCode} ${safeRejection}`) } catch { /* Diagnostic output cannot change execution. */ }
+  }
   return {
     ...store,
     ...(typeof store.startRootTerminalEvaluation === "function" ? { async startRootTerminalEvaluation(input) {
@@ -116,6 +128,7 @@ function observedRootWaitStore(pool, terminalGuard, storeOptions, baseFactory) {
       try {
         const result = await store.startRootBudgetWakeCandidate(input)
         resumeStage("wake_candidate_returned")
+        if (result?.kind === "candidate" && typeof result.step?.id === "string") wakeCandidateStepId = result.step.id
         if (mode === "worker-two" && process.env.ROOT_WAIT_CANDIDATE_RESTART_BARRIER === "1") {
           say("ROOT_WAIT_CANDIDATE_CREATED")
           await waitForCommand("continue-candidate")
@@ -127,6 +140,19 @@ function observedRootWaitStore(pool, terminalGuard, storeOptions, baseFactory) {
       resumeStage("wake_binding_entered")
       try { const result = await store.bindRootBudgetWakeCandidate(input); resumeStage("wake_binding_returned"); return result }
       catch (error) { resumeFailure(error); throw error }
+    } } : {}),
+    ...(typeof store.updateStep === "function" ? { async updateStep(input) {
+      if (!wakeCandidateStepId || input?.stepId !== wakeCandidateStepId) return store.updateStep(input)
+      candidateStepUpdateStage("entered", input.status, input.errorCode)
+      try {
+        const result = await store.updateStep(input)
+        candidateStepUpdateStage("returned", input.status, input.errorCode)
+        return result
+      } catch (error) {
+        const rejection = rootBudgetWaitResumeFailureCategory(error, SAFE_RESUME_FAILURES)
+        candidateStepUpdateStage("rejected", input.status, input.errorCode, rejection)
+        throw error
+      }
     } } : {}),
   }
 }

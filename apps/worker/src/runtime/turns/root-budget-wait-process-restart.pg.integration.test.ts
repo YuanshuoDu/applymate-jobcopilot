@@ -234,6 +234,9 @@ const SAFE_ROOT_CONTINUATION_LEDGER_STAGES = new Set([
   "candidate_unbound_completed", "candidate_unbound_failed", "candidate_unbound_interrupted", "candidate_unbound_other",
   "candidate_accepted",
 ])
+const SAFE_ROOT_CANDIDATE_STEP_UPDATE_PHASES = new Set(["entered", "returned", "rejected"])
+const SAFE_ROOT_CANDIDATE_STEP_UPDATE_STATUSES = new Set(["streaming", "completed", "failed", "interrupted", "waiting_for_tool", "waiting_for_approval", "waiting_for_user", "other"])
+const SAFE_ROOT_CANDIDATE_STEP_UPDATE_CODES = new Set(["none", "lease_lost", "turn_fenced", "budget_history", "resume_fence", "turn_not_owned", "other"])
 const SAFE_ROOT_BUDGET_WAIT_RESUME_GATE_STAGES = new Set([
   "fence_validation_entered", "current_fence", "steer_resume_accepted", "ordinary_scope_missing",
   "resume_capability_missing", "root_step_pair_missing", "prior_root_step_invalid", "prior_close_missing", "candidate_phase_detected",
@@ -344,6 +347,17 @@ function safeRootWaitPostProofStages(output: readonly string[]): string {
   return stages.slice(-12).join(">") || "none"
 }
 
+function safeRootCandidateStepUpdateHistory(output: readonly string[]): string {
+  const markers = output.filter(line => line.startsWith("ROOT_WAIT_CANDIDATE_STEP_UPDATE ")).slice(-8)
+  return markers.map(marker => {
+    const match = /^ROOT_WAIT_CANDIDATE_STEP_UPDATE ([a-z_]+) ([a-z_]+) ([a-z_]+) ([a-z_]+)$/.exec(marker)
+    const [, phase, status, code, rejection] = match ?? []
+    return phase && status && code && rejection && SAFE_ROOT_CANDIDATE_STEP_UPDATE_PHASES.has(phase)
+      && SAFE_ROOT_CANDIDATE_STEP_UPDATE_STATUSES.has(status) && SAFE_ROOT_CANDIDATE_STEP_UPDATE_CODES.has(code)
+      && SAFE_ROOT_CANDIDATE_STEP_UPDATE_CODES.has(rejection) ? `${phase}:${status}:${code}:${rejection}` : "unavailable"
+  }).join(">") || "none"
+}
+
 function safeRootWaitPostProofFailure(output: readonly string[]): string {
   const marker = output.filter(line => line.startsWith("ROOT_WAIT_POST_PROOF_FAILURE ")).at(-1)
   if (!marker) return "none"
@@ -425,6 +439,7 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const stateLoadFailureHistory = safeRootWaitStateLoadFailureHistory(child.output)
   const stateLoadPhase = safeRootWaitStateLoadPhase(child.output)
   const stateQueryTrace = safeRootWaitStateQueryTrace(child.output)
+  const candidateStepUpdateHistory = safeRootCandidateStepUpdateHistory(child.output)
   const resumeProofOperationStage = safeRootBudgetWaitResumeOperationStage(child.errors)
   const reservationReadStage = safeRootStepReservationReadStage(child.errors)
   const reservationReadHistory = safeRootStepReservationReadHistory(child.errors)
@@ -433,6 +448,7 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   return `${base}${resumeProofOperationStage === "none" ? "" : `; resumeProofOperationStage=${resumeProofOperationStage}`}`
     + (reservationReadStage === "none" ? "" : `; reservationReadStage=${reservationReadStage}; reservationReadHistory=${reservationReadHistory}`)
     + (continuationLedgerStage === "none" ? "" : `; continuationLedgerStage=${continuationLedgerStage}; continuationLedgerHistory=${continuationLedgerHistory}`)
+    + (candidateStepUpdateHistory === "none" ? "" : `; candidateStepUpdateHistory=${candidateStepUpdateHistory}`)
     + (resumeGateStages === "none" ? "" : `; resumeGateStages=${resumeGateStages}`)
     + (postProofStages === "none" && postProofFailure === "none" ? "" : `; postProofStages=${postProofStages}; postProofFailure=${postProofFailure}`)
     + (stateLoadFailure === "none" ? "" : `; stateLoadFailure=${stateLoadFailure}`)
@@ -1240,6 +1256,23 @@ describe("Root budget disposable queue pause ownership", () => {
     ] })
     expect(continuationLedgerHistory).toContain(`continuationLedgerHistory=${Array.from({ length: 8 }, (_, index) => index % 2 ? "candidate_rows_returned" : "candidate_unbound_streaming").join(">")}`)
     expect(continuationLedgerHistory).not.toContain("private-stage")
+    const candidateStepUpdate = fixtureFailureDiagnostic({ output: [
+      "ROOT_WAIT_CANDIDATE_STEP_UPDATE entered failed lease_lost none",
+      "ROOT_WAIT_CANDIDATE_STEP_UPDATE returned failed lease_lost none",
+    ], errors: [] })
+    expect(candidateStepUpdate).toContain("candidateStepUpdateHistory=entered:failed:lease_lost:none>returned:failed:lease_lost:none")
+    const unknownCandidateStepUpdate = fixtureFailureDiagnostic({ output: [
+      "ROOT_WAIT_CANDIDATE_STEP_UPDATE failed failed private-code private-id",
+    ], errors: [] })
+    expect(unknownCandidateStepUpdate).toContain("candidateStepUpdateHistory=unavailable")
+    expect(unknownCandidateStepUpdate).not.toContain("private-code")
+    expect(unknownCandidateStepUpdate).not.toContain("private-id")
+    const cappedCandidateStepUpdates = fixtureFailureDiagnostic({ output: [
+      "ROOT_WAIT_CANDIDATE_STEP_UPDATE entered streaming none none",
+      ...Array.from({ length: 8 }, (_, index) => `ROOT_WAIT_CANDIDATE_STEP_UPDATE ${index % 2 ? "returned" : "entered"} failed lease_lost none`),
+    ], errors: [] })
+    expect(cappedCandidateStepUpdates).toContain(`candidateStepUpdateHistory=${Array.from({ length: 8 }, (_, index) => `${index % 2 ? "returned" : "entered"}:failed:lease_lost:none`).join(">")}`)
+    expect(cappedCandidateStepUpdates).not.toContain("entered:streaming:none:none")
     const stateLoadPhase = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_PHASE wait_consumption"], errors: [] })
     expect(stateLoadPhase).toContain("stateLoadPhase=wait_consumption")
     const unknownStateLoadPhase = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_PHASE private-phase-id"], errors: [] })
