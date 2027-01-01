@@ -242,6 +242,7 @@ const SAFE_ROOT_WAIT_POST_PROOF_FAILURES = new Set([
   "candidate_consumed", "candidate_ordinal", "candidate_insert", "candidate_outcome", "candidate_cause", "remaining_steps",
   "context_invalid", "binding_scope", "candidate_fence", "candidate_root", "binding_outcome", "context_mismatch", "binding_replay", "binding_consumed",
   "binding_insert", "consume_conflict", "wait_step_complete", "candidate_start", "step_intent", "session_fenced", "step_corrupt",
+  "resume_accounting_invalid",
   "wait_stopped", "deadline_scope", "deadline_invalid", "target_deadline", "target_limit", "step_replay", "step_ordinal", "cause_missing",
   "step_insert", "manifest_invalid", "wait_insert", "terminal_projection", "terminal_step_insert", "terminal_step_start",
   "terminal_step_replay", "terminal_unknown_result", "terminal_input_fence", "database_lock_unavailable", "database_deadlock",
@@ -1133,6 +1134,9 @@ describe("Root budget disposable queue pause ownership", () => {
       ["turn_goal_missing", "state_objective_invalid"], ["committed_agenda_resume_fence_invalid", "agenda_resume_invalid"],
       ["committed_agenda_commit_unconfirmed", "agenda_commit_unconfirmed"], ["question_recovery_history_collision", "question_recovery_invalid"],
       ["context_snapshot_missing", "context_snapshot_missing"], ["steering_marker_state_invalid", "steering_marker_invalid"],
+      ["archived_wait_accounting_invalid", "resume_accounting_invalid"],
+      ["final_evidence_recovery_marker_invalid", "resume_accounting_invalid"],
+      ["provider_usage_unknown", "resume_accounting_invalid"], ["plan_schema_repair_proof_invalid", "resume_accounting_invalid"],
       ["wait_consume_turn_fenced", "wait_turn_fenced"], ["wait_consume_outcome_invalid", "wait_outcome_invalid"],
       ["wait_consume_verification_report_invalid", "wait_verification_invalid"],
       ["wait_consume_repair_receipt_invalid", "wait_repair_receipt_invalid"], ["persistence_conflict", "persistence_conflict"],
@@ -1147,6 +1151,10 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(rootBudgetWaitResumeFailureCategory(new Error("committed_agenda_resume_fence_invalid"), safeErrors)).toBe("agenda_resume_invalid")
     expect(rootBudgetWaitResumeFailureCategory(new Error("committed_agenda_commit_unconfirmed"), safeErrors)).toBe("agenda_commit_unconfirmed")
     expect(rootBudgetWaitResumeFailureCategory(new Error("question_recovery_history_collision"), safeErrors)).toBe("question_recovery_invalid")
+    expect(rootBudgetWaitResumeFailureCategory(new Error("archived_wait_accounting_invalid"), safeErrors)).toBe("resume_accounting_invalid")
+    expect(rootBudgetWaitResumeFailureCategory(new Error("final_evidence_recovery_marker_invalid"), safeErrors)).toBe("resume_accounting_invalid")
+    expect(rootBudgetWaitResumeFailureCategory(new Error("provider_usage_unknown"), safeErrors)).toBe("resume_accounting_invalid")
+    expect(rootBudgetWaitResumeFailureCategory(new Error("plan_schema_repair_proof_invalid"), safeErrors)).toBe("resume_accounting_invalid")
     expect(rootBudgetWaitResumeFailureCategory(new Error("wait_consume_verification_report_invalid"), safeErrors)).toBe("wait_verification_invalid")
     expect(rootBudgetWaitResumeFailureCategory(new Error("tool_result_replay_uncertain"), safeErrors)).toBe("tool_result_replay")
     expect(rootBudgetWaitResumeErrorNameCategory(new Error("private message"))).toBe("error")

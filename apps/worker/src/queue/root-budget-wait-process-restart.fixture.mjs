@@ -55,6 +55,8 @@ const SAFE_RESUME_FAILURES = new Map([
   ["committed_agenda_commit_unconfirmed", "agenda_commit_unconfirmed"],
   ["question_recovery_history_collision", "question_recovery_invalid"], ["question_recovery_history_pair_invalid", "question_recovery_invalid"],
   ["context_snapshot_missing", "context_snapshot_missing"], ["steering_marker_state_invalid", "steering_marker_invalid"],
+  ["archived_wait_accounting_invalid", "resume_accounting_invalid"], ["final_evidence_recovery_marker_invalid", "resume_accounting_invalid"],
+  ["provider_usage_unknown", "resume_accounting_invalid"], ["plan_schema_repair_proof_invalid", "resume_accounting_invalid"],
   ["wait_consume_turn_fenced", "wait_turn_fenced"], ["wait_consume_outcome_invalid", "wait_outcome_invalid"],
   ["wait_consume_verification_report_invalid", "wait_verification_invalid"], ["wait_consume_repair_receipt_invalid", "wait_repair_receipt_invalid"],
   ["tool_result_replay_uncertain", "tool_result_replay"],
