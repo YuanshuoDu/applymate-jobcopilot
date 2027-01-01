@@ -64,6 +64,7 @@ import { applyCompletionRecovery, FINAL_EVIDENCE_RECOVERY_FEEDBACK, tagTaskGraph
 import { TASK_GRAPH_DENIAL_CHECKPOINT_SCHEMA, buildTaskGraphDenialCheckpoint, gateReport, projectVerifiedCompletedTaskIds,
   taskGraphDenialCheckpointFromDecision, type TaskGraphDenialCheckpoint } from "./task-graph-terminal-assessment.js"
 import { TurnStateRefreshRetryError } from "./turn-execution-question.js"
+import { RootBudgetWaitOrdinalRefreshRequiredError } from "./root-budget-wait-ordinal-refresh.js"
 import { OBJECTIVE_ANALYST_LOCATION_PURPOSE } from "./turn-question-contract.js"
 import { recoverCanonicalTurnQuestionContext } from "./turn-question-runtime-support.js"
 import * as questionRecovery from "../question-answer-recovery.js"
@@ -5794,6 +5795,50 @@ describe("Root shared-step budget execution handoff", () => {
     expect(build).not.toHaveBeenCalled()
     expect(root.requests).toHaveLength(0)
     expect(root.events.some(event => event.type === "model.started")).toBe(false)
+  })
+
+  it("propagates a typed Root refresh before the next model step without replaying a completed tool effect", async () => {
+    vi.stubEnv(ROOT_CHILD_STEP_BUDGET_ENABLED_ENV, "true")
+    const root = fixture(identity("turn", "root-1"))
+    const admissions: Array<{ stepId: string; ordinal: number }> = []
+    const completedEffects: Array<{ callId: string; status: string }> = []
+    const storeRefresh = new RootBudgetWaitOrdinalRefreshRequiredError()
+    const baseExecuteTool = root.options.executeTool
+    const executeTool = vi.fn(async (input: Parameters<TurnExecutionOptions["executeTool"]>[0]) => {
+      const result = await baseExecuteTool(input)
+      completedEffects.push({ callId: input.call.id, status: result.status })
+      return result
+    })
+    const model: ModelAdapter = { ...root.options.model, async *stream(request: HarnessModelRequest): AsyncGenerator<ModelStreamEvent> {
+      root.requests.push(request)
+      yield { type: "tool_call_completed", callId: "completed-effect-call", name: "jobs.search", arguments: { location: "Dublin" } }
+      yield { type: "completed", finishReason: "tool_calls" }
+    } }
+    const startRootStepOrWait = vi.fn(async (
+      input: Parameters<NonNullable<typeof root.options.store.startRootStepOrWait>>[0],
+    ) => {
+      admissions.push({ stepId: input.stepId, ordinal: input.ordinal })
+      if (admissions.length === 1) {
+        return { kind: "started" as const, step: { id: input.stepId, ordinal: input.ordinal }, remainingTurnSteps: 4 } as never
+      }
+      throw storeRefresh
+    })
+    root.options = { ...root.options, model, executeTool,
+      store: { ...root.options.store, startRootStepOrWait } }
+
+    const rejection = runTurnExecutionLoop(root.options).then(() => null, error => error)
+    const error = await rejection
+    expect(error).toBeInstanceOf(TurnStateRefreshRetryError)
+    expect(error).not.toBe(storeRefresh)
+
+    expect(admissions.map(({ ordinal }) => ordinal)).toEqual([0, 1])
+    expect(admissions[0]?.stepId).not.toBe(admissions[1]?.stepId)
+    expect(executeTool).toHaveBeenCalledOnce()
+    expect(completedEffects).toEqual([{ callId: "completed-effect-call", status: "completed" }])
+    expect(root.requests).toHaveLength(1)
+    expect(new Set(root.events.filter(event => event.type === "model.started").map(event => event.id)).size).toBe(1)
+    expect(new Set(root.events.filter(event => event.type === "step.started").map(event => event.id)).size).toBe(1)
+    expect(root.events.some(event => event.type === "turn.failed" || event.type === "turn.completed")).toBe(false)
   })
 
   it("binds the exact candidate before model.started and sends the bound request", async () => {

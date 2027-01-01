@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { RootBudgetWaitTaskRow } from "../subagents/root-budget-wait-consumer-tree.js"
 import { rootChildPendingBudgetWaitHandoff } from "../subagents/root-budget-wait-protocol.js"
+import { RootBudgetWaitOrdinalRefreshRequiredError } from "./root-budget-wait-ordinal-refresh.js"
 
 const mocks = vi.hoisted(() => ({
   assertWork: vi.fn(async () => undefined),
@@ -55,7 +56,9 @@ const owner = {
 const anchor = { kind: "task_graph" as const, receiptEventId: "receipt-1", stepId: "anchor-step", stepOrdinal: 1, revision: 1 }
 
 type QueryCall = { sql: string; values: readonly unknown[] }
-function fixture(tree: readonly RootBudgetWaitTaskRow[], existingWait?: Record<string, unknown>, maxOrdinal = 4) {
+type OrdinalEvidence = Readonly<{ priorRootRows?: readonly Record<string, unknown>[]; childGapRows?: readonly Record<string, unknown>[] }>
+function fixture(tree: readonly RootBudgetWaitTaskRow[], existingWait?: Record<string, unknown>, maxOrdinal = 4,
+  ordinalEvidence: OrdinalEvidence = {}) {
   const calls: QueryCall[] = [], operations: string[] = []
   const client = {
     operations,
@@ -66,7 +69,9 @@ function fixture(tree: readonly RootBudgetWaitTaskRow[], existingWait?: Record<s
         : sql.includes("FROM \"sub_agent_tasks\" WHERE") ? [{ id: owner.rootTaskId }]
         : sql.includes("SELECT clock_timestamp()") ? [{ now }]
         : sql.includes('FROM "agent_root_budget_waits" AS wait') ? existingWait ? [existingWait] : []
-        : sql.includes('FROM "agent_steps"') && sql.includes('"ordinal" = $4') ? mocks.handoffStep().map((row: Record<string, unknown>) =>
+        : sql.includes('AS "sessionUserId"') ? ordinalEvidence.priorRootRows ?? []
+        : sql.includes('AS "stepCount"') ? ordinalEvidence.childGapRows ?? []
+        : sql.includes('WITH latest AS') && sql.includes('FROM "agent_steps"') ? mocks.handoffStep().map((row: Record<string, unknown>) =>
           ({ sessionId: owner.sessionId, turnId: owner.turnId, ordinal: 3, ...row }))
         : sql.includes('FROM "agent_events" WHERE') ? mocks.handoffEvents().map((row: Record<string, unknown>, index: number) =>
           ({ id: `event-${index}`, sessionId: owner.sessionId, turnId: owner.turnId, ...row }))
@@ -79,6 +84,7 @@ function fixture(tree: readonly RootBudgetWaitTaskRow[], existingWait?: Record<s
       if (sql.includes('INSERT INTO "agent_steps"')) operations.push(sql.includes("'waiting_for_dependency'") ? "step:waiting_for_dependency" : "step:streaming")
       if (sql.includes('INSERT INTO "agent_root_budget_waits"')) operations.push("wait")
       if (sql === "COMMIT") operations.push("commit")
+      if (sql === "ROLLBACK") operations.push("rollback")
       return { rows: rows as T[], rowCount: sql.includes('INSERT INTO "agent_root_budget_waits"') ? 1 : rows.length }
     },
     release: vi.fn(),
@@ -110,7 +116,7 @@ describe("root budget wait Step creation", () => {
     mocks.assertCause.mockResolvedValue(undefined)
     mocks.readStartedCause.mockResolvedValue({ eventId: "persisted-started-event", causationId: "persisted-cause" })
     mocks.candidateReplay.mockResolvedValue(null)
-    mocks.readReservations.mockResolvedValue({ rootRemaining: 2, rootContinuations: 2, continuationAnchor: anchor })
+    mocks.readReservations.mockResolvedValue({ rootRemaining: 2, rootContinuations: 2, stepLimit: 32, continuationAnchor: anchor })
     mocks.appendEvents.mockImplementation(async (...args: unknown[]) => {
       ;(args[2] as { operations: string[] }).operations.push("step.started")
       return [{ id: "started-event" }]
@@ -145,7 +151,7 @@ describe("root budget wait Step creation", () => {
   it("lets the root take an ordinary streaming Step while unreserved slack remains", async () => {
     const db = fixture([task("child-1")])
     mocks.readTree.mockResolvedValue([task("child-1")])
-    mocks.readReservations.mockResolvedValue({ rootRemaining: 3, rootContinuations: 2, continuationAnchor: anchor })
+    mocks.readReservations.mockResolvedValue({ rootRemaining: 3, rootContinuations: 2, stepLimit: 32, continuationAnchor: anchor })
 
     await expect(startRootStepOrWait(db.pool as never, input())).resolves.toMatchObject({ kind: "started", step: { id: input().stepId, ordinal: 4 } })
     expect(db.calls.find(call => call.sql.includes('INSERT INTO "agent_steps"'))?.sql).toContain("'streaming'")
@@ -172,7 +178,7 @@ describe("root budget wait Step creation", () => {
   it("replays a bound wake candidate when the prior lease ended before model.started", async () => {
     const waitId = "wait-1", candidateId = `root-budget-wait-candidate:${waitId}`
     const db = fixture([])
-    const reservations = { rootRemaining: 2, rootContinuations: 0, continuationAnchor: anchor,
+    const reservations = { rootRemaining: 2, rootContinuations: 0, stepLimit: 32, continuationAnchor: anchor,
       rootContinuationPhase: "wake_candidate", rootContinuationWaitId: waitId, rootContinuationStepId: candidateId }
     mocks.readReservations.mockResolvedValue(reservations)
     mocks.candidateReplay.mockResolvedValue({ kind: "candidate_replay_required", waitId })
@@ -185,7 +191,7 @@ describe("root budget wait Step creation", () => {
   it("fails closed after model.started without an exact completed result", async () => {
     const waitId = "wait-1", candidateId = `root-budget-wait-candidate:${waitId}`
     const db = fixture([])
-    mocks.readReservations.mockResolvedValue({ rootRemaining: 2, rootContinuations: 0, continuationAnchor: anchor,
+    mocks.readReservations.mockResolvedValue({ rootRemaining: 2, rootContinuations: 0, stepLimit: 32, continuationAnchor: anchor,
       rootContinuationPhase: "wake_candidate", rootContinuationWaitId: waitId, rootContinuationStepId: candidateId })
     mocks.candidateReplay.mockRejectedValue(new Error("root_budget_wait_candidate_unknown_result"))
 
@@ -196,7 +202,7 @@ describe("root budget wait Step creation", () => {
   it("allows a following Root step only after the bound candidate has exact terminal completion evidence", async () => {
     const waitId = "wait-1", candidateId = `root-budget-wait-candidate:${waitId}`
     const db = fixture([], undefined, 5)
-    mocks.readReservations.mockResolvedValue({ rootRemaining: 3, rootContinuations: 0, continuationAnchor: anchor,
+    mocks.readReservations.mockResolvedValue({ rootRemaining: 3, rootContinuations: 0, stepLimit: 32, continuationAnchor: anchor,
       rootContinuationPhase: "wake_candidate", rootContinuationWaitId: waitId, rootContinuationStepId: candidateId })
     mocks.candidateReplay.mockResolvedValue(null)
 
@@ -215,6 +221,115 @@ describe("root budget wait Step creation", () => {
     expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_root_budget_waits"'))).toBe(false)
     expect(mocks.appendEvents).not.toHaveBeenCalled()
     expect(mocks.enforceBudget).not.toHaveBeenCalled()
+  })
+
+  it("requests a no-write typed refresh only when a real same-Root Child gap took the unpersisted Root ordinal", async () => {
+    const priorRoot = { id: "turn:turn-1:step:3", sessionId: owner.sessionId, turnId: owner.turnId, taskId: owner.rootTaskId,
+      ordinal: 3, attempt: 1, status: "completed", errorCode: null, sessionUserId: owner.userId, turnUserId: owner.userId,
+      turnRootTaskId: owner.rootTaskId, rootRowId: owner.rootTaskId, rootRowRootTaskId: owner.rootTaskId,
+      rootParentTaskId: null, rootRole: "orchestrator", rootTaskType: "root" }
+    const db = fixture([], undefined, 5, { priorRootRows: [priorRoot],
+      childGapRows: [{ stepCount: "1", ordinalCount: "1", onlyChildSteps: true }] })
+
+    await expect(startRootStepOrWait(db.pool as never, input())).rejects.toBeInstanceOf(RootBudgetWaitOrdinalRefreshRequiredError)
+    expect(db.operations).toEqual(["begin", "rollback"])
+    expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_steps"'))).toBe(false)
+    expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_root_budget_waits"'))).toBe(false)
+    expect(mocks.appendEvents).not.toHaveBeenCalled()
+    expect(db.calls.find(call => call.sql.includes('AS "stepCount"'))?.values).toEqual([
+      owner.sessionId, owner.turnId, 3, 5, owner.rootTaskId,
+    ])
+    expect(mocks.readReservations).toHaveBeenCalledOnce()
+    expect(mocks.readReservations).toHaveBeenCalledWith(db.client, owner)
+  })
+
+  it.each([
+    { name: "missing predecessor", priorRootRows: [], childGapRows: [] },
+    { name: "foreign owner", priorRootRows: [{ id: "turn:turn-1:step:3", sessionId: owner.sessionId, turnId: owner.turnId, taskId: owner.rootTaskId,
+      ordinal: 3, attempt: 1, status: "completed", errorCode: null, sessionUserId: "foreign-user", turnUserId: owner.userId,
+      turnRootTaskId: owner.rootTaskId, rootRowId: owner.rootTaskId, rootRowRootTaskId: owner.rootTaskId,
+      rootParentTaskId: null, rootRole: "orchestrator", rootTaskType: "root" }], childGapRows: [] },
+    { name: "Root step in gap", priorRootRows: [{ id: "prior", sessionId: owner.sessionId, turnId: owner.turnId,
+      taskId: owner.rootTaskId, ordinal: 3, attempt: 1, status: "completed", errorCode: null, sessionUserId: owner.userId,
+      turnUserId: owner.userId, turnRootTaskId: owner.rootTaskId, rootRowId: owner.rootTaskId,
+      rootRowRootTaskId: owner.rootTaskId, rootParentTaskId: null, rootRole: "orchestrator", rootTaskType: "root" }],
+      childGapRows: [{ stepCount: "1", ordinalCount: "1", onlyChildSteps: false }] },
+    { name: "missing ordinal", priorRootRows: [{ id: "prior", sessionId: owner.sessionId, turnId: owner.turnId,
+      taskId: owner.rootTaskId, ordinal: 3, attempt: 1, status: "completed", errorCode: null, sessionUserId: owner.userId,
+      turnUserId: owner.userId, turnRootTaskId: owner.rootTaskId, rootRowId: owner.rootTaskId,
+      rootRowRootTaskId: owner.rootTaskId, rootParentTaskId: null, rootRole: "orchestrator", rootTaskType: "root" }],
+      childGapRows: [{ stepCount: "0", ordinalCount: "0", onlyChildSteps: false }] },
+  ])("retains the original ordinal conflict for $name evidence", async ({ priorRootRows, childGapRows }) => {
+    const db = fixture([], undefined, 5, { priorRootRows, childGapRows })
+    await expect(startRootStepOrWait(db.pool as never, input())).rejects.toThrow("root_budget_wait_step_ordinal_conflict")
+    expect(db.operations).toEqual(["begin", "rollback"])
+    expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_steps"'))).toBe(false)
+    expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_root_budget_waits"'))).toBe(false)
+    expect(mocks.appendEvents).not.toHaveBeenCalled()
+  })
+
+  it("uses the refreshed authoritative ordinal for the next Root Step without replaying the rejected proposal", async () => {
+    const db = fixture([task("child-1")], undefined, 5)
+    mocks.readTree.mockResolvedValue([task("child-1")])
+    mocks.readReservations.mockResolvedValue({ rootRemaining: 3, rootContinuations: 2, stepLimit: 32, continuationAnchor: anchor })
+
+    await expect(startRootStepOrWait(db.pool as never, input(5))).resolves.toMatchObject({
+      kind: "started", step: { id: input(5).stepId, ordinal: 5 },
+    })
+    expect(db.calls.filter(call => call.sql.includes('INSERT INTO "agent_steps"'))).toHaveLength(1)
+    expect(db.calls.find(call => call.sql.includes('INSERT INTO "agent_steps"'))?.values.slice(0, 5)).toEqual([
+      input(5).stepId, owner.sessionId, owner.turnId, owner.rootTaskId, 5,
+    ])
+    expect(db.operations).toEqual(["begin", "step:streaming", "commit"])
+    expect(mocks.appendEvents).not.toHaveBeenCalled()
+  })
+
+  it("retries at the refreshed cursor and creates one Wait from the same Root3 child-pending receipt", async () => {
+    const rootStepId = "turn:turn-1:step:3"
+    const priorRoot = { id: rootStepId, sessionId: owner.sessionId, turnId: owner.turnId, taskId: owner.rootTaskId,
+      ordinal: 3, attempt: 1, status: "completed", errorCode: null, sessionUserId: owner.userId, turnUserId: owner.userId,
+      turnRootTaskId: owner.rootTaskId, rootRowId: owner.rootTaskId, rootRowRootTaskId: owner.rootTaskId,
+      rootParentTaskId: null, rootRole: "orchestrator", rootTaskType: "root" }
+    const db = fixture([task("child-1")], undefined, 5, { priorRootRows: [priorRoot],
+      childGapRows: [{ stepCount: "1", ordinalCount: "1", onlyChildSteps: true }] })
+    const childPendingEvents = [
+      { id: "rejected", type: "final.rejected", taskId: owner.rootTaskId, correlationId: rootStepId, itemId: null,
+        idempotencyKey: `turn:${owner.turnId}:event:final-rejected:${rootStepId}`, sequence: "40", payload: { code: "business_precondition_failed",
+          blocker: "child_tasks_pending", taskId: owner.rootTaskId, rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(rootStepId) } },
+      { id: "completed", type: "step.completed", taskId: owner.rootTaskId, correlationId: rootStepId, itemId: null,
+        idempotencyKey: `turn:${owner.turnId}:event:step-completed:${rootStepId}`, sequence: "41", payload: { stepId: rootStepId, status: "completed", taskId: owner.rootTaskId } },
+    ]
+    mocks.readTree.mockResolvedValue([task("child-1")])
+    mocks.handoffStep.mockReturnValue([{ id: rootStepId, ordinal: 3, taskId: owner.rootTaskId, attempt: 1, status: "completed" }])
+    mocks.handoffEvents.mockReturnValue(childPendingEvents)
+    mocks.readReservations.mockResolvedValue({ rootRemaining: 2, rootContinuations: 2, stepLimit: 7, continuationAnchor: anchor })
+
+    await expect(startRootStepOrWait(db.pool as never, input(4)))
+      .rejects.toBeInstanceOf(RootBudgetWaitOrdinalRefreshRequiredError)
+    expect(db.operations).toEqual(["begin", "rollback"])
+    expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_steps"'))).toBe(false)
+    expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_root_budget_waits"'))).toBe(false)
+    expect(mocks.appendEvents).not.toHaveBeenCalled()
+
+    await expect(startRootStepOrWait(db.pool as never, input(5))).resolves.toMatchObject({
+      kind: "waiting", step: { id: input(5).stepId, ordinal: 5 }, waitId: expect.stringMatching(/^root-budget-wait:/),
+    })
+    expect(db.operations).toEqual(["begin", "rollback", "begin", "step:waiting_for_dependency", "wait", "step.started", "commit"])
+    expect(db.calls.filter(call => call.sql.includes('INSERT INTO "agent_steps"'))).toHaveLength(1)
+    const waitInsert = db.calls.find(call => call.sql.includes('INSERT INTO "agent_root_budget_waits"'))
+    expect(db.calls.filter(call => call.sql.includes('INSERT INTO "agent_root_budget_waits"'))).toHaveLength(1)
+    expect(waitInsert?.values.slice(8, 13)).toEqual([
+      anchor.kind, anchor.receiptEventId, anchor.stepId, anchor.stepOrdinal, anchor.revision,
+    ])
+    expect(db.calls.find(call => call.sql.includes('INSERT INTO "agent_steps"'))?.values.slice(0, 5)).toEqual([
+      input(5).stepId, owner.sessionId, owner.turnId, owner.rootTaskId, 5,
+    ])
+    expect(db.calls.some(call => call.sql.includes('AS "stepCount"') && call.values[2] === 3 && call.values[3] === 5)).toBe(true)
+    expect(db.calls.some(call => call.sql.includes('WITH latest AS') && call.values[3] === 5)).toBe(true)
+    expect(mocks.appendEvents).toHaveBeenCalledOnce()
+    expect(mocks.appendEvents.mock.calls[0]?.[1]).toEqual([expect.objectContaining({
+      id: `turn:${owner.turnId}:event:step-started:${input(5).stepId}`, payload: { stepId: input(5).stepId, ordinal: 5, taskId: owner.rootTaskId },
+    })])
   })
 
   it("creates a Wait only from the exact completed child-pending handoff at full budget", async () => {
@@ -267,7 +382,7 @@ describe("root budget wait Step creation", () => {
       { id: "completed", type: "step.completed", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
         idempotencyKey: `turn:${owner.turnId}:event:step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
     ])
-    mocks.readReservations.mockResolvedValue({ rootRemaining: 3, rootContinuations: 2, continuationAnchor: anchor })
+    mocks.readReservations.mockResolvedValue({ rootRemaining: 3, rootContinuations: 2, stepLimit: 32, continuationAnchor: anchor })
 
     await expect(startRootStepOrWait(db.pool as never, input())).rejects.toThrow("root_budget_wait_child_pending")
     expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_steps"'))).toBe(false)
@@ -294,7 +409,7 @@ describe("root budget wait Step creation", () => {
       { id: "completed", type: "step.completed", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
         idempotencyKey: `turn:${owner.turnId}:event:step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
     ])
-    mocks.readReservations.mockResolvedValue({ rootRemaining: 2, rootContinuations: 2, continuationAnchor: anchor })
+    mocks.readReservations.mockResolvedValue({ rootRemaining: 2, rootContinuations: 2, stepLimit: 32, continuationAnchor: anchor })
 
     await expect(startRootStepOrWait(db.pool as never, input())).resolves.toEqual({ kind: "terminal_recheck_required" })
     expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_steps"'))).toBe(false)
