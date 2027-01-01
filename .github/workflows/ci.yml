@@ -1918,6 +1918,7 @@ jobs:
             "reports cleanup failure after the original test error",
             "projects only fixed process progress and error categories",
             "maps unknown process errors and output to bounded placeholders",
+            "distinguishes child failure without structured output from TaskGraph rejection of a completed result",
             "restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once",
           ])
           const suites = Array.isArray(report?.testResults) ? report.testResults : []
@@ -1933,7 +1934,7 @@ jobs:
             console.error("Root budget process restart witnesses did not all execute and pass without skips.")
             process.exit(1)
           }
-          console.log("Verified all six Root budget process restart witnesses passed without skips.")
+          console.log("Verified all seven Root budget process restart witnesses passed without skips.")
           NODE
 
   sponsorship-private-context-postgres:
