@@ -43,6 +43,14 @@ const SAFE_RESUME_FAILURES = new Map([
   ["root_budget_wait_candidate_start_conflict", "candidate_start"], ["root_budget_wait_step_intent_invalid", "step_intent"],
   ["root_budget_wait_session_fenced", "session_fenced"], ["root_budget_wait_step_corrupt", "step_corrupt"],
   ["root_task_lease_snapshot_invalid", "root_lease_snapshot"],
+  ["turn_goal_missing", "state_objective_invalid"], ["turn_intent_invalid", "state_objective_invalid"],
+  ["cognitive_agenda_receipt_invalid", "agenda_resume_invalid"], ["cognitive_agenda_resume_fence_invalid", "agenda_resume_invalid"],
+  ["cognitive_agenda_scope_invalid", "agenda_resume_invalid"], ["cognitive_agenda_sequence_invalid", "agenda_resume_invalid"],
+  ["committed_agenda_resume_fence_invalid", "agenda_resume_invalid"], ["retired_agenda_resume_fence_invalid", "agenda_resume_invalid"],
+  ["committed_agenda_model_start_invalid", "agenda_resume_invalid"], ["retired_agenda_model_start_invalid", "agenda_resume_invalid"],
+  ["retired_agenda_model_start_unavailable", "agenda_resume_invalid"],
+  ["committed_agenda_commit_unconfirmed", "agenda_commit_unconfirmed"],
+  ["question_recovery_history_collision", "question_recovery_invalid"], ["question_recovery_history_pair_invalid", "question_recovery_invalid"],
   ["root_budget_wait_stopped", "wait_stopped"], ["root_budget_wait_deadline_scope_invalid", "deadline_scope"],
   ["root_budget_wait_deadline_invalid", "deadline_invalid"], ["root_budget_wait_target_deadline_unresolved", "target_deadline"],
   ["root_budget_wait_target_limit", "target_limit"], ["root_budget_wait_step_replay_conflict", "step_replay"],
@@ -181,6 +189,11 @@ async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bo
                   record("entered")
                   try { const result = await target.query.apply(target, args); record("returned"); return result }
                   catch (error) { record("failed"); throw error }
+                }
+                if (property === "release") return (...args) => {
+                  queryTrace.push("client_release_entered")
+                  try { const result = target.release.apply(target, args); queryTrace.push("client_release_returned"); return result }
+                  catch (error) { queryTrace.push("client_release_failed"); throw error }
                 }
                 const value = Reflect.get(target, property, target)
                 return typeof value === "function" ? value.bind(target) : value

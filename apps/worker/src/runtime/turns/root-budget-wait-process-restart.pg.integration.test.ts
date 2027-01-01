@@ -237,7 +237,7 @@ const SAFE_ROOT_WAIT_POST_PROOF_STAGES = new Set([
 ])
 const SAFE_ROOT_WAIT_POST_PROOF_FAILURES = new Set([
   "all_terminal_evidence", "child_pending", "continuation_missing", "anchor_missing", "turn_fenced", "root_fenced", "lease_expired",
-  "turn_not_owned", "lease_lost", "lease_not_available",
+  "turn_not_owned", "lease_lost", "lease_not_available", "state_objective_invalid", "agenda_resume_invalid", "agenda_commit_unconfirmed", "question_recovery_invalid",
   "wait_ambiguous", "wait_invalid", "step_start_missing", "candidate_input", "candidate_identity", "candidate_wait", "candidate_step",
   "candidate_consumed", "candidate_ordinal", "candidate_insert", "candidate_outcome", "candidate_cause", "remaining_steps",
   "context_invalid", "binding_scope", "candidate_fence", "candidate_root", "binding_outcome", "context_mismatch", "binding_replay", "binding_consumed",
@@ -295,7 +295,7 @@ function safeRootWaitPostProofFailure(output: readonly string[]): string {
   return category && SAFE_ROOT_WAIT_POST_PROOF_FAILURES.has(category) ? category : "unavailable"
 }
 
-const SAFE_ROOT_STATE_QUERY_PHASES = new Set(["session", "turn", "steps", "root_candidate", "root_wait", "root_binding", "waits", "items",
+const SAFE_ROOT_STATE_QUERY_PHASES = new Set(["client_release", "session", "turn", "steps", "root_candidate", "root_wait", "root_binding", "waits", "items",
   "events", "inputs", "snapshot", "transaction", "session_config", "advisory_lock", "unavailable"])
 function safeRootWaitStateQueryTrace(output: readonly string[]): string {
   const marker = output.filter(line => line.startsWith("ROOT_WAIT_STATE_QUERY_TRACE ")).at(-1)
@@ -1072,6 +1072,10 @@ describe("Root budget disposable queue pause ownership", () => {
     ], errors: [] })
     expect(stateQueryDiagnostic).toContain("stateQueryTrace=turn_entered>turn_returned>steps_entered>steps_returned>root_candidate_entered>root_candidate_failed>unavailable_entered")
     expect(stateQueryDiagnostic).not.toContain("private_id")
+    const releaseDiagnostic = fixtureFailureDiagnostic({ output: [
+      "ROOT_WAIT_STATE_QUERY_TRACE transaction_entered>transaction_returned>client_release_entered>client_release_failed",
+    ], errors: [] })
+    expect(releaseDiagnostic).toContain("stateQueryTrace=transaction_entered>transaction_returned>client_release_entered>client_release_failed")
     expect(rootBudgetPlanFailureCategory(new Error("root_child_step_reservation_history_invalid"))).toBe("reservation_history")
     expect(rootBudgetPlanFailureCategory(Object.assign(new Error("private message"), { code: "task_graph_continuation_budget_required" })))
       .toBe("continuation_budget")
@@ -1098,10 +1102,16 @@ describe("Root budget disposable queue pause ownership", () => {
       ["root_budget_wait_candidate_fence_invalid", "candidate_fence"],
       ["root_budget_wait_candidate_root_invalid", "candidate_root"],
       ["root_task_lease_snapshot_invalid", "root_lease_snapshot"],
+      ["turn_goal_missing", "state_objective_invalid"], ["committed_agenda_resume_fence_invalid", "agenda_resume_invalid"],
+      ["committed_agenda_commit_unconfirmed", "agenda_commit_unconfirmed"], ["question_recovery_history_collision", "question_recovery_invalid"],
     ])
     expect(rootBudgetWaitResumeFailureCategory(new Error("root_budget_wait_candidate_fence_invalid"), safeErrors)).toBe("candidate_fence")
     expect(rootBudgetWaitResumeFailureCategory(new Error("root_budget_wait_candidate_root_invalid"), safeErrors)).toBe("candidate_root")
     expect(rootBudgetWaitResumeFailureCategory(new Error("root_task_lease_snapshot_invalid"), safeErrors)).toBe("root_lease_snapshot")
+    expect(rootBudgetWaitResumeFailureCategory(new Error("turn_goal_missing"), safeErrors)).toBe("state_objective_invalid")
+    expect(rootBudgetWaitResumeFailureCategory(new Error("committed_agenda_resume_fence_invalid"), safeErrors)).toBe("agenda_resume_invalid")
+    expect(rootBudgetWaitResumeFailureCategory(new Error("committed_agenda_commit_unconfirmed"), safeErrors)).toBe("agenda_commit_unconfirmed")
+    expect(rootBudgetWaitResumeFailureCategory(new Error("question_recovery_history_collision"), safeErrors)).toBe("question_recovery_invalid")
     expect(rootBudgetWaitResumeFailureCategory(Object.assign(new Error("private database text"), { code: "55P03" }), safeErrors))
       .toBe("database_lock_unavailable")
     expect(rootBudgetWaitResumeFailureCategory(Object.assign(new Error("private database text"), { code: "XY999" }), safeErrors))
