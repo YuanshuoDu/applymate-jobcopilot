@@ -258,7 +258,7 @@ const SAFE_ROOT_WAIT_POST_PROOF_FAILURES = new Set([
   "wait_stopped", "deadline_scope", "deadline_invalid", "target_deadline", "target_limit", "step_replay", "step_ordinal", "cause_missing",
   "step_insert", "manifest_invalid", "wait_insert", "terminal_projection", "terminal_step_insert", "terminal_step_start",
   "terminal_step_replay", "terminal_unknown_result", "terminal_input_fence", "database_lock_unavailable", "database_deadlock",
-  "database_serialization", "database_unique_conflict", "database_reference_conflict", "database_permission", "database_other", "other",
+  "database_serialization", "database_unique_conflict", "database_reference_conflict", "database_permission", "database_other", "budget_history", "other",
   "context_snapshot_missing", "steering_marker_invalid", "wait_turn_fenced", "wait_outcome_invalid", "wait_verification_invalid",
   "wait_repair_receipt_invalid", "tool_result_replay", "persistence_conflict",
 ])
@@ -334,15 +334,24 @@ function safeRootWaitPostProofFailure(output: readonly string[]): string {
   return category && SAFE_ROOT_WAIT_POST_PROOF_FAILURES.has(category) ? category : "unavailable"
 }
 
-function safeRootWaitStateLoadFailure(output: readonly string[]): string {
-  const marker = output.filter(line => line.startsWith("ROOT_WAIT_STATE_LOAD_FAILURE ")).at(-1)
-  if (!marker) return "none"
+const SAFE_ROOT_WAIT_STATE_LOAD_ERROR_NAMES = new Set(["error", "type_error", "range_error", "reference_error", "syntax_error", "aggregate_error",
+  "steering_marker_error", "turn_engine_error", "state_refresh_retry", "prepared_question_retry", "orphan_pause_usage_recovered", "non_error", "other"])
+
+function safeRootWaitStateLoadFailureEntry(marker: string): string {
   const parsed = /^ROOT_WAIT_STATE_LOAD_FAILURE ([a-z_]+) ([a-z_]+)$/.exec(marker)
   const category = parsed?.[1], name = parsed?.[2]
-  const safeNames = new Set(["error", "type_error", "range_error", "reference_error", "syntax_error", "aggregate_error",
-    "steering_marker_error", "turn_engine_error", "state_refresh_retry", "prepared_question_retry", "orphan_pause_usage_recovered", "non_error", "other"])
-  return category && name && SAFE_ROOT_WAIT_POST_PROOF_FAILURES.has(category) && safeNames.has(name)
+  return category && name && SAFE_ROOT_WAIT_POST_PROOF_FAILURES.has(category) && SAFE_ROOT_WAIT_STATE_LOAD_ERROR_NAMES.has(name)
     ? `${category}/${name}` : "unavailable"
+}
+
+function safeRootWaitStateLoadFailure(output: readonly string[]): string {
+  const marker = output.filter(line => line.startsWith("ROOT_WAIT_STATE_LOAD_FAILURE ")).at(-1)
+  return marker ? safeRootWaitStateLoadFailureEntry(marker) : "none"
+}
+
+function safeRootWaitStateLoadFailureHistory(output: readonly string[]): string {
+  const markers = output.filter(line => line.startsWith("ROOT_WAIT_STATE_LOAD_FAILURE ")).slice(-8)
+  return markers.length === 0 ? "none" : markers.map(safeRootWaitStateLoadFailureEntry).join(">")
 }
 
 const SAFE_ROOT_STATE_LOAD_PHASES = new Set(["turn_lock", "turn_lease", "root_steps", "root_candidate", "wait_consumption", "turn_projection", "context_snapshot",
@@ -396,6 +405,7 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const resumeGateStages = safeRootBudgetWaitResumeGateStages(child.errors)
   const postProofStages = safeRootWaitPostProofStages(child.output), postProofFailure = safeRootWaitPostProofFailure(child.output)
   const stateLoadFailure = safeRootWaitStateLoadFailure(child.output)
+  const stateLoadFailureHistory = safeRootWaitStateLoadFailureHistory(child.output)
   const stateLoadPhase = safeRootWaitStateLoadPhase(child.output)
   const stateQueryTrace = safeRootWaitStateQueryTrace(child.output)
   const resumeProofOperationStage = safeRootBudgetWaitResumeOperationStage(child.errors)
@@ -407,6 +417,7 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
     + (resumeGateStages === "none" ? "" : `; resumeGateStages=${resumeGateStages}`)
     + (postProofStages === "none" && postProofFailure === "none" ? "" : `; postProofStages=${postProofStages}; postProofFailure=${postProofFailure}`)
     + (stateLoadFailure === "none" ? "" : `; stateLoadFailure=${stateLoadFailure}`)
+    + (stateLoadFailureHistory === "none" ? "" : `; stateLoadFailureHistory=${stateLoadFailureHistory}`)
     + (stateLoadPhase === "none" ? "" : `; stateLoadPhase=${stateLoadPhase}`)
     + (stateQueryTrace === "none" ? "" : `; stateQueryTrace=${stateQueryTrace}`)
 }
@@ -1168,6 +1179,19 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(allowedStateLoadFailure).toContain("stateLoadFailure=root_terminal/turn_engine_error")
     const databaseStateLoadFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_STATE_LOAD_FAILURE database_lock_unavailable error"], errors: [] })
     expect(databaseStateLoadFailure).toContain("stateLoadFailure=database_lock_unavailable/error")
+    const stateLoadFailureHistory = fixtureFailureDiagnostic({ output: [
+      "ROOT_WAIT_STATE_LOAD_FAILURE budget_history error",
+      "ROOT_WAIT_STATE_LOAD_FAILURE agenda_resume_invalid error",
+      "ROOT_WAIT_STATE_LOAD_FAILURE private-error-id private-name",
+    ], errors: [] })
+    expect(stateLoadFailureHistory).toContain("stateLoadFailureHistory=budget_history/error>agenda_resume_invalid/error>unavailable")
+    expect(stateLoadFailureHistory).not.toContain("private-error-id")
+    const stateLoadFailureHistoryCapped = fixtureFailureDiagnostic({ output: [
+      "ROOT_WAIT_STATE_LOAD_FAILURE private-error-id private-name",
+      ...Array.from({ length: 8 }, () => "ROOT_WAIT_STATE_LOAD_FAILURE turn_not_owned error"),
+    ], errors: [] })
+    expect(stateLoadFailureHistoryCapped).toContain(`stateLoadFailureHistory=${Array.from({ length: 8 }, () => "turn_not_owned/error").join(">")}`)
+    expect(stateLoadFailureHistoryCapped).not.toContain("unavailable>turn_not_owned")
     const operationStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE wait_row returned"] })
     expect(operationStage).toContain("resumeProofOperationStage=wait_row:returned")
     const unknownOperationStage = fixtureFailureDiagnostic({ output: [], errors: ["ROOT_WAIT_RESUME_PROOF_OPERATION_STAGE private-operation-id entered"] })

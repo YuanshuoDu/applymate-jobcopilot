@@ -28,6 +28,7 @@ const SAFE_RESUME_FAILURES = new Map([
   ["root_budget_wait_turn_fenced", "turn_fenced"], ["root_budget_wait_root_fenced", "root_fenced"],
   ["root_budget_wait_lease_expired", "lease_expired"], ["root_budget_wait_outstanding_ambiguous", "wait_ambiguous"],
   ["root_budget_wait_outstanding_invalid", "wait_invalid"], ["root_budget_wait_step_started_missing", "step_start_missing"],
+  ["root_step_budget_history_invalid", "budget_history"],
   ["root_budget_wait_candidate_input_invalid", "candidate_input"], ["root_budget_wait_candidate_identity_invalid", "candidate_identity"],
   ["root_budget_wait_candidate_wait_invalid", "candidate_wait"], ["root_budget_wait_step_invalid", "candidate_step"],
   ["root_budget_wait_candidate_consumed", "candidate_consumed"], ["root_budget_wait_candidate_ordinal_invalid", "candidate_ordinal"],
