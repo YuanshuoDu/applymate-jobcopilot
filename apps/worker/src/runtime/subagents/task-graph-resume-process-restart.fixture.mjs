@@ -26,23 +26,27 @@ import { parsePlanLedger, projectPlanLedger } from "@jobcopilot/agent-protocol"
 
 const [, , mode, rawIds] = process.argv, ids = JSON.parse(rawIds)
 const SCOUT_POOL_NONCE_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_NONCE"
-const SCOUT_POOL_INSTANCE_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_INSTANCE"
+const SCOUT_POOL_PROCESS_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_PROCESS"
 const SCOUT_POOL_NONCE_PATTERN = /^[a-f0-9]{12}$/
-const SCOUT_POOL_ROLES = Object.freeze({ parent: "fixture_parent", worker: "fixture_worker",
-  worker_one: "fixture_worker_one", worker_two: "fixture_worker_two", worker_three: "fixture_worker_three",
-  diagnostic: "fixture_diagnostic" })
-function scoutPoolApplicationName(role, instance) {
+const SCOUT_POOL_ROLES = Object.freeze({ parent: "fixture_parent", worker: "fixture_worker", diagnostic: "fixture_diagnostic" })
+const SCOUT_POOL_WORKER_PROCESSES = Object.freeze(["worker_one", "worker_two", "worker_three"])
+function scoutPoolApplicationName(role, workerProcess = process.env[SCOUT_POOL_PROCESS_ENV]) {
   const nonce = process.env[SCOUT_POOL_NONCE_ENV]
   if (!Object.hasOwn(SCOUT_POOL_ROLES, role) || typeof nonce !== "string" || !SCOUT_POOL_NONCE_PATTERN.test(nonce)) return null
-  const scopedRole = role === "worker" && instance !== undefined ? instance : role
-  if (!Object.hasOwn(SCOUT_POOL_ROLES, scopedRole)) return null
-  return `applymate-p3-${scopedRole.replaceAll("_", "-")}-${nonce}`
+  if (role === "worker" && workerProcess !== undefined) {
+    if (!SCOUT_POOL_WORKER_PROCESSES.includes(workerProcess)) return null
+    return `applymate-p3-worker-${nonce}-${workerProcess}`
+  }
+  return `applymate-p3-${role}-${nonce}`
 }
 function scoutBlockerPoolOrigin(applicationName, nonce = process.env[SCOUT_POOL_NONCE_ENV]) {
   if (typeof applicationName !== "string" || applicationName.length > 63
     || typeof nonce !== "string" || !SCOUT_POOL_NONCE_PATTERN.test(nonce)) return "unattributed"
   for (const [role, origin] of Object.entries(SCOUT_POOL_ROLES)) {
     if (applicationName === `applymate-p3-${role.replaceAll("_", "-")}-${nonce}`) return origin
+  }
+  for (const workerProcess of SCOUT_POOL_WORKER_PROCESSES) {
+    if (applicationName === `applymate-p3-worker-${nonce}-${workerProcess}`) return `fixture_${workerProcess}`
   }
   return "unattributed"
 }
@@ -56,9 +60,13 @@ function scoutClaimPoolOriginSelfTest() {
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker", "worker_two"), nonce) === "fixture_worker_two"
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker", "worker_three"), nonce) === "fixture_worker_three"
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("diagnostic"), nonce) === "fixture_diagnostic"
+    && SCOUT_POOL_WORKER_PROCESSES.every(workerProcess =>
+      scoutPoolApplicationName("worker", workerProcess) === `applymate-p3-worker-${nonce}-${workerProcess}`
+      && scoutBlockerPoolOrigin(`applymate-p3-worker-${nonce}-${workerProcess}`, nonce) === `fixture_${workerProcess}`)
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker"), foreignNonce) === "unattributed"
     && scoutBlockerPoolOrigin("unrecognized-application", nonce) === "unattributed"
     && scoutPoolApplicationName("foreign") === null
+    && scoutPoolApplicationName("worker", "unrecognized") === null
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("parent"), "invalid") === "unattributed"
 }
 const sourceGoal = "Read the durable TaskGraph source", dependentGoal = "Summarize the restored TaskGraph source"
@@ -123,8 +131,8 @@ const SELECTED_JOB_STOP_REVIEW_PHASE_MARKERS = Object.freeze({
   round2Entered: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_ROUND_2_ENTERED",
   readyEmissionReached: "P3_SELECTED_JOB_STOP_REVIEW_PHASE_READY_EMISSION_REACHED",
 })
-const workerPoolInstance = process.env[SCOUT_POOL_INSTANCE_ENV]
-const workerPoolApplicationName = scoutPoolApplicationName("worker", workerPoolInstance)
+const workerPoolProcess = process.env[SCOUT_POOL_PROCESS_ENV]
+const workerPoolApplicationName = scoutPoolApplicationName("worker", workerPoolProcess)
 const pool = new Pool({ connectionString: process.env.AGENT_RUNTIME_PG_TEST_URL, max: 5,
   ...(workerPoolApplicationName ? { application_name: workerPoolApplicationName } : {}) })
 const scoutClaimObservationContext = new AsyncLocalStorage()

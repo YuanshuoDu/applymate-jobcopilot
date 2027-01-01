@@ -30,7 +30,7 @@ import type { ExecutionOwnerFence } from "./execution-owner.js"
 import { finishCanonicalTurnProjections, noopCanonicalExecutionProjection, type CanonicalExecutionProjection } from "./canonical-execution-projection.js"
 import { noopCanonicalSessionProjection, type CanonicalSessionProjection } from "./canonical-session-projection.js"
 import type { ProductionAgentFlags } from "./production-agent-flags.js"
-import { assertCanonicalCoordinationSurface, assertCanonicalQuestionStore, assertCanonicalQuestionSurface, classifyToolCallRecovery, durableLifecycleSink, durablePolicyDecisionRecorder, isNativeQuestionWaitEnabled, isResumableRootResult } from "./turns/canonical-runtime-tool-recovery.js"
+import { assertCanonicalQuestionStore, classifyToolCallRecovery, durableLifecycleSink, durablePolicyDecisionRecorder, isResumableRootResult } from "./turns/canonical-runtime-tool-recovery.js"
 import type { UsageAuthorizer } from "./canonical-turn-runtime-model.js"
 import { createCanonicalRootModel } from "./root-model-settings-refresh.js"
 import { objectiveLocationRenewalControl } from "./turns/turn-question-runtime-support.js"
@@ -39,7 +39,8 @@ import { selectedJobArtifactFinalizationGuard } from "./selected-job-finalizatio
 import { createAgentArtifactRepository, findCurrentDraftHeadWithClient, findReviewReceiptWithClient, type AgentArtifactDraftHead, type AgentArtifactDraftHeadScope } from "../db/agent-artifact-repo.js"
 import { createTurnBoundaryMemoryPreflight, runTurnBoundaryContextCompaction } from "./context/turn-boundary-compaction-preflight.js"
 import { createCanonicalRootToolGuards, interactiveDiscoveryCompletionGate } from "./interactive-discovery-runtime.js"
-import { terminalInteractiveDiscoveryShortlist, type InteractiveDiscoveryShortlistProjection } from "./interactive-discovery-contract.js"
+import type { InteractiveDiscoveryShortlistProjection } from "./interactive-discovery-contract.js"
+import { runAndFinalizeCanonicalTurn } from "./canonical-turn-runtime-finalization.js"
 import type { SubagentTaskRecord } from "./subagents/types.js"
 import { createCanonicalNativeVerificationRuntime, createCanonicalRootCompletionGate, createCanonicalSelectedJobCompletion, createCanonicalTurnTerminalGuard, loadNativeVerificationRootContext, prepareNativeVerificationRootContext, type NativeVerificationRuntime } from "./canonical-turn-native-verification-runtime.js"
 import { configureNativeSemanticProgress } from "./canonical-turn-native-semantic-rejection.js"
@@ -49,6 +50,8 @@ import { type ScheduledPipelineCandidateStore } from "./subagents/scheduled-pipe
 import { createCanonicalTurnScheduledPipeline } from "./canonical-turn-scheduled-pipeline.js"
 import { prepareCanonicalTurnSetup, record, taskGraphDenialCheckpointReader, turnStoreForInteractiveDiscovery } from "./canonical-turn-runtime-turn-setup.js"
 import { createCanonicalSelectedJobBatchRuntime, prepareCanonicalSelectedJobBatchRuntime, scopeSelectedJobBatchRootState } from "./canonical-selected-job-batch-runtime.js"
+import { prepareCanonicalTurnWithReview } from "./canonical-reviewed-application-review-dispatch.js"
+import { getApprovedFillTerminalClaim } from "./turns/approved-fill-terminal-claim.js"
 import { createCanonicalObjectiveTailorRuntime } from "./objective-tailor-runtime.js"
 import type { TurnEngineQueryClient } from "./turns/turn-engine-owner-sql.js"
 import type { TurnQuestionStore } from "./turns/turn-question-contract.js"
@@ -76,17 +79,13 @@ export type CanonicalTurnRuntimeOptions = {
   readonly rootTaskStore?: RootTaskStore
   readonly turnEngineStoreFactory?: (pool: pg.Pool, terminalGuard?: Parameters<typeof createPgTurnEngineStore>[1]) => TurnEngineStore
   /** Process-local opt-in. Certified reads require the native context and terminal paths. */
-  readonly privateTerminalHistoryMaintenance?: true | "certified" | "certified-explicit"
-  readonly privateObjectiveHistoryBuildIntent?: true | "explicit-v3"
-  readonly turnBoundaryCompactionRunner?: (input: Parameters<typeof runTurnBoundaryContextCompaction>[0]) => Promise<{ readonly status: string }>
-  readonly contextBuilderFactory?: (input: { pool: pg.Pool; scope: { userId: string } }) => TurnEngineOptions["contextBuilder"]
+  readonly privateTerminalHistoryMaintenance?: true | "certified" | "certified-explicit"; readonly privateObjectiveHistoryBuildIntent?: true | "explicit-v3"
+  readonly turnBoundaryCompactionRunner?: (input: Parameters<typeof runTurnBoundaryContextCompaction>[0]) => Promise<{ readonly status: string }>; readonly contextBuilderFactory?: (input: { pool: pg.Pool; scope: { userId: string } }) => TurnEngineOptions["contextBuilder"]
   readonly lifecycleSinkFactory?: (input: { lease: TurnLease; store: TurnEngineStore; owner: ExecutionOwnerFence }) => ToolLifecycleSink
   /** Test seams for the scheduled-only, persisted-evidence handoff. */ readonly scheduledPipelineBridge?: (scope: ScheduledAutomationPipelineBridgeScope) => Promise<ScheduledAutomationPipelineBridgeResult>; readonly scheduledPipelineFetch?: typeof fetch
   readonly scheduledPipelineCandidateStoreFactory?: (input: { pool: Pick<pg.Pool, "connect">; eventStore: Pick<TurnEngineStore, "appendEvent"> }) => ScheduledPipelineCandidateStore
   /** Optional server-owned automation control projection; ordinary sessions are ignored by its SQL scope. */
-  readonly executionProjection?: CanonicalExecutionProjection
-  /** Optional server-owned automation session projection; ordinary sessions are ignored by its SQL scope. */
-  readonly sessionProjection?: CanonicalSessionProjection
+  readonly executionProjection?: CanonicalExecutionProjection; /** Optional server-owned automation session projection; ordinary sessions are ignored by its SQL scope. */ readonly sessionProjection?: CanonicalSessionProjection
   readonly now?: () => Date
 }
 export async function createCanonicalTurnRuntime(pool: pg.Pool, options: CanonicalTurnRuntimeOptions) {
@@ -94,11 +93,9 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
   const { productionFlags, turnEngineStoreFactory, contextBuilderFactory } = options
   const { crossSessionRootTaskHistoryEnabled, terminalLocatorOptions, turnStoreOptions, certifiedObjectiveSnapshot } = objectiveHistoryRuntimeOptions(options)
   const now = options.now ?? (() => new Date())
-  const manager = options.manager ?? new AgentTreeManager(new PgSubagentTaskStore(pool), { now })
-  const rootTasks = options.rootTaskStore ?? createPgRootTaskStore(pool)
+  const manager = options.manager ?? new AgentTreeManager(new PgSubagentTaskStore(pool), { now }), rootTasks = options.rootTaskStore ?? createPgRootTaskStore(pool)
   const artifactRepository = createAgentArtifactRepository(pool)
-  const executionProjection = options.executionProjection ?? noopCanonicalExecutionProjection
-  const sessionProjection = options.sessionProjection ?? noopCanonicalSessionProjection
+  const executionProjection = options.executionProjection ?? noopCanonicalExecutionProjection, sessionProjection = options.sessionProjection ?? noopCanonicalSessionProjection
   const scheduledPipeline = createCanonicalTurnScheduledPipeline(pool, {
     ...(options.taskGraphCommandPort ? { commandPort: options.taskGraphCommandPort } : {}),
     ...(options.scheduledPipelineBridge ? { bridge: options.scheduledPipelineBridge } : {}),
@@ -112,9 +109,8 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
   let closed = false
   const execute: TurnExecutor = async ({ lease, signal }): Promise<TurnExecutionResult> => {
     if (closed) throw new Error("canonical_runtime_closed")
-    const terminal = await reconcileTerminal?.({ lease, now: now() })
-    // A woke Turn may carry a prior waiting result until ensure() rebinds it; only durable terminal results short-circuit.
-    if (terminal && !isResumableRootResult(terminal.result)) {
+    const terminal = getApprovedFillTerminalClaim(lease) ? undefined : await reconcileTerminal?.({ lease, now: now() })
+    if (terminal && !isResumableRootResult(terminal.result)) { // A woke Turn's prior waiting result is not terminal; only a durable terminal result short-circuits.
       await finishCanonicalTurnProjections(executionProjection, sessionProjection, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId },
         { status: terminal.result.status, errorCode: terminal.result.summary })
       return terminal.result
@@ -125,7 +121,8 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
         { status: "failed", errorCode: unknownProviderResult.errorCode })
       return { status: "failed", summary: unknownProviderResult.errorCode }
     }
-    const setup = await prepareCanonicalTurnSetup({ pool, lease, signal, now, options, manager, rootTasks, executionProjection, sessionProjection, coordinationEnabled, childExecutionEnabled, consumeWaitOutcomes, batchCompletionGate: createCanonicalSelectedJobBatchRuntime })
+    const setup = await prepareCanonicalTurnWithReview({ pool, lease, signal, now, options, manager, rootTasks, executionProjection, sessionProjection, coordinationEnabled, childExecutionEnabled, consumeWaitOutcomes, batchCompletionGate: createCanonicalSelectedJobBatchRuntime },
+      loadCanonicalTurnState, prepareCanonicalTurnSetup)
     if ("earlyResult" in setup) return setup.earlyResult
     const { interactiveDiscoveryMode, objectiveTaskGraphMode, taskGraphPlanningEnabled, selectedJobMode, objectiveTailorToolVersion, selectedJobBatch, scheduledDraftMode, selectedJobPreparation,
       turnCoordination, nativeQuestionWaitEnabled, toolCapabilities, lifecycle, toolRuntime, rootTools, root, durableWaitPort } = setup
@@ -194,7 +191,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
         pool, scope: state.scope, owner, lease, rootTaskId: root.id, rootAttemptCount: root.attemptCount,
         taskGraphCommandPort: options.taskGraphCommandPort, discoveryPersonaMemoryEnabled, objectivePlanningPersonaMemoryEnabled, model,
         runner: options.turnBoundaryCompactionRunner,
-        reload: async () => { const loaded = await (options.stateLoader?.(pool, lease, now(), { consumeWaitOutcomes: false, durableWaitControlReader: durableWaitPort }) ?? loadCanonicalTurnState(pool, lease, now(), { consumeWaitOutcomes: false, durableWaitControlReader: durableWaitPort })); return selectedJobBatch ? scopeSelectedJobBatchRootState(loaded, selectedJobBatch.binding.selectedJobIds) : loaded },
+        reload: async () => { const loaded = await (options.stateLoader?.(pool, lease, now(), { consumeWaitOutcomes: false, durableWaitControlReader: setup.stateWaitControlReader }) ?? loadCanonicalTurnState(pool, lease, now(), { consumeWaitOutcomes: false, durableWaitControlReader: setup.stateWaitControlReader })); return selectedJobBatch ? scopeSelectedJobBatchRootState(loaded, selectedJobBatch.binding.selectedJobIds) : loaded },
       }),
     })
     state = preparedContext.state
@@ -246,10 +243,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     })
     await executionProjection.start({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId })
     await sessionProjection.start({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId })
-    const result = await engine.run(); const discoveryShortlist = interactiveDiscoveryMode ? terminalInteractiveDiscoveryShortlist(result.status, acceptedDiscoveryShortlist, discoveryFailureCode) : undefined
-    if (!atomicNoProgressCommitted && !(state.ordinaryObjectiveContextBinding && result.errorCode === "provider_result_unknown")) await rootTasks.finish({ lease, rootTaskId: root.id, result, ...(discoveryShortlist ? { metadata: { interactiveDiscoveryShortlist: discoveryShortlist } } : {}), now: now() }) // Root finalizes before projections so retry can reconcile projection failures.
-    if (!webOwnsExecution) await executionProjection.finish({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, result }); await sessionProjection.finish({ userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, result })
-    return { status: result.status, summary: result.errorCode, ...(result.waitId ? { waitId: result.waitId } : {}) }
+    return runAndFinalizeCanonicalTurn({ engine, rootTasks, executionProjection, sessionProjection, lease, rootTaskId: root.id, atomicNoProgressCommitted: () => atomicNoProgressCommitted, ordinaryObjectiveContextBinding: state.ordinaryObjectiveContextBinding === true, webOwnsExecution: () => webOwnsExecution, now, discovery: { enabled: interactiveDiscoveryMode, accepted: acceptedDiscoveryShortlist, failureCode: discoveryFailureCode } })
   }
   return { execute, manager, childExecutionEnabled, coordinationEnabled, ...(terminalLocatorOptions ? { terminalLocatorOptions } : {}), async close() { closed = true } }
 }

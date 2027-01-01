@@ -7,6 +7,7 @@ import type { ObjectiveSponsorshipTargetCountry } from "@jobcopilot/shared"
 import { appendAgentEventWithOutboxInTransaction } from "../../session/fact-store"
 import { readNewRootBudgetSnapshot, type RootTurnCreationOptions } from "./objective-tailor-execution-budget"
 import { activeTurnChanged, sessionNotFound } from "./errors"
+import { rootTurnExecutionData } from "./root-turn-execution-mode"
 import { bindRootTurnInput } from "./objective-turn-country-binding"
 import type { CommandDisposition, CommandIdentity, InterruptDisposition, ObjectiveVerificationRequirements, SelectedJobPreparationScope, ServerAgentTurnIntent } from "./types"
 
@@ -94,19 +95,25 @@ export async function createRootTurn(
   sponsorshipTargetCountry?: ObjectiveSponsorshipTargetCountry,
   options: RootTurnCreationOptions = {},
 ): Promise<ActiveTurn> {
+  const goal = explicitGoal ?? (content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim() || "Process the provided content")
+  const execution = rootTurnExecutionData(command, {
+    goal, content, selectedJobPreparation, intent, verificationRequirements, verifiedShortlistSelection,
+  })
   const binding = await bindRootTurnInput(tx, {
     command, content, explicitGoal, selectedJobPreparation, intent,
     verificationRequirements, verifiedShortlistSelection, sponsorshipTargetCountry,
   })
+  const input = { ...binding.input, ...execution.input }
+  const executionMode = execution.executionMode ?? binding.executionMode
   const turn = await tx.agentTurn.create({
     data: {
       id: randomUUID(),
       sessionId: command.sessionId,
       userId: command.userId,
-      ...(binding.executionMode ? { executionMode: binding.executionMode } : {}),
+      ...(executionMode ? { executionMode } : {}),
       status: "queued",
       source: command.source,
-      input: json(binding.input),
+      input: json(input),
       modelProfileSnapshot: json({}),
       toolPolicySnapshot: json({}),
       budgetSnapshot: options.budgetSnapshot ?? readNewRootBudgetSnapshot(command.source, intent,

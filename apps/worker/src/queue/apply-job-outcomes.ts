@@ -8,6 +8,7 @@ import {
   USER_TAKEOVER_CHECKPOINT,
 } from "../db/application-task-state.js";
 import { updateJobForSubmission, UNCONFIRMED_SUBMISSION_MESSAGE } from "../db/submission-guard.js";
+import { hasCommittedReviewedSubmissionStopBeforeRelease, STOPPED_BEFORE_SUBMISSION_MESSAGE } from "../db/reviewed-application-submit-stop.js";
 import { createNotification } from "../notifications/create-notification.js";
 import { notifyApplyResult } from "../notifications/notify-apply-result.js";
 import { purgeTemporaryGeneratedCoverLetters } from "../notifications/purge-cover-letters.js";
@@ -31,8 +32,15 @@ export async function persistApplyJobOutcome(
   let harnessResult = initialResult;
   let usedFlow = state.usedFlow;
   const flow = state.flow;
+  const reviewedStopBeforeRelease = operation === "submit" && state.approvedTurnScope !== null
+    ? await hasCommittedReviewedSubmissionStopBeforeRelease(getPool(), state.approvedTurnScope)
+    : false;
 
-  if (state.submissionAcknowledgementUncertain) {
+  if (reviewedStopBeforeRelease) {
+    harnessResult = { ...harnessResult, status: "failed", error: STOPPED_BEFORE_SUBMISSION_MESSAGE };
+    usedFlow = "application.submit";
+    state.applicationTaskFinalized = true;
+  } else if (state.submissionAcknowledgementUncertain) {
     harnessResult = { ...harnessResult, status: "manual", error: UNCONFIRMED_SUBMISSION_MESSAGE };
     usedFlow = submissionIdentity ? "application.submit" : usedFlow;
   } else if (state.turnStopped && !state.submissionRequestStarted && harnessResult.status !== "submitted") {
@@ -46,7 +54,7 @@ export async function persistApplyJobOutcome(
   } else if (state.submissionFenceUnavailable && !state.submissionRequestStarted && harnessResult.status === "submission_blocked") {
     harnessResult = { ...harnessResult, status: "failed", error: "Agent turn state could not be verified, so the application was not submitted." };
   }
-  if (state.challengeBoundary && !state.turnStopped && !state.submissionAcknowledgementUncertain) {
+  if (!reviewedStopBeforeRelease && state.challengeBoundary && !state.turnStopped && !state.submissionAcknowledgementUncertain) {
     harnessResult = {
       ...harnessResult,
       status: "manual",
@@ -59,7 +67,7 @@ export async function persistApplyJobOutcome(
   state.harnessResult = harnessResult;
   state.usedFlow = usedFlow;
 
-  const submissionUncertain = state.submissionRequestStarted && harnessResult.status !== "submitted";
+  const submissionUncertain = !reviewedStopBeforeRelease && state.submissionRequestStarted && harnessResult.status !== "submitted";
   if (submissionUncertain) {
     if (!state.applicationTaskFinalized) {
       if (await finishApplicationTask(
@@ -129,16 +137,18 @@ export async function persistApplyJobOutcome(
     );
   }
   if (state.queueCatchStarted) return;
-  const jobWrite = await updateJobForSubmission(
-    getPool(), submissionIdentity!, { status: newJobStatus, workflowState: newWorkflowState, applied: isSubmitted }, "finish_apply_job_state",
-  );
-  if (jobWrite.kind === "superseded") { state.submissionSuperseded = true; return; }
+  if (!reviewedStopBeforeRelease) {
+    const jobWrite = await updateJobForSubmission(
+      getPool(), submissionIdentity!, { status: newJobStatus, workflowState: newWorkflowState, applied: isSubmitted }, "finish_apply_job_state",
+    );
+    if (jobWrite.kind === "superseded") { state.submissionSuperseded = true; return; }
+  }
   if (state.queueCatchStarted) return;
   const requiresUserTakeover = harnessResult.status === "manual" || needsUserTakeover(harnessResult.error);
   const stoppedTask = state.turnStopped && !state.submissionRequestStarted
     ? await getPool().query<{ status: string }>('SELECT "status" FROM application_tasks WHERE "id" = $1 AND "userId" = $2', [applicationTaskId, userId])
     : null;
-  if ((!state.applicationTaskFinalized || isSubmitted && state.submissionRequestStarted) && stoppedTask?.rows[0]?.status !== "cancelled") {
+  if (!reviewedStopBeforeRelease && (!state.applicationTaskFinalized || isSubmitted && state.submissionRequestStarted) && stoppedTask?.rows[0]?.status !== "cancelled") {
     const taskWrite = await finishApplicationTask(
       getPool(), applicationTaskId,
       isSubmitted ? "submitted" : submissionUncertain || requiresUserTakeover ? "waiting_for_user" : isSubmissionBlocked ? "waiting_for_authorization" : "failed",

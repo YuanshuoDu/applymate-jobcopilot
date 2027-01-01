@@ -1,6 +1,10 @@
 import type { Pool, PoolClient } from "pg"
 import { markSubmissionRequestStarted, type ApplicationSubmissionStartScope } from "../../db/application-task-state.js"
-import { appendFencedSubmitAudit, withExactAttemptFence } from "../../queue/application-submit-fence.js"
+import {
+  inspectApplicationSubmitRequestFence, readApplicationSubmissionStoppedWithClient, reportReviewedSubmitFenceDiagnostic,
+  type ReviewedSubmitFenceDiagnosticObserver, type SubmissionRequestProof,
+} from "../../db/reviewed-application-submit-request-fence.js"
+import { appendFencedSubmitAudit } from "../../queue/application-submit-fence.js"
 
 export const APPLICATION_SUBMISSION_STOP_POLL_MS = 250
 
@@ -35,6 +39,7 @@ async function acquireSubmissionFencePermit(): Promise<() => void> {
 export async function acquireApplicationSubmissionStartFence(
   pool: Pool,
   scope: ApplicationSubmissionStartScope,
+  observe?: ReviewedSubmitFenceDiagnosticObserver,
 ): Promise<ApplicationSubmissionStartFence> {
   const releasePermit = await acquireSubmissionFencePermit()
   let permitReleased = false
@@ -47,6 +52,7 @@ export async function acquireApplicationSubmissionStartFence(
   let boundaryClient: PoolClient | undefined
   let open = false
   let released = false
+  let committedMarker: SubmissionRequestProof | undefined
   const releaseReservedMarkerClient = (): void => {
     const reserved = markerClient
     markerClient = undefined
@@ -64,11 +70,7 @@ export async function acquireApplicationSubmissionStartFence(
     await markerConnection.query("BEGIN")
     open = true
     await markerConnection.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    const markerAttempt = await withExactAttemptFence(markerConnection, scope, async () => {
-      const state = await readSubmissionTurnState(markerConnection, scope)
-      if (isStopped(state.sessionStatus, state.turnStatus, state.interrupted)) return "stopped" as const
-      return await markSubmissionRequestStarted(markerConnection, scope)
-    })
+    const markerAttempt = await inspectFence(pool, markerConnection, scope, { kind: "marker" }, observe)
     if (markerAttempt.kind === "superseded") {
       await appendFencedSubmitAudit(markerConnection, scope, "submission_start_marker")
       await markerConnection.query("COMMIT")
@@ -76,14 +78,22 @@ export async function acquireApplicationSubmissionStartFence(
       releaseReservedMarkerClient()
       return declined("inactive", releasePermitOnce)
     }
-    if (markerAttempt.value === "stopped" || markerAttempt.value === "inactive") {
+    if (markerAttempt.kind !== "current") {
       await markerConnection.query("ROLLBACK")
       open = false
       releaseReservedMarkerClient()
-      return declined(markerAttempt.value, releasePermitOnce)
+      return declined(markerAttempt.kind === "stopped" ? "stopped" : "inactive", releasePermitOnce)
+    }
+    if (await markSubmissionRequestStarted(markerConnection, scope) !== "started") {
+      reportReviewedSubmitFenceDiagnostic(observe, { phase: "marker", denial: "marker_write_inactive" })
+      await markerConnection.query("ROLLBACK")
+      open = false
+      releaseReservedMarkerClient()
+      return declined("inactive", releasePermitOnce)
     }
     try {
       await markerConnection.query("COMMIT")
+      committedMarker = markerAttempt.proof
     } catch {
       // The durable marker may or may not have committed. Never release the
       // browser request in this case; the queue will persist an uncertain
@@ -91,8 +101,7 @@ export async function acquireApplicationSubmissionStartFence(
       await markerConnection.query("ROLLBACK").catch(() => undefined)
       open = false
       releaseReservedMarkerClient()
-      releasePermitOnce()
-      return { state: "uncertain", release: async () => undefined }
+      return declined("uncertain", releasePermitOnce)
     }
     open = false
     releaseReservedMarkerClient()
@@ -105,10 +114,7 @@ export async function acquireApplicationSubmissionStartFence(
     await boundary.query("BEGIN")
     open = true
     await boundary.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    const boundaryAttempt = await withExactAttemptFence(boundary, scope, async () => {
-      const state = await readSubmissionTurnState(boundary, scope)
-      return isStopped(state.sessionStatus, state.turnStatus, state.interrupted) ? "stopped" as const : "ready" as const
-    })
+    const boundaryAttempt = await inspectFence(pool, boundary, scope, { kind: "boundary", marker: committedMarker }, observe)
     if (boundaryAttempt.kind === "superseded") {
       await appendFencedSubmitAudit(boundary, scope, "submission_request_boundary")
       await boundary.query("COMMIT")
@@ -116,11 +122,17 @@ export async function acquireApplicationSubmissionStartFence(
       releaseBoundaryClient()
       return declined("inactive", releasePermitOnce)
     }
-    if (boundaryAttempt.value === "stopped") {
-      await boundary.query("ROLLBACK")
+    if (boundaryAttempt.kind === "stopped_before_release") {
+      await boundary.query("COMMIT")
       open = false
       releaseBoundaryClient()
       return declined("stopped", releasePermitOnce)
+    }
+    if (boundaryAttempt.kind !== "current") {
+      await boundary.query("ROLLBACK")
+      open = false
+      releaseBoundaryClient()
+      return declined(boundaryAttempt.kind === "stopped" ? "stopped" : "uncertain", releasePermitOnce)
     }
 
     const release = async (commit: boolean): Promise<void> => {
@@ -146,30 +158,22 @@ export async function acquireApplicationSubmissionStartFence(
     } finally {
       try { releaseReservedMarkerClient() } finally { releasePermitOnce() }
     }
+    if (committedMarker?.kind === "reviewed") return declined("uncertain", releasePermitOnce)
     throw error
   }
 }
 
-async function readSubmissionTurnState(client: PoolClient, scope: ApplicationSubmissionStartScope): Promise<{
-  readonly sessionStatus: string | undefined
-  readonly turnStatus: string | undefined
-  readonly interrupted: boolean | undefined
-}> {
-  const session = await client.query<{ status: string }>(
-    `SELECT "status" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2`, [scope.sessionId, scope.userId],
-  )
-  const turn = await client.query<{ status: string }>(
-    `SELECT "status" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
-    [scope.turnId, scope.sessionId, scope.userId],
-  )
-  const interrupted = await client.query<{ stopped: boolean }>(
-    `SELECT EXISTS (SELECT 1 FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'turn.interrupted') AS "stopped"`,
-    [scope.sessionId, scope.turnId],
-  )
-  return { sessionStatus: session.rows[0]?.status, turnStatus: turn.rows[0]?.status, interrupted: interrupted.rows[0]?.stopped }
+function inspectFence(
+  pool: Pool, client: PoolClient, scope: ApplicationSubmissionStartScope,
+  phase: { kind: "marker" } | { kind: "boundary"; marker: SubmissionRequestProof },
+  observe?: ReviewedSubmitFenceDiagnosticObserver,
+) {
+  return observe
+    ? inspectApplicationSubmitRequestFence(pool, client, scope, phase, observe)
+    : inspectApplicationSubmitRequestFence(pool, client, scope, phase)
 }
 
-async function declined(state: "stopped" | "inactive", releasePermit: () => void): Promise<ApplicationSubmissionStartFence> {
+async function declined(state: "stopped" | "inactive" | "uncertain", releasePermit: () => void): Promise<ApplicationSubmissionStartFence> {
   releasePermit()
   return { state, release: async () => undefined }
 }
@@ -180,11 +184,9 @@ export async function isApplicationSubmissionStopped(pool: Pool, scope: Applicat
   try {
     await client.query("BEGIN"); open = true
     await client.query("SELECT set_config($1, $2, true)", ["app.user_id", scope.userId])
-    const session = await client.query<{ status: string }>(`SELECT "status" FROM "agent_sessions" WHERE "id" = $1 AND "userId" = $2`, [scope.sessionId, scope.userId])
-    const turn = await client.query<{ status: string }>(`SELECT "status" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`, [scope.turnId, scope.sessionId, scope.userId])
-    const interrupted = await client.query<{ stopped: boolean }>(`SELECT EXISTS (SELECT 1 FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "type" = 'turn.interrupted') AS "stopped"`, [scope.sessionId, scope.turnId])
+    const stopped = await readApplicationSubmissionStoppedWithClient(client, scope)
     await client.query("COMMIT"); open = false
-    return isStopped(session.rows[0]?.status, turn.rows[0]?.status, interrupted.rows[0]?.stopped)
+    return stopped
   } catch (error: unknown) {
     if (open) await client.query("ROLLBACK").catch(() => undefined)
     throw error
@@ -235,9 +237,4 @@ export function startApplicationSubmissionStopProbe(options: {
     pollNow,
     stop: () => { closed = true; clearInterval(timer) },
   }
-}
-
-function isStopped(sessionStatus: string | undefined, turnStatus: string | undefined, interruptedEvent: boolean | undefined): boolean {
-  return !sessionStatus || ["aborted", "archived", "closed", "completed", "failed", "cancelled"].includes(sessionStatus) ||
-    !turnStatus || ["interrupted", "cancelled", "completed", "failed"].includes(turnStatus) || interruptedEvent === true
 }

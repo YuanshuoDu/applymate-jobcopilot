@@ -1,5 +1,7 @@
 import type { Pool } from "pg";
 import { callLlm, loadWorkerAiConfig } from "@jobcopilot/shared";
+import type { ApplicationSubmitIdentity } from "../queue/application-submit-fence.js";
+import { turnEngineTenantTransaction } from "../runtime/turns/turn-engine-owner-sql.js";
 import { generateResumePdf, type ResumeContent } from "./resume-pdf.js";
 import { tailorResumeKeywords } from "./tailor-resume.js";
 
@@ -14,15 +16,31 @@ export interface TaskContext {
   confirmedAnswers: Record<string, string>;
 }
 
+type PersonaSource = {
+  name?: string | null; email?: string | null; phone?: string | null; location?: string | null; linkedin?: string | null;
+  personaFields?: Array<{ key: string; value: string }> | null;
+};
+type ReviewedTaskRow = PersonaSource & {
+  accountStatus: string; role: string | null; company: string | null; keywords: string | null; url: string | null;
+  resumeContent: unknown; confirmedAnswers: unknown;
+};
+
 export async function loadTaskContext(
   pool: Pool,
   userId: string,
   jobId: string,
   fallbackApplyUrl: string,
   applicationTaskId?: string,
+  reviewedSubmit?: ApplicationSubmitIdentity,
 ): Promise<TaskContext> {
+  if (reviewedSubmit) {
+    if (reviewedSubmit.applicationTaskId !== applicationTaskId || reviewedSubmit.userId !== userId || reviewedSubmit.jobId !== jobId) {
+      throw new Error("Reviewed application context scope changed.");
+    }
+    return loadReviewedSubmitContext(pool, reviewedSubmit);
+  }
   const [userRes, jobRes, resumeRes] = await Promise.all([
-    pool.query(
+    pool.query<PersonaSource & { accountStatus: string }>(
       'SELECT name, email, phone, location, linkedin, "personaFields", "accountStatus" FROM "User" WHERE id = $1',
       [userId]
     ),
@@ -40,24 +58,10 @@ export async function loadTaskContext(
     throw new Error(`Job ${jobId} not found for user ${userId}`);
   }
 
-  const user = userRes.rows[0] ?? {};
-  if (user.accountStatus !== "active") throw new Error("Account is not active");
+  const user = userRes.rows[0];
+  if (user?.accountStatus !== "active") throw new Error("Account is not active");
   const job = jobRes.rows[0];
-
-  // Build flat persona map from base fields
-  const base: Record<string, string> = {
-    fullName:   user.name     ?? "",
-    email:      user.email    ?? "",
-    phone:      user.phone    ?? "",
-    location:   user.location ?? "",
-    linkedinUrl: user.linkedin ?? "",
-  };
-
-  // Merge learned personaFields (stored as JSONB array)
-  const learned: Record<string, string> = {};
-  for (const f of (user.personaFields as Array<{ key: string; value: string }> ?? [])) {
-    if (f.key && f.value) learned[f.key] = f.value;
-  }
+  const persona = buildPersona(user);
 
   // Export default resume to temp PDF file for file uploads
   let resumeTempPath: string | undefined;
@@ -70,7 +74,6 @@ export async function loadTaskContext(
     resumeTempPath = await generateResumePdf(userId, tailored);
   }
 
-  const persona: Record<string, string> = { ...base, ...learned };
   const confirmedAnswers = applicationTaskId
     ? await loadConfirmedAnswers(pool, applicationTaskId, userId, jobId)
     : {};
@@ -125,6 +128,48 @@ export async function loadTaskContext(
   };
 }
 
+async function loadReviewedSubmitContext(pool: Pool, scope: ApplicationSubmitIdentity): Promise<TaskContext> {
+  const { applicationTaskId, userId, jobId, sessionId, fillTurnId } = scope;
+  const row = await turnEngineTenantTransaction(pool, userId, async client => {
+    const result = await client.query<ReviewedTaskRow>(
+      `SELECT usr.name, usr.email, usr.phone, usr.location, usr.linkedin, usr."personaFields", usr."accountStatus",
+         job.role, job.company, job.keywords, job.url, resume.content AS "resumeContent", app."confirmedAnswers"
+       FROM "application_tasks" app
+       JOIN "User" usr ON usr.id = app."userId"
+       JOIN "Job" job ON job.id = app."jobId" AND job."userId" = app."userId"
+       JOIN "Resume" resume ON resume.id = app."resumeId" AND resume."userId" = app."userId"
+       WHERE app.id = $1 AND app."userId" = $2 AND app."jobId" = $3 AND app."sessionId" = $4
+         AND app."fillTurnId" = $5 AND app."fillTurnSessionId" = $4 AND app."fillTurnUserId" = $2 LIMIT 2`,
+      [applicationTaskId, userId, jobId, sessionId, fillTurnId],
+    );
+    return result.rows.length === 1 ? result.rows[0] : null;
+  });
+  const applyUrl = row?.url?.trim();
+  if (!row || row.accountStatus !== "active" || !applyUrl ||
+    !row.resumeContent || typeof row.resumeContent !== "object" || Array.isArray(row.resumeContent)) {
+    throw new Error("Reviewed application context is unavailable.");
+  }
+  const persona = buildPersona(row);
+  delete persona.coverLetter;
+  // Match the reviewed Fill's deterministic PDF preparation for the bound resume.
+  const jobKeywords = (row.keywords ?? "").slice(0, 8_000);
+  const resumeTempPath = await generateResumePdf(userId, tailorResumeKeywords(row.resumeContent as ResumeContent, jobKeywords));
+  return {
+    persona, jobTitle: row.role ?? "", jobCompany: row.company ?? "", jobKeywords, applyUrl,
+    coverLetterText: null, resumeTempPath, confirmedAnswers: parseConfirmedAnswers(row.confirmedAnswers, true),
+  };
+}
+
+function buildPersona(user: PersonaSource): Record<string, string> {
+  const base: Record<string, string> = {
+    fullName: user.name ?? "", email: user.email ?? "", phone: user.phone ?? "",
+    location: user.location ?? "", linkedinUrl: user.linkedin ?? "",
+  };
+  const learned: Record<string, string> = {};
+  for (const field of user.personaFields ?? []) if (field.key && field.value) learned[field.key] = field.value;
+  return { ...base, ...learned };
+}
+
 async function loadConfirmedAnswers(
   pool: Pool,
   taskId: string,
@@ -136,11 +181,14 @@ async function loadConfirmedAnswers(
       WHERE id = $1 AND "userId" = $2 AND "jobId" = $3`,
     [taskId, userId, jobId],
   );
-  const value: unknown = result.rows[0]?.confirmedAnswers;
+  return parseConfirmedAnswers(result.rows[0]?.confirmedAnswers);
+}
+
+function parseConfirmedAnswers(value: unknown, requireNonEmptyKey = false): Record<string, string> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
   return Object.fromEntries(
     Object.entries(value).filter((entry): entry is [string, string] =>
-      typeof entry[0] === "string" && typeof entry[1] === "string" && entry[1].trim().length > 0,
+      (!requireNonEmptyKey || Boolean(entry[0].trim())) && typeof entry[1] === "string" && entry[1].trim().length > 0,
     ),
   );
 }
