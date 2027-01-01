@@ -19,6 +19,7 @@ import type { TaskGraphExecutionScope, TaskGraphReadScope } from "./task-graph-c
 
 type Row = Record<string, unknown>
 type QueryableClient = Pick<pg.PoolClient, "query">
+export type NativeVerificationReadScope = Pick<TaskGraphReadScope, "userId" | "sessionId" | "turnId" | "rootTaskId" | "parentTaskId">
 export type NativeVerificationControlTask = Readonly<{
   taskId: string; status: string; attemptCount: number; failureReason: string | null
   control: NativeVerificationControl; packet: NativeVerificationPacket; result: unknown
@@ -38,7 +39,7 @@ function isNativeMarker(value: unknown): boolean {
   const row = record(value)
   return row?.schemaVersion === NATIVE_VERIFICATION_CONTROL_SCHEMA
 }
-function ownerFor(scope: TaskGraphReadScope): NativeVerificationControl["owner"] {
+function ownerFor(scope: NativeVerificationReadScope): NativeVerificationControl["owner"] {
   return { userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId, parentTaskId: scope.rootTaskId }
 }
 function operationId(scope: TaskGraphExecutionScope, target: NativeVerificationControl["target"], content: NativeVerificationPacketContent): string {
@@ -114,7 +115,7 @@ export function nativeVerificationControlContentMatches(
   } catch { return false }
 }
 
-export async function readNativeVerificationControlTasks(client: QueryableClient, scope: TaskGraphReadScope): Promise<readonly NativeVerificationControlTask[]> {
+export async function readNativeVerificationControlTasks(client: QueryableClient, scope: NativeVerificationReadScope): Promise<readonly NativeVerificationControlTask[]> {
   const result = await client.query(`SELECT task."id", session."userId" AS "userId", task."sessionId", task."turnId", task."rootTaskId", task."parentTaskId",
       task."role", task."taskType", task."status", task."attemptCount", task."failureReason", task."expectedOutputSchema", task."context",
       CASE WHEN pg_column_size(task."result") <= 32768 THEN task."result" ELSE NULL END AS "result",
