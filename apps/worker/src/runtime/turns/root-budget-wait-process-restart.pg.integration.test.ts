@@ -586,6 +586,13 @@ type WorkerTwoWaitSnapshot = Readonly<{
 }>
 type RootWaitBudgetProjection = Pick<Awaited<ReturnType<typeof readRootStepReservations>>,
   "stepLimit" | "usedSteps" | "childFirstSteps" | "rootContinuations" | "rootRemaining" | "rootWaitableTargetRoots">
+type RootBudgetAdmissionProjection = Pick<Awaited<ReturnType<typeof readRootStepReservations>>,
+  "stepLimit" | "usedSteps" | "childFirstSteps" | "rootContinuations" | "rootContinuationPhase" | "rootRemaining">
+type RootBudgetAdmissionStepRow = Readonly<{ status: unknown; count: unknown }>
+type RootBudgetAdmissionDiagnostic = Readonly<{
+  rootTaskRows: unknown; childTaskRows: unknown; rootSteps: readonly RootBudgetAdmissionStepRow[];
+  budget: RootBudgetAdmissionProjection | null;
+}>
 type RootStepOrdinalDiagnosticRow = Readonly<{ ordinal: unknown; status: unknown; errorCode: unknown; count: unknown }>
 type FinalRejectedDiagnosticRow = Readonly<{ ordinal: unknown; code: unknown; blocker: unknown; count: unknown }>
 type WorkerOneWaitDiagnostic = Readonly<{
@@ -891,6 +898,88 @@ function projectSafeWorkerOneWaitSnapshot(input: WorkerOneWaitDiagnostic): strin
     + `;finalRejectedOrdinals=${safeFinalRejectedOrdinalSummary(input.finalRejectedRows)}`
     + `;rootSteps=${safeTaskStepSummary(input.rootTaskId, input.rootSteps)}`
     + `;rootEvents=${safeTaskEventSummary(input.rootTaskId, input.rootEvents)};budget=${budget}`
+}
+
+const SAFE_ROOT_BUDGET_STEP_STATUSES = new Set([
+  "queued", "streaming", "waiting_for_tool", "waiting_for_approval", "waiting_for_user", "waiting_for_dependency",
+  "completed", "failed", "interrupted",
+])
+const SAFE_ROOT_BUDGET_CONTINUATION_PHASES = new Set([
+  "none", "wait_and_wake", "wait_pending", "wake_pending", "wake_candidate", "stopped",
+  "all_terminal_evaluation", "all_terminal_consumed",
+])
+
+function safeRootBudgetCardinality(value: unknown): string {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return "unavailable"
+  return value === 0 ? "none" : value === 1 ? "one" : "many"
+}
+
+function safeRootBudgetStepSummary(rows: readonly RootBudgetAdmissionStepRow[]): string {
+  return rows.slice(0, 8).map(row => {
+    const status = typeof row.status === "string" && SAFE_ROOT_BUDGET_STEP_STATUSES.has(row.status) ? row.status : "other"
+    return `${status}:${safeTerminalCount(row.count)}`
+  }).join(",") || "none"
+}
+
+function safeRootBudgetAdmissionProjection(input: RootBudgetAdmissionDiagnostic): string {
+  const budget = input.budget
+  const budgetSummary = budget
+    ? `${safeTerminalCount(budget.stepLimit)}/${safeTerminalCount(budget.usedSteps)}`
+      + `/${safeTerminalCount(budget.childFirstSteps)}/${safeTerminalCount(budget.rootContinuations)}`
+      + `/${typeof budget.rootContinuationPhase === "string" && SAFE_ROOT_BUDGET_CONTINUATION_PHASES.has(budget.rootContinuationPhase)
+        ? budget.rootContinuationPhase : "other"}/${safeTerminalCount(budget.rootRemaining)}`
+    : "unavailable"
+  return `worker_one_admission=rootRows=${safeRootBudgetCardinality(input.rootTaskRows)}`
+    + `;childRows=${safeRootBudgetCardinality(input.childTaskRows)};rootSteps=${safeRootBudgetStepSummary(input.rootSteps)}`
+    + `;budget=${budgetSummary}`
+}
+
+async function safeWorkerOneBudgetAdmissionSnapshot(ids: FixtureIds): Promise<string> {
+  if (!pool || !ids.turnId) return "worker_one_admission=unavailable"
+  let client: PoolClient | undefined
+  try {
+    client = await pool.connect()
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")
+    const scope = await client.query<{
+      rootTaskId: string | null; rootTaskRows: number; childTaskRows: number
+    }>(`SELECT turn."rootTaskId" AS "rootTaskId",
+        (SELECT COUNT(*)::int FROM "sub_agent_tasks" AS root WHERE root."id" = turn."rootTaskId"
+          AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id" AND root."parentTaskId" IS NULL) AS "rootTaskRows",
+        (SELECT COUNT(*)::int FROM "sub_agent_tasks" AS child WHERE child."sessionId" = turn."sessionId"
+          AND child."turnId" = turn."id" AND child."rootTaskId" = turn."rootTaskId"
+          AND child."parentTaskId" = turn."rootTaskId") AS "childTaskRows"
+      FROM "agent_turns" AS turn
+      JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+      WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`,
+    [ids.turnId, ids.sessionId, ids.userId])
+    const row = scope.rows[0]
+    if (scope.rows.length !== 1 || !row?.rootTaskId || row.rootTaskRows !== 1
+      || (ids.rootTaskId && ids.rootTaskId !== row.rootTaskId)) {
+      await client.query("ROLLBACK")
+      return safeRootBudgetAdmissionProjection({ rootTaskRows: row?.rootTaskRows ?? 0,
+        childTaskRows: row?.childTaskRows ?? 0, rootSteps: [], budget: null })
+    }
+    const rootSteps = await client.query<RootBudgetAdmissionStepRow>(`SELECT step."status", COUNT(*)::int AS "count"
+      FROM "agent_steps" AS step
+      JOIN "agent_sessions" AS session ON session."id" = step."sessionId" AND session."userId" = $3
+      JOIN "agent_turns" AS turn ON turn."id" = step."turnId" AND turn."sessionId" = step."sessionId"
+        AND turn."userId" = $3 AND turn."rootTaskId" = $4
+      WHERE step."sessionId" = $1 AND step."turnId" = $2 AND step."taskId" = $4
+      GROUP BY step."status" ORDER BY step."status" LIMIT 8`, [ids.sessionId, ids.turnId, ids.userId, row.rootTaskId])
+    let budget: RootBudgetAdmissionProjection | null = null
+    try {
+      const current = await readRootStepReservations(client, { kind: "turn", userId: ids.userId, sessionId: ids.sessionId,
+        turnId: ids.turnId, taskId: row.rootTaskId, rootTaskId: row.rootTaskId })
+      budget = current
+    } catch { /* The diagnostic reports only ledger availability, never a raw database error. */ }
+    const snapshot = safeRootBudgetAdmissionProjection({ rootTaskRows: row.rootTaskRows,
+      childTaskRows: row.childTaskRows, rootSteps: rootSteps.rows, budget })
+    await client.query("COMMIT")
+    return snapshot
+  } catch {
+    try { await client?.query("ROLLBACK") } catch { /* Diagnostic read failure stays unavailable. */ }
+    return "worker_one_admission=unavailable"
+  } finally { client?.release() }
 }
 
 async function safeWorkerTwoTerminalSnapshot(ids: FixtureIds): Promise<string> {
@@ -1608,6 +1697,15 @@ describe("Root budget disposable queue pause ownership", () => {
       maxAttempts: "secret", processed: "raw", finished: false, jobIdMatches: true, payloadMatches: false,
       failure: "private reason", turnStatus: "private", leaseVersion: -1 })).not.toContain("private")
     expect(waitSnapshot).not.toContain("private")
+    const admissionSnapshot = safeRootBudgetAdmissionProjection({ rootTaskRows: 1, childTaskRows: 0,
+      rootSteps: [{ status: "streaming", count: 1 }, { status: "completed", count: 1 }, { status: "private", count: 4 }],
+      budget: { stepLimit: 4, usedSteps: 3, childFirstSteps: 1, rootContinuations: 1,
+        rootContinuationPhase: "wait_and_wake", rootRemaining: 0 } })
+    expect(admissionSnapshot).toBe("worker_one_admission=rootRows=one;childRows=none;rootSteps=streaming:1,completed:1,other:4;budget=4/3/1/1/wait_and_wake/0")
+    expect(admissionSnapshot).not.toContain("private")
+    expect(safeRootBudgetAdmissionProjection({ rootTaskRows: "private", childTaskRows: -1,
+      rootSteps: [{ status: "private", count: Number.NaN }], budget: null }))
+      .toBe("worker_one_admission=rootRows=unavailable;childRows=unavailable;rootSteps=other:many;budget=unavailable")
     expect(projectSafeWorkerOneWaitSnapshot({ turnStatus: "private", turnError: "private", turnLeaseCleared: "private",
       rootStatus: "private", rootFailure: "private", childStatus: "private", childFailure: "private", waitStatus: "private",
       waitStatusCount: 3, waitRows: -1, waitingRows: 1.1, suspendedRows: Number.NaN, waitStepRows: "raw",
@@ -2219,9 +2317,12 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
         rootContinuations: 1, rootContinuationPhase: "wake_pending", rootRemaining: 1 })
     } catch (error) {
       if (workerOneFailureSource
-        && safeFixturePhase(safeFixtureProgress(workerOneFailureSource.output)) === "pre_wait_budget_check"
+        && ["pre_wait_budget_check", "post_plan_wait"].includes(safeFixturePhase(safeFixtureProgress(workerOneFailureSource.output)))
         && !workerOneFailureSource.output.includes("ROOT_WAIT_PERSISTED")) {
-        testFailure = new Error(`${fixtureFailureDiagnostic(workerOneFailureSource)}; waitFailure=${safeWorkerOneWaitFailureCategory(error)}; ${await safeWorkerOneWaitSnapshot(ids)}`)
+        const admissionSnapshot = await safeWorkerOneBudgetAdmissionSnapshot(ids)
+        const waitSnapshot = safeFixturePhase(safeFixtureProgress(workerOneFailureSource.output)) === "pre_wait_budget_check"
+          ? await safeWorkerOneWaitSnapshot(ids) : "wait_snapshot=not_yet_persisted"
+        testFailure = new Error(`${fixtureFailureDiagnostic(workerOneFailureSource)}; waitFailure=${safeWorkerOneWaitFailureCategory(error)}; ${admissionSnapshot}; ${waitSnapshot}`)
       } else if (workerTwoFailureSource
         && workerTwoFailureSource.output.some(line => line.startsWith("CHILD_MODEL_REQUEST "))
         && !workerTwoFailureSource.output.includes("ROOT_WAIT_CONTEXT_VERIFIED")) {
