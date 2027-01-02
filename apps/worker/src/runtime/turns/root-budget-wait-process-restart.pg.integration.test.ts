@@ -469,6 +469,10 @@ function safeFixtureBootstrapErrorCategory(errors: readonly string[]): string {
   for (const line of errors.slice(0, 12)) {
     const nodeCode = /^Error \[(ERR_[A-Z0-9_]+)\]:/.exec(line)?.[1]
     if (nodeCode) return SAFE_BOOTSTRAP_NODE_ERROR_CODES.get(nodeCode) ?? "node_error_other"
+    if (/^SyntaxError:/.test(line) && /(?:not valid JSON|property name .* JSON|in JSON at position)/i.test(line)) return "json_parse"
+    if (/^SyntaxError:/.test(line) && /requested module .* does not provide an export named/i.test(line)) return "missing_export"
+    if (/^SyntaxError:/.test(line) && /import statement outside a module/i.test(line)) return "module_mode"
+    if (/^SyntaxError:/.test(line) && /(?:Unexpected token|Invalid or unexpected token)/i.test(line)) return "syntax_parse"
     const name = /^([A-Za-z]+Error):/.exec(line)?.[1]
     if (name) return SAFE_BOOTSTRAP_ERROR_NAMES.get(name) ?? "error_other"
   }
@@ -1454,6 +1458,11 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(loaderDiagnostic).not.toContain("private")
     expect(safeFixtureBootstrapErrorCategory(["TypeError: private message"])).toBe("type_error")
     expect(safeFixtureBootstrapErrorCategory(["Error [ERR_PRIVATE_CODE]: private message"])).toBe("node_error_other")
+    expect(safeFixtureBootstrapErrorCategory(["SyntaxError: Expected property name in JSON at position 1: {private}"])).toBe("json_parse")
+    expect(safeFixtureBootstrapErrorCategory(["SyntaxError: The requested module 'private-path' does not provide an export named 'private-export'"]))
+      .toBe("missing_export")
+    expect(safeFixtureBootstrapErrorCategory(["SyntaxError: Cannot use import statement outside a module"])).toBe("module_mode")
+    expect(safeFixtureBootstrapErrorCategory(["SyntaxError: Unexpected token 'private'"])).toBe("syntax_parse")
     expect(fixtureFailureDiagnostic({ output: ["WORKER_READY one"], errors: [] }))
       .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; resumeGateStage=none; resumeProofStage=none; stderrLines=0")
     expect(fixtureFailureDiagnostic({ output: [], errors: ["ROOT_WAIT_RESUME_GATE_STAGE proof_accepted"] }))
