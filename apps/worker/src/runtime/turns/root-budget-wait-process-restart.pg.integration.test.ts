@@ -7,6 +7,8 @@ import { Pool, type PoolClient } from "pg"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "./turn-engine-root-step-reservations.js"
 import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
+// @ts-expect-error The test-only MJS fixture helper has no TypeScript declaration file.
+import { rootBudgetWaitResumeErrorNameCategory } from "../../queue/root-budget-wait-process-restart.fixture-support.mjs"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const fixturePath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture.mjs", import.meta.url))
@@ -430,6 +432,9 @@ describe("Root budget disposable queue pause ownership", () => {
   })
 
   it("maps unknown process errors and output to bounded placeholders", () => {
+    expect(rootBudgetWaitResumeErrorNameCategory(new TypeError("private error"))).toBe("type_error")
+    expect(rootBudgetWaitResumeErrorNameCategory(new Error("private error"))).toBe("error")
+    expect(rootBudgetWaitResumeErrorNameCategory({ name: "PrivateError" })).toBe("other")
     expect(fixtureFailureDiagnostic({ output: ["raw output with an ID"], errors: ["raw error text"] }))
       .toBe("phase=bootstrap; stages=none; category=other; stderrLines=1")
     expect(fixtureFailureDiagnostic({ output: [], errors: ["root_budget_fixture_unclassified_error",

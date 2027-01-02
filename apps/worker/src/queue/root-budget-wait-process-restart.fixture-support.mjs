@@ -9,6 +9,25 @@ export function fixtureModelAdapter(id, stream) {
   return { id, profile: PROFILE, stream }
 }
 
+const ROOT_WAIT_RESUME_ERROR_NAMES = new Map([
+  ["Error", "error"], ["TypeError", "type_error"], ["RangeError", "range_error"], ["ReferenceError", "reference_error"],
+  ["SyntaxError", "syntax_error"], ["AggregateError", "aggregate_error"], ["CanonicalSteeringMarkerError", "steering_marker_error"],
+  ["TurnEngineError", "turn_engine_error"], ["TurnStateRefreshRetryError", "state_refresh_retry"],
+  ["PreparedQuestionRetryError", "prepared_question_retry"], ["OrphanPauseUsageRecoveredError", "orphan_pause_usage_recovered"],
+])
+
+export function rootBudgetWaitResumeErrorNameCategory(error) {
+  try {
+    if (!error || typeof error !== "object") return "non_error"
+    const ownName = Object.getOwnPropertyDescriptor(error, "name")
+    const ownValue = ownName && "value" in ownName ? ownName.value : undefined
+    const prototype = Object.getPrototypeOf(error)
+    const inheritedName = prototype && Object.getOwnPropertyDescriptor(prototype, "name")
+    const value = typeof ownValue === "string" ? ownValue : inheritedName && "value" in inheritedName ? inheritedName.value : undefined
+    return typeof value === "string" ? ROOT_WAIT_RESUME_ERROR_NAMES.get(value) ?? "other" : "other"
+  } catch { return "other" }
+}
+
 export function createProcessFixtureIO() {
   let buffer = ""
   const queued = []
