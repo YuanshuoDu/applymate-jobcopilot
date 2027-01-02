@@ -7,7 +7,8 @@ import { TASK_GRAPH_TEMPLATES } from "../runtime/subagents/task-graph-template-d
 import { postgresRootBudgetWaitScanCapability, startRootBudgetWaitResolver } from "../runtime/subagents/root-budget-wait-resolver-scheduler.ts"
 import { startProductionAgentRuntime as startProductionAgentRuntimeHelper } from "./production-bootstrap.ts"
 import { startProductionWorkerRuntime } from "./production-worker-runtime.ts"
-import { assertRootWaitContext, createProcessFixtureIO, createRootBudgetWaitChildFixture, fixtureModelAdapter } from "./root-budget-wait-process-restart.fixture-support.mjs"
+import { assertRootWaitContext, createProcessFixtureIO, createRootBudgetWaitChildFixture, fixtureModelAdapter,
+  rootBudgetWaitResumeErrorNameCategory } from "./root-budget-wait-process-restart.fixture-support.mjs"
 
 const [, , mode, rawIds] = process.argv
 const ids = JSON.parse(rawIds)
@@ -213,6 +214,7 @@ try {
 } catch (error) {
   const message = error instanceof Error && /^[a-z0-9_]{1,96}$/.test(error.message) ? error.message : "root_budget_fixture_unclassified_error"
   process.stderr.write(`${message}\n`)
+  process.stderr.write(`ROOT_BUDGET_FIXTURE_ERROR_NAME ${rootBudgetWaitResumeErrorNameCategory(error)}\n`)
   process.exitCode = 1
 } finally {
   io.close()
