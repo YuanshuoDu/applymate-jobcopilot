@@ -2281,7 +2281,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       const dispatch = await pool!.query<{ count: number; ownerId: string | null }>(`SELECT COUNT(*)::int AS "count", MAX("payload"->>'ownerId') AS "ownerId"
         FROM "agent_outbox" WHERE "aggregateId" = $1 AND "topic" = 'agent.turn.dispatch' AND "idempotencyKey" = $2`,
       [ids.sessionId, `turn-dispatch:${ids.turnId}`])
-      expect(dispatch.rows).toEqual([{ count: 1, ownerId: waitDispatchOwner }])
+      expect(dispatch.rows).toEqual([{ count: 1, ownerId: recoveryOwner }])
       const childDispatch = await pool!.query<{ count: number }>(`SELECT COUNT(*)::int AS "count" FROM "agent_outbox"
         WHERE "aggregateId" = $1 AND "topic" = 'agent.subagent.dispatch' AND "idempotencyKey" = $2`,
       [ids.sessionId, `subagent-dispatch:${wait.childTaskId}`])
