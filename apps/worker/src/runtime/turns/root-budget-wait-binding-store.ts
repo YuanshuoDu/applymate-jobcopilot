@@ -15,23 +15,31 @@ import type { TurnEngineStep } from "./turn-engine-types.js"
 type JsonSnapshot = null | boolean | number | string | JsonSnapshot[] | { readonly [key: string]: JsonSnapshot }
 const REQUEST_KEYS = new Set(["schemaVersion", "provider", "model", "messages", "tools", "capabilities", "outputSchema", "toolChoice", "continuation", "maxOutputTokens", "signal", "metadata"])
 const METADATA_KEYS = new Set(["sessionId", "turnId", "stepId", "taskId", "userId", "featureId", "traceId"])
+function isTypeBoxMetadata(key: symbol, value: unknown): boolean {
+  if (key === Symbol.for("TypeBox.Kind")) return typeof value === "string" && value.length > 0 && value.length <= 64
+  if (key === Symbol.for("TypeBox.Optional")) return value === "Optional"
+  return key === Symbol.for("TypeBox.Readonly") && value === "Readonly"
+}
 
 function invalidSnapshot(): never { throw new Error("root_budget_wait_request_snapshot_invalid") }
-function ownDataRecord(value: unknown, allowed?: ReadonlySet<string>): Row | null {
+function ownDataRecord(value: unknown, allowed?: ReadonlySet<string>, allowTypeBoxMetadata = false): Row | null {
   if (!value || typeof value !== "object" || Array.isArray(value) || nodeTypes.isProxy(value)) return null
   const prototype = Object.getPrototypeOf(value)
   if (prototype !== Object.prototype && prototype !== null) return null
-  const keys = Reflect.ownKeys(value)
-  if (keys.some(key => typeof key !== "string" || key === "toJSON" || allowed && !allowed.has(key))) return null
   const result: Row = {}
-  for (const key of keys as string[]) {
+  for (const key of Reflect.ownKeys(value)) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    if (typeof key === "symbol") {
+      if (!allowTypeBoxMetadata || !descriptor?.enumerable || !Object.hasOwn(descriptor, "value") || !isTypeBoxMetadata(key, descriptor.value)) return null
+      continue
+    }
+    if (key === "toJSON" || allowed && !allowed.has(key)) return null
     if (!descriptor || !descriptor.enumerable || !Object.hasOwn(descriptor, "value")) return null
     Object.defineProperty(result, key, { value: descriptor.value, enumerable: true, writable: true, configurable: true })
   }
   return result
 }
-function cloneJson(value: unknown, ancestors = new WeakSet<object>()): JsonSnapshot {
+function cloneJson(value: unknown, ancestors = new WeakSet<object>(), allowTypeBoxMetadata = false): JsonSnapshot {
   if (value === null || typeof value === "boolean" || typeof value === "string") return value
   if (typeof value === "number" && Number.isFinite(value)) return value
   if (!value || typeof value !== "object" || nodeTypes.isProxy(value) || ancestors.has(value)) return invalidSnapshot()
@@ -45,15 +53,15 @@ function cloneJson(value: unknown, ancestors = new WeakSet<object>()): JsonSnaps
       for (let index = 0; index < length; index += 1) {
         const descriptor = Object.getOwnPropertyDescriptor(value, String(index))
         if (!descriptor || !descriptor.enumerable || !Object.hasOwn(descriptor, "value")) return invalidSnapshot()
-        result.push(cloneJson(descriptor.value, ancestors))
+        result.push(cloneJson(descriptor.value, ancestors, allowTypeBoxMetadata))
       }
       return result
     }
-    const record = ownDataRecord(value)
+    const record = ownDataRecord(value, undefined, allowTypeBoxMetadata)
     if (!record) return invalidSnapshot()
     const result: Record<string, JsonSnapshot> = {}
     for (const key of Object.keys(record).sort()) Object.defineProperty(result, key, {
-      value: cloneJson(record[key], ancestors), enumerable: true, writable: true, configurable: true,
+      value: cloneJson(record[key], ancestors, allowTypeBoxMetadata), enumerable: true, writable: true, configurable: true,
     })
     return result
   } finally { ancestors.delete(value) }
@@ -77,7 +85,7 @@ export function snapshotRootBudgetWaitModelRequest(value: HarnessModelRequest): 
   for (const key of Object.keys(metadata).sort()) if (metadata[key] !== undefined) Object.defineProperty(clonedMetadata, key, {
     value: cloneJson(metadata[key]), enumerable: true, writable: true, configurable: true,
   })
-  const copy = (key: string): JsonSnapshot => freezeJson(cloneJson(request[key]))
+  const copy = (key: string): JsonSnapshot => freezeJson(cloneJson(request[key], new WeakSet<object>(), key === "tools"))
   const snapshot = {
     schemaVersion: request.schemaVersion,
     provider: request.provider,
