@@ -12,7 +12,7 @@ const outcome = { protocol: "agent.root-budget-wait.v1", waitId, status: "timed_
     pendingDescendantCount: 0, resultSummary: null, failureReason: null }] }
 const proof = rootBudgetWaitContextInputFromOutcome(outcome)!
 
-function fixture(options: { streaming?: boolean; row?: Record<string, unknown> } = {}) {
+function fixture(options: { streaming?: boolean; rootAttemptCount?: number; row?: Record<string, unknown> } = {}) {
   const row: Record<string, unknown> = {
     id: waitId, userId: "user-a", sessionId: "session-a", turnId: "turn-a", rootTaskId: "root-a", stepId: "wait-step",
     protocolVersion: 1, status: "timed_out", errorCode: null, deadlineAt: new Date(outcome.deadlineAt),
@@ -27,16 +27,19 @@ function fixture(options: { streaming?: boolean; row?: Record<string, unknown> }
     : { rows: [row] })
   const client = { query } as unknown as pg.PoolClient
   const input = { userId: "user-a", sessionId: "session-a", turnId: "turn-a", rootTaskId: "root-a",
-    rootAttemptCount: 1, stepId: candidateId, rootBudgetWait: proof }
+    rootAttemptCount: options.rootAttemptCount ?? 1, stepId: candidateId, rootBudgetWait: proof }
   return { client, input, query }
 }
 
 describe("Root Task History Root Wait wake Step fence", () => {
   it("keeps the normal streaming Step path and locks the exact Step", async () => {
-    const f = fixture({ streaming: true })
+    const f = fixture({ streaming: true, rootAttemptCount: 2 })
     await expect(lockRootBudgetWakeStep(f.client, f.input)).resolves.toBe("streaming")
     expect(f.query).toHaveBeenCalledOnce()
-    expect(f.query.mock.calls[0]?.[0]).toContain("status" )
+    const [sql, values] = f.query.mock.calls[0]!
+    expect(sql).toContain('"attempt"=1')
+    expect(sql).toContain("status" )
+    expect(values).toEqual([candidateId, "session-a", "turn-a", "root-a"])
   })
 
   it("admits only the exact queued, unbound candidate with a matching durable Wait outcome", async () => {

@@ -15,9 +15,10 @@ export async function lockRootBudgetWakeStep(client: pg.PoolClient, input: Reado
   userId: string; sessionId: string; turnId: string; rootTaskId: string; rootAttemptCount: number; stepId: string
   rootBudgetWait?: RootBudgetWaitContextInput
 }>): Promise<"streaming" | "queued_root_wake"> {
+  // Root physical Steps are Turn-owned attempt 1, independent of the Root task retry counter.
   const active = await client.query<Row>(`SELECT "id" FROM "agent_steps" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3
-    AND "taskId"=$4 AND "attempt"=$5 AND "status"='streaming' FOR UPDATE`,
-  [input.stepId, input.sessionId, input.turnId, input.rootTaskId, input.rootAttemptCount])
+    AND "taskId"=$4 AND "attempt"=1 AND "status"='streaming' FOR UPDATE`,
+  [input.stepId, input.sessionId, input.turnId, input.rootTaskId])
   if (active.rows.length === 1 && active.rows[0]?.id === input.stepId) return "streaming"
   const proof = input.rootBudgetWait, candidateId = proof && rootBudgetWaitCandidateStepId(proof.waitId)
   if (!proof || !candidateId || candidateId !== input.stepId || !rootBudgetWaitContextBlock(proof)) throw lost()
