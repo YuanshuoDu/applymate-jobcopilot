@@ -21,11 +21,11 @@ function fixture(output = result()) {
 
 describe("canonical Turn finalization", () => {
   it("runs the engine, finalizes Root before projections, and preserves result projection", async () => {
-    const f = fixture(result({ waitId: "wait-1", errorCode: "finished" }))
+    const f = fixture(result({ waitId: "wait-1", waitKind: "root_budget", errorCode: "finished" }))
     await expect(runAndFinalizeCanonicalTurn({ ...f, lease, rootTaskId: "root-1", atomicNoProgressCommitted: () => false,
       ordinaryObjectiveContextBinding: false, webOwnsExecution: () => false, now: () => new Date(0),
       discovery: { enabled: false, failureCode: "discovery_runtime_failed" } }))
-      .resolves.toEqual({ status: "completed", summary: "finished", waitId: "wait-1" })
+      .resolves.toEqual({ status: "completed", summary: "finished", waitId: "wait-1", waitKind: "root_budget" })
     expect(f.order).toEqual(["engine", "root", "execution", "session"])
     expect(f.rootTasks.finish).toHaveBeenCalledWith(expect.objectContaining({ lease, rootTaskId: "root-1", now: new Date(0) }))
   })

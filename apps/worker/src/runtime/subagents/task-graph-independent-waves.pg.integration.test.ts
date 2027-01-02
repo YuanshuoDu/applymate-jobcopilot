@@ -94,6 +94,28 @@ function latestPair(request: HarnessModelRequest, callId: string): Readonly<{ na
   if (!use || !result) return null
   try { return { ...use, result: JSON.parse(result.content) as unknown, isError: result.isError } } catch { return null }
 }
+function freshScoutReceiptFailureCategory(
+  request: HarnessModelRequest,
+  callId: string,
+  pair: ReturnType<typeof latestPair>,
+  output: Row | null,
+): string {
+  if (!pair) {
+    const usePresent = request.messages.some(message => message.role === "assistant"
+      && message.content.some(part => part.type === "tool_use" && part.id === callId))
+    const resultPresent = request.messages.some(message => message.content.some(part =>
+      part.type === "tool_result" && part.toolUseId === callId))
+    return usePresent && resultPresent ? "search_output_unavailable" : "search_pair_missing"
+  }
+  if (pair.name !== "jobs.search") return "search_tool_name_mismatch"
+  if (pair.isError) return "search_tool_error"
+  if (!output) return "search_output_unavailable"
+  if (output.page === undefined) return "search_page_missing"
+  if (output.page !== 1) return "search_page_invalid"
+  if (output.hasMore === undefined) return "search_has_more_missing"
+  if (typeof output.hasMore !== "boolean") return "search_has_more_invalid"
+  return "search_receipt_invalid"
+}
 function graphFromRequest(request: HarnessModelRequest): Row | null {
   for (let mi = request.messages.length - 1; mi >= 0; mi -= 1) {
     const parts = request.messages[mi]!.content
@@ -210,7 +232,9 @@ const FRESH_WAIT_DIAGNOSTIC_RECEIPT_STATUSES = new Set(["ready", "waiting", "tim
 const FRESH_WAIT_DIAGNOSTIC_GRAPH_KINDS = new Set(["task_graph_current"])
 const FRESH_CHILD_DIAGNOSTIC_NODE_KEYS = ["independent-scout", "independent-analyst"] as const
 const FRESH_SCOUT_SCRIPT_FAILURE_CATEGORIES = new Set([
-  "missing_search_tool", "search_receipt_invalid", "synthetic_job_missing", "unexpected_scout_round",
+  "missing_search_tool", "search_receipt_invalid", "search_pair_missing", "search_tool_name_mismatch",
+  "search_tool_error", "search_output_unavailable", "search_page_missing", "search_page_invalid",
+  "search_has_more_missing", "search_has_more_invalid", "synthetic_job_missing", "unexpected_scout_round",
 ])
 const FRESH_CHILD_DIAGNOSTIC_FAILURE_REASONS = new Set([
   ...ROOT_DIAGNOSTIC_ERROR_CODES, "budget_exhausted", "invalid_structured_result", "turn_execution_failed",
@@ -1049,7 +1073,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
                 const jobs = Array.isArray(output?.jobs) ? output.jobs.map(record) : []
                 if (pair?.name !== "jobs.search" || pair.isError || output?.page !== 1 || typeof output.hasMore !== "boolean") {
                   if (task.goal === "Search synthetic Dublin roles independently") {
-                    freshScoutScriptFailureCategory = "search_receipt_invalid"
+                    freshScoutScriptFailureCategory = freshScoutReceiptFailureCategory(request, callId, pair, output)
                   }
                   throw new Error("Scout did not observe the actual jobs.search result")
                 }

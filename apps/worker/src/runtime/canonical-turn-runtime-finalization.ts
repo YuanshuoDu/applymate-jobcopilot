@@ -5,6 +5,7 @@ import type { RootTaskStore } from "./subagents/root-task-store.js"
 import type { TurnLease } from "./turns/lease.js"
 import type { TurnEngine } from "./turns/turn-engine.js"
 import type { TurnExecutionResult } from "./turns/turn-queue.js"
+import { canonicalTurnExecutionResult } from "./canonical-turn-runtime-result.js"
 
 export async function runAndFinalizeCanonicalTurn(input: {
   engine: Pick<TurnEngine, "run">
@@ -33,5 +34,5 @@ export async function runAndFinalizeCanonicalTurn(input: {
   }
   if (!input.webOwnsExecution()) await input.executionProjection.finish({ userId: input.lease.userId, sessionId: input.lease.sessionId, turnId: input.lease.turnId, result })
   await input.sessionProjection.finish({ userId: input.lease.userId, sessionId: input.lease.sessionId, turnId: input.lease.turnId, result })
-  return { status: result.status, summary: result.errorCode, ...(result.waitId ? { waitId: result.waitId } : {}) }
+  return canonicalTurnExecutionResult(result)
 }

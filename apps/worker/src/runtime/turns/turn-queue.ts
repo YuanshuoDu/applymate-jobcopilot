@@ -34,22 +34,20 @@ export { TURN_INTERRUPT_POLL_INTERVAL_MS } from "./turn-interrupt-probe.js"
 export { markTurnDispatchClaimed } from "./turn-queue-admission.js"
 
 export const TURN_QUEUE_NAME = "agent-turns"
-
 export type TurnExecutionResult = {
   status: LeaseReleaseStatus
   summary?: string
   /** Durable dependency waits must carry their receipt to the lease handoff. */
   waitId?: string
+  /** Server-owned Root budget waits use their own resolver and handoff protocol. */
+  waitKind?: "root_budget"
 }
-
 export type TurnExecutor = (input: { lease: TurnLease; signal: AbortSignal }) => Promise<TurnExecutionResult>
 export type TurnWaitHandoff = (input: { lease: TurnLease; waitId: string; now: Date }) => Promise<unknown>
-
 export type ActiveTurnExecution = {
   lease: TurnLease
   abort: () => Promise<void>
 }
-
 export class TurnExecutionRegistry {
   private readonly active = new Map<string, ActiveTurnExecution>()
 
@@ -58,11 +56,9 @@ export class TurnExecutionRegistry {
   values(): ActiveTurnExecution[] { return [...this.active.values()] }
   get size(): number { return this.active.size }
 }
-
 export interface TurnQueueLike extends TurnDispatchQueue {
   close(): Promise<void>
 }
-
 export interface RunTurnJobOptions {
   pool: LeasePool
   execute: TurnExecutor
@@ -78,6 +74,8 @@ export interface RunTurnJobOptions {
   now?: () => Date
   /** Atomically suspends or requeues a dependency wait before ordinary release. */
   waitHandoff?: TurnWaitHandoff
+  /** Handoff for the server-owned Root budget wait protocol. */
+  rootBudgetWaitHandoff?: TurnWaitHandoff
   /** Server-owned probe for a durable Stop that fenced the active lease. */
   isInterrupted?: (lease: TurnLease) => Promise<boolean>
   /** Bounded cross-process Stop probe interval; omitted means no probe. */
@@ -130,7 +128,20 @@ export async function runTurnJob(
   active.add({ lease, abort: async () => { await heartbeat.abort("Turn interrupted by Worker shutdown") } })
   heartbeat.start()
   try {
-    return await executeAndSettleClaimedTurn(options, job.attemptsMade, heartbeat, root, linked.signal)
+    let waitKind: TurnExecutionResult["waitKind"]
+    const settlementOptions: RunTurnJobOptions = {
+      ...options,
+      execute: async input => {
+        const result = await options.execute(input)
+        waitKind = result.waitKind
+        return result
+      },
+      get waitHandoff() {
+        if (waitKind === "root_budget") return options.rootBudgetWaitHandoff ?? (async () => { throw new Error("root_budget_wait_handoff_unavailable") })
+        return options.waitHandoff
+      },
+    }
+    return await executeAndSettleClaimedTurn(settlementOptions, job.attemptsMade, heartbeat, root, linked.signal)
   } finally {
     stopInterruptProbe()
     linked.dispose()
@@ -149,11 +160,9 @@ export async function enqueueTurn(
   await persistTurnDispatch(pool, payload)
   await queue.add("turn", payload, { jobId: turnJobId(payload.turnId), attempts: TURN_MAX_ATTEMPTS })
 }
-
 type TurnQueueOptions = Omit<RunTurnJobOptions, "active" | "now" | "requireCanonicalAutomationMode"> & {
   queue?: TurnQueueLike
 }
-
 export function createTurnQueue(options: TurnQueueOptions): { queue: TurnQueueLike; worker: Worker<TurnJobPayload>; active: TurnExecutionRegistry; close: () => Promise<void> } {
   const queue = attachTurnDispatchStateProbe(options.queue ?? new Queue<TurnJobPayload>(TURN_QUEUE_NAME, { connection: redisConnection, skipVersionCheck: true }))
   const active = new TurnExecutionRegistry()
@@ -163,8 +172,9 @@ export function createTurnQueue(options: TurnQueueOptions): { queue: TurnQueueLi
       pool: options.pool,
       execute: options.execute,
       requireCanonicalAutomationMode: true,
-       approvedFillTerminalAdmission: options.approvedFillTerminalAdmission,
+      approvedFillTerminalAdmission: options.approvedFillTerminalAdmission,
       waitHandoff: options.waitHandoff,
+      rootBudgetWaitHandoff: options.rootBudgetWaitHandoff,
       active,
       interrupts: options.interrupts,
       leaseMs: options.leaseMs,

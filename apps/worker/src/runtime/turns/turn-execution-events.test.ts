@@ -47,6 +47,15 @@ function options(owner: TurnExecutionIdentity, events: Array<{ id: string; type:
 }
 
 describe("TurnExecutionEventWriter", () => {
+  it("exposes the exact event-chain cursor for an atomic store operation", async () => {
+    const events: Array<{ id: string; type: string; itemId: string | null; identity: TurnExecutionIdentity }> = []
+    const execution = options(identity("turn", "root-1"), events)
+    const writer = new TurnExecutionEventWriter(execution)
+    expect(writer.currentCausationId()).toBeNull()
+    const id = await writer.append("turn.started", "turn-1", null, { taskId: "root-1" }, "turn-started")
+    expect(writer.currentCausationId()).toBe(id)
+  })
+
   it("persists a private Scout jobs.get proof only with the exact completed result item", async () => {
     const jobId = "c123456789012345678901234"
     const job = { id: jobId, company: "Example", role: "Engineer", location: "Dublin", status: "saved", score: 5,

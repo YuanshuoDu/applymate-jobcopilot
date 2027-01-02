@@ -8,6 +8,7 @@ import { SPONSORSHIP_OBSERVATION_PUBLIC_SCHEMA } from "../subagents/sponsorship-
 import { hasNestedScoutPrivateContext, hasNestedScoutProtectedActions } from "../subagents/nested-scout-creation-authority.js"
 import { appendNativeCoordination, nativeCoordinationKey, nativeCoordinationOutput, plannerEnabledRoot } from "./task-graph-coordination-bridge.js"
 import { buildScoutAnalystAggregate, validatedStructuredResult } from "./coordination-result-aggregate.js"
+import { rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
 import { isCanonicalJobId } from "./job-read-output-redaction.js"
 import {
   activity,
@@ -52,10 +53,8 @@ async function assertPostGateChildCreationAllowed(context: ToolExecutionContext,
       "Use the verified scheduled post-Gate agent.plan continuation; direct spawn and follow-up are unavailable")
   }
 }
-
 const SPONSORSHIP_WAIT_GUIDANCE = "Use owner-scoped jobs.get for this Job. Sponsorship interpretation remains unverified without an independent same-role, same-country review bound to the exact source." as const
 const MAX_CONCURRENT_SPONSORSHIP_READS = 4
-
 function unavailableSponsorshipObservations(task: CoordinationTaskView): readonly SponsorshipWaitObservation[] | undefined {
   const result = validatedStructuredResult(task).result
   if (result?.role !== "scout" || result.candidates.length > 50
@@ -64,7 +63,6 @@ function unavailableSponsorshipObservations(task: CoordinationTaskView): readonl
     observation: { schemaVersion: SPONSORSHIP_OBSERVATION_PUBLIC_SCHEMA, status: "unavailable", reason: "read_failed" },
     guidance: SPONSORSHIP_WAIT_GUIDANCE }))
 }
-
 async function mapConcurrent<T, U>(values: readonly T[], limit: number, visit: (value: T) => Promise<U>): Promise<U[]> {
   const results = new Array<U>(values.length)
   let nextIndex = 0
@@ -88,7 +86,16 @@ function managerKey(value: string | undefined): string {
   if (!value) throw new CoordinationError("coordination_idempotency_key_required", "Coordination idempotency key is required")
   return value
 }
+function assertStrictRootUsesTaskGraph(context: ToolExecutionContext, options: CoordinationExecutorOptions): void {
+  if (!rootChildSharedStepBudgetEnabled()) return
+  const isRoot = context.actorRole === "orchestrator"
+    || (typeof context.taskId === "string" && !!context.taskId.trim() && context.taskId === context.rootTaskId)
+  if (isRoot && !plannerEnabledRoot(context, options.nativeCoordination?.enabled === true)) {
+    throw new CoordinationError("root_step_budget_task_graph_authority_required", "Root child creation requires validated TaskGraph coordination")
+  }
+}
 export async function executeSpawn(context: ToolExecutionContext, input: SpawnSubagentInput, options: CoordinationExecutorOptions) {
+  assertStrictRootUsesTaskGraph(context, options)
   if (hasNestedScoutPrivateContext(input.context) || hasNestedScoutProtectedActions(input.allowedActions)) {
     throw new CoordinationError("coordination_invalid_input", "Nested Scout authority is server-controlled")
   }
@@ -167,7 +174,6 @@ export async function executeSpawn(context: ToolExecutionContext, input: SpawnSu
   await activity(context, options, "spawn_subagent", task.id, { path: task.path, status: task.status }, idempotencyKey)
   return spawnOutput(task, false)
 }
-
 export async function executeSendMessage(context: ToolExecutionContext, input: SendMessageInput, options: CoordinationExecutorOptions) {
   const target = currentTurnTask(context, await visibleTask(context, input.taskId, options))
   const sender = context.taskId ? currentTurnTask(context, await visibleTask(context, context.taskId, options)) : null
@@ -179,6 +185,7 @@ export async function executeSendMessage(context: ToolExecutionContext, input: S
   return { messageId: result.message.id, taskId: target.id, status: result.duplicate ? "duplicate" as const : "queued" as const }
 }
 export async function executeFollowup(context: ToolExecutionContext, input: FollowupInput, options: CoordinationExecutorOptions) {
+  assertStrictRootUsesTaskGraph(context, options)
   await assertPostGateChildCreationAllowed(context, options)
   assertRootChildCreationUsesCoveragePlan(context, options.verificationRequirements)
   if (!("mode" in input) && !plannerEnabledRoot(context, options.nativeCoordination?.enabled === true)) {
@@ -210,7 +217,6 @@ export async function executeWaitSubagents(context: ToolExecutionContext, input:
   const aggregate = buildScoutAnalystAggregate(hydratedTargets)
   return { waitId: result.waitId, status: result.status, taskIds: targets.map(task => task.id), deadlineAt: result.deadlineAt, matchedTaskIds: [...result.matchedTaskIds], tasks, ...(aggregate ? { aggregate } : {}) }
 }
-
 export async function executeListSubagents(context: ToolExecutionContext, input: ListSubagentsInput, options: CoordinationExecutorOptions) {
   const current = context.taskId ? await visibleTask(context, context.taskId, options) : null
   const rootTaskId = current?.rootTaskId ?? context.rootTaskId

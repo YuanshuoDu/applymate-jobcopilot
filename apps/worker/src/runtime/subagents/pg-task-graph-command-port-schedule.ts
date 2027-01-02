@@ -18,6 +18,7 @@ import { objectiveAnalystScoutKey, readObjectiveAnalystLocationBinding, verifyOb
   writeObjectiveAnalystLocationBinding } from "./task-graph-analyst-location-binding.js"
 import { readConsumedObjectiveLocationAnswer, readObjectiveLocationOptInStep } from "./task-graph-objective-location-answer.js"
 import { readSteeringReconciliationState } from "./steering-reconciliation-read.js"
+import { closePendingRootTaskGraphPlanBudget } from "../turns/root-task-graph-pending-plan-budget.js"
 
 const MAX_REVISION = 2_147_483_646
 type Row = Record<string, unknown>
@@ -84,11 +85,12 @@ export async function scheduleTaskGraph(
   const selection = askStep === undefined ? null : await requireLocationSelection(client, input, operation, loaded, askStep)
   await requireTaskGraphContinuationBudget(client, input.scope)
   const created = await createGraphTasks(client, input, parent, current ?? { revision: 0, nodes: [], appliedEvents: [] },
-    new Map(loaded.snapshot?.nodes.map(node => [node.key, node.taskId]) ?? []), loaded, undefined, true, prepared ?? undefined)
+    new Map(loaded.snapshot?.nodes.map(node => [node.key, node.taskId]) ?? []), loaded, undefined, true, prepared ?? undefined, false, fingerprint)
+  try {
   const stamped = stampCreatedScoutEnvelopes(created.snapshot, created.created, input.templates), snapshot = pinnedCriteria ? parseTaskGraphSnapshot({ ...stamped, rootSuccessCriteria: pinnedCriteria }) : stamped
   const receipt: TaskGraphScheduleReceipt = { status: "accepted", revision: created.state.revision, nodes: created.created, readyTaskIds: created.readyTaskIds }
   const plan = { scope: input.scope, state: created.state, snapshot, expectedRevision: revision,
-    now: new Date(), idempotencyKey: key, fingerprint, receipt }
+    now: new Date(), idempotencyKey: key, fingerprint, receipt, pendingPlanBudgetAuthority: created.pendingPlanBudgetAuthority }
   if (selection) {
     const [analyst] = created.created
     const node = snapshot.nodes.find(value => value.key === analyst?.key && value.taskId === analyst.taskId)
@@ -102,6 +104,7 @@ export async function scheduleTaskGraph(
   } else await writePlanReceipt(client, plan)
   if (prepared) await writeSteeringReconciliationReceipt(client, prepared, created.state.revision)
   return receipt
+  } finally { closePendingRootTaskGraphPlanBudget(client, created.pendingPlanBudgetAuthority) }
 }
 
 function invalidLocationBinding(): TaskGraphCommandError {

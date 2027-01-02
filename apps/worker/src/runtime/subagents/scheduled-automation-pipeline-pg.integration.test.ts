@@ -2,7 +2,7 @@ import { createHash, createHmac, randomUUID } from "node:crypto"
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { Queue, Worker } from "bullmq"
 import Redis from "ioredis"
-import { Pool as PgPool } from "pg"
+import { Pool as PgPool, type QueryResult, type QueryResultRow } from "pg"
 import type { ModelAdapter, ModelStreamEvent } from "@jobcopilot/agent-model"
 import type { WorkerUsageAuthorizationInput, WorkerUsageSettlementInput } from "../../queue/ai-usage-bridge.js"
 import { hashAgentReceiptValue } from "@jobcopilot/shared"
@@ -83,13 +83,217 @@ const scheduledRouteModelRouterPath = "@/lib/model-router"
 const scheduledRouteEntitlementsPath = "@/lib/entitlements"
 const scheduledPipelineRoutePath: string = "@/app/api/internal/agent-runtime/scheduled-pipeline/route"
 
-afterEach(() => {
+const SCHEDULED_PREPARE_DIAGNOSTIC_PHASES = [
+  "fixture_setup", "analyze_evidence", "continuation_queue", "continuation_worker_first_attempt",
+  "continuation_worker_restart", "prepare_choice_admission", "prepare_choice_wait", "prepare_turn_resume",
+  "prepare_task_admission", "prepare_wait_resumed", "prepare_scheduled_append", "prepare_schedule_receipt",
+  "prepare_current_graph_read", "prepare_schedule_command", "prepare_dependency_wait", "prepare_ready_verification",
+  "prepare_task_binding", "prepare_graph_binding", "prepare_binding_receipt", "prepare_choice_readback",
+  "prepare_dispatch_outbox", "prepare_negative_replay", "prepare_child_runtime_setup",
+  "prepare_queue_dispatch", "prepare_worker_start", "prepare_model_tool_call",
+  "prepare_model_tool_result", "prepare_model_material", "prepare_model_cancel_wait", "prepare_completion_event",
+  "prepare_terminal_readback", "prepare_graph_completion", "prepare_replay", "cleanup",
+] as const
+type ScheduledPrepareDiagnosticPhase = typeof SCHEDULED_PREPARE_DIAGNOSTIC_PHASES[number]
+type ScheduledPrepareDiagnosticScenario = "eligible_job" | "zero_eligible_jobs" | "prepare_cancellation"
+type ScheduledPrepareDiagnostic = {
+  scenario: ScheduledPrepareDiagnosticScenario
+  phase: ScheduledPrepareDiagnosticPhase
+  priorPhase: unknown
+  bodySucceeded: boolean
+  succeeded: boolean
+  cleanupFailureCount: number
+  continuation: { queue: unknown; queueSource: unknown; workerReadyCount: number; processorEntries: number; processorReturns: number }
+  prepare: { queue: unknown; workerReady: boolean; processorEntries: number; processorReturns: number;
+    queueSource: unknown; completionEvent: unknown }
+  model: { stage: unknown; toolCalls: number; materialCalls: number }
+  readSnapshot?: () => Promise<Record<string, unknown>>
+}
+let activeScheduledPrepareDiagnostic: ScheduledPrepareDiagnostic | undefined
+type ScheduledPrepareChildModules = {
+  childRuntime: typeof import("./production-child-runtime.js")
+  childStore: typeof import("./pg-store.js")
+  childManager: typeof import("./manager.js")
+  childRunner: typeof import("../../queue/subagent-pause-dispatch.js")
+  childQueue: typeof import("../../queue/subagent-queue.js")
+  dispatchIdentity: typeof import("./dispatch-identity.js")
+}
+let scheduledPrepareChildModules: ScheduledPrepareChildModules | undefined
+
+afterEach(async () => {
+  const diagnostic = activeScheduledPrepareDiagnostic
+  if (diagnostic && !diagnostic.succeeded) {
+    const observed = await diagnostic.readSnapshot?.().catch(() => undefined)
+    console.error("scheduled-prepare-failure-diagnostic", JSON.stringify(projectScheduledPrepareDiagnostic({
+      ...diagnostic, ...(observed ?? {}),
+    })))
+  }
+  activeScheduledPrepareDiagnostic = undefined
   vi.doUnmock(analyzeModulePath)
   vi.doUnmock(scheduledRouteRunServicePath)
   vi.doUnmock(scheduledRouteModelRouterPath)
   vi.doUnmock(scheduledRouteEntitlementsPath)
   vi.resetModules()
 })
+
+it("projects scheduled Prepare failure diagnostics through closed enums and bounded counts", () => {
+  const projected = projectScheduledPrepareDiagnostic({
+    scenario: "eligible_job", phase: "prepare_completion_event", userId: "private-user-id",
+    rawError: "private error text", continuation: { queue: "active", queueSource: "fixture_observed", processorEntries: 1, workerReadyCount: 1 },
+    prepare: { queue: "completed", queueSource: "fixture_observed", completionEvent: "completed", task: { probe: "available", status: "completed", attemptCount: 1 },
+      stepStatuses: { streaming: 1, completed: 1 }, eventCounts: { modelStarted: 1, taskCompleted: 1 } },
+    model: { stage: "material_generation", toolCalls: 1, materialCalls: 1 },
+    database: { databaseWide: true, lockWaitHeuristic: true, activeSessions: 4,
+      lockWaiters: 2, subAgentTaskLockWaiters: 1, turnLockWaiters: 1 },
+  })
+  expect(projected).toMatchObject({ scenario: "eligible_job", phase: "prepare_completion_event",
+    continuation: { queue: "active", queueSource: "fixture_observed", workerReadyCount: 1, processorEntries: 1 },
+    prepare: { queue: "completed", queueSource: "fixture_observed", completionEvent: "completed", task: { probe: "available", status: "completed", attemptCount: 1 },
+      stepStatuses: { streaming: 1, completed: 1 }, eventCounts: { modelStarted: 1, taskCompleted: 1 } },
+    model: { stage: "material_generation", toolCalls: 1, materialCalls: 1 },
+    database: { databaseWide: true, lockWaitHeuristic: true, activeSessions: 4,
+      lockWaiters: 2, subAgentTaskLockWaiters: 1, turnLockWaiters: 1 },
+  })
+  expect(JSON.stringify(projected)).not.toContain("private-user-id")
+  expect(JSON.stringify(projected)).not.toContain("private error text")
+  expect(projectScheduledPrepareDiagnostic({ scenario: "eligible_job", phase: "prepare_scheduled_append" }))
+    .toMatchObject({ scenario: "eligible_job", phase: "prepare_scheduled_append" })
+  expect(projectScheduledPrepareDiagnostic({ scenario: "private-user-id", phase: "private error text",
+    continuation: { queue: "private error text", processorEntries: 100_000 }, model: { stage: "private error text" } }))
+    .toMatchObject({ scenario: "unknown", phase: "unknown", continuation: { queue: "unknown", queueSource: "unknown", processorEntries: 999 },
+      model: { stage: "unknown" }, database: { databaseWide: false, lockWaitHeuristic: false } })
+})
+
+function projectScheduledPrepareDiagnostic(input: unknown) {
+  const record = diagnosticRecord(input)
+  const continuation = diagnosticRecord(record.continuation)
+  const prepare = diagnosticRecord(record.prepare)
+  const model = diagnosticRecord(record.model)
+  const database = diagnosticRecord(record.database)
+  const taskProbe = diagnosticRecord(prepare.task)
+  const eventCounts = diagnosticRecord(prepare.eventCounts)
+  const stepStatuses = diagnosticRecord(prepare.stepStatuses)
+  const known = <const Values extends readonly string[]>(value: unknown, values: Values): Values[number] | "unknown" =>
+    typeof value === "string" && values.includes(value as Values[number]) ? value as Values[number] : "unknown"
+  const count = (value: unknown) => {
+    const numeric = typeof value === "number" ? value : typeof value === "string" && /^\d+$/.test(value) ? Number(value) : 0
+    return Number.isSafeInteger(numeric) && numeric >= 0 ? Math.min(numeric, 999) : 0
+  }
+  return {
+    scenario: known(record.scenario, ["eligible_job", "zero_eligible_jobs", "prepare_cancellation"] as const),
+    phase: known(record.phase, SCHEDULED_PREPARE_DIAGNOSTIC_PHASES),
+    priorPhase: known(record.priorPhase, SCHEDULED_PREPARE_DIAGNOSTIC_PHASES),
+    cleanupFailureCount: count(record.cleanupFailureCount),
+    continuation: {
+      queue: known(continuation.queue, ["not_reached", "missing", "wait", "waiting", "active", "completed", "failed", "delayed", "paused", "waiting-children", "unavailable"] as const),
+      queueSource: known(continuation.queueSource, ["fixture_observed", "unavailable"] as const),
+      workerReadyCount: count(continuation.workerReadyCount), processorEntries: count(continuation.processorEntries),
+      processorReturns: count(continuation.processorReturns),
+    },
+    prepare: {
+      queue: known(prepare.queue, ["not_reached", "missing", "present", "wait", "waiting", "active", "completed", "failed", "delayed", "paused", "waiting-children", "unavailable"] as const),
+      queueSource: known(prepare.queueSource, ["fixture_observed", "unavailable"] as const),
+      workerReady: prepare.workerReady === true,
+      processorEntries: count(prepare.processorEntries), processorReturns: count(prepare.processorReturns),
+      completionEvent: known(prepare.completionEvent, ["not_observed", "completed", "failed"] as const),
+      task: { probe: known(taskProbe.probe, ["not_reached", "available", "unavailable"] as const),
+        status: known(taskProbe.status, ["not_reached", "missing", "queued", "running", "waiting", "waiting_for_user", "completed", "failed", "interrupted", "cancelled"] as const),
+        attemptCount: count(taskProbe.attemptCount) },
+      stepStatuses: {
+        queued: count(stepStatuses.queued), running: count(stepStatuses.running), streaming: count(stepStatuses.streaming),
+        completed: count(stepStatuses.completed), failed: count(stepStatuses.failed), interrupted: count(stepStatuses.interrupted),
+        other: count(stepStatuses.other),
+      },
+      eventCounts: {
+        modelStarted: count(eventCounts.modelStarted), modelCompleted: count(eventCounts.modelCompleted),
+        modelFailed: count(eventCounts.modelFailed), modelUsage: count(eventCounts.modelUsage),
+        toolCompleted: count(eventCounts.toolCompleted), toolFailed: count(eventCounts.toolFailed),
+        taskCompleted: count(eventCounts.taskCompleted), taskFailed: count(eventCounts.taskFailed),
+        taskInterrupted: count(eventCounts.taskInterrupted),
+      },
+    },
+    model: { stage: known(model.stage, ["not_called", "prepare_tool_call", "prepare_tool_result", "material_generation", "material_cancel_wait", "completed"] as const),
+      toolCalls: count(model.toolCalls), materialCalls: count(model.materialCalls) },
+    database: { probe: known(database.probe, ["not_reached", "available", "unavailable"] as const),
+      databaseWide: database.databaseWide === true, lockWaitHeuristic: database.lockWaitHeuristic === true,
+      activeSessions: count(database.activeSessions), lockWaiters: count(database.lockWaiters),
+      subAgentTaskLockWaiters: count(database.subAgentTaskLockWaiters), turnLockWaiters: count(database.turnLockWaiters) },
+  }
+}
+
+function diagnosticRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+async function readScheduledPrepareDiagnosticSnapshot(input: {
+  diagnostic: ScheduledPrepareDiagnostic; fixture: Fixture; prepareTaskId?: string
+}): Promise<Record<string, unknown>> {
+  const diagnosticDatabase = new PgPool({ connectionString: databaseUrl!, max: 1, connectionTimeoutMillis: 350, statement_timeout: 350 })
+  let task: QueryResult<{ status: string; attemptCount: number }> | undefined
+  let steps: QueryResult<{ status: string; count: string }> | undefined
+  let events: QueryResult<{ modelStarted: string; modelCompleted: string; modelFailed: string; modelUsage: string
+    toolCompleted: string; toolFailed: string; taskCompleted: string; taskFailed: string; taskInterrupted: string }> | undefined
+  let activity: QueryResult<{ activeSessions: string; lockWaiters: string; subAgentTaskLockWaiters: string; turnLockWaiters: string }> | undefined
+  try {
+    if (input.prepareTaskId) {
+      task = await diagnosticPgQuery(diagnosticDatabase, `SELECT task."status", task."attemptCount" FROM "sub_agent_tasks" AS task
+        JOIN "agent_sessions" AS session ON session."id" = task."sessionId"
+        WHERE task."id" = $1 AND task."sessionId" = $2 AND task."turnId" = $3 AND session."userId" = $4`,
+      [input.prepareTaskId, input.fixture.sessionId, input.fixture.turnId, input.fixture.userId])
+      steps = await diagnosticPgQuery(diagnosticDatabase, `SELECT "status", COUNT(*)::text AS "count" FROM "agent_steps"
+        WHERE "taskId" = $1 AND "sessionId" = $2 AND "turnId" = $3 GROUP BY "status"`,
+      [input.prepareTaskId, input.fixture.sessionId, input.fixture.turnId])
+      events = await diagnosticPgQuery(diagnosticDatabase, `SELECT
+          COUNT(*) FILTER (WHERE "type" = 'model.started')::text AS "modelStarted",
+          COUNT(*) FILTER (WHERE "type" = 'model.completed')::text AS "modelCompleted",
+          COUNT(*) FILTER (WHERE "type" = 'model.failed')::text AS "modelFailed",
+          COUNT(*) FILTER (WHERE "type" = 'model.usage')::text AS "modelUsage",
+          COUNT(*) FILTER (WHERE "type" = 'tool_call.completed')::text AS "toolCompleted",
+          COUNT(*) FILTER (WHERE "type" = 'tool_call.failed')::text AS "toolFailed",
+          COUNT(*) FILTER (WHERE "type" = 'task.completed' OR ("type" = 'item.delta'
+            AND "payload"->>'kind' = 'lifecycle' AND "payload"->'event'->>'type' = 'task.completed'))::text AS "taskCompleted",
+          COUNT(*) FILTER (WHERE "type" = 'task.failed' OR ("type" = 'item.delta'
+            AND "payload"->>'kind' = 'lifecycle' AND "payload"->'event'->>'type' = 'task.failed'))::text AS "taskFailed",
+          COUNT(*) FILTER (WHERE "type" = 'task.interrupted' OR ("type" = 'item.delta'
+            AND "payload"->>'kind' = 'lifecycle' AND "payload"->'event'->>'type' = 'task.interrupted'))::text AS "taskInterrupted"
+        FROM "agent_events" WHERE "taskId" = $1 AND "sessionId" = $2 AND "turnId" = $3`,
+      [input.prepareTaskId, input.fixture.sessionId, input.fixture.turnId])
+    }
+    activity = await diagnosticPgQuery(diagnosticDatabase, `SELECT
+        COUNT(*) FILTER (WHERE state = 'active')::text AS "activeSessions",
+        COUNT(*) FILTER (WHERE wait_event_type = 'Lock')::text AS "lockWaiters",
+        COUNT(*) FILTER (WHERE wait_event_type = 'Lock' AND query ILIKE '%sub_agent_tasks%')::text AS "subAgentTaskLockWaiters",
+        COUNT(*) FILTER (WHERE wait_event_type = 'Lock' AND query ILIKE '%agent_turns%')::text AS "turnLockWaiters"
+      FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`, [])
+  } finally {
+    await diagnosticDatabase.end().catch(() => undefined)
+  }
+  const stepStatuses: Record<string, number> = {}
+  for (const row of steps?.rows ?? []) {
+    const status = ["queued", "running", "streaming", "completed", "failed", "interrupted"].includes(row.status) ? row.status : "other"
+    stepStatuses[status] = (stepStatuses[status] ?? 0) + Number(row.count)
+  }
+  const taskRow = task?.rows[0]
+  return {
+    continuation: { ...input.diagnostic.continuation, queue: input.diagnostic.continuation.queue,
+      queueSource: input.diagnostic.continuation.queue === "not_reached" ? "unavailable" : "fixture_observed" },
+    prepare: {
+      ...input.diagnostic.prepare,
+      queue: input.diagnostic.prepare.queue,
+      queueSource: input.diagnostic.prepare.queue === "not_reached" ? "unavailable" : "fixture_observed",
+      task: { probe: !input.prepareTaskId ? "not_reached" : task === undefined ? "unavailable" : "available",
+        status: taskRow?.status ?? (task ? "missing" : input.prepareTaskId ? "unknown" : "not_reached"), attemptCount: taskRow?.attemptCount ?? 0 },
+      stepStatuses,
+      eventCounts: events?.rows[0] ?? {},
+    },
+    database: { probe: activity ? "available" : "unavailable", databaseWide: true,
+      lockWaitHeuristic: true, ...(activity?.rows[0] ?? {}) },
+  }
+}
+
+async function diagnosticPgQuery<Row extends QueryResultRow>(database: PgPool, sql: string, parameters: unknown[]): Promise<QueryResult<Row> | undefined> {
+  try { return await database.query<Row>(sql, parameters) } catch { return undefined }
+}
 
 describeWithServices("scheduled automation TaskGraph continuation on disposable PostgreSQL and Redis", () => {
   beforeAll(async () => {
@@ -98,7 +302,16 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
     const prismaUrl = new URL(databaseUrl!)
     prismaUrl.searchParams.set("application_name", prismaApplicationName)
     process.env.DATABASE_URL = prismaUrl.toString()
-  })
+    // Load the overlapping Worker module graph once outside each 5s scenario; parallel Vite imports can stall.
+    scheduledPrepareChildModules = {
+      childRuntime: await import("./production-child-runtime.js"),
+      childStore: await import("./pg-store.js"),
+      childManager: await import("./manager.js"),
+      childRunner: await import("../../queue/subagent-pause-dispatch.js"),
+      childQueue: await import("../../queue/subagent-queue.js"),
+      dispatchIdentity: await import("./dispatch-identity.js"),
+    }
+  }, 30_000)
 
   it("loads the Web route through the Worker Vitest alias", async () => {
     const route = await vi.importActual<{ POST(request: Request): Promise<Response> }>(scheduledPipelineRoutePath)
@@ -807,6 +1020,16 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
     { name: "zero eligible jobs", mode: "zero-eligible" as const, minScore: 90 },
     { name: "Prepare cancellation", mode: "cancel" as const, minScore: 70 },
   ])("preserves Prepare invariants in the real PostgreSQL/Redis worker path ($name)", async scenario => {
+    const diagnostic: ScheduledPrepareDiagnostic = {
+      scenario: scenario.mode === "success" ? "eligible_job"
+        : scenario.mode === "zero-eligible" ? "zero_eligible_jobs" : "prepare_cancellation",
+      phase: "fixture_setup", priorPhase: "fixture_setup", bodySucceeded: false, succeeded: false, cleanupFailureCount: 0,
+      continuation: { queue: "not_reached", queueSource: "unavailable", workerReadyCount: 0, processorEntries: 0, processorReturns: 0 },
+      prepare: { queue: "not_reached", queueSource: "unavailable", workerReady: false, processorEntries: 0, processorReturns: 0, completionEvent: "not_observed" },
+      model: { stage: "not_called", toolCalls: 0, materialCalls: 0 },
+    }
+    activeScheduledPrepareDiagnostic = diagnostic
+    const markPhase = (phase: ScheduledPrepareDiagnosticPhase) => { diagnostic.phase = phase }
     const value = fixture()
     fixtureUserIds.push(value.userId)
     const scheduleSnapshot = scheduledAutomationSnapshot(scenario.minScore)
@@ -903,6 +1126,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       ["scheduled-scout", "completed"], ["scheduled-analyst", "completed"],
     ])
     expect(persistedGraph.nodes.every(node => node.verificationReport?.status === "passed")).toBe(true)
+    markPhase("analyze_evidence")
 
     const owner = {
       userId: value.userId, sessionId: value.sessionId, turnId: value.turnId, rootTaskId: value.rootTaskId,
@@ -952,7 +1176,11 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
     let prepareManager: { signalTaskSubtree(sessionId: string, rootTaskId: string, taskIds: readonly string[]): void } | undefined
     let prepareTaskIdForCleanup: string | undefined
     const jobId = `scheduled-pipeline-${value.turnId}`
+    diagnostic.readSnapshot = () => readScheduledPrepareDiagnosticSnapshot({
+      diagnostic, fixture: value, prepareTaskId: prepareTaskIdForCleanup,
+    })
     try {
+      markPhase("continuation_queue")
       await redis.ping()
       await queue.waitUntilReady()
       const payload = { owner }
@@ -964,27 +1192,42 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       })
       expect(duplicateJob.id).toBe(firstJob.id)
       expect((await queue.getJobCounts("wait", "delayed", "active", "completed", "failed")).wait).toBe(1)
+      diagnostic.continuation.queue = "waiting"
+      diagnostic.continuation.queueSource = "fixture_observed"
 
       firstWorker = new Worker(queueName, async job => {
+        diagnostic.continuation.processorEntries += 1
+        diagnostic.continuation.queue = "active"
+        diagnostic.continuation.queueSource = "fixture_observed"
+        markPhase("continuation_worker_first_attempt")
         const result = await bridge(job.data.owner)
         deliveries.push(result)
+        diagnostic.continuation.processorReturns += 1
         if (job.attemptsMade === 0) throw new Error("simulated lost continuation acknowledgement")
         return result
       }, { connection: redis.duplicate(), concurrency: 1 })
       const firstFailure = waitForWorkerJobEvent(firstWorker, "failed", jobId)
       await firstWorker.waitUntilReady()
+      diagnostic.continuation.workerReadyCount += 1
       await firstFailure
+      diagnostic.continuation.queue = "delayed"
       await firstWorker.close()
       firstWorker = undefined
 
       restartedWorker = new Worker(queueName, async job => {
+        diagnostic.continuation.processorEntries += 1
+        diagnostic.continuation.queue = "active"
+        markPhase("continuation_worker_restart")
         const result = await bridge(job.data.owner)
         deliveries.push(result)
+        diagnostic.continuation.processorReturns += 1
         return result
       }, { connection: redis.duplicate(), concurrency: 1 })
       const completed = waitForWorkerJobEvent(restartedWorker, "completed", jobId)
       await restartedWorker.waitUntilReady()
+      diagnostic.continuation.workerReadyCount += 1
       const result = await completed
+      diagnostic.continuation.queue = "completed"
       expect(result.status).toBe("ready")
       expect(deliveries).toHaveLength(2)
       expect(deliveries[0]).toEqual(deliveries[1])
@@ -1080,6 +1323,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         proof: prepareInput.handoff, candidateText, finalStepId: stepId, finalStepOrdinal: 8, recoveryStepId: stepId,
         signal: new AbortController().signal,
       }
+      markPhase("prepare_choice_admission")
       await expect(initialContinuation(initialContinuationInput)).resolves.toEqual({
         status: "waiting_for_choice", waitId: expectedChoiceWaitId,
       })
@@ -1109,6 +1353,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       expect(prematureDispatch.rows).toHaveLength(0)
 
       const questionStore = createPgTurnQuestionStore(pool!)
+      markPhase("prepare_choice_wait")
       const choiceWait = await questionStore.waitForQuestion({ owner: turnExecutionOwner, stepId, toolCallId: null,
         expectedWaitId: expectedChoiceWaitId, finishReason: "stop", usage: candidateUsage, now: new Date() })
       expect(choiceWait).toMatchObject({ status: "waiting_for_user", disposition: "created", waitId: expectedChoiceWaitId, toolCallId: null })
@@ -1156,6 +1401,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         `SELECT "status", "leaseVersion", "leaseOwnerId" FROM "agent_turns" WHERE "id" = $1`, [value.turnId])
       expect(queuedTurn.rows[0]).toMatchObject({ status: "queued", leaseVersion: turnLease.leaseVersion, leaseOwnerId: null })
 
+      markPhase("prepare_turn_resume")
       const resumedLease = await claimTurnLease(pool!, { turnId: value.turnId, sessionId: value.sessionId,
         ownerId: `${value.leaseOwnerId}-resumed` })
       expect(resumedLease.leaseVersion).toBe(turnLease.leaseVersion + 1)
@@ -1236,9 +1482,28 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       const restartedCommand = createPgTaskGraphCommandPort(pool as unknown as PgSubagentPool)
       const appendRestartedPrepare = restartedCommand.appendScheduledPrepare
       if (!appendRestartedPrepare) throw new Error("Restarted PG command port omitted scheduled Prepare")
+      const diagnosticCommandPort = {
+        ...restartedCommand,
+        async readCurrent(...args: Parameters<typeof restartedCommand.readCurrent>) {
+          markPhase("prepare_current_graph_read")
+          return restartedCommand.readCurrent(...args)
+        },
+        async appendScheduledPrepare(...args: Parameters<typeof appendRestartedPrepare>) {
+          markPhase("prepare_schedule_command")
+          return appendRestartedPrepare(...args)
+        },
+      }
+      const diagnosticWaitPort = {
+        ...durableWait,
+        async wait(...args: Parameters<typeof durableWait.wait>) {
+          markPhase("prepare_dependency_wait")
+          return durableWait.wait(...args)
+        },
+      }
       const restartedContinuation = createScheduledAutomationPrepareContinuation({
-        commandPort: restartedCommand, waitPort: durableWait,
+        commandPort: diagnosticCommandPort, waitPort: diagnosticWaitPort,
         async verifyReadyPrepare({ scope: verifyScope, prepareTaskId: verifyTaskId }) {
+          markPhase("prepare_ready_verification")
           const graph = await loadTaskGraph(pool!, verifyScope, false)
           const current = currentTaskGraph(graph)
           const task = graph.tasks.get(verifyTaskId)
@@ -1254,23 +1519,29 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         proof: reboundHandoff.proof,
         candidateText, finalStepId: stepId, finalStepOrdinal: 8, recoveryStepId: stepId, signal: new AbortController().signal,
       }
+      markPhase("prepare_task_admission")
       const resumedPrepare = await restartedContinuation(continuationInput)
       expect(resumedPrepare).toMatchObject({ status: "waiting_for_dependency" })
+      markPhase("prepare_wait_resumed")
+      markPhase("prepare_scheduled_append")
       const scheduledReceipt = await appendRestartedPrepare(reboundPrepareInput)
       expect(scheduledReceipt).toMatchObject({ status: "duplicate", revision: 3,
         nodes: [{ key: "prepare", status: "queued" }], readyTaskIds: [expect.any(String)],
         choice: { required: true, status: "answered", waitId: expectedChoiceWaitId } })
       const prepareTaskId = scheduledReceipt.nodes[0]!.taskId
       prepareTaskIdForCleanup = prepareTaskId
+      markPhase("prepare_schedule_receipt")
       const preparedTask = await pool!.query<{ rootTaskId: string; parentTaskId: string; status: string; role: string; taskType: string; allowedActions: string[] }>(
         `SELECT "rootTaskId", "parentTaskId", "status", "role", "taskType", "allowedActions" FROM "sub_agent_tasks" WHERE "id" = $1`, [prepareTaskId])
       expect(preparedTask.rows[0]).toMatchObject({ rootTaskId: value.rootTaskId, parentTaskId: value.rootTaskId,
         status: "queued", role: TASK_GRAPH_TEMPLATES.prepare.role, taskType: TASK_GRAPH_TEMPLATES.prepare.taskType,
         allowedActions: [...TASK_GRAPH_TEMPLATES.prepare.allowedActions] })
+      markPhase("prepare_task_binding")
       const storedGraph = await pool!.query<{ revision: number; content: Record<string, unknown> }>(
         `SELECT "revision", "content" FROM "agent_items" WHERE "id" = $1`, [taskGraphItemId(value.rootTaskId)])
       expect(storedGraph.rows[0]).toMatchObject({ revision: 3, content: { rootSuccessCriteria: snapshot.rootSuccessCriteria } })
       expect((storedGraph.rows[0]!.content.nodes as Array<{ key: string; taskId: string }>)[2]).toMatchObject({ key: "prepare", taskId: prepareTaskId })
+      markPhase("prepare_graph_binding")
 
       const privateReceipts = await pool!.query<{ id: string; itemId: string | null; taskId: string | null; actor: string; payload: Record<string, unknown> }>(
         `SELECT "id", "itemId", "taskId", "actor", "payload" FROM "agent_events"
@@ -1286,24 +1557,27 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       expect(persistedContinuationKey).not.toBe(continuationKey)
       expect(privateReceipt.payload).toMatchObject({ continuationKey: persistedContinuationKey, analyzeGraphRevision: 2, prepareScheduleRevision: 3,
         owner: { turnLeaseOwnerId: resumedLease.ownerId, turnLeaseVersion: resumedLease.leaseVersion } })
+      markPhase("prepare_binding_receipt")
       await expect(questionStore.readScheduledPrepareChoice({ owner: resumedTurnExecutionOwner, receipt: privateReceipt.payload, now: new Date() }))
         .resolves.toMatchObject({ status: "answered", waitId: expectedChoiceWaitId, itemId: choiceWait.itemId, answer: "keep_resume" })
       await expect(questionStore.readScheduledPrepareChoice({ owner: turnExecutionOwner, receipt: privateReceipt.payload, now: new Date() }))
         .rejects.toMatchObject({ code: "question_not_current" })
+      markPhase("prepare_choice_readback")
       const receiptOutbox = await pool!.query(`SELECT "id" FROM "agent_outbox" WHERE "idempotencyKey" = $1 OR "payload"->>'eventId' = $2`,
         [`agent-event:${privateReceipt.id}`, privateReceipt.id])
       expect(receiptOutbox.rows).toHaveLength(0)
       const dispatch = await pool!.query(`SELECT "id" FROM "agent_outbox" WHERE "topic" = 'agent.subagent.dispatch' AND "idempotencyKey" = $1`,
         [`subagent-dispatch:${prepareTaskId}`])
       expect(dispatch.rows).toHaveLength(1)
+      markPhase("prepare_dispatch_outbox")
+      markPhase("prepare_negative_replay")
       await expect(appendRestartedPrepare({ ...reboundPrepareInput,
         handoff: { ...reboundPrepareInput.handoff, checkpointDigest: "f".repeat(64) } }))
         .rejects.toMatchObject({ code: "scheduled_prepare_graph_mismatch" })
 
-      const [childRuntime, childStore, childManager, childRunner, childQueue, dispatchIdentity] = await Promise.all([
-        import("./production-child-runtime.js"), import("./pg-store.js"), import("./manager.js"),
-        import("../../queue/subagent-pause-dispatch.js"), import("../../queue/subagent-queue.js"), import("./dispatch-identity.js"),
-      ])
+      markPhase("prepare_child_runtime_setup")
+      if (!scheduledPrepareChildModules) throw new Error("Scheduled Prepare worker modules were not initialized")
+      const { childRuntime, childStore, childManager, childRunner, childQueue, dispatchIdentity } = scheduledPrepareChildModules
       const profile: ModelAdapter["profile"] = {
         provider: "fixture", model: "scheduled-prepare-integration", nativeTools: true, structuredOutput: true, streaming: true,
         continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: false, supportsReasoningSummary: false,
@@ -1325,20 +1599,31 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
           const toolResult = parts.find(part => part.type === "tool_result")
           if (request.tools.some(tool => (tool as { name?: unknown }).name === "scheduled.application.prepare")) {
             if (!toolResult || toolResult.type !== "tool_result") {
+              markPhase("prepare_model_tool_call")
+              diagnostic.model.stage = "prepare_tool_call"
               toolModelCalls += 1
+              diagnostic.model.toolCalls = toolModelCalls
               yield { type: "tool_call_completed", callId: `scheduled-prepare-tool-${prepareTaskId}`, name: "scheduled.application.prepare", arguments: {} }
               yield { type: "completed", finishReason: "tool_calls" }
               return
             }
+            markPhase("prepare_model_tool_result")
+            diagnostic.model.stage = "prepare_tool_result"
             if (toolResult.isError) throw new Error("scheduled Prepare tool returned an error")
             yield { type: "text_delta", text: toolResult.content }
+            diagnostic.model.stage = "completed"
             yield { type: "completed", finishReason: "stop" }
             return
           }
           const prompt = parts.filter(part => part.type === "text").map(part => part.text).join("\n")
+          markPhase("prepare_model_material")
+          diagnostic.model.stage = "material_generation"
           materialModelCalls += 1
+          diagnostic.model.materialCalls = materialModelCalls
           if (scenario.mode === "cancel" && (prompt.includes("Tailor this resume")
             || prompt.includes("Write a concise, professional European application cover letter"))) {
+            markPhase("prepare_model_cancel_wait")
+            diagnostic.model.stage = "material_cancel_wait"
             resolveMaterialCallStarted()
             const signal = request.signal
             if (!signal) throw new Error("Scheduled Prepare model request omitted its cancellation signal")
@@ -1354,6 +1639,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
             ? JSON.stringify(baseResumeContent)
             : prompt.includes("Write a concise, professional European application cover letter")
               ? preparedLetter : (() => { throw new Error("unexpected scheduled Prepare model prompt") })() }
+          diagnostic.model.stage = "completed"
           yield { type: "completed", finishReason: "stop" }
         },
       })
@@ -1370,20 +1656,38 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       const executor = childRuntime.createProductionChildExecutor({ pool: pool!, authorizeUsage, modelRuntimeFactory })
       const manager = new childManager.AgentTreeManager(new childStore.PgSubagentTaskStore(pool!))
       prepareManager = manager
+      markPhase("prepare_queue_dispatch")
       await prepareQueue.waitUntilReady()
       await childQueue.dispatchPendingSubagentOutbox(pool as never, prepareQueue, 10)
       const prepareQueueJobId = childQueue.subagentJobId(prepareTaskId)
       const queuedPrepare = await prepareQueue.getJob(prepareQueueJobId)
+      diagnostic.prepare.queue = queuedPrepare ? "present" : "missing"
+      diagnostic.prepare.queueSource = "fixture_observed"
       expect(queuedPrepare?.data).toEqual({ taskId: prepareTaskId, sessionId: value.sessionId, rootTaskId: value.rootTaskId, ownerId: expect.any(String) })
       prepareWorker = new Worker<SubagentJobPayload, unknown>(prepareQueueName, async job => {
+        diagnostic.prepare.processorEntries += 1
+        diagnostic.prepare.queue = "active"
+        diagnostic.prepare.queueSource = "fixture_observed"
+        markPhase("prepare_worker_start")
         const identity = dispatchIdentity.parseSubagentDispatchJobId(job.id, job.data.taskId)
         if (!identity) throw new Error("scheduled Prepare dispatch identity was invalid")
-        return childRunner.runSubagentQueueJob(pool as never, manager, executor, job.data, identity)
+        const outcome = await childRunner.runSubagentQueueJob(pool as never, manager, executor, job.data, identity)
+        diagnostic.prepare.processorReturns += 1
+        return outcome
       }, { connection: redis.duplicate(), skipVersionCheck: true, concurrency: 1 })
       const prepareCompleted = waitForSubagentWorkerCompletion(prepareWorker, prepareQueueJobId)
+      void prepareCompleted.then(() => {
+        diagnostic.prepare.completionEvent = "completed"
+        diagnostic.prepare.queue = "completed"
+      }, () => {
+        diagnostic.prepare.completionEvent = "failed"
+        diagnostic.prepare.queue = "failed"
+      })
       await prepareWorker.waitUntilReady()
+      diagnostic.prepare.workerReady = true
       let acceptedInterrupt: { intentId: string; taskId: string; turnId: string; disposition: string; sequence: string } | undefined
       if (scenario.mode === "cancel") {
+        markPhase("prepare_model_cancel_wait")
         await Promise.race([materialCallStarted, prepareCompleted.then(() => {
           throw new Error("Scheduled Prepare completed before its material model call could be interrupted")
         })])
@@ -1403,7 +1707,9 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
           [TASK_INTERRUPT_OUTBOX_TOPIC, value.sessionId, acceptedInterrupt.intentId, prepareTaskId])
         expect(publishedIntentOutbox.rows).toHaveLength(1)
       }
+      markPhase("prepare_completion_event")
       const prepareOutcome = await prepareCompleted
+      markPhase("prepare_terminal_readback")
       const readCompletedPrepare = () => pool!.query<{ status: string; attemptCount: number; failureReason: string | null;
         result: Record<string, unknown>; interruptRequestedAt: Date | null }>(
         `SELECT "status", "attemptCount", "failureReason", "result", "interruptRequestedAt" FROM "sub_agent_tasks" WHERE "id" = $1`, [prepareTaskId])
@@ -1459,6 +1765,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
           && settlement.outputTokens === null && settlement.estimatedCostUsd === null)).toBe(true)
         await prepareWorker.close()
         prepareWorker = undefined
+        diagnostic.bodySucceeded = true
         return
       }
       const failedReason = completedPrepare.rows[0]?.failureReason
@@ -1534,6 +1841,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
           role: "prepare", status: "completed", verification: "passed" })]) },
         result: expect.objectContaining({ taskId: prepareTaskId, attemptCount: 1, status: "completed" }),
       })
+      markPhase("prepare_graph_completion")
       const verificationGraph = await loadTaskGraph(pool!, graphScope, false)
       const verificationCurrent = currentTaskGraph(verificationGraph)
       const verificationAttempt = verificationGraph.tasks.get(prepareTaskId)?.attemptCount
@@ -1588,6 +1896,7 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
         expect(artifactVersions.rows[1]).toMatchObject({ artifactType: "resume", content: baseResumeContent, version: 1, taskId: prepareTaskId })
       }
 
+      markPhase("prepare_replay")
       const completedDuplicate = await appendRestartedPrepare(reboundPrepareInput)
       expect(completedDuplicate).toMatchObject({ status: "duplicate", nodes: [{ key: "prepare", taskId: prepareTaskId, status: "waiting" }], readyTaskIds: [] })
       if (resumedPrepare.status !== "waiting_for_dependency") throw new Error("Scheduled Prepare did not persist its dependency wait")
@@ -1660,23 +1969,39 @@ describeWithServices("scheduled automation TaskGraph continuation on disposable 
       expect(redelivery.id).toBe(jobId)
       expect(await redelivery.getState()).toBe("completed")
       expect(deliveries).toHaveLength(2)
+      diagnostic.bodySucceeded = true
     } finally {
-      if (scenario.mode === "cancel" && prepareWorker && prepareTaskIdForCleanup) {
-        prepareManager?.signalTaskSubtree(value.sessionId, value.rootTaskId, [prepareTaskIdForCleanup])
+      diagnostic.priorPhase = diagnostic.phase
+      diagnostic.phase = "cleanup"
+      const cleanupErrors: unknown[] = []
+      const runCleanup = async (operation: () => unknown | Promise<unknown>) => {
+        try { await operation() } catch (error) { cleanupErrors.push(error) }
       }
-      await firstWorker?.close().catch(() => undefined)
-      await restartedWorker?.close().catch(() => undefined)
-      await prepareWorker?.close().catch(() => undefined)
-      await restartedPrepareWorker?.close().catch(() => undefined)
-      const job = await queue.getJob(jobId).catch(() => undefined)
-      if (job) await job.remove().catch(() => undefined)
-      try { await queue.close() } catch { /* Continue cleanup for the isolated Prepare queue. */ }
+      const cleanupTaskId = prepareTaskIdForCleanup
+      if (scenario.mode === "cancel" && prepareWorker && cleanupTaskId) {
+        await runCleanup(() => prepareManager?.signalTaskSubtree(value.sessionId, value.rootTaskId, [cleanupTaskId]))
+      }
+      await runCleanup(async () => firstWorker?.close())
+      await runCleanup(async () => restartedWorker?.close())
+      await runCleanup(async () => prepareWorker?.close())
+      await runCleanup(async () => restartedPrepareWorker?.close())
+      let job: Awaited<ReturnType<typeof queue.getJob>> | undefined
+      try { job = await queue.getJob(jobId) } catch (error) { cleanupErrors.push(error) }
+      if (job) await runCleanup(() => job!.remove())
+      await runCleanup(() => queue.close())
       // The UUID-scoped Prepare queue belongs only to this test.
-      await prepareQueue.obliterate({ force: true }).catch(() => undefined)
-      await prepareQueue.close().catch(() => undefined)
-      await Promise.all([queueRedis.quit().catch(() => queueRedis.disconnect()), prepareQueueRedis.quit().catch(() => prepareQueueRedis.disconnect()), redis.quit().catch(() => redis.disconnect())])
-      await disconnectWebDatabase?.()
+      await runCleanup(() => prepareQueue.obliterate({ force: true }))
+      await runCleanup(() => prepareQueue.close())
+      for (const connection of [queueRedis, prepareQueueRedis, redis]) {
+        await runCleanup(async () => {
+          try { await connection.quit() } catch { connection.disconnect() }
+        })
+      }
+      if (disconnectWebDatabase) await runCleanup(() => disconnectWebDatabase!())
       disconnectWebDatabase = undefined
+      diagnostic.cleanupFailureCount = Math.min(cleanupErrors.length, 999)
+      diagnostic.succeeded = diagnostic.bodySucceeded && cleanupErrors.length === 0
+      if (diagnostic.bodySucceeded && cleanupErrors.length > 0) throw cleanupErrors[0]
     }
   })
 

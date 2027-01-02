@@ -1,0 +1,83 @@
+import { beforeEach, describe, expect, it, vi } from "vitest"
+import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
+import { TASK_GRAPH_SNAPSHOT_VERSION, parseTaskGraphSnapshot, taskGraphState } from "../subagents/task-graph-snapshot.js"
+import type { LoadedGraph } from "../subagents/task-graph-pg-state.js"
+import { loadTaskGraph } from "../subagents/task-graph-pg-state.js"
+import { readRootAllTerminalResultProjection, ROOT_TERMINAL_RESULT_PROJECTION_SCHEMA } from "./turn-engine-root-terminal-result-projection.js"
+
+const graphMock = vi.hoisted(() => vi.fn())
+vi.mock("../subagents/task-graph-pg-state.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../subagents/task-graph-pg-state.js")>()
+  return { ...actual, loadTaskGraph: graphMock }
+})
+
+const scope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1" }
+const success = { schemaVersion: ROLE_RESULT_SCHEMA, role: "writer", status: "completed",
+  artifactRef: { artifactId: "artifact-1", version: 1, contentHash: `sha256:${"a".repeat(64)}`, sourceDigest: `sha256:${"b".repeat(64)}` } }
+function fixture(status = "completed", result: unknown = { status: "completed", stepCount: 1, toolCallCount: 0,
+  finalItemId: null, finalText: "private prose must not be copied", structuredResult: success }): LoadedGraph {
+  const snapshot = parseTaskGraphSnapshot({ schemaVersion: TASK_GRAPH_SNAPSHOT_VERSION, nodes: [{ key: "writer-1", templateId: "writer",
+    goal: "draft", successCriteria: ["return draft"], dependsOn: [], depth: 1, taskId: "child-1", verificationDisposition: "legacy_unverified" }] })
+  const row = { id: "child-1", status, role: "writer", taskType: "cover_letter_draft", expectedOutputSchema: {}, allowedActions: [],
+    contextIsEmpty: true, attemptCount: 1, failureReason: status === "failed" ? "private raw failure" : null, result }
+  return { rootTaskId: scope.rootTaskId, item: { id: "graph-1", revision: 1, content: snapshot, createdAt: new Date(0) },
+    snapshot, state: taskGraphState(snapshot, 1, new Map([[row.id, { status: status as never, failureReason: row.failureReason }]]), []),
+    tasks: new Map([[row.id, row as never]]) }
+}
+function rows(status = "completed") {
+  return [
+    { id: "root-1", parentTaskId: null, rootTaskId: "root-1", sessionId: "session-1", turnId: "turn-1", userId: "user-1", status: "running" },
+    { id: "child-1", parentTaskId: "root-1", rootTaskId: "root-1", sessionId: "session-1", turnId: "turn-1", userId: "user-1", status },
+  ]
+}
+function client(familyRows: readonly unknown[]) {
+  const query = vi.fn(async (_sql: string, _values?: readonly unknown[]) => ({ rows: familyRows }))
+  return { query }
+}
+
+beforeEach(() => graphMock.mockReset())
+
+describe("Root all-terminal result projection", () => {
+  it("returns only the existing bounded role projection for an exact terminal graph", async () => {
+    graphMock.mockResolvedValue(fixture())
+    const db = client(rows())
+    const result = await readRootAllTerminalResultProjection(db as never, { scope, expectedDescendantCount: 1 })
+    expect(result).toMatchObject({ schemaVersion: ROOT_TERMINAL_RESULT_PROJECTION_SCHEMA, graphRevision: 1,
+      nodes: [{ slot: 0, key: "writer-1", status: "completed", result: { availability: "available", role: "writer" } }] })
+    expect(JSON.stringify(result)).not.toContain("private prose")
+    expect(JSON.stringify(result)).not.toContain("private raw failure")
+    expect(db.query.mock.calls[0]?.[0]).toContain('task."sessionId" = $1 AND task."turnId" = $2')
+  })
+
+  it("projects failed children using only a fixed safe code and status", async () => {
+    graphMock.mockResolvedValue(fixture("failed", { status: "failed", stepCount: 1, toolCallCount: 0,
+      finalItemId: null, finalText: "private raw failure", structuredResult: null }))
+    const result = await readRootAllTerminalResultProjection(client(rows("failed")) as never, { scope, expectedDescendantCount: 1 })
+    expect(result.nodes[0]).toEqual({ slot: 0, key: "writer-1", status: "failed", failureCode: "child_failed" })
+    expect(JSON.stringify(result)).not.toContain("private raw failure")
+  })
+
+  it("rejects an active nested descendant and graph-out direct child", async () => {
+    graphMock.mockResolvedValue(fixture())
+    const activeNested = [...rows(), { id: "nested-1", parentTaskId: "child-1", rootTaskId: "root-1",
+      sessionId: "session-1", turnId: "turn-1", userId: "user-1", status: "running" }]
+    await expect(readRootAllTerminalResultProjection(client(activeNested) as never, { scope, expectedDescendantCount: 2 }))
+      .rejects.toThrow("root_budget_terminal_result_unavailable")
+    const extra = [...rows(), { id: "extra-1", parentTaskId: "root-1", rootTaskId: "root-1",
+      sessionId: "session-1", turnId: "turn-1", userId: "user-1", status: "completed" }]
+    await expect(readRootAllTerminalResultProjection(client(extra) as never, { scope, expectedDescendantCount: 2 }))
+      .rejects.toThrow("root_budget_terminal_result_unavailable")
+  })
+
+  it("rejects missing family rows, non-root ancestry, and completed results without a safe projection", async () => {
+    graphMock.mockResolvedValue(fixture())
+    await expect(readRootAllTerminalResultProjection(client(rows()) as never, { scope, expectedDescendantCount: 2 }))
+      .rejects.toThrow("root_budget_terminal_result_unavailable")
+    await expect(readRootAllTerminalResultProjection(client([{ ...rows()[0], parentTaskId: "orphan" }, rows()[1]]) as never,
+      { scope, expectedDescendantCount: 1 })).rejects.toThrow("root_budget_terminal_result_unavailable")
+    graphMock.mockResolvedValue(fixture("completed", { status: "completed", stepCount: 0, toolCallCount: 0,
+      finalItemId: null, finalText: "", structuredResult: { malformed: true } }))
+    await expect(readRootAllTerminalResultProjection(client(rows()) as never, { scope, expectedDescendantCount: 1 }))
+      .rejects.toThrow("root_budget_terminal_result_unavailable")
+  })
+})

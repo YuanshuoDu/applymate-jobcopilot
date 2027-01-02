@@ -4,6 +4,11 @@ import { assertSessionTerminalAdmission } from "../session-gate.js"
 
 const { assertNoUnresolvedSteeringMock } = vi.hoisted(() => ({ assertNoUnresolvedSteeringMock: vi.fn() }))
 const { terminalSteeringReadMock } = vi.hoisted(() => ({ terminalSteeringReadMock: vi.fn() }))
+const rootBudgetMocks = vi.hoisted(() => ({ childCreation: vi.fn(async () => undefined) }))
+vi.mock("../turns/turn-engine-root-budget.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../turns/turn-engine-root-budget.js")>(),
+  enforceRootChildStepCreationBudget: rootBudgetMocks.childCreation,
+}))
 vi.mock("./steering-reconciliation-ledger.js", async importOriginal => ({
   ...await importOriginal<typeof import("./steering-reconciliation-ledger.js")>(),
   assertNoUnresolvedSteering: assertNoUnresolvedSteeringMock,
@@ -90,6 +95,40 @@ function authorizedCreateFixture(parent: Record<string, unknown>, childOverrides
 }
 
 describe("pg-store task creation helpers", () => {
+  it("admits a native Root child only with the shared Wait and wake reservation", async () => {
+    rootBudgetMocks.childCreation.mockClear()
+    const root = authorityRoot()
+    const fixture = authorizedCreateFixture(root)
+    const task = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", parentTaskId: "root-1",
+      role: "analyst", taskType: "research", goal: "Inspect evidence", policy: normalizeSubagentPolicy() }
+
+    await createSubagentTask(fixture.client, task, true, { nativeRootWaitWakeReservation: true })
+
+    expect(rootBudgetMocks.childCreation).toHaveBeenCalledOnce()
+    expect(rootBudgetMocks.childCreation).toHaveBeenCalledWith(fixture.client, expect.objectContaining({
+      kind: "turn", userId: "user-1", sessionId: "session-1", turnId: "turn-1", taskId: "root-1", rootTaskId: "root-1",
+    }), 2, 1, undefined)
+    expect(fixture.insertValues).toHaveLength(1)
+
+    const nested = authorizedCreateFixture(authorityParent())
+    await expect(createSubagentTask(nested.client, { ...task, parentTaskId: "parent-1" }, true,
+      { nativeRootWaitWakeReservation: true })).rejects.toThrow("root_step_budget_native_scope_invalid")
+    expect(rootBudgetMocks.childCreation).toHaveBeenCalledOnce()
+    expect(nested.insertValues).toHaveLength(0)
+  })
+
+  it("rejects a root child at the wait-target preflight before inserting its task row", async () => {
+    rootBudgetMocks.childCreation.mockReset().mockRejectedValueOnce(new Error("root_budget_wait_target_limit"))
+    const root = authorityRoot()
+    const fixture = authorizedCreateFixture(root)
+    await expect(createSubagentTask(fixture.client, {
+      userId: "user-1", sessionId: "session-1", turnId: "turn-1", parentTaskId: "root-1",
+      role: "analyst", taskType: "research", goal: "Inspect evidence", policy: normalizeSubagentPolicy(),
+    }, true)).rejects.toThrow("root_budget_wait_target_limit")
+    expect(rootBudgetMocks.childCreation).toHaveBeenCalledWith(fixture.client, expect.objectContaining({ taskId: "root-1" }), 0, 1, undefined)
+    expect(fixture.insertValues).toHaveLength(0)
+  })
+
   it("allows only exact owned objective child specs past the parent action subset check", async () => {
     const scope: GraphScope = { userId: "user-1", sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1", parentTaskId: "root-1",
       stepId: "step-1", turnLeaseOwner: "turn-owner", turnLeaseVersion: 2, parentLeaseOwner: "root-owner", parentAttemptCount: 1 }

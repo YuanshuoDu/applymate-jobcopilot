@@ -106,8 +106,7 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     ...(options.scheduledPipelineFetch ? { fetcher: options.scheduledPipelineFetch } : {}),
     ...(options.scheduledPipelineCandidateStoreFactory ? { candidateStoreFactory: options.scheduledPipelineCandidateStoreFactory } : {}),
   })
-  const reconcileTerminal = options.executionProjection || options.sessionProjection ? rootTasks.reconcileTerminal : undefined
-  const consumeWaitOutcomes = productionFlags?.consumeWaitOutcomes ?? options.consumeWaitOutcomes === true
+  const reconcileTerminal = options.executionProjection || options.sessionProjection ? rootTasks.reconcileTerminal : undefined; const consumeWaitOutcomes = productionFlags?.consumeWaitOutcomes ?? options.consumeWaitOutcomes === true
   const coordinationEnabled = productionFlags?.coordinationEnabled ?? options.coordinationEnabled === true; const childExecutionEnabled = productionFlags?.childExecutionEnabled ?? coordinationEnabled
   if (coordinationEnabled && !childExecutionEnabled) throw new Error("coordination_requires_child_execution")
   let closed = false

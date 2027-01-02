@@ -6,7 +6,7 @@ import type { TaskGraphScheduledPrepareInput } from "./task-graph-command-port.j
 const mocks = vi.hoisted(() => ({
   continuation: vi.fn(), claim: vi.fn(), snapshot: vi.fn(), analyze: vi.fn(), replay: vi.fn(), receiptMatches: vi.fn(), readReceipt: vi.fn(),
   lock: vi.fn(), load: vi.fn(), current: vi.fn(), budget: vi.fn(), create: vi.fn(), appendReceipt: vi.fn(),
-  writePlanReceipt: vi.fn(), choiceBinding: vi.fn(), choiceItem: vi.fn(), enqueue: vi.fn(),
+  writePlanReceipt: vi.fn(), closePlanBudget: vi.fn(), choiceBinding: vi.fn(), choiceItem: vi.fn(), enqueue: vi.fn(),
 }))
 vi.mock("./scheduled-taskgraph-continuation-receipt.js", () => ({
   createScheduledTaskGraphContinuationContract: mocks.continuation,
@@ -22,6 +22,7 @@ vi.mock("./task-graph-pg-state.js", () => ({ lockTaskGraphScope: mocks.lock, loa
 vi.mock("../turns/turn-engine-root-budget.js", () => ({ enforceRootStepBudget: mocks.budget }))
 vi.mock("./task-graph-pg-create.js", () => ({ createGraphTasks: mocks.create, enqueueGraphTask: mocks.enqueue }))
 vi.mock("./task-graph-pg-events.js", () => ({ appendTaskGraphReceipt: mocks.appendReceipt, writePlanReceipt: mocks.writePlanReceipt }))
+vi.mock("../turns/root-task-graph-pending-plan-budget.js", () => ({ closePendingRootTaskGraphPlanBudget: mocks.closePlanBudget }))
 vi.mock("../turns/turn-question-store-events.js", () => ({ loadScheduledChoiceBinding: mocks.choiceBinding }))
 vi.mock("../turns/turn-question-contract.js", () => ({ parseTurnScheduledPrepareChoiceItem: mocks.choiceItem }))
 vi.mock("../turns/turn-question-store-guards.js", () => ({ questionItemId: (waitId: string) => `agent-wait:question:${waitId}` }))
@@ -45,8 +46,9 @@ const parent = { id: owner.rootTaskId }
 const loaded = { item: { revision: 7 }, state: { revision: 7 }, snapshot: { schemaVersion: "agent-harness.v2.task-graph.v1",
   nodes: [{ key: "scout", taskId: "scout-task" }, { key: "analyst", taskId: "analyst-task" }] }, tasks: new Map() }
 const current = { revision: 7, nodes: [] }
+const pendingPlanBudgetAuthority = Object.freeze({})
 const scheduled = { state: { revision: 8 }, snapshot: { schemaVersion: "agent-harness.v2.task-graph.v1", nodes: [] },
-  created: [{ key: "prepare", taskId: "prepare-task", status: "queued" }], readyTaskIds: ["prepare-task"] }
+  created: [{ key: "prepare", taskId: "prepare-task", status: "queued" }], readyTaskIds: ["prepare-task"], pendingPlanBudgetAuthority }
 const scheduledSnapshot = { schemaVersion: "agent-harness.v2.scheduled-automation-snapshot.v1", targetRoles: ["Engineer"], targetLocations: [],
   minScore: 70, dailyCap: 10, requireApproval: true, autoApply: false }
 const choiceWaitId = "agent-question:turn-1:canonical:wait"
@@ -132,13 +134,26 @@ describe("appendScheduledPrepare", () => {
       idempotencyKey: taskGraphProposalKey(scope.parentTaskId, binding.analyzeGraphRevision),
       fingerprint: contract.proposalFingerprint,
       receipt: { status: "accepted", revision: scheduled.state.revision, nodes: scheduled.created, readyTaskIds: ["prepare-task"] },
+      pendingPlanBudgetAuthority,
     }))
+    expect(mocks.closePlanBudget).toHaveBeenCalledWith(client, pendingPlanBudgetAuthority)
     expect(mocks.writePlanReceipt.mock.invocationCallOrder[0]).toBeLessThan(mocks.appendReceipt.mock.invocationCallOrder[0] ?? 0)
     expect(mocks.appendReceipt).toHaveBeenCalledWith(client, expect.objectContaining({ itemId: null, taskId: null,
       type: "agent.plan.scheduled_prepare_binding", idempotencyKey: `scheduled-prepare:${contract.proposalFingerprint}`,
       payload: receipt, actor: "system", outbox: false }))
     const dispatchSuppression = client.query.mock.calls.find(([sql]) => sql.includes('DELETE FROM "agent_outbox"'))
     expect(dispatchSuppression?.[1]).toEqual([scope.sessionId, "subagent-dispatch:prepare-task"])
+  })
+
+  it("revokes the exact plan authority when post-create validation fails", async () => {
+    persistedQuestion = { id: `agent-wait:question:${choiceWaitId}`, stepId: "final-step", taskId: owner.rootTaskId,
+      type: "question", status: "completed", content: { answer: "keep_resume" } }
+    mocks.choiceItem.mockReturnValue("keep_resume")
+    mocks.create.mockResolvedValueOnce({ ...scheduled, created: [] } as never)
+
+    await expect(appendScheduledPrepare(client as never, input)).rejects.toMatchObject({ code: "scheduled_prepare_schedule_mismatch" })
+    expect(mocks.closePlanBudget).toHaveBeenCalledWith(client, pendingPlanBudgetAuthority)
+    expect(mocks.writePlanReceipt).not.toHaveBeenCalled()
   })
 
   it("releases the exact ready Prepare task when the first append finds an already answered choice", async () => {
