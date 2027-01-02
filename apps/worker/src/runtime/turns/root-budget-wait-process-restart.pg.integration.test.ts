@@ -25,6 +25,7 @@ import { rootBudgetWaitRequestSnapshotProjection, rootBudgetWaitResumeErrorCodeC
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const fixturePath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture.mjs", import.meta.url))
 const workerCwd = fileURLToPath(new URL("../../..", import.meta.url))
+const webTsconfigPath = fileURLToPath(new URL("../../../../web/tsconfig.json", import.meta.url))
 const ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS_ENV = "AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS"
 const childTimeoutMs = 8_000
 const workerOneWaitTimeoutMs = 70_000
@@ -1456,6 +1457,8 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(rootBudgetWaitResumeErrorNameCategory({ name: "PrivateError" })).toBe("other")
     expect(rootBudgetWaitResumeErrorCodeCategory(Object.assign(new Error("private error"), { code: "ERR_MODULE_NOT_FOUND" })))
       .toBe("module_not_found")
+    expect(rootBudgetWaitResumeErrorCodeCategory(Object.assign(new Error("private error"), { code: "MODULE_NOT_FOUND" })))
+      .toBe("module_not_found")
     expect(rootBudgetWaitResumeErrorCodeCategory(new Error("private error"))).toBe("no_code")
     expect(rootBudgetWaitResumeFailureCategory(Object.assign(new Error("private database text"), { code: "55P03" }), safeErrors))
       .toBe("database_lock_unavailable")
@@ -1673,7 +1676,10 @@ function startFixtureProcess(mode: "accept-message" | "worker-one" | "worker-two
     cwd: workerCwd,
     env: { ...process.env, CI: "true", DATABASE_URL: databaseUrl!, REDIS_URL: redisUrl!,
       AGENT_RUNTIME_PG_TEST_URL: databaseUrl!, AGENT_TURN_REDIS_TEST_URL: redisUrl!,
-      [ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]: "true", [ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS_ENV]: "1", ...extraEnv },
+      [ROOT_CHILD_STEP_BUDGET_ENABLED_ENV]: "true",
+      [ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS_ENV]: "1",
+      ...extraEnv,
+      ...(mode === "accept-message" ? { TSX_TSCONFIG_PATH: webTsconfigPath } : {}) },
     stdio: ["pipe", "pipe", "pipe"],
   }) as WorkerChild
   child.output = []
