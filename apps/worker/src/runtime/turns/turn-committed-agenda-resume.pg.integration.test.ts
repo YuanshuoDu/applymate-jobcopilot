@@ -19,6 +19,7 @@ import { createPgTaskGraphCommandPort } from "../subagents/pg-task-graph-command
 import { createProductionChildExecutor } from "../subagents/production-child-runtime.js"
 import { TASK_GRAPH_TEMPLATES } from "../subagents/task-graph-templates.js"
 import { ROLE_RESULT_SCHEMA } from "../subagents/role-results.js"
+import { createPostgresReadToolDataSource } from "../tools/read-data-source.js"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION } from "../planning/task-graph-verification.js"
 import type { HarnessModelRuntime } from "../harness-model.js"
 import { COGNITIVE_AGENDA_EVENT_TYPE } from "./cognitive-agenda-receipt.js"
@@ -438,6 +439,7 @@ function safeQueueResultCategory(result: QueueRetirementResult): string {
 type QueueFailureFacts = Readonly<{
   sessionId: string; turnId: string; userId: string; rootTaskId: string; oldStepId: string; workerId: string
   steerClientMessageId: string; stateLoad: string; runtimeFailure: string; rootStage: "plan" | "execute_child" | "final" | "done"
+  searchJobId: string; searchTarget: string; searchLocation: string
   runtimeFailureStage: string; runtimeFailureLocation: string; runtimeHelperFailure: string; agendaResumeReject: string; scoutProgress: string
   scoutAdapterPhase: string; scoutSearchEvidence: string
   modelCalls: number; childModelCalls: number; oldStepModelCalls: number; modelStartGateReached: boolean
@@ -512,6 +514,28 @@ function safeScoutSearchEvidence(search: unknown, expectedJobId: string): string
     + `_has_more_false_${yesNo(value?.hasMore === false)}_jobs_array_${yesNo(Array.isArray(value?.jobs))}`
     + `_job_count_${safeCount(jobs.length)}_expected_job_${yesNo(expectedJob !== undefined)}`
     + `_expected_source_greenhouse_${yesNo(expectedJob?.source === "greenhouse")}`
+}
+/** Failure-only projection of the exact fixture row and production read adapter result. */
+async function safeScoutSearchSourceProjection(pool: Pool, input: Readonly<{
+  userId: string; jobId: string; target: string; location: string
+}>): Promise<string> {
+  try {
+    const row = await pool.query<{ count: unknown; ownerMatches: unknown; targetMatches: unknown; locationMatches: unknown; sourceMatches: unknown }>(`SELECT
+      COUNT(*)::int AS "count", COALESCE(BOOL_AND("userId" = $2), false) AS "ownerMatches",
+      COALESCE(BOOL_AND("role" ILIKE '%' || $3 || '%' OR "company" ILIKE '%' || $3 || '%' OR "description" ILIKE '%' || $3 || '%'), false) AS "targetMatches",
+      COALESCE(BOOL_AND("location" ILIKE '%' || $4 || '%'), false) AS "locationMatches",
+      COALESCE(BOOL_AND("source" = 'greenhouse'), false) AS "sourceMatches"
+      FROM "Job" WHERE "id" = $1`, [input.jobId, input.userId, input.target, input.location])
+    const fixture = row.rows[0]
+    const search = await createPostgresReadToolDataSource(pool).searchJobs(input.userId, {
+      target: input.target, location: input.location, page: 1, limit: 10,
+    })
+    return `fixture_count_${safeCount(fixture?.count)}_owner_${yesNo(fixture?.ownerMatches)}`
+      + `_target_${yesNo(fixture?.targetMatches)}_location_${yesNo(fixture?.locationMatches)}`
+      + `_source_${yesNo(fixture?.sourceMatches)}_reader_count_${safeCount(search.jobs.length)}`
+      + `_reader_expected_${yesNo(search.jobs.some(job => job.id === input.jobId))}`
+      + `_page_one_${yesNo(search.page === 1)}_has_more_false_${yesNo(search.hasMore === false)}`
+  } catch { return "fixture_count_unavailable_reader_unavailable" }
 }
 
 /** Read the exact Scout task before outer Root failure cleanup can rewrite it as cancelled. */
@@ -683,13 +707,15 @@ async function queueFailureDiagnostic(pool: Pool, facts: QueueFailureFacts, resu
   const updates = facts.retirementUpdates === 1 ? "updated" : facts.retirementUpdates === 0 ? "not_updated" : "unexpected_count"
   const ack = facts.lostAcknowledgements === 1 ? "lost" : facts.lostAcknowledgements === 0 ? "not_lost" : "unexpected_count"
   const count = (value: number) => safeCount(value)
+  const searchProjection = await safeScoutSearchSourceProjection(pool, { userId: facts.userId, jobId: facts.searchJobId,
+    target: facts.searchTarget, location: facts.searchLocation })
   return `fixture_queue_state_${safeCategory(facts.stateLoad, ["loaded", "not_called", "rejected_retired_agenda_resume_fence_invalid",
     "rejected_agenda_supersession_fenced", "rejected_engine_persistence_conflict", "rejected_other"])}_runtime_${safeCategory(facts.runtimeFailure,
       ["none", "engine_persistence_conflict", "agenda_supersession_fenced", "agenda_supersession_commit_unconfirmed", "other"])}_stage_${facts.rootStage}`
     + `_helper_${safeCategory(facts.runtimeHelperFailure, ["none", "not_helper", "missing", "retirement_receipt_invalid",
       "pre_agenda_proof_inconsistent", "pre_agenda_step_replaced", "committed_agenda_binding_invalid",
       "pre_agenda_context_binding_invalid", "retired_agenda_receipt_invalid", "other"])}_${facts.scoutProgress}`
-    + `_scout_search_${facts.scoutSearchEvidence}`
+    + `_scout_search_${facts.scoutSearchEvidence}_${searchProjection}`
     + `_scout_adapter_${safeCategory(facts.scoutAdapterPhase, SCOUT_ADAPTER_PHASES)}`
     + `_calls_${count(facts.modelCalls)}_child_calls_${count(facts.childModelCalls)}_old_step_calls_${count(facts.oldStepModelCalls)}`
     + `_planned_${yesNo(facts.plannedTask)}_scout_verified_${yesNo(facts.scoutVerified)}_wait_ready_${yesNo(facts.waitReady)}`
@@ -984,6 +1010,7 @@ async function queueRetirementWitness(pool: Pool, commands: Awaited<ReturnType<t
     const failureFacts = (): QueueFailureFacts => ({ sessionId, turnId: turnId!, userId, rootTaskId: root.id, oldStepId: oldStep.stepId,
       workerId, steerClientMessageId, stateLoad: queueStateLoad, runtimeFailure: queueRuntimeFailure, runtimeFailureStage: queueRuntimeFailureStage,
       runtimeFailureLocation: queueRuntimeFailureLocation, agendaResumeReject: queueAgendaResumeReject,
+      searchJobId: jobId, searchTarget: searchInput.target, searchLocation: searchInput.location,
       runtimeHelperFailure: queueRuntimeHelperFailure, scoutProgress, scoutAdapterPhase, scoutSearchEvidence, rootStage,
       modelCalls, childModelCalls, oldStepModelCalls, modelStartGateReached, retirementUpdates: ack.updates(),
       lostAcknowledgements: ack.lostAcknowledgements(), steerAccepted, plannedTask: plannedTaskId !== undefined,
