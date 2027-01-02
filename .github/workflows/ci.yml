@@ -1919,7 +1919,7 @@ jobs:
             "projects only fixed process progress and error categories",
             "maps unknown process errors and output to bounded placeholders",
             "distinguishes child failure without structured output from TaskGraph rejection of a completed result",
-            "restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once",
+            "preserves the Root wake slot when a four-Step budget cannot finish a two-Step child",
           ])
           const suites = Array.isArray(report?.testResults) ? report.testResults : []
           const assertions = suites.length === 1 && basename(suites[0]?.name ?? "")
