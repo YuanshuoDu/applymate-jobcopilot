@@ -212,6 +212,10 @@ const FRESH_CHILD_DIAGNOSTIC_NODE_KEYS = ["independent-scout", "independent-anal
 const FRESH_SCOUT_SCRIPT_FAILURE_CATEGORIES = new Set([
   "missing_search_tool", "search_receipt_invalid", "synthetic_job_missing", "unexpected_scout_round",
 ])
+const FRESH_ANALYST_SCRIPT_FAILURE_CATEGORIES = new Set([
+  "analyst_scope_invalid", "dependency_context_invalid", "scout_verification_invalid", "jobs_get_tool_missing",
+  "unexpected_analyst_round", "jobs_get_receipt_invalid",
+])
 const FRESH_CHILD_DIAGNOSTIC_FAILURE_REASONS = new Set([
   ...ROOT_DIAGNOSTIC_ERROR_CODES, "budget_exhausted", "invalid_structured_result", "turn_execution_failed",
   "child_resume_unavailable", "child_resume_evidence_unavailable",
@@ -280,6 +284,7 @@ function terminalErrorCategory(value: unknown): string {
 async function rootTerminalFailureDiagnostic(pool: Pool, input: Readonly<{
   sessionId: string; turnId: string; rootTaskId: string; userId: string; rootStage: RootStage; terminal: Row
   freshScoutScriptFailureCategory?: string
+  freshAnalystScriptFailureCategory?: string
 }>): Promise<Readonly<Record<string, unknown>>> {
   try {
     const rootTaskQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
@@ -382,6 +387,7 @@ async function rootTerminalFailureDiagnostic(pool: Pool, input: Readonly<{
 }
 async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
   sessionId: string; turnId: string; rootTaskId: string; userId: string; freshScoutScriptFailureCategory?: string
+  freshAnalystScriptFailureCategory?: string
 }>): Promise<Readonly<Record<string, unknown>>> {
   const graphQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
     text: `SELECT CASE WHEN octet_length(item."content"::text) <= $6 THEN item."content" ELSE NULL END AS "content",
@@ -412,6 +418,7 @@ async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
   if (uniqueTaskIds.length === 0) return {
     available: true, graphPresent: graph !== null, graphOversized: graphRow?.oversized === true,
     scoutScriptFailureCategory: safeDiagnosticEnum(input.freshScoutScriptFailureCategory, FRESH_SCOUT_SCRIPT_FAILURE_CATEGORIES),
+    analystScriptFailureCategory: safeDiagnosticEnum(input.freshAnalystScriptFailureCategory, FRESH_ANALYST_SCRIPT_FAILURE_CATEGORIES),
     childNodes: nodeMatches.map(({ nodeKey, matches }) => ({ nodeKey, nodePresent: matches.length === 1,
       taskIdPresent: matches.length === 1 && typeof matches[0]?.taskId === "string", taskIdentityUnique: false })),
   }
@@ -459,6 +466,7 @@ async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
     graphPresent: graph !== null,
     graphOversized: graphRow?.oversized === true,
     scoutScriptFailureCategory: safeDiagnosticEnum(input.freshScoutScriptFailureCategory, FRESH_SCOUT_SCRIPT_FAILURE_CATEGORIES),
+    analystScriptFailureCategory: safeDiagnosticEnum(input.freshAnalystScriptFailureCategory, FRESH_ANALYST_SCRIPT_FAILURE_CATEGORIES),
     childNodes: nodeMatches.map(({ nodeKey, matches }) => {
       const taskId = matches.length === 1 && typeof matches[0]?.taskId === "string" ? matches[0].taskId : null
       const taskIdentityUnique = taskId !== null && taskIdCounts.get(taskId) === 1
@@ -673,6 +681,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
     let freshWaitFailure: Readonly<Record<string, unknown>> | undefined
     let repairWaitFailure: Readonly<Record<string, unknown>> | undefined
     let freshScoutScriptFailureCategory: string | undefined
+    let freshAnalystScriptFailureCategory: string | undefined
     let childToolsSeen = new Set<string>()
     let rootStage: RootStage = "initial_plan"
     let phase: AcceptancePhase = "service_probe"
@@ -1014,9 +1023,13 @@ describeWithServices("independent TaskGraph waves through production child Worke
         authorizeUsage: async () => ({ outputReservationRequired: false, maxOutputTokens: null,
           settle: async () => undefined, settleUnknown: async () => undefined }),
         modelRuntimeFactory: ({ task }) => {
+          if (task.role === "analyst") freshAnalystScriptFailureCategory = undefined
           if (task.userId !== userId || task.sessionId !== sessionId || task.turnId !== turnId
             || task.rootTaskId !== rootTaskId || task.parentTaskId !== rootTaskId
-            || (task.role !== "scout" && task.role !== "analyst")) throw new Error("Child Worker escaped exact synthetic owner/Root scope")
+            || (task.role !== "scout" && task.role !== "analyst")) {
+            if (task.role === "analyst") freshAnalystScriptFailureCategory = "analyst_scope_invalid"
+            throw new Error("Child Worker escaped exact synthetic owner/Root scope")
+          }
           let round = 0
           const searchInput = { target: "Software Engineer", location: "Dublin", page: 1, limit: 10 }
           const callId = `p3-1854-read:${task.id}:${task.attemptCount}`
@@ -1077,16 +1090,27 @@ describeWithServices("independent TaskGraph waves through production child Worke
                 const source = items.map(record).find(item => item?.dependencyKey === "independent-scout")
                 const result = record(source?.result), candidates = Array.isArray(result?.candidates) ? result.candidates.map(record) : []
                 if (source?.role !== "scout" || source.taskStatus !== "completed" || candidates.length !== 1
-                  || candidates[0]?.jobId !== jobId) throw new Error("Analyst did not receive the persisted Scout result")
-                expectPassedVerification({ taskGraphVerificationReport: source.verification }, ["independent-candidate-count"])
+                  || candidates[0]?.jobId !== jobId) {
+                  freshAnalystScriptFailureCategory = "dependency_context_invalid"
+                  throw new Error("Analyst did not receive the persisted Scout result")
+                }
+                try { expectPassedVerification({ taskGraphVerificationReport: source.verification }, ["independent-candidate-count"]) }
+                catch (error) { freshAnalystScriptFailureCategory = "scout_verification_invalid"; throw error }
+                if (!request.tools.some(tool => record(tool)?.name === "jobs.get")) {
+                  freshAnalystScriptFailureCategory = "jobs_get_tool_missing"
+                }
                 expect(request.tools.map(tool => record(tool)?.name)).toContain("jobs.get")
                 childToolsSeen.add(`jobs.get:${task.id}`)
                 yield { type: "tool_call_completed", callId, name: "jobs.get", arguments: { jobId } }
                 yield { type: "completed", finishReason: "tool_calls" }; return
               }
-              if (round !== 2) throw new Error("Analyst Worker received an unexpected model round")
+              if (round !== 2) {
+                freshAnalystScriptFailureCategory = "unexpected_analyst_round"
+                throw new Error("Analyst Worker received an unexpected model round")
+              }
               const pair = latestPair(request, callId), output = record(pair?.result), job = record(output?.job)
               if (pair?.name !== "jobs.get" || pair.isError || job?.id !== jobId || job.source !== "greenhouse") {
+                freshAnalystScriptFailureCategory = "jobs_get_receipt_invalid"
                 throw new Error("Analyst did not observe the actual jobs.get result")
               }
               const evidence = { id: `read:job:${jobId}`, kind: "job", ref: jobId, source: "greenhouse" }
@@ -1112,7 +1136,7 @@ describeWithServices("independent TaskGraph waves through production child Worke
       expect(terminal.status).toBe("failed")
       if (!rootWaitRead && rootTaskId) {
         const diagnostic = await rootTerminalFailureDiagnostic(db, { sessionId, turnId, rootTaskId, userId, rootStage, terminal,
-          freshScoutScriptFailureCategory })
+          freshScoutScriptFailureCategory, freshAnalystScriptFailureCategory })
         console.error("INDEPENDENT_WAVES_ROOT_TERMINAL_FAILURE " + JSON.stringify(diagnostic))
       }
       expect(rootWaitRead).toBe(true)
