@@ -2250,13 +2250,22 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
         "ROOT_PLAN_MODEL_REQUEST 2",
         "ROOT_PLAN_MODEL_REQUEST 3",
       ])
-      const completedTurn = await pool!.query<{ status: string; error: string | null; rootTaskId: string | null }>(`SELECT "status", "error", "rootTaskId" FROM "agent_turns"
+      const completedTurn = await pool!.query<{ status: string; rootTaskId: string | null }>(`SELECT "status", "rootTaskId" FROM "agent_turns"
         WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`, [ids.turnId, ids.sessionId, ids.userId])
       expect(completedTurn.rows).toHaveLength(1)
-      expect(completedTurn.rows[0]).toMatchObject({ status: "failed", error: "evidence_missing" })
+      expect(completedTurn.rows[0]?.status).toBe("failed")
       const rootTaskId = completedTurn.rows[0]?.rootTaskId
       if (typeof rootTaskId !== "string") throw new Error("root_budget_negative_root_task_missing")
       ids.rootTaskId = rootTaskId
+
+      const failedTurnEvents = await pool!.query<{ errorCode: string | null }>(`SELECT event."payload"->>'errorCode' AS "errorCode"
+        FROM "agent_events" AS event
+        JOIN "agent_sessions" AS session ON session."id" = event."sessionId" AND session."userId" = $1
+        JOIN "agent_turns" AS turn ON turn."id" = event."turnId" AND turn."sessionId" = event."sessionId"
+          AND turn."userId" = session."userId" AND turn."rootTaskId" = event."taskId"
+        WHERE event."sessionId" = $2 AND event."turnId" = $3 AND event."taskId" = $4 AND event."type" = 'turn.failed'`,
+      [ids.userId, ids.sessionId, ids.turnId, rootTaskId])
+      expect(failedTurnEvents.rows).toEqual([{ errorCode: "evidence_missing" }])
 
       const proposalKey = taskGraphProposalKey(rootTaskId, 0)
       if (!proposalKey) throw new Error("root_budget_negative_plan_key_unavailable")
