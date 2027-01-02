@@ -17866,7 +17866,21 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         modelStartedPersisted: false,
       })
       expect(workerTwo.output.filter(line => line.startsWith("P3_OBJECTIVE_ROOT_MODEL_STREAM "))).toHaveLength(0)
-      const checkpointOwnerId = initialDispatchOwnerId
+      const currentDispatch = await pool!.query<{ payload: unknown; publishedAt: Date | null }>(
+        `SELECT "payload", "publishedAt" FROM "agent_outbox" WHERE "id"=$1 AND "aggregateId"=$2
+           AND "topic"=$3 AND "idempotencyKey"=$4 LIMIT 2`,
+        [initialDispatch.rows[0]!.id, value.sessionId, turnDispatch.TURN_DISPATCH_TOPIC,
+          turnDispatch.turnDispatchKey(value.turnId)],
+      )
+      expect(currentDispatch.rows).toHaveLength(1)
+      expect(currentDispatch.rows[0]?.publishedAt).toBeInstanceOf(Date)
+      const currentDispatchOwnerId = record(currentDispatch.rows[0]?.payload)?.ownerId
+      const resolverOwnerId = `p3-process-restart-discovery-wait-resolver-${workerTwo.pid}`
+      if (typeof currentDispatchOwnerId !== "string"
+        || (currentDispatchOwnerId !== initialDispatchOwnerId && currentDispatchOwnerId !== resolverOwnerId)) {
+        throw new Error("ObjectiveStart current dispatch owner was invalid")
+      }
+      const checkpointOwnerId = currentDispatchOwnerId
       const checkpoint = await pool!.query<{
         rootTaskId: string | null; leaseOwnerId: string | null; leaseVersion: number; leaseExpiresAt: Date | null
         rootLeaseOwnerId: string | null
