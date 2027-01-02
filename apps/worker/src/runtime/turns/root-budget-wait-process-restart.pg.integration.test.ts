@@ -1082,11 +1082,38 @@ async function safeTurnDeadLetterSnapshot(ids: FixtureIds): Promise<string> {
 }
 
 async function safeWorkerOneWaitSnapshot(ids: FixtureIds): Promise<string> {
-  if (!pool || !ids.turnId || !ids.rootTaskId || !ids.childTaskId) return "worker_one_snapshot=unavailable"
+  if (!pool || !ids.turnId) return "worker_one_snapshot=unavailable"
   let client: PoolClient | undefined
   try {
     client = await pool.connect()
     await client.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")
+    const scope = await client.query<{
+      rootTaskId: string | null; rootTaskRows: number; childTaskId: string | null; childTaskRows: number
+    }>(`SELECT turn."rootTaskId" AS "rootTaskId",
+        (SELECT COUNT(*)::int FROM "sub_agent_tasks" AS root WHERE root."id" = turn."rootTaskId"
+          AND root."sessionId" = turn."sessionId" AND root."turnId" = turn."id" AND root."parentTaskId" IS NULL) AS "rootTaskRows",
+        (SELECT MIN(child."id") FROM "sub_agent_tasks" AS child WHERE child."sessionId" = turn."sessionId"
+          AND child."turnId" = turn."id" AND child."rootTaskId" = turn."rootTaskId"
+          AND child."parentTaskId" = turn."rootTaskId") AS "childTaskId",
+        (SELECT COUNT(*)::int FROM "sub_agent_tasks" AS child WHERE child."sessionId" = turn."sessionId"
+          AND child."turnId" = turn."id" AND child."rootTaskId" = turn."rootTaskId"
+          AND child."parentTaskId" = turn."rootTaskId") AS "childTaskRows"
+      FROM "agent_turns" AS turn
+      JOIN "agent_sessions" AS session ON session."id" = turn."sessionId" AND session."userId" = turn."userId"
+      WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3`,
+    [ids.turnId, ids.sessionId, ids.userId])
+    const scopeRow = scope.rows[0]
+    const rootTaskId = scopeRow?.rootTaskId ?? null
+    const childTaskId = scopeRow?.childTaskId ?? null
+    const rootTaskRows = scopeRow?.rootTaskRows ?? 0
+    const childTaskRows = scopeRow?.childTaskRows ?? 0
+    const scopeLabel = `rootRows=${rootTaskRows === 0 ? "none" : rootTaskRows === 1 ? "one" : "many"}`
+      + `;childRows=${childTaskRows === 0 ? "none" : childTaskRows === 1 ? "one" : "many"}`
+    if (scope.rows.length !== 1 || rootTaskRows !== 1 || childTaskRows !== 1 || !rootTaskId || !childTaskId
+      || (ids.rootTaskId && ids.rootTaskId !== rootTaskId) || (ids.childTaskId && ids.childTaskId !== childTaskId)) {
+      await client.query("ROLLBACK")
+      return `worker_one_snapshot=scope_unavailable;${scopeLabel}`
+    }
     const state = await client.query<{
       turnStatus: string; turnError: string | null; turnLeaseCleared: boolean; rootStatus: string; rootFailure: string | null;
       childStatus: string; childFailure: string | null; waitStatus: string | null; waitStatusCount: number; waitRows: number;
@@ -1113,7 +1140,7 @@ async function safeWorkerOneWaitSnapshot(ids: FixtureIds): Promise<string> {
       WHERE turn."id" = $1 AND turn."sessionId" = $2 AND turn."userId" = $3 AND turn."rootTaskId" = $5
       GROUP BY turn."status", turn."error", turn."leaseOwnerId" IS NULL, root."status", root."failureReason",
         child."status", child."failureReason"`,
-    [ids.turnId, ids.sessionId, ids.userId, ids.childTaskId, ids.rootTaskId])
+      [ids.turnId, ids.sessionId, ids.userId, childTaskId, rootTaskId])
     if (state.rows.length !== 1) {
       await client.query("ROLLBACK")
       return "worker_one_snapshot=unavailable"
@@ -1121,11 +1148,11 @@ async function safeWorkerOneWaitSnapshot(ids: FixtureIds): Promise<string> {
     const rootSteps = await client.query<TerminalStepSummary>(`SELECT "taskId", "status", "errorCode", COUNT(*)::int AS "count"
       FROM "agent_steps" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
       GROUP BY "taskId", "status", "errorCode" ORDER BY "status", "errorCode" LIMIT 16`,
-    [ids.sessionId, ids.turnId, ids.rootTaskId])
+      [ids.sessionId, ids.turnId, rootTaskId])
     const rootEvents = await client.query<TerminalEventSummary>(`SELECT "taskId", "type", COUNT(*)::int AS "count"
       FROM "agent_events" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3
         AND "type" IN ('step.started', 'step.completed', 'model.started', 'model.completed', 'model.failed', 'model.usage')
-      GROUP BY "taskId", "type" ORDER BY "type"`, [ids.sessionId, ids.turnId, ids.rootTaskId])
+        GROUP BY "taskId", "type" ORDER BY "type"`, [ids.sessionId, ids.turnId, rootTaskId])
     const rootStepOrdinals = await client.query<RootStepOrdinalDiagnosticRow>(`SELECT step."ordinal", step."status", step."errorCode", COUNT(*)::int AS "count"
       FROM "agent_steps" AS step
       JOIN "agent_sessions" AS session ON session."id" = step."sessionId" AND session."userId" = $3
@@ -1133,7 +1160,7 @@ async function safeWorkerOneWaitSnapshot(ids: FixtureIds): Promise<string> {
         AND turn."rootTaskId" = $4
       WHERE step."sessionId" = $1 AND step."turnId" = $2 AND step."taskId" = $4
       GROUP BY step."ordinal", step."status", step."errorCode" ORDER BY step."ordinal", step."status", step."errorCode" LIMIT 8`,
-    [ids.sessionId, ids.turnId, ids.userId, ids.rootTaskId])
+      [ids.sessionId, ids.turnId, ids.userId, rootTaskId])
     const finalRejected = await client.query<FinalRejectedDiagnosticRow>(`SELECT step."ordinal", event."payload"->>'code' AS "code",
         event."payload"->>'blocker' AS "blocker", COUNT(*)::int AS "count"
       FROM "agent_events" AS event
@@ -1146,14 +1173,14 @@ async function safeWorkerOneWaitSnapshot(ids: FixtureIds): Promise<string> {
         AND event."type" = 'final.rejected' AND event."actor" = 'orchestrator'
       GROUP BY step."ordinal", event."payload"->>'code', event."payload"->>'blocker'
       ORDER BY step."ordinal" NULLS FIRST, event."payload"->>'code', event."payload"->>'blocker' LIMIT 8`,
-    [ids.sessionId, ids.turnId, ids.userId, ids.rootTaskId])
+      [ids.sessionId, ids.turnId, ids.userId, rootTaskId])
     let budget: RootWaitBudgetProjection | null = null
     try {
       budget = await readRootStepReservations(client, { kind: "turn", userId: ids.userId, sessionId: ids.sessionId,
-        turnId: ids.turnId, taskId: ids.rootTaskId, rootTaskId: ids.rootTaskId })
+        turnId: ids.turnId, taskId: rootTaskId, rootTaskId })
     } catch { /* Keep the bounded Wait/task snapshot even when the ledger itself is unreadable. */ }
-    const snapshot = projectSafeWorkerOneWaitSnapshot({ ...state.rows[0]!, rootTaskId: ids.rootTaskId,
-      childTaskId: ids.childTaskId, rootSteps: rootSteps.rows, rootEvents: rootEvents.rows,
+      const snapshot = projectSafeWorkerOneWaitSnapshot({ ...state.rows[0]!, rootTaskId, childTaskId,
+        rootSteps: rootSteps.rows, rootEvents: rootEvents.rows,
       rootStepOrdinals: rootStepOrdinals.rows, finalRejectedRows: finalRejected.rows, budget })
     await client.query("COMMIT")
     return snapshot
@@ -2080,6 +2107,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
     fixtureIds = ids
     let testFailure: unknown
     let hasTestFailure = false
+    let workerOneFailureSource: WorkerChild | undefined
     let workerTwoFailureSource: WorkerChild | undefined
     try {
       await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
@@ -2113,6 +2141,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       await pauseExclusiveTestQueue(subagentQueue!, queuePauseOwnership)
       expect(await subagentQueue!.isPaused()).toBe(true)
       const workerOne = startFixtureProcess("worker-one", ids)
+      workerOneFailureSource = workerOne
       await waitForLine(workerOne, "WORKER_READY one", 20_000)
       await waitForLine(workerOne, "ROOT_WAIT_PERSISTED", workerOneWaitTimeoutMs)
       const wait = await waitForPersistedWait(ids, 10_000)
@@ -2189,7 +2218,11 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
         rootRemaining: failedLedger.rootRemaining }).toEqual({ stepLimit: 4, usedSteps: 3, childFirstSteps: 0,
         rootContinuations: 1, rootContinuationPhase: "wake_pending", rootRemaining: 1 })
     } catch (error) {
-      if (workerTwoFailureSource
+      if (workerOneFailureSource
+        && safeFixturePhase(safeFixtureProgress(workerOneFailureSource.output)) === "pre_wait_budget_check"
+        && !workerOneFailureSource.output.includes("ROOT_WAIT_PERSISTED")) {
+        testFailure = new Error(`${fixtureFailureDiagnostic(workerOneFailureSource)}; waitFailure=${safeWorkerOneWaitFailureCategory(error)}; ${await safeWorkerOneWaitSnapshot(ids)}`)
+      } else if (workerTwoFailureSource
         && workerTwoFailureSource.output.some(line => line.startsWith("CHILD_MODEL_REQUEST "))
         && !workerTwoFailureSource.output.includes("ROOT_WAIT_CONTEXT_VERIFIED")) {
         testFailure = new Error(`${fixtureFailureDiagnostic(workerTwoFailureSource)}; ${await safeWorkerTwoTerminalSnapshot(ids)}`)
