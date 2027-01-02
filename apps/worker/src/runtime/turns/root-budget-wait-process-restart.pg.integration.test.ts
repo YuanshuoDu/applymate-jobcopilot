@@ -1697,7 +1697,7 @@ function withRootChildStepBudgetEnabled(test: () => Promise<void>): () => Promis
   }
 }
 
-function startFixtureProcess(mode: "accept-message" | "worker-one" | "worker-two" | "worker-three", ids: FixtureIds,
+function startFixtureProcess(mode: "accept-message" | "worker-one" | "worker-one-negative" | "worker-two" | "worker-three", ids: FixtureIds,
   extraEnv: Readonly<Record<string, string>> = {}): WorkerChild {
   const child = spawn(process.execPath, ["--import", "tsx", fixturePath, mode, JSON.stringify(ids)], {
     cwd: workerCwd,
@@ -2140,11 +2140,9 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       assertDisposableSubagentQueueScope()
       await pauseExclusiveTestQueue(subagentQueue!, queuePauseOwnership)
       expect(await subagentQueue!.isPaused()).toBe(true)
-      const workerOne = startFixtureProcess("worker-one", ids)
+      const workerOne = startFixtureProcess("worker-one-negative", ids)
       workerOneFailureSource = workerOne
       await waitForLine(workerOne, "WORKER_READY one", 20_000)
-      await waitForLine(workerOne, "ROOT_PRE_WAIT_MODEL_BARRIER", workerOneWaitTimeoutMs)
-      workerOne.stdin?.write("continue-root\n")
       await waitForLine(workerOne, "ROOT_WAIT_PERSISTED", workerOneWaitTimeoutMs)
       const wait = await waitForPersistedWait(ids, 10_000)
       ids.waitId = wait.waitId

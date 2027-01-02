@@ -394,7 +394,7 @@ async function waitForPersistedWait(timeoutMs = 45_000) {
   }
   throw new Error("root_budget_wait_process_fixture_timeout")
 }
-async function workerOne() {
+async function workerOne(usePreWaitBarrier = true) {
   let modelCalls = 0
   const callId = `root-budget-plan:${ids.suffix}`
   await startFixtureRuntime(`root-budget-worker-one-${process.pid}`, {
@@ -405,7 +405,7 @@ async function workerOne() {
         adapter: fixtureModelAdapter("root-budget-worker-one-model", async function* (request) {
           modelCalls += 1
           say(`ROOT_PLAN_MODEL_REQUEST ${modelCalls}`)
-          if (modelCalls > 2) throw new Error("root_budget_worker_one_unexpected_model_request")
+          if (modelCalls > (usePreWaitBarrier ? 2 : 1)) throw new Error("root_budget_worker_one_unexpected_model_request")
           if (modelCalls === 1) {
             const names = request.tools.flatMap(tool => typeof tool?.name === "string" ? [tool.name] : [])
             if (!names.includes("agent.plan")) throw new Error("root_budget_plan_tool_unavailable")
@@ -417,7 +417,7 @@ async function workerOne() {
             yield { type: "completed", finishReason: "tool_calls" }
             return
           }
-          if (modelCalls !== 2) throw new Error("root_budget_worker_one_unexpected_model_request")
+          if (!usePreWaitBarrier || modelCalls !== 2) throw new Error("root_budget_worker_one_unexpected_model_request")
           say("ROOT_PRE_WAIT_MODEL_BARRIER")
           await waitForCommand("continue-root")
           yield { type: "text_delta", text: "The child plan is durably accepted." }
@@ -498,6 +498,7 @@ async function workerAfterWait(workerNumber) {
 async function run() {
   if (mode === "accept-message") return acceptMessage()
   if (mode === "worker-one") return workerOne()
+  if (mode === "worker-one-negative") return workerOne(false)
   if (mode === "worker-two") return workerAfterWait("two")
   if (mode === "worker-three") return workerAfterWait("three")
   throw new Error("unknown_root_budget_process_restart_mode")
