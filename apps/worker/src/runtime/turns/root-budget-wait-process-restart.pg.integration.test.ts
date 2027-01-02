@@ -2143,6 +2143,8 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       const workerOne = startFixtureProcess("worker-one", ids)
       workerOneFailureSource = workerOne
       await waitForLine(workerOne, "WORKER_READY one", 20_000)
+      await waitForLine(workerOne, "ROOT_PRE_WAIT_MODEL_BARRIER", workerOneWaitTimeoutMs)
+      workerOne.stdin?.write("continue-root\n")
       await waitForLine(workerOne, "ROOT_WAIT_PERSISTED", workerOneWaitTimeoutMs)
       const wait = await waitForPersistedWait(ids, 10_000)
       ids.waitId = wait.waitId
