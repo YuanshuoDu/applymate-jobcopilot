@@ -441,11 +441,26 @@ function safeFixtureErrorCategory(errors: readonly string[]): string {
   return FIXTURE_ERROR_CATEGORIES.get(first) ?? "other"
 }
 
+const SAFE_FIXTURE_ERROR_NAME_CATEGORIES = new Set([
+  "error", "type_error", "range_error", "reference_error", "syntax_error", "aggregate_error",
+  "steering_marker_error", "turn_engine_error", "state_refresh_retry", "prepared_question_retry",
+  "orphan_pause_usage_recovered", "non_error", "other",
+])
+
+function safeFixtureErrorNameCategory(errors: readonly string[]): string {
+  const marker = errors.find(line => line.startsWith("ROOT_BUDGET_FIXTURE_ERROR_NAME "))
+  if (!marker) return "none"
+  const category = /^ROOT_BUDGET_FIXTURE_ERROR_NAME ([a-z_]+)$/.exec(marker)?.[1]
+  return category && SAFE_FIXTURE_ERROR_NAME_CATEGORIES.has(category) ? category : "unavailable"
+}
+
 function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const stages = safeFixtureProgress(child.output)
+  const nameCategory = safeFixtureErrorNameCategory(child.errors)
   const base = `phase=${safeFixturePhase(stages)}; stages=${stages}; category=${safeFixtureErrorCategory(child.errors)}`
     + `; resumeGateStage=${safeRootBudgetWaitResumeGateStage(child.errors)}`
-    + `; resumeProofStage=${safeRootBudgetWaitResumeFailureStage(child.errors)}; stderrLines=${child.errors.length}`
+    + `; resumeProofStage=${safeRootBudgetWaitResumeFailureStage(child.errors)}`
+    + `${nameCategory === "none" ? "" : `; errorName=${nameCategory}`}; stderrLines=${child.errors.length}`
   const resumeGateStages = safeRootBudgetWaitResumeGateStages(child.errors)
   const postProofStages = safeRootWaitPostProofStages(child.output), postProofFailure = safeRootWaitPostProofFailure(child.output)
   const stateLoadFailure = safeRootWaitStateLoadFailure(child.output)
@@ -1407,6 +1422,9 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(rootBudgetWaitResumeFailureCategory(new Error("private exception text"), safeErrors)).toBe("other")
     expect(fixtureFailureDiagnostic({ output: ["raw output with an ID"], errors: ["raw error text"] }))
       .toBe("phase=bootstrap; stages=none; category=other; resumeGateStage=none; resumeProofStage=none; stderrLines=1")
+    expect(fixtureFailureDiagnostic({ output: [], errors: ["root_budget_fixture_unclassified_error",
+      "ROOT_BUDGET_FIXTURE_ERROR_NAME type_error"] }))
+      .toBe("phase=bootstrap; stages=none; category=other; resumeGateStage=none; resumeProofStage=none; errorName=type_error; stderrLines=2")
     expect(fixtureFailureDiagnostic({ output: ["WORKER_READY one"], errors: [] }))
       .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; resumeGateStage=none; resumeProofStage=none; stderrLines=0")
     expect(fixtureFailureDiagnostic({ output: [], errors: ["ROOT_WAIT_RESUME_GATE_STAGE proof_accepted"] }))
