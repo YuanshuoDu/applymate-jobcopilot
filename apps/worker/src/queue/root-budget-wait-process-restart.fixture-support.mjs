@@ -1,3 +1,5 @@
+import { types as nodeTypes } from "node:util"
+
 const PROFILE = {
   provider: "fixture", model: "fixture-model", nativeTools: true, structuredOutput: true, streaming: true,
   continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: true,
@@ -9,6 +11,38 @@ export function fixtureModelAdapter(id, stream) {
   return { id, profile: PROFILE, stream }
 }
 
+const ROOT_PLAN_ERROR_CATEGORIES = new Map([
+  ["root_child_step_reservation_contract_unsupported", "scout_contract"],
+  ["task_graph_registered_scout_envelope_invalid", "scout_envelope"],
+  ["root_child_step_reservation_history_invalid", "reservation_history"],
+  ["root_step_budget_history_invalid", "root_budget_history"],
+  ["task_graph_continuation_budget_required", "continuation_budget"],
+  ["task_graph_template_policy_rejected", "template_policy"],
+  ["task_graph_dependency_unverified", "dependency_verification"],
+  ["task_graph_event_outbox_conflict", "event_outbox"],
+  ["task_graph_session_sequence_unavailable", "session_sequence"],
+  ["task_graph_item_revision_conflict", "graph_item_revision"],
+])
+
+export function rootBudgetPlanFailureCategory(error) {
+  try {
+    if (!error || typeof error !== "object") return "other"
+    const ownString = key => {
+      const descriptor = Object.getOwnPropertyDescriptor(error, key)
+      return descriptor && "value" in descriptor && typeof descriptor.value === "string" ? descriptor.value : null
+    }
+    const code = ownString("code")
+    const message = ownString("message")
+    return ROOT_PLAN_ERROR_CATEGORIES.get(code) ?? ROOT_PLAN_ERROR_CATEGORIES.get(message)
+      ?? (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? "database_failure" : "other")
+  } catch { return "other" }
+}
+
+const ROOT_WAIT_RESUME_SQLSTATE_CATEGORIES = new Map([
+  ["55P03", "database_lock_unavailable"], ["40P01", "database_deadlock"],
+  ["40001", "database_serialization"], ["23505", "database_unique_conflict"],
+  ["23503", "database_reference_conflict"], ["42501", "database_permission"],
+])
 const ROOT_WAIT_RESUME_ERROR_NAMES = new Map([
   ["Error", "error"], ["TypeError", "type_error"], ["RangeError", "range_error"], ["ReferenceError", "reference_error"],
   ["SyntaxError", "syntax_error"], ["AggregateError", "aggregate_error"], ["CanonicalSteeringMarkerError", "steering_marker_error"],
@@ -23,6 +57,19 @@ const ROOT_WAIT_RESUME_ERROR_CODES = new Map([
   ["ERR_REQUIRE_ESM", "require_esm"], ["ERR_INVALID_MODULE_SPECIFIER", "module_specifier"],
 ])
 
+export function rootBudgetWaitResumeFailureCategory(error, allowedFailures = new Map()) {
+  try {
+    if (!error || typeof error !== "object") return "other"
+    const ownString = key => {
+      const descriptor = Object.getOwnPropertyDescriptor(error, key)
+      return descriptor && "value" in descriptor && typeof descriptor.value === "string" ? descriptor.value : null
+    }
+    const code = ownString("code"), message = ownString("message")
+    return allowedFailures.get(message) ?? allowedFailures.get(code) ?? ROOT_WAIT_RESUME_SQLSTATE_CATEGORIES.get(code)
+      ?? (code && /^[0-9A-Z]{5}$/.test(code) ? "database_other" : "other")
+  } catch { return "other" }
+}
+
 export function rootBudgetWaitResumeErrorNameCategory(error) {
   try {
     if (!error || typeof error !== "object") return "non_error"
@@ -33,6 +80,61 @@ export function rootBudgetWaitResumeErrorNameCategory(error) {
     const value = typeof ownValue === "string" ? ownValue : inheritedName && "value" in inheritedName ? inheritedName.value : undefined
     return typeof value === "string" ? ROOT_WAIT_RESUME_ERROR_NAMES.get(value) ?? "other" : "other"
   } catch { return "other" }
+}
+
+const ROOT_WAIT_REQUEST_KEYS = new Set(["schemaVersion", "provider", "model", "messages", "tools", "capabilities", "outputSchema", "toolChoice", "continuation", "maxOutputTokens", "signal", "metadata"])
+const ROOT_WAIT_REQUEST_REQUIRED = ["schemaVersion", "provider", "model", "messages", "tools", "capabilities", "signal", "metadata"]
+const ROOT_WAIT_REQUEST_JSON_FIELDS = ["messages", "tools", "capabilities", "outputSchema", "toolChoice", "continuation", "maxOutputTokens"]
+
+function rootWaitRequestIsDataRecord(value, allowed) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || nodeTypes.isProxy(value)) return false
+  const prototype = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null) return false
+  return Reflect.ownKeys(value).every(key => typeof key === "string" && allowed.has(key)
+    && Object.getOwnPropertyDescriptor(value, key)?.enumerable === true
+    && Object.hasOwn(Object.getOwnPropertyDescriptor(value, key) ?? {}, "value"))
+}
+
+export function rootBudgetWaitRequestSnapshotProjection(snapshotRequest, value) {
+  try {
+    if (typeof snapshotRequest !== "function" || !rootWaitRequestIsDataRecord(value, ROOT_WAIT_REQUEST_KEYS)
+      || !ROOT_WAIT_REQUEST_REQUIRED.every(key => Object.hasOwn(value, key))) return "request_shape=invalid"
+    const baseline = { schemaVersion: "agent-harness.v2", provider: "fixture", model: "fixture-model", messages: [], tools: [],
+      capabilities: {}, signal: new AbortController().signal,
+      metadata: { sessionId: "fixture", turnId: "fixture", stepId: "fixture", taskId: "fixture" } }
+    const probe = (key, optional = false) => {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key)
+      if (!descriptor) return optional ? "absent" : "invalid"
+      if (!Object.hasOwn(descriptor, "value") || !descriptor.enumerable) return "invalid"
+      if (optional && descriptor.value === undefined) return "absent"
+      try { snapshotRequest({ ...baseline, [key]: descriptor.value }); return "valid" } catch { return "invalid" }
+    }
+    return `request_shape=valid;signal=${probe("signal")};metadata=${probe("metadata")}`
+      + `;${ROOT_WAIT_REQUEST_JSON_FIELDS.map(key => `${key}=${probe(key, !ROOT_WAIT_REQUEST_REQUIRED.includes(key))}`).join(";")}`
+  } catch { return "request_shape=unavailable" }
+}
+
+const ROOT_STATE_LOAD_QUERY_TABLES = [
+  ["agent_root_budget_wait_bindings", "root_binding"], ["agent_root_budget_waits", "root_wait"],
+  ["sub_agent_tasks", "root_candidate"], ["agent_turns", "turn"], ["agent_sessions", "session"],
+  ["agent_steps", "steps"], ["agent_wait_conditions", "waits"], ["agent_items", "items"],
+  ["agent_events", "events"], ["agent_inputs", "inputs"], ["agent_context_snapshots", "snapshot"],
+  ["agent_turn_context_snapshots", "snapshot"],
+]
+
+export function rootBudgetWaitStateLoadQueryPhase(query) {
+  try {
+    const text = typeof query === "string" ? query : query && typeof query === "object" && typeof query.text === "string" ? query.text : null
+    if (!text) return "unavailable"
+    const normalized = text.replace(/\s+/g, " ").toLowerCase()
+    if (/^(begin|commit|rollback)\b/.test(normalized)) return "transaction"
+    if (normalized.includes("set_config(")) return "session_config"
+    if (normalized.includes("pg_advisory_xact_lock")) return "advisory_lock"
+    for (const [table, phase] of ROOT_STATE_LOAD_QUERY_TABLES) {
+      if (normalized.includes(table)) return phase
+    }
+    return "unavailable"
+  } catch { return "unavailable" }
 }
 
 export function rootBudgetWaitResumeErrorCodeCategory(error) {

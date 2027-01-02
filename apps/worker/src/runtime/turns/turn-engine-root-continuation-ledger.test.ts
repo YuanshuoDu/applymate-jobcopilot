@@ -67,6 +67,18 @@ describe("durable Root continuation reservation ledger", () => {
       .resolves.toMatchObject({ remaining: 0, phase: "wake_candidate", waitId: "wait-1", stepId: candidateId })
   })
 
+  it("reports only a fixed failed-candidate stage for an unbound wake candidate", async () => {
+    vi.stubEnv("AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS", "1")
+    const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true)
+    const ready = { ...baseWait(), status: "ready", result: { status: "ready" } }
+    const failed = { id: rootBudgetWaitCandidateStepId("wait-1"), taskId: owner.rootTaskId, attempt: 1, ordinal: 2, status: "failed" }
+    try {
+      await expect(readRootContinuationLedger(client({ wait: ready, candidate: failed }) as never, ledgerInput(0)))
+        .rejects.toThrow("root_step_budget_history_invalid")
+      expect(write).toHaveBeenLastCalledWith("ROOT_CONTINUATION_LEDGER_STAGE candidate_unbound_failed\n")
+    } finally { vi.unstubAllEnvs(); write.mockRestore() }
+  })
+
   it("reserves one evaluation slot for a non-empty fully terminal child family", async () => {
     await expect(readRootContinuationLedger(client() as never, ledgerInput(0))).resolves.toMatchObject({
       remaining: 1, phase: "all_terminal_evaluation",

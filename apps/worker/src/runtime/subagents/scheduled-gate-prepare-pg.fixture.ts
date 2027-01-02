@@ -190,7 +190,7 @@ async function seedOwnerRows(client: PoolClient, ids: ScheduledGatePrepareSeedFi
     VALUES ($1, $2, $3, NULL, NULL, $4, 0, 'orchestrator', 'root', 'running', 'Scheduled Gate Prepare integration',
       '[]'::jsonb, '[]'::jsonb, $5::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
       '{"subagentPolicy":{"maxConcurrency":4,"maxDepth":4,"maxFanOut":4,"maxAttempts":3}}'::jsonb,
-      1, 3, $6, CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP)`,
+      1, 1, $6, CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP)`,
   [ids.rootTaskId, ids.sessionId, ids.turnId, `/${ids.rootTaskId}`, JSON.stringify(rootActions), ids.leaseOwnerId])
   await client.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = $1 WHERE "id" = $1`, [ids.rootTaskId])
   await client.query(`UPDATE "agent_turns" SET "rootTaskId" = $1 WHERE "id" = $2`, [ids.rootTaskId, ids.turnId])

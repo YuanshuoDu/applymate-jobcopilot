@@ -70,8 +70,8 @@ async function seed(): Promise<void> {
   const messageId = `${ids.original}-message`
   await admin!.query(`INSERT INTO "agent_turns" ("id", "sessionId", "userId", "rootTaskId", "status", "source", "input",
       "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot", "leaseOwnerId", "leaseExpiresAt", "leaseStartedAt", "leaseVersion", "updatedAt")
-    VALUES ($1, $2, $3, NULL, 'in_progress', 'user', $4::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, $5, $6, CURRENT_TIMESTAMP, 1, CURRENT_TIMESTAMP)`,
-  [ids.turn, ids.session, ids.user, JSON.stringify({ goal: "Complete the original task", clientMessageId: messageId }), ids.owner, future])
+     VALUES ($1, $2, $3, NULL, 'in_progress', 'user', $4::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, $5, $6, $7, 1, CURRENT_TIMESTAMP)`,
+  [ids.turn, ids.session, ids.user, JSON.stringify({ goal: "Complete the original task", clientMessageId: messageId }), ids.owner, future, lease.leaseStartedAt])
   await admin!.query(`INSERT INTO "sub_agent_tasks" ("id", "sessionId", "turnId", "rootTaskId", "parentTaskId", "path", "depth", "role", "taskType", "status", "goal",
       "constraints", "successCriteria", "allowedActions", "context", "expectedOutputSchema", "result", "modelProfileSnapshot", "toolPolicySnapshot", "budgetSnapshot",
       "attemptCount", "maxAttempts", "leaseOwner", "leaseExpiresAt", "updatedAt")

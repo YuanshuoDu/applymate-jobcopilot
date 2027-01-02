@@ -6,28 +6,22 @@ import { parsePersistedTaskGraphNativeReceipt } from "../subagents/task-graph-na
 import { taskGraphItemId } from "../subagents/task-graph-receipt-keys.js"
 import { readRootContinuationLedger, type RootContinuationLedger } from "./turn-engine-root-continuation-ledger.js"
 import { readRootChildReservations } from "./turn-engine-root-child-reservations.js"
+import { CHILD_STEP_RESERVATION_LIMIT } from "./turn-engine-child-step-reservation-ledger.js"
 import type { RootAllTerminalResultProjection } from "./turn-engine-root-terminal-result-projection.js"
 import { pendingRootTaskGraphPlanBudget, type PendingRootTaskGraphPlanBudgetAuthority } from "./root-task-graph-pending-plan-budget.js"
 
 type QueryClient = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
-type Owner = Pick<ExecutionOwnerFence, "kind" | "userId" | "sessionId" | "turnId" | "taskId" | "rootTaskId">
+type Owner = Pick<ExecutionOwnerFence, "kind" | "userId" | "sessionId" | "turnId" | "taskId" | "rootTaskId"> & { attemptCount?: number }
 
 export const ROOT_CHILD_STEP_BUDGET_ENABLED_ENV = "AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED"
 const MAX_BIGINT = 9_223_372_036_854_775_807n
 
 export type RootStepReservations = Readonly<{
-  stepLimit: number
-  usedSteps: number
-  childFirstSteps: number
-  rootWaitableTargetRoots: number
-  currentChildFirstStep: boolean
-  rootContinuations: number
-  rootContinuationPhase: RootContinuationLedger["phase"]
-  rootContinuationWaitId?: string
-  rootContinuationStepId?: string
-  rootTerminalResults?: RootAllTerminalResultProjection
-  rootRemaining: number
+  stepLimit: number; usedSteps: number; childFirstSteps: number; rootWaitableTargetRoots: number; currentChildFirstStep: boolean
+  currentChildAttemptReservedSteps?: number; currentChildAttemptPolicy?: string; rootContinuations: number
+  rootContinuationPhase: RootContinuationLedger["phase"]; rootContinuationWaitId?: string; rootContinuationStepId?: string
+  rootTerminalResults?: RootAllTerminalResultProjection; rootRemaining: number
   continuationAnchor?: Readonly<{ kind: "task_graph" | "native_command"; receiptEventId: string; stepId: string; stepOrdinal: number; revision: number | null }>
 }>
 
@@ -56,6 +50,12 @@ function sequence(value: unknown): bigint | null {
   return parsed <= MAX_BIGINT ? parsed : null
 }
 function enabled(): boolean { return process.env[ROOT_CHILD_STEP_BUDGET_ENABLED_ENV] === "true" }
+type ReservationReadStage = "isolation" | "root_budget" | "family_rows" | "used_steps" | "child_reservations" | "pending_plan" | "continuation_ledger"
+function tracedReservationRead<T>(stage: ReservationReadStage, operation: () => T | Promise<T>): T | Promise<T> {
+  const report = (phase: "entered" | "returned") => { if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS === "1") try { process.stderr.write(`ROOT_STEP_RESERVATION_PHASE ${stage} ${phase}\n`) } catch { /* Diagnostics cannot affect reservation behavior. */ } }
+  if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS !== "1") return operation(); report("entered")
+  return Promise.resolve(operation()).then(value => { report("returned"); return value })
+}
 
 export function rootChildSharedStepBudgetEnabled(): boolean { return enabled() }
 
@@ -217,23 +217,33 @@ async function rootContinuations(client: QueryClient, owner: Owner, rootTaskId: 
 
 export async function readRootStepReservations(client: QueryClient, owner: Owner,
   pendingPlanAuthority?: PendingRootTaskGraphPlanBudgetAuthority): Promise<RootStepReservations> {
-  const isolation = await client.query(`SELECT current_setting('transaction_isolation') AS "isolation"`)
+  const isolation = await tracedReservationRead("isolation", () => client.query(`SELECT current_setting('transaction_isolation') AS "isolation"`))
   if (record(isolation.rows[0])?.isolation !== "read committed") invalidHistory()
   const rootTaskId = rootId(owner)
-  const budget = await rootBudget(client, owner, rootTaskId)
-  await assertFamilyRows(client, owner, rootTaskId)
-  const usedSteps = await familyStepCount(client, owner, rootTaskId)
-  const children = await readRootChildReservations(client, owner, rootTaskId)
-  const pending = pendingPlanAuthority ? await pendingRootTaskGraphPlanBudget(client, pendingPlanAuthority, {
+  const budget = await tracedReservationRead("root_budget", () => rootBudget(client, owner, rootTaskId))
+  await tracedReservationRead("family_rows", () => assertFamilyRows(client, owner, rootTaskId))
+  const usedSteps = await tracedReservationRead("used_steps", () => familyStepCount(client, owner, rootTaskId))
+  const children = await tracedReservationRead("child_reservations", () => readRootChildReservations(client, owner, rootTaskId, pendingPlanAuthority !== undefined))
+  const pending = pendingPlanAuthority ? await tracedReservationRead("pending_plan", () => pendingRootTaskGraphPlanBudget(client, pendingPlanAuthority, {
     userId: owner.userId, sessionId: owner.sessionId, turnId: owner.turnId, rootTaskId,
-  }) : undefined
-  const continuations = await rootContinuations(client, owner, rootTaskId, children, pending !== undefined)
-  return { stepLimit: budget.limit, usedSteps, childFirstSteps: pending?.childFirstSteps ?? children.count,
+  })) : undefined
+  const continuations = await tracedReservationRead("continuation_ledger", () => rootContinuations(client, owner, rootTaskId, children, pending !== undefined))
+  const childFirstSteps = pending?.childFirstSteps ?? children.count
+  return { stepLimit: budget.limit, usedSteps, childFirstSteps,
     rootWaitableTargetRoots: pending?.waitableTargetRoots ?? children.waitableTargetRoots, currentChildFirstStep: children.current,
+    ...(children.currentAttemptPolicy ? { currentChildAttemptReservedSteps: children.currentAttemptReservedSteps,
+      currentChildAttemptPolicy: children.currentAttemptPolicy } : {}),
     rootContinuations: continuations.remaining, rootContinuationPhase: continuations.phase,
     ...(continuations.waitId ? { rootContinuationWaitId: continuations.waitId } : {}),
     ...(continuations.stepId ? { rootContinuationStepId: continuations.stepId } : {}),
     ...(continuations.terminalResults ? { rootTerminalResults: continuations.terminalResults } : {}),
-    rootRemaining: Math.max(0, budget.limit - usedSteps - children.count),
+    rootRemaining: Math.max(0, budget.limit - usedSteps - childFirstSteps),
     ...(continuations.anchor ? { continuationAnchor: continuations.anchor } : {}) }
+}
+
+/** Includes the complete new attempt and Root wait/wake credits in one locked Turn snapshot. */
+export async function childRetryClaimHasCapacity(client: QueryClient,
+  owner: Readonly<{ userId: string; sessionId: string; turnId: string; rootTaskId: string }>): Promise<boolean> {
+  const budget = await readRootStepReservations(client, { ...owner, kind: "turn", taskId: owner.rootTaskId })
+  return budget.usedSteps + budget.childFirstSteps + budget.rootContinuations + CHILD_STEP_RESERVATION_LIMIT <= budget.stepLimit
 }

@@ -1962,14 +1962,22 @@ describeWithPostgres("PostgreSQL TaskGraph command port (P3 acceptance slice)", 
     await seed(adminPool!, value)
     await adminPool!.query(`UPDATE "agent_turns" SET "executionMode" = 'canonical_task_graph' WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
       [value.turnId, value.sessionId, value.userId])
+    await adminPool!.query(`UPDATE "sub_agent_tasks" SET "maxAttempts" = 1
+      WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $1 AND "parentTaskId" IS NULL
+        AND "role" = 'orchestrator' AND "taskType" = 'root'`, [value.rootTaskId, value.sessionId, value.turnId])
     const templates = { scout: TASK_GRAPH_TEMPLATES.scout }
     const node = { key: "setup-scout", templateId: "scout", goal: "Find current roles",
       successCriteria: ["Return grounded candidates"], verification: SCHEDULED_DRAFT_SCOUT_VERIFICATION, dependsOn: [] } as const
     const rootAllowedActions = selectedJobRootAllowedActions(templates)
     const leaseNow = new Date()
+    const persistedLease = await adminPool!.query<{ leaseStartedAt: Date; leaseExpiresAt: Date }>(
+      `SELECT "leaseStartedAt", "leaseExpiresAt" FROM "agent_turns"
+       WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "leaseOwnerId" = $4 AND "leaseVersion" = 1`,
+      [value.turnId, value.sessionId, value.userId, value.turnLeaseOwner])
+    expect(persistedLease.rows).toHaveLength(1)
     const lease: TurnLease = { turnId: value.turnId, sessionId: value.sessionId, userId: value.userId,
-      ownerId: value.turnLeaseOwner, leaseVersion: 1, leaseStartedAt: new Date(leaseNow.getTime() - 1_000),
-      leaseExpiresAt: new Date(leaseNow.getTime() + 5 * 60_000) }
+      ownerId: value.turnLeaseOwner, leaseVersion: 1, leaseStartedAt: persistedLease.rows[0]!.leaseStartedAt,
+      leaseExpiresAt: persistedLease.rows[0]!.leaseExpiresAt }
     const root = await createPgRootTaskStore(commandPool!).ensure({ lease, goal: ROOT_TASK_GOAL, allowedActions: rootAllowedActions, now: leaseNow })
     expect(root).toMatchObject({ id: value.rootTaskId, leaseOwner: lease.ownerId, attemptCount: 1, status: "running" })
     const input: TaskGraphScheduleInput = { scope: { ...readScope(value), parentLeaseOwner: lease.ownerId, stepId: value.stepId }, templates,

@@ -25,7 +25,7 @@ import { taskGraphRuntimeForTurn } from "./subagents/task-graph-templates.js"
 import { readSelectedJobSourceDigestWithClient } from "./subagents/selected-job-artifact-context.js"
 import { AgentTreeManager } from "./subagents/manager.js"
 import { PgSubagentTaskStore } from "./subagents/pg-store.js"
-import { createPgRootTaskStore, type RootTaskStore } from "./subagents/root-task-store.js"
+import { createPgRootTaskStore, readEnsuredRootTaskLease, type RootTaskStore } from "./subagents/root-task-store.js"
 import type { ExecutionOwnerFence } from "./execution-owner.js"
 import { finishCanonicalTurnProjections, noopCanonicalExecutionProjection, type CanonicalExecutionProjection } from "./canonical-execution-projection.js"
 import { noopCanonicalSessionProjection, type CanonicalSessionProjection } from "./canonical-session-projection.js"
@@ -127,6 +127,8 @@ export async function createCanonicalTurnRuntime(pool: pg.Pool, options: Canonic
     const setup = await prepareCanonicalTurnWithReview({ pool, lease, signal, now, options, manager, rootTasks, executionProjection, sessionProjection, coordinationEnabled, childExecutionEnabled, consumeWaitOutcomes, batchCompletionGate: createCanonicalSelectedJobBatchRuntime },
       loadCanonicalTurnState, prepareCanonicalTurnSetup)
     if ("earlyResult" in setup) return setup.earlyResult
+    const refreshedLease = readEnsuredRootTaskLease(setup.root, lease)
+    if (refreshedLease) lease = refreshedLease
     const { interactiveDiscoveryMode, objectiveTaskGraphMode, taskGraphPlanningEnabled, selectedJobMode, objectiveTailorToolVersion, selectedJobBatch, scheduledDraftMode, selectedJobPreparation,
       turnCoordination, nativeQuestionWaitEnabled, toolCapabilities, lifecycle, toolRuntime, rootTools, root, durableWaitPort } = setup
     let { state, runtime: batchRuntime } = prepareCanonicalSelectedJobBatchRuntime({ pool, lease, root, state: setup.state, selectedJobBatch, commandPort: options.taskGraphCommandPort, rootTasks, now })

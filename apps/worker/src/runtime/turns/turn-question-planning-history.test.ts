@@ -229,6 +229,19 @@ function parkedCase(scenario: RecoveryCase, data: ReturnType<typeof answeredRepl
       if (sql === "ROLLBACK") consumed = startedConsumed
       return rows([])
     }
+    if (sql.includes('AS "leaseLive"')) {
+      phases.push("turn-lease-live")
+      expect(params).toEqual([
+        turnId,
+        sessionId,
+        userId,
+        lease.ownerId,
+        lease.leaseVersion,
+        currentTime,
+        resumedLease.leaseStartedAt,
+      ])
+      return rows([{ id: turnId, leaseLive: true }])
+    }
     if (sql.includes('AS "currentSequence"')) {
       phases.push("renewal-owner")
       expect(params).toEqual([sessionId, userId, turnId, taskId, lease.ownerId, lease.leaseVersion, 1, "8"])
@@ -355,8 +368,16 @@ describe("turn question planning clarification history", () => {
         const load = loadCanonicalTurnState(db.pool, db.resumedLease, currentTime, { consumeWaitOutcomes: true })
         if (scenario === "fresh" || scenario === "replay") {
           const loaded = await load
-          expect(db.phases).toEqual(["BEGIN", ...(scenario === "fresh" ? ["consume-wait"] : []),
-            "renewal-owner", "consumed-analyst-wait", "resume-accounting", "COMMIT", "release"])
+          expect(db.phases).toEqual([
+            "BEGIN",
+            "turn-lease-live",
+            ...(scenario === "fresh" ? ["consume-wait"] : []),
+            "renewal-owner",
+            "consumed-analyst-wait",
+            "resume-accounting",
+            "COMMIT",
+            "release",
+          ])
           expect(db.state()).toEqual({ consumed: true, updates: scenario === "fresh" ? 1 : 0 })
           expect(loaded.resume).toMatchObject({ nextOrdinal: 5, stepCount: 4, toolCallCount: 3 })
           expect(loaded.snapshot.planningClarifications).toHaveLength(1)

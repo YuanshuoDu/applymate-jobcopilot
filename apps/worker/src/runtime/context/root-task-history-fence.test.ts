@@ -4,6 +4,8 @@ import { createHash } from "node:crypto"
 import { describe, expect, it, vi } from "vitest"
 import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT } from "@jobcopilot/agent-protocol"
 import { readRootTaskHistoryFence, rootTaskHistoryIndexKeys, rootTaskHistoryObjectiveDigest, rootTaskHistoryOrigin, type RootTaskHistoryFenceInput } from "./root-task-history-fence.js"
+import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
+import { rootBudgetWaitContextInputFromOutcome } from "../subagents/root-budget-wait-model-request.js"
 
 const { readWitness } = vi.hoisted(() => ({ readWitness: vi.fn(async () => ({ eventId: "start-marker", xid8: "50" })) }))
 vi.mock("./root-task-history-chronology-witness.js", async importOriginal => ({
@@ -19,6 +21,9 @@ type Options = Readonly<{
   rootGoal?: string
   rootCriteria?: readonly string[]
   stepAttempt?: number
+  rootAttemptCount?: number
+  stepId?: string
+  rootWakeRow?: Row
   startRows?: readonly Row[]
   rootStatus?: string
 }>
@@ -43,13 +48,14 @@ function fixture(options: Options = {}) {
       if (sql.includes("FOR UPDATE OF task")) return { rows: [{
         id: "root-current", userId: "user-1", sessionId: "session-1", turnId: "turn-current", rootTaskId: "root-current",
         parentTaskId: null, role: "orchestrator", taskType: "root", status: options.rootStatus ?? "running",
-        leaseOwner: "worker", attemptCount: 2, interruptRequestedAt: null,
+        leaseOwner: "worker", attemptCount: options.rootAttemptCount ?? 2, interruptRequestedAt: null,
         goal: options.rootGoal ?? "Plan a role", successCriteria: options.rootCriteria ?? ["Compare roles"],
       }] }
-      if (sql.includes('SELECT "id" FROM "agent_steps"')) return { rows: [{ id: "step-current" }] }
+      if (sql.includes('FROM "agent_root_budget_waits" AS wait')) return { rows: options.rootWakeRow ? [options.rootWakeRow] : [] }
+      if (sql.includes('SELECT "id" FROM "agent_steps"')) return { rows: options.stepAttempt === 2 ? [] : [{ id: options.stepId ?? "step-current" }] }
       if (sql.includes("WITH wall_clock")) return { rows: [{ turnLeaseValid: true, parentLeaseValid: true }] }
       if (sql.includes('SELECT "id", "sessionId", "turnId", "taskId", "attempt", "status"')) return { rows: [{
-        id: "step-current", sessionId: "session-1", turnId: "turn-current", taskId: "root-current",
+        id: options.stepId ?? "step-current", sessionId: "session-1", turnId: "turn-current", taskId: "root-current",
         attempt: options.stepAttempt ?? 1, status: "streaming",
       }] }
       if (sql.includes('SELECT "id", "sessionId", "userId", "rootTaskId", "status", "source", "input"')) return { rows: [{
@@ -64,12 +70,34 @@ function fixture(options: Options = {}) {
   const input: RootTaskHistoryFenceInput = {
     lease: { turnId: "turn-current", sessionId: "session-1", ownerId: "worker", userId: "user-1", leaseVersion: 3,
       leaseStartedAt: new Date(1), leaseExpiresAt: new Date(10_000) },
-    rootTaskId: "root-current", rootAttemptCount: 2, stepId: "step-current", now: new Date(2_000),
+    rootTaskId: "root-current", rootAttemptCount: options.rootAttemptCount ?? 2, stepId: options.stepId ?? "step-current", now: new Date(2_000),
   }
   return { client: client as unknown as pg.PoolClient, input, queries }
 }
 
 describe("root task history current fence", () => {
+  it("accepts only the exact queued Root wake candidate with its durable Wait proof", async () => {
+    const outcome = { protocol: "agent.root-budget-wait.v1", waitId: "wait-a", status: "timed_out", errorCode: null,
+      deadlineAt: "2026-09-01T17:00:00.000Z", targetTaskIds: ["child-a"], matchedTaskIds: [],
+      tasks: [{ taskId: "child-a", status: "running", role: "scout", subtreeComplete: false,
+        pendingDescendantCount: 0, resultSummary: null, failureReason: null }] }
+    const rootBudgetWait = rootBudgetWaitContextInputFromOutcome(outcome)!, candidateId = rootBudgetWaitCandidateStepId(rootBudgetWait.waitId)!
+    const test = fixture({ stepAttempt: 2, rootAttemptCount: 1, stepId: candidateId, rootWakeRow: { id: rootBudgetWait.waitId,
+      userId: "user-1", sessionId: "session-1", turnId: "turn-current", rootTaskId: "root-current", stepId: "wait-step",
+      protocolVersion: 1, status: "timed_out", errorCode: null, deadlineAt: new Date(outcome.deadlineAt),
+      targetTaskIds: outcome.targetTaskIds, matchedTaskIds: outcome.matchedTaskIds, result: outcome,
+      resolvedAt: new Date("2026-09-01T17:00:02.000Z"), suspendedAt: new Date("2026-09-01T16:59:59.000Z"), consumedAt: null,
+      waitStepRowId: "wait-step", waitStepTaskId: "root-current", waitStepAttempt: 1, waitStepOrdinal: 2,
+      waitStepStatus: "waiting_for_dependency", candidateId, candidateTaskId: "root-current", candidateAttempt: 1,
+      candidateOrdinal: 4, candidateStatus: "queued" } })
+
+    await expect(readRootTaskHistoryFence(test.client, { ...test.input, rootBudgetWait })).resolves.toMatchObject({
+      currentStartSequence: 20n, objectiveDigest: expect.any(String),
+    })
+    expect(test.queries.some(sql => sql.includes('FROM "agent_root_budget_waits" AS wait')
+      && sql.includes('FOR UPDATE OF wait, wait_step, candidate'))).toBe(true)
+  })
+
   it("locks the live ordinary Root and binds its persisted Turn objective to one canonical start", async () => {
     const test = fixture()
 
@@ -80,8 +108,8 @@ describe("root task history current fence", () => {
     const index = (part: string) => test.queries.findIndex(sql => sql.includes(part))
     expect(index('SELECT "id" FROM "agent_sessions"')).toBeLessThan(index('SELECT "id" FROM "agent_turns"'))
     expect(index('SELECT "id" FROM "agent_turns"')).toBeLessThan(index("FOR UPDATE OF task"))
-    expect(index("FOR UPDATE OF task")).toBeLessThan(index('SELECT "id" FROM "agent_steps"'))
-    expect(index('SELECT "id" FROM "agent_steps"')).toBeLessThan(index('SELECT "id", "sessionId", "turnId", "taskId", "attempt", "status"'))
+    expect(index("FOR UPDATE OF task")).toBeLessThan(index('AND "status"=\'streaming\' FOR UPDATE'))
+    expect(index('AND "status"=\'streaming\' FOR UPDATE')).toBeLessThan(index('SELECT "id", "sessionId", "userId", "rootTaskId", "status", "source", "input", "executionMode"'))
     expect(test.queries[test.queries.length - 1]).toContain("turn.started")
   })
 
@@ -163,9 +191,9 @@ describe("root task history current fence", () => {
     }
   })
 
-  it("rejects a noncanonical current streaming Step or Root status", async () => {
+  it("rejects a noncanonical current Step attempt or Root status", async () => {
     const retry = fixture({ stepAttempt: 2 })
-    await expect(readRootTaskHistoryFence(retry.client, retry.input)).rejects.toThrow("root_task_history_current_step_fenced")
+    await expect(readRootTaskHistoryFence(retry.client, retry.input)).rejects.toMatchObject({ code: "lease_lost" })
 
     const nonrunning = fixture({ rootStatus: "completed" })
     await expect(readRootTaskHistoryFence(nonrunning.client, nonrunning.input)).rejects.toThrow("root_task_history_current_root_fenced")

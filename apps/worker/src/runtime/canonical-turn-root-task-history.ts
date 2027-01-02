@@ -93,6 +93,7 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
 }>): Promise<StepContext> {
   const now = input.request.now ?? new Date(), historyRequest: DirectRootTaskHistoryLoadInput = {
     lease: input.lease, rootTaskId: input.rootTaskId, rootAttemptCount: input.rootAttemptCount, stepId: input.request.stepId, now,
+    ...(input.request.rootBudgetWait ? { rootBudgetWait: input.request.rootBudgetWait } : {}),
   }
   const certified = input.crossSessionRootTaskHistoryEnabled === true ? input.reader.certifiedObjective : undefined
   if (certified) {
@@ -108,7 +109,8 @@ export async function buildCanonicalRootTaskHistoryContext(input: Readonly<{
     const chronology = certified && await acquireRootTaskHistoryChronologyLock(client, input.lease.userId)
     const result = await withRootTaskHistorySessionAuthorization(client, {
       scope: input.scope, lease: input.lease, rootTaskId: input.rootTaskId, rootAttemptCount: input.rootAttemptCount,
-      stepId: input.request.stepId, environmentGateEnabled: input.crossSessionRootTaskHistoryEnabled === true,
+      stepId: input.request.stepId, ...(input.request.rootBudgetWait ? { rootBudgetWait: input.request.rootBudgetWait } : {}),
+      environmentGateEnabled: input.crossSessionRootTaskHistoryEnabled === true,
     }, async (transactionClient, authorization, historyReadAllowed, searchFootprintReadAllowed?: boolean) => {
       if (certified && transactionClient !== client) throw historyTransactionConflict()
       const prepared = historyReadAllowed ? await certified?.prepare(transactionClient, historyRequest) : undefined

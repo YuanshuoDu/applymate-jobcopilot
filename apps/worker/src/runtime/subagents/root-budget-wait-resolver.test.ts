@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest"
 import { planRootBudgetWaitResolution, summarizeRootBudgetWaitTrees } from "./root-budget-wait-resolver.js"
+import { TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON } from "../planning/task-graph-transition-rules.js"
 
 const wait = { id: "wait-1", rootTaskId: "root-1", sessionId: "session-1", turnId: "turn-1", deadlineAt: new Date("2026-12-07T10:00:00.000Z") }
 function task(id: string, parentTaskId: string | null, status: string, depth: number, branchId: string, completedAt: unknown,
   extra: Record<string, unknown> = {}) {
   return { id, parentTaskId, rootTaskId: wait.rootTaskId, sessionId: wait.sessionId, turnId: wait.turnId, status, role: "writer", depth,
-    storedDepth: depth + 1, branchId, cycle: false, completedAt, absoluteDeadlineAt: null, ...extra }
+    taskType: "writer", failureReason: null, storedDepth: depth + 1, branchId, cycle: false, completedAt, absoluteDeadlineAt: null, ...extra }
 }
 
 describe("root budget wait tree resolution", () => {
@@ -29,6 +30,20 @@ describe("root budget wait tree resolution", () => {
 
     expect(result.drift).toBe(true)
     expect(result.tasks.map(row => row.taskId)).toEqual(["child-1"])
+  })
+
+  it("maps only the exact terminal Scout budget reason to the safe parent-Wait code", () => {
+    const budget = summarizeRootBudgetWaitTrees(wait, ["child-1"], [
+      task("child-1", wait.rootTaskId, "failed", 0, "child-1", new Date("2026-12-07T09:00:00Z"),
+        { role: "scout", taskType: "job_discovery", failureReason: TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON }),
+    ])
+    const other = summarizeRootBudgetWaitTrees(wait, ["child-1"], [
+      task("child-1", wait.rootTaskId, "failed", 0, "child-1", new Date("2026-12-07T09:00:00Z"),
+        { role: "scout", taskType: "job_discovery", failureReason: "provider_error" }),
+    ])
+
+    expect(budget.tasks[0]).toMatchObject({ status: "failed", role: "scout", failureReason: null, failureCode: "budget_exhausted" })
+    expect(other.tasks[0]).not.toHaveProperty("failureCode")
   })
 
   it("requires durable completion timestamps to prove readiness by the deadline", () => {
@@ -87,5 +102,11 @@ describe("root budget wait tree resolution", () => {
     expect(() => summarizeRootBudgetWaitTrees(wait, ["child-1"], [
       task("child-1", wait.rootTaskId, "completed", 0, "child-1", new Date("2026-12-07T09:00:00Z"), extra),
     ])).toThrow("Root budget wait is unavailable")
+  })
+
+  it.each(["taskType", "failureReason"] as const)("fails closed when durable task %s is absent", key => {
+    const row = task("child-1", wait.rootTaskId, "failed", 0, "child-1", new Date("2026-12-07T09:00:00Z"))
+    delete (row as Record<string, unknown>)[key]
+    expect(() => summarizeRootBudgetWaitTrees(wait, ["child-1"], [row])).toThrow("Root budget wait is unavailable")
   })
 })

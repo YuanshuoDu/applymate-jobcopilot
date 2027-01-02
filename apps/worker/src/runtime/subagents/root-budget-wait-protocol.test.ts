@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest"
 import {
   MAX_DIRECT_TARGETS, ROOT_BUDGET_WAIT_PROTOCOL_V1, TIMEOUT_MS, parseRootBudgetWaitAnchor,
   parseRootBudgetWaitMatchedTaskIds, parseRootBudgetWaitOutcome, parseRootBudgetWaitSha256Digest, parseRootBudgetWaitTargetTaskIds,
+  parseRootChildPendingBudgetWaitHandoff, parseRootChildPendingBudgetWaitHandoffEvidence,
   projectRootBudgetWaitOutcome, rootBudgetWaitOutcomeDigest,
+  rootChildPendingBudgetWaitHandoff,
 } from "./root-budget-wait-protocol.js"
 
 const deadlineAt = "2026-12-07T12:00:00.000Z"
@@ -19,6 +21,55 @@ function outcome(values: Record<string, unknown> = {}) {
 }
 
 describe("Root budget wait protocol", () => {
+  it("parses only an exact versioned child-pending Root handoff for its Step", () => {
+    const handoff = rootChildPendingBudgetWaitHandoff("turn:turn-1:step:1")
+    expect(handoff).toEqual({ protocol: "agent.root-child-pending-budget-wait-handoff.v1", stepId: "turn:turn-1:step:1" })
+    expect(parseRootChildPendingBudgetWaitHandoff(handoff, "turn:turn-1:step:1")).toEqual(handoff)
+    expect(parseRootChildPendingBudgetWaitHandoff(handoff, "turn:turn-1:step:2")).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoff({ ...handoff, extra: true }, "turn:turn-1:step:1")).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoff({ ...handoff, protocol: "agent.root-child-pending-budget-wait-handoff.v0" }, "turn:turn-1:step:1")).toBeNull()
+    expect(rootChildPendingBudgetWaitHandoff("bad step id")).toBeNull()
+  })
+
+  it("requires exact rejected/completed event identity and durable sequence order", () => {
+    const stepId = "turn:turn-1:step:1"
+    const scope = { sessionId: "session-1", turnId: "turn-1", rootTaskId: "root-1" }
+    const step = { id: stepId, sessionId: scope.sessionId, turnId: scope.turnId, taskId: scope.rootTaskId, ordinal: 1, attempt: 1, status: "completed" }
+    const events = [
+      { id: "event-rejected", ...scope, type: "final.rejected", taskId: "root-1", correlationId: stepId, itemId: null,
+        idempotencyKey: `turn:${scope.turnId}:event:final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
+          blocker: "child_tasks_pending", taskId: "root-1", rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(stepId) } },
+      { id: "event-completed", ...scope, type: "step.completed", taskId: "root-1", correlationId: stepId, itemId: null,
+        idempotencyKey: `turn:${scope.turnId}:event:step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: "root-1" } },
+    ]
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, events, scope, stepId)).toBe("valid")
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [], scope, stepId)).toBe("absent")
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, events.slice(0, 1), scope, stepId)).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [...events, events[0]], scope, stepId)).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [events[1], { ...events[0], sequence: "42" }], scope, stepId)).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [...events, { ...events[0], id: "duplicate", idempotencyKey: "wrong-key" }], scope, stepId)).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, events.map(event => ({ ...event,
+      idempotencyKey: event.idempotencyKey.replace(`turn:${scope.turnId}:`, "turn:foreign-turn:") })), scope, stepId)).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [
+      { ...events[0], idempotencyKey: `turn:${scope.turnId}:event:final-rejected:${stepId}:unexpected` }, events[1],
+    ], scope, stepId)).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [
+      { ...events[0], id: "wrong-blocker", idempotencyKey: "wrong-key", payload: { code: "business_precondition_failed", blocker: "other" } },
+      ...events,
+    ], scope, stepId)).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [
+      { ...events[0], id: "wrong-blocker-marker", payload: { code: "business_precondition_failed", blocker: "other",
+        rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(stepId) } },
+      events[1],
+    ], scope, stepId)).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [events[0], { ...events[1], turnId: "foreign-turn" }], scope, stepId)).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence({ ...step, attempt: 2 }, events, scope, stepId)).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, [
+      { ...events[0], payload: { code: "business_precondition_failed", blocker: "child_tasks_pending", taskId: "root-1" } }, events[1],
+    ], scope, stepId)).toBeNull()
+    expect(parseRootChildPendingBudgetWaitHandoffEvidence(step, events, { ...scope, rootTaskId: "foreign-root" }, stepId)).toBeNull()
+  })
+
   it("freezes the v1 constants and parses both exact anchor variants", () => {
     expect(ROOT_BUDGET_WAIT_PROTOCOL_V1).toBe("agent.root-budget-wait.v1")
     expect(MAX_DIRECT_TARGETS).toBe(64)
@@ -49,6 +100,16 @@ describe("Root budget wait protocol", () => {
     expect(parseRootBudgetWaitOutcome(outcome({ tasks: [task("child-a", { pendingDescendantCount: 1 }), task("child-b")] }))).toBeNull()
   })
 
+  it("preserves the fixed budget failure code while accepting legacy v1 rows without it", () => {
+    const budget = outcome({ tasks: [task("child-a", { status: "failed", role: "scout", failureReason: "private failure",
+      failureCode: "budget_exhausted" }), task("child-b")] })
+    expect(parseRootBudgetWaitOutcome(budget)?.tasks[0]).toMatchObject({ status: "failed", role: "scout", failureCode: "budget_exhausted" })
+    expect(parseRootBudgetWaitOutcome(outcome())?.tasks[0]).not.toHaveProperty("failureCode")
+    expect(parseRootBudgetWaitOutcome({ ...budget, tasks: [task("child-a", { status: "failed", role: "analyst", failureCode: "budget_exhausted" }), task("child-b")] })).toBeNull()
+    expect(parseRootBudgetWaitOutcome({ ...budget, tasks: [task("child-a", { status: "running", role: "scout", failureCode: "budget_exhausted" }), task("child-b")] })).toBeNull()
+    expect(parseRootBudgetWaitOutcome({ ...budget, tasks: [task("child-a", { status: "failed", role: "scout", failureCode: "provider_error" }), task("child-b")] })).toBeNull()
+  })
+
   it("keeps timeout, interruption, close and scope conflict explicit", () => {
     const pending = task("child-b", { status: "running", subtreeComplete: false })
     expect(parseRootBudgetWaitOutcome(outcome({ status: "timed_out", matchedTaskIds: ["child-a"], tasks: [task("child-a"), pending] }))?.status).toBe("timed_out")
@@ -69,10 +130,12 @@ describe("Root budget wait protocol", () => {
   })
 
   it("drops persisted free text from the inert projection and exposes no tool identity", () => {
-    const persisted = outcome({ tasks: [task("child-a", { resultSummary: "api_key=SECRET_VALUE" }), task("child-b", { failureReason: "email@example.com" })] })
+    const persisted = outcome({ tasks: [task("child-a", { resultSummary: "api_key=SECRET_VALUE", status: "failed", role: "scout", failureCode: "budget_exhausted" }),
+      task("child-b", { failureReason: "email@example.com" })] })
     const projected = projectRootBudgetWaitOutcome(persisted)
     expect(projected).toMatchObject({ id: "root-budget-wait:wait-1", kind: "root_budget_wait_outcome" })
     expect(projected?.outcome.tasks.map(item => [item.resultSummary, item.failureReason])).toEqual([[null, null], [null, null]])
+    expect(projected?.outcome.tasks[0]).toHaveProperty("failureCode", "budget_exhausted")
     expect(projected).not.toHaveProperty("toolCallId")
     expect(projected).not.toHaveProperty("toolName")
   })

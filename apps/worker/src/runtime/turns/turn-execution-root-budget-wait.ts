@@ -1,12 +1,8 @@
-import type { RepositoryJsonValue } from "@jobcopilot/agent-protocol"
 import type { BudgetReservation } from "../budget.js"
-import { rootChildSharedStepBudgetEnabled } from "./turn-engine-root-step-reservations.js"
 import type { TurnExecutionOptions } from "./turn-execution-options.js"
 import type { TurnExecutionEventWriter } from "./turn-execution-events.js"
 import { TurnEngineError, type TurnEngineStep } from "./turn-engine-types.js"
 import type { RootBudgetWakeCandidate } from "./root-budget-wait-wake-store.js"
-import type { RootStepOrWaitResult } from "./root-budget-wait-step-store.js"
-import type { RootAllTerminalResultProjection } from "./turn-engine-root-terminal-result-projection.js"
 import { prepareTurnExecutionModelRequest, runTurnExecutionModelStep } from "./turn-execution-model-step.js"
 import type { ModelStepResult } from "./turn-engine-model.js"
 import type { StepContext, StepContextSnapshot } from "../context/step-context-builder.js"
@@ -18,71 +14,19 @@ import { assertExecutionAlive, resolveCommittedAgendaReceipt, retiredPriorAgenda
 import { persistTurnExecutionAgenda, type PersistedTurnExecutionAgenda } from "./turn-execution-agenda.js"
 import { digestProviderResultUnknownContext } from "./turn-provider-result-unknown-terminal.js"
 import { rootTerminalResultsProjectionDigest, type RootTerminalResultsContextInput } from "./root-budget-terminal-result-model-request.js"
-import type { RootTerminalEvaluationBindingResult, RootTerminalEvaluationStartResult } from "./root-budget-terminal-result-store.js"
+import type { RootTerminalEvaluationBindingResult } from "./root-budget-terminal-result-store.js"
 import type { PreAgendaStepResume } from "./turn-committed-agenda-resume.js"
+import { startRootBudgetLoopStep, type RootBudgetLoopStartResult, type RootTerminalEvaluationLoopStart, type StepIntent } from "./turn-execution-root-budget-start.js"
 
-export type RootTerminalEvaluationLoopStart = Readonly<{ kind: "terminal_evaluation"; step: TurnEngineStep; projection: RootAllTerminalResultProjection;
-  startedEventId: string; startedCausationId: string; remainingTurnSteps: number }>
-export type RootBudgetLoopStartResult = RootStepOrWaitResult | RootBudgetWakeCandidate
-  | Readonly<{ kind: "blocked"; errorCode: "root_budget_wait_all_terminal_evidence_unavailable" }> | RootTerminalEvaluationLoopStart
-type StepIntent = Readonly<{ stepId: string; ordinal: number; attempt: number; inputThroughSequence: bigint; consumedInputIds: readonly string[];
-  modelProfileSnapshot: RepositoryJsonValue; now: Date }>
+export { startRootBudgetLoopStep } from "./turn-execution-root-budget-start.js"
+export type { RootBudgetLoopStartResult, RootTerminalEvaluationLoopStart } from "./turn-execution-root-budget-start.js"
+
 export type RootBudgetStepSelection = Readonly<{ kind: "waiting"; step: TurnEngineStep; waitId: string }> | Readonly<{
   kind: "step"; step: TurnEngineStep; remainingTurnSteps?: number; terminalEvaluation?: RootTerminalEvaluationLoopStart; wakeCandidate?: RootBudgetWakeCandidate }>
 function safeRemainingTurnSteps(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined
 }
 function stepRemainingTurnSteps(step: TurnEngineStep): unknown { return Object.getOwnPropertyDescriptor(step, "remainingTurnSteps")?.value }
-
-/** Starts only canonical Root work; compatibility callers keep their existing store path. */
-export async function startRootBudgetLoopStep(options: TurnExecutionOptions, writer: TurnExecutionEventWriter,
-  input: StepIntent, locationRenewal = false): Promise<RootBudgetLoopStartResult | null> {
-  const owner = options.identity
-  if (!rootChildSharedStepBudgetEnabled() || owner.kind !== "turn" || owner.taskId !== owner.rootTaskId) return null
-  if (!options.store.startRootTerminalEvaluation) throw new Error("root_budget_terminal_store_unavailable")
-  let terminal: RootTerminalEvaluationStartResult
-  const terminalInput = Object.assign({ identity: owner, inputThroughSequence: input.inputThroughSequence,
-    consumedInputIds: input.consumedInputIds, modelProfileSnapshot: input.modelProfileSnapshot, now: input.now, causationId: writer.currentCausationId() },
-  locationRenewal ? { locationRenewal: true as const } : {})
-  try { terminal = await options.store.startRootTerminalEvaluation(terminalInput) }
-  catch (error: unknown) {
-    if (error instanceof Error && error.message === "root_budget_terminal_projection_unavailable") {
-      return { kind: "blocked", errorCode: "root_budget_wait_all_terminal_evidence_unavailable" }
-    }
-    throw error
-  }
-  if (terminal.kind === "started") {
-    if (!terminal.startedCausationId.trim()) throw new Error("root_budget_terminal_step_cause_invalid")
-    writer.seedCausationId(terminal.startedCausationId)
-    await replayStepStarted(writer, owner.taskId, terminal.step)
-    return { ...terminal, kind: "terminal_evaluation" }
-  }
-  if (!options.store.startRootStepOrWait) throw new Error("root_budget_wait_store_unavailable")
-  let result: RootStepOrWaitResult
-  try {
-    result = await options.store.startRootStepOrWait({ identity: owner, ...input, attempt: 1, causationId: writer.currentCausationId() })
-  } catch (error: unknown) {
-    if (error instanceof Error && error.message === "root_budget_wait_all_terminal_evidence_unavailable") {
-      return { kind: "blocked", errorCode: "root_budget_wait_all_terminal_evidence_unavailable" }
-    }
-    throw error
-  }
-  if (locationRenewal && (result.kind === "wake_candidate_required" || result.kind === "candidate_replay_required")) {
-    throw new TurnEngineError("persistence_conflict", "Objective location renewal cannot use a Root wait wake")
-  }
-  if (result.kind === "waiting") {
-    if (!result.stepStartedCausationId.trim()) throw new Error("root_budget_wait_step_cause_invalid")
-    writer.seedCausationId(result.stepStartedCausationId)
-    await replayStepStarted(writer, owner.taskId, result.step)
-    return result
-  }
-  if (result.kind !== "wake_candidate_required" && result.kind !== "candidate_replay_required") return result
-  if (!options.store.startRootBudgetWakeCandidate) throw new Error("root_budget_wait_candidate_store_unavailable")
-  const candidate = await options.store.startRootBudgetWakeCandidate({ identity: owner, waitId: result.waitId,
-    inputThroughSequence: input.inputThroughSequence, modelProfileSnapshot: input.modelProfileSnapshot })
-  if (!candidate.resumeEventId.trim() || candidate.stepStartedCausationId !== candidate.resumeEventId) throw new Error("root_budget_wait_resume_cause_invalid")
-  return candidate
-}
 
 export async function selectRootBudgetStep(options: TurnExecutionOptions, start: RootBudgetLoopStartResult | null,
   intent: StepIntent): Promise<RootBudgetStepSelection> {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { isTaskGraphBlocking, isTaskGraphTerminal, sameTaskGraphEvent, taskGraphEventAllowed, taskGraphNextStatus } from "./task-graph-transition-rules.js"
+import { isTaskGraphBlocking, isTaskGraphTerminal, sameTaskGraphEvent, taskGraphEventAllowed, taskGraphNextStatus,
+  TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON } from "./task-graph-transition-rules.js"
 import { TASK_GRAPH_CHILD_DEADLINE_FAILURE_REASON } from "../subagents/task-graph-child-deadline.js"
 import type { TaskGraphEvent } from "./task-graph.js"
 
@@ -9,6 +10,12 @@ describe("TaskGraph transition rules", () => {
   it.each(["queued", "retrying", "waiting", "waiting_for_user"] as const)("allows only the trusted deadline failure from %s", status => {
     expect(taskGraphEventAllowed(status, "task.failed", expiry)).toBe(true)
     expect(taskGraphEventAllowed(status, "task.failed", "worker error")).toBe(false)
+  })
+
+  it.each(["queued", "retrying"] as const)("allows the fixed budget-exhausted failure from %s only", status => {
+    expect(taskGraphEventAllowed(status, "task.failed", TASK_GRAPH_SHARED_STEP_BUDGET_FAILURE_REASON)).toBe(true)
+    expect(taskGraphEventAllowed(status, "task.failed", "worker error")).toBe(false)
+    expect(taskGraphEventAllowed(status, "task.failed", "Child retry exceeded a different budget.")).toBe(false)
   })
 
   it("keeps running failures and stop events on their existing rules", () => {

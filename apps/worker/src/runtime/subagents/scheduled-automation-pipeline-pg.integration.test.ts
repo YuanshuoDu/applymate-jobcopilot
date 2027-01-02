@@ -2567,7 +2567,7 @@ async function seedGraph(database: PgPool, value: Fixture, snapshot: ReturnType<
     VALUES ($1, $2, $3, NULL, NULL, $4, 0, 'orchestrator', 'root', 'running', 'Scheduled automation pipeline integration',
       '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
       '{"subagentPolicy":{"maxConcurrency":4,"maxDepth":4,"maxFanOut":4,"maxAttempts":2}}'::jsonb,
-      1, 2, 'root-lease-owner', CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP)`, [value.rootTaskId, value.sessionId, value.turnId, `/${value.rootTaskId}`])
+      1, 1, 'root-lease-owner', CURRENT_TIMESTAMP + INTERVAL '5 minutes', CURRENT_TIMESTAMP)`, [value.rootTaskId, value.sessionId, value.turnId, `/${value.rootTaskId}`])
   await database.query(`UPDATE "sub_agent_tasks" SET "rootTaskId" = $1 WHERE "id" = $1`, [value.rootTaskId])
   await database.query(`UPDATE "agent_turns" SET "rootTaskId" = $1 WHERE "id" = $2`, [value.rootTaskId, value.turnId])
   for (const node of snapshot.nodes) {

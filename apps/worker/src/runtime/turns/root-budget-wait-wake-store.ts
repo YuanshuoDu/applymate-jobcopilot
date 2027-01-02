@@ -20,7 +20,25 @@ const date = (value: unknown): Date | null => {
   return parsed && Number.isFinite(parsed.getTime()) ? parsed : null
 }
 const json = (value: unknown): string => JSON.stringify(value)
-const sameJson = (a: unknown, b: unknown): boolean => json(a) === json(b)
+function jsonObject(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  try {
+    const prototype = Object.getPrototypeOf(value)
+    return prototype === Object.prototype || prototype === null ? value as Record<string, unknown> : null
+  } catch { return null }
+}
+export function sameRootBudgetWaitJsonSnapshot(left: unknown, right: unknown): boolean {
+  if (left === right) return true
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right) && left.length === right.length
+      && left.every((value, index) => sameRootBudgetWaitJsonSnapshot(value, right[index]))
+  }
+  const leftObject = jsonObject(left), rightObject = jsonObject(right)
+  if (!leftObject || !rightObject) return false
+  const keys = Object.keys(leftObject), rightKeys = Object.keys(rightObject)
+  return keys.length === rightKeys.length && keys.every(key => Object.hasOwn(rightObject, key)
+    && sameRootBudgetWaitJsonSnapshot(leftObject[key], rightObject[key]))
+}
 function fail(code: string): never { throw new Error(code) }
 
 export type RootBudgetWakeCandidateInput = Readonly<{
@@ -65,7 +83,7 @@ function candidateStep(row: Row, waitStepOrdinal: number, candidateId: string, o
   const ordinal = Number(row.ordinal)
   if (row.id !== candidateId || row.taskId !== owner.rootTaskId || Number(row.attempt) !== 1 || !Number.isSafeInteger(ordinal)
     || ordinal <= waitStepOrdinal || !["queued", "streaming", "waiting_for_tool", "waiting_for_approval", "waiting_for_user", "waiting_for_dependency", "completed", "failed", "interrupted"].includes(String(row.status))
-    || !sameJson(row.modelProfileSnapshot, modelProfileSnapshot)) fail("root_budget_wait_candidate_identity_invalid")
+    || !sameRootBudgetWaitJsonSnapshot(row.modelProfileSnapshot, modelProfileSnapshot)) fail("root_budget_wait_candidate_identity_invalid")
   return { id: candidateId, ordinal }
 }
 

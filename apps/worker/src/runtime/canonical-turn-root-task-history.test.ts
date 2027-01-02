@@ -14,6 +14,7 @@ import { rootTaskHistoryFootprintOrigin } from "./context/root-task-history-foot
 import { EXPLICIT_OBJECTIVE_HISTORY_ORIGIN } from "./context/root-task-history-origin.js"
 import { ROOT_TASK_HISTORY_CERTIFIED_READER_VERSION } from "./context/root-task-history-certified-candidates.js"
 import type { AuthorizedRootTaskHistoryWork } from "./context/root-task-history-session-memory.js"
+import { rootBudgetWaitContextInputFromOutcome, type RootBudgetWaitContextInput } from "./subagents/root-budget-wait-model-request.js"
 
 vi.mock("./context/root-task-history-fence.js", async importOriginal => ({
   ...await importOriginal<typeof import("./context/root-task-history-fence.js")>(),
@@ -211,9 +212,9 @@ function certifiedReplayFixture(explicit = true) {
         })) }
     },
   }
-  return { events, outboxes, state, load, footprints, build: () => buildCanonicalRootTaskHistoryContext({
+  return { events, outboxes, state, load, footprints, build: (rootBudgetWait?: RootBudgetWaitContextInput) => buildCanonicalRootTaskHistoryContext({
     ...request, pool, scope: { userId }, reader, base, snapshot, turnInput, crossSessionRootTaskHistoryEnabled: true,
-    request: { scope: { userId }, sessionId, turnId, stepId, snapshot, mode: "rebuild" },
+    request: { scope: { userId }, sessionId, turnId, stepId, snapshot, mode: "rebuild", ...(rootBudgetWait ? { rootBudgetWait } : {}) },
   }) }
 }
 
@@ -224,6 +225,20 @@ function projectedHistory(context: StepContext) {
 }
 
 describe("canonical certified Objective replay projection", () => {
+  it("forwards the exact Root Wait proof to the locked Root history fence", async () => {
+    const f = certifiedReplayFixture()
+    const rootBudgetWait = rootBudgetWaitContextInputFromOutcome({ protocol: "agent.root-budget-wait.v1", waitId: "wait-a",
+      status: "timed_out", errorCode: null, deadlineAt: "2026-09-01T17:00:00.000Z", targetTaskIds: ["child-a"],
+      matchedTaskIds: [], tasks: [{ taskId: "child-a", status: "running", role: "scout", subtreeComplete: false,
+        pendingDescendantCount: 0, resultSummary: null, failureReason: null }] })!
+
+    await f.build(rootBudgetWait)
+
+    expect(readRootTaskHistoryFence).toHaveBeenCalledWith(f.state.last, expect.objectContaining({
+      rootBudgetWait, stepId: request.stepId, rootTaskId: request.rootTaskId,
+    }))
+  })
+
   it("uses only the individually revalidated outcome on a fresh checkout while preserving both stored snapshots", async () => {
     const f = certifiedReplayFixture()
     const captured = await f.build(), captureClient = f.state.last

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { Type } from "@sinclair/typebox"
 import type pg from "pg"
 import type { HarnessModelRequest } from "@jobcopilot/agent-model"
 import type { TurnExecutionOwnerFence } from "../execution-owner.js"
@@ -121,6 +122,30 @@ describe("root budget wake candidate binding store", () => {
     expect(db.operations).toEqual(["binding", "wait-consumed", "wait-step-completed", "candidate-streaming"])
   })
 
+  it("preserves JSON-visible TypeBox tool schemas while dropping only TypeBox metadata", async () => {
+    setup()
+    const tool = { name: "schema-tool", version: "1", capabilities: ["read"],
+      inputSchema: Type.Object({ required: Type.String(), optional: Type.Optional(Type.String()),
+        readonly: Type.Readonly(Type.Number()) }, { additionalProperties: false }),
+      outputSchema: Type.Object({ ok: Type.Boolean() }, { additionalProperties: false }) }
+    const request = { ...makeRequest(), tools: [tool] } as unknown as HarnessModelRequest
+    const expectedJson = JSON.stringify(request.tools)
+    const pending = bind(request)
+    ;(tool.inputSchema.properties.required as { type: string }).type = "integer"
+
+    const result = await pending
+    const frozenTool = result.preparedRequest.tools[0] as typeof tool
+    expect(JSON.parse(JSON.stringify(result.preparedRequest.tools))).toEqual(JSON.parse(expectedJson))
+    expect(frozenTool.inputSchema.properties.required.type).toBe("string")
+    expect(Reflect.ownKeys(frozenTool.inputSchema)).not.toContain(Symbol.for("TypeBox.Kind"))
+    expect(Reflect.ownKeys(frozenTool.inputSchema.properties.required)).not.toContain(Symbol.for("TypeBox.Kind"))
+    expect(Object.isFrozen(frozenTool.inputSchema.properties.optional)).toBe(true)
+    expect(Reflect.ownKeys(frozenTool.inputSchema.properties.optional)).not.toContain(Symbol.for("TypeBox.Kind"))
+    expect(Reflect.ownKeys(frozenTool.inputSchema.properties.optional)).not.toContain(Symbol.for("TypeBox.Optional"))
+    expect(Reflect.ownKeys(frozenTool.inputSchema.properties.readonly)).not.toContain(Symbol.for("TypeBox.Readonly"))
+    expect(Object.isFrozen(frozenTool.outputSchema.properties.ok)).toBe(true)
+  })
+
   it("uses the frozen request when the caller mutates nested messages, tools, and provider across an await", async () => {
     const { db, transaction } = setup(), request = makeRequest(), originalDigest = rootBudgetWaitModelRequestDigest(request)!
     let release!: () => void
@@ -176,6 +201,19 @@ describe("root budget wake candidate binding store", () => {
     const content = toJsonRequest.messages[0]!.content[0] as unknown as Record<string, unknown>
     Object.defineProperty(content, "toJSON", { enumerable: true, value: () => "changed" })
     await expect(bind(toJsonRequest)).rejects.toThrow("root_budget_wait_request_snapshot_invalid")
+    expect(mocks.withTransaction).not.toHaveBeenCalled()
+  })
+
+  it("rejects unrelated symbols and malformed TypeBox metadata in tool definitions", async () => {
+    const unrelatedTool = { name: "lookup", inputSchema: { type: "object" } }
+    Object.defineProperty(unrelatedTool, Symbol.for("private-tool-metadata"), { enumerable: true, value: "private" })
+    await expect(bind({ ...makeRequest(), tools: [unrelatedTool] } as unknown as HarnessModelRequest))
+      .rejects.toThrow("root_budget_wait_request_snapshot_invalid")
+
+    const malformedSchema = { type: "string" }
+    Object.defineProperty(malformedSchema, Symbol.for("TypeBox.Optional"), { enumerable: true, value: true })
+    await expect(bind({ ...makeRequest(), tools: [{ name: "lookup", inputSchema: malformedSchema }] } as unknown as HarnessModelRequest))
+      .rejects.toThrow("root_budget_wait_request_snapshot_invalid")
     expect(mocks.withTransaction).not.toHaveBeenCalled()
   })
 

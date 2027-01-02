@@ -88,11 +88,25 @@ describe("parent finish with descendants", () => {
   })
 
   it("keeps stale lease loss distinct from a valid descendant wait", async () => {
-    const stale = { ...liveTask, leaseOwner: "new-owner" }
+    vi.stubEnv("AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED", "true")
+    const stale = { ...liveTask, leaseOwner: "new-owner", allowedActions: ["jobs.search"] }
     const db = fakePool([stale])
 
-    await expect(finishSubagentTask(db.pool, input())).resolves.toBeNull()
-    expect(mocks.hasActiveSubagentDescendants).not.toHaveBeenCalled()
+    try {
+      await expect(finishSubagentTask(db.pool, input())).resolves.toBeNull()
+      expect(mocks.hasActiveSubagentDescendants).not.toHaveBeenCalled()
+      expect(db.calls.some(([sql]) => sql.includes('"agent_child_step_reservations"'))).toBe(false)
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it("does not release an expired Scout lease reservation for a late finish", async () => {
+    vi.stubEnv("AGENT_ROOT_CHILD_SHARED_STEP_BUDGET_ENABLED", "true")
+    const db = fakePool([])
+    try {
+      await expect(finishSubagentTask(db.pool, input())).resolves.toBeNull()
+      expect(db.calls.some(([sql]) => sql.includes('"agent_child_step_reservations"'))).toBe(false)
+      expect(db.calls.some(([sql]) => sql.startsWith('UPDATE "sub_agent_tasks"'))).toBe(false)
+    } finally { vi.unstubAllEnvs() }
   })
 
   it("uses a registered durable wait before the generic TaskGraph finish receipt", async () => {

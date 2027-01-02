@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { RootBudgetWaitTaskRow } from "../subagents/root-budget-wait-consumer-tree.js"
+import { rootChildPendingBudgetWaitHandoff } from "../subagents/root-budget-wait-protocol.js"
 
 const mocks = vi.hoisted(() => ({
   assertWork: vi.fn(async () => undefined),
   expireChild: vi.fn(),
   readTree: vi.fn(),
+  handoffStep: vi.fn(), handoffEvents: vi.fn(),
   validateAnchor: vi.fn(async () => true),
   enforceBudget: vi.fn(async () => 2),
   enforceReservedBudget: vi.fn(async () => 1),
@@ -64,6 +66,10 @@ function fixture(tree: readonly RootBudgetWaitTaskRow[], existingWait?: Record<s
         : sql.includes("FROM \"sub_agent_tasks\" WHERE") ? [{ id: owner.rootTaskId }]
         : sql.includes("SELECT clock_timestamp()") ? [{ now }]
         : sql.includes('FROM "agent_root_budget_waits" AS wait') ? existingWait ? [existingWait] : []
+        : sql.includes('FROM "agent_steps"') && sql.includes('"ordinal" = $4') ? mocks.handoffStep().map((row: Record<string, unknown>) =>
+          ({ sessionId: owner.sessionId, turnId: owner.turnId, ordinal: 3, ...row }))
+        : sql.includes('FROM "agent_events" WHERE') ? mocks.handoffEvents().map((row: Record<string, unknown>, index: number) =>
+          ({ id: `event-${index}`, sessionId: owner.sessionId, turnId: owner.turnId, ...row }))
         : sql.includes('FROM "agent_steps" WHERE "id" = $1') ? []
         : sql.includes('SELECT COALESCE(MAX("ordinal")') ? [{ ordinal: maxOrdinal }]
         : sql.includes('SELECT "id", "absoluteDeadlineAt"') ? tree.map(row => ({ id: row.id, absoluteDeadlineAt: (row as Record<string, unknown>).absoluteDeadlineAt ?? null }))
@@ -99,6 +105,8 @@ describe("root budget wait Step creation", () => {
     mocks.enforceBudget.mockResolvedValue(2)
     mocks.enforceReservedBudget.mockResolvedValue(1)
     mocks.readTree.mockImplementation(async () => [])
+    mocks.handoffStep.mockReturnValue([])
+    mocks.handoffEvents.mockReturnValue([])
     mocks.assertCause.mockResolvedValue(undefined)
     mocks.readStartedCause.mockResolvedValue({ eventId: "persisted-started-event", causationId: "persisted-cause" })
     mocks.candidateReplay.mockResolvedValue(null)
@@ -207,6 +215,91 @@ describe("root budget wait Step creation", () => {
     expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_root_budget_waits"'))).toBe(false)
     expect(mocks.appendEvents).not.toHaveBeenCalled()
     expect(mocks.enforceBudget).not.toHaveBeenCalled()
+  })
+
+  it("creates a Wait only from the exact completed child-pending handoff at full budget", async () => {
+    const stepId = "turn:turn-1:step:3"
+    const db = fixture([task("child-1")])
+    mocks.readTree.mockResolvedValue([task("child-1")])
+    mocks.handoffStep.mockReturnValue([{ id: stepId, taskId: owner.rootTaskId, attempt: 1, status: "completed" }])
+    mocks.handoffEvents.mockReturnValue([
+      { id: "rejected", type: "final.rejected", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
+        idempotencyKey: `turn:${owner.turnId}:event:final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
+          blocker: "child_tasks_pending", taskId: owner.rootTaskId, rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(stepId) } },
+      { id: "completed", type: "step.completed", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
+        idempotencyKey: `turn:${owner.turnId}:event:step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
+    ])
+
+    await expect(startRootStepOrWait(db.pool as never, input())).resolves.toMatchObject({ kind: "waiting", step: { ordinal: 4 } })
+    expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_root_budget_waits"'))).toBe(true)
+    expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_steps"') && call.sql.includes("'streaming'"))).toBe(false)
+    expect(mocks.enforceReservedBudget).toHaveBeenCalledWith(expect.anything(), owner, { kind: "wait" })
+  })
+
+  it("fails closed after restart when the rejection exists but its completed-Step receipt is missing", async () => {
+    const stepId = "turn:turn-1:step:3"
+    const db = fixture([task("child-1")])
+    mocks.readTree.mockResolvedValue([task("child-1")])
+    mocks.handoffStep.mockReturnValue([{ id: stepId, taskId: owner.rootTaskId, attempt: 1, status: "completed" }])
+    mocks.handoffEvents.mockReturnValue([{
+      id: "rejected", type: "final.rejected", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
+      idempotencyKey: `turn:${owner.turnId}:event:final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
+        blocker: "child_tasks_pending", taskId: owner.rootTaskId, rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(stepId) },
+    }])
+
+    await expect(startRootStepOrWait(db.pool as never, input())).rejects.toThrow("root_budget_wait_handoff_lifecycle_invalid")
+    expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_steps"'))).toBe(false)
+    expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_root_budget_waits"'))).toBe(false)
+    expect(mocks.enforceBudget).not.toHaveBeenCalled()
+    expect(mocks.enforceReservedBudget).not.toHaveBeenCalled()
+    expect(mocks.appendEvents).not.toHaveBeenCalled()
+  })
+
+  it("keeps child-pending feedback on the original failure when capacity remains or event proof is invalid", async () => {
+    const stepId = "turn:turn-1:step:3"
+    const db = fixture([task("child-1")])
+    mocks.readTree.mockResolvedValue([task("child-1")])
+    mocks.handoffStep.mockReturnValue([{ id: stepId, taskId: owner.rootTaskId, attempt: 1, status: "completed" }])
+    mocks.handoffEvents.mockReturnValue([
+      { id: "rejected", type: "final.rejected", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
+        idempotencyKey: `turn:${owner.turnId}:event:final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
+          blocker: "child_tasks_pending", taskId: owner.rootTaskId, rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(stepId) } },
+      { id: "completed", type: "step.completed", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
+        idempotencyKey: `turn:${owner.turnId}:event:step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
+    ])
+    mocks.readReservations.mockResolvedValue({ rootRemaining: 3, rootContinuations: 2, continuationAnchor: anchor })
+
+    await expect(startRootStepOrWait(db.pool as never, input())).rejects.toThrow("root_budget_wait_child_pending")
+    expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_steps"'))).toBe(false)
+    expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_root_budget_waits"'))).toBe(false)
+
+    mocks.handoffEvents.mockReturnValue([
+      { id: "rejected", type: "final.rejected", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
+        idempotencyKey: `turn:${owner.turnId}:event:final-rejected:${stepId}`, sequence: "41", payload: { code: "business_precondition_failed",
+          blocker: "child_tasks_pending", taskId: owner.rootTaskId, rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(stepId) } },
+      { id: "completed", type: "step.completed", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
+        idempotencyKey: `turn:${owner.turnId}:event:step-completed:${stepId}`, sequence: "40", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
+    ])
+    await expect(startRootStepOrWait(db.pool as never, input())).rejects.toThrow("root_budget_wait_handoff_lifecycle_invalid")
+  })
+
+  it("requests one terminal probe when children finish between the terminal probe and Wait transaction", async () => {
+    const stepId = "turn:turn-1:step:3"
+    const db = fixture([])
+    mocks.handoffStep.mockReturnValue([{ id: stepId, taskId: owner.rootTaskId, attempt: 1, status: "completed" }])
+    mocks.handoffEvents.mockReturnValue([
+      { id: "rejected", type: "final.rejected", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
+        idempotencyKey: `turn:${owner.turnId}:event:final-rejected:${stepId}`, sequence: "40", payload: { code: "business_precondition_failed",
+          blocker: "child_tasks_pending", taskId: owner.rootTaskId, rootBudgetWaitHandoff: rootChildPendingBudgetWaitHandoff(stepId) } },
+      { id: "completed", type: "step.completed", taskId: owner.rootTaskId, correlationId: stepId, itemId: null,
+        idempotencyKey: `turn:${owner.turnId}:event:step-completed:${stepId}`, sequence: "41", payload: { stepId, status: "completed", taskId: owner.rootTaskId } },
+    ])
+    mocks.readReservations.mockResolvedValue({ rootRemaining: 2, rootContinuations: 2, continuationAnchor: anchor })
+
+    await expect(startRootStepOrWait(db.pool as never, input())).resolves.toEqual({ kind: "terminal_recheck_required" })
+    expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_steps"'))).toBe(false)
+    expect(db.calls.some(call => call.sql.includes('INSERT INTO "agent_root_budget_waits"'))).toBe(false)
+    expect(mocks.appendEvents).not.toHaveBeenCalled()
   })
   it("rejects the 65th live direct subtree before writing any Step, Wait, or event", async () => {
     const tree = Array.from({ length: 65 }, (_, index) => task(`child-${String(index).padStart(2, "0")}`))

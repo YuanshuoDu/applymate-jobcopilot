@@ -11,10 +11,37 @@ type Owner = Readonly<{ userId: string; sessionId: string; turnId: string; rootT
 type Anchor = NonNullable<RootStepReservations["continuationAnchor"]>
 type Phase = "none" | "wait_and_wake" | "wait_pending" | "wake_pending" | "wake_candidate"
   | "stopped" | "all_terminal_evaluation" | "all_terminal_consumed"
+type ContinuationLedgerStage = "wait_rows_entered" | "wait_rows_returned" | "wait_shape_validated" | "wait_anchor_entered"
+  | "wait_anchor_returned" | "wait_anchor_validated" | "candidate_rows_entered" | "candidate_rows_returned"
+  | "binding_rows_entered" | "binding_rows_returned" | "candidate_identity_validated" | "binding_consumption_validated"
+  | "exact_binding_entered" | "exact_binding_returned" | "candidate_unbound_wait_pending" | "candidate_unbound_streaming"
+  | "candidate_unbound_waiting_for_tool" | "candidate_unbound_waiting_for_approval" | "candidate_unbound_waiting_for_user"
+  | "candidate_unbound_waiting_for_dependency" | "candidate_unbound_completed" | "candidate_unbound_failed"
+  | "candidate_unbound_interrupted" | "candidate_unbound_other" | "candidate_accepted"
 type Input = Readonly<{ owner: Owner; anchor?: Anchor; activeTaskRows: number; totalTaskRows: number }>
 export type RootContinuationLedger = Readonly<{ remaining: number; phase: Phase; waitId?: string; stepId?: string;
   terminalResults?: RootAllTerminalResultProjection }>
 type Row = Record<string, unknown>
+
+function reportContinuationLedgerStage(stage: ContinuationLedgerStage): void {
+  if (process.env.AGENT_ROOT_BUDGET_WAIT_RESUME_TEST_DIAGNOSTICS !== "1") return
+  try { process.stderr.write(`ROOT_CONTINUATION_LEDGER_STAGE ${stage}\n`) } catch { /* Diagnostics cannot affect ledger behavior. */ }
+}
+
+function unboundCandidateFailureStage(waitStatus: unknown, candidateStatus: unknown): ContinuationLedgerStage {
+  if (waitStatus === "waiting") return "candidate_unbound_wait_pending"
+  switch (candidateStatus) {
+    case "streaming": return "candidate_unbound_streaming"
+    case "waiting_for_tool": return "candidate_unbound_waiting_for_tool"
+    case "waiting_for_approval": return "candidate_unbound_waiting_for_approval"
+    case "waiting_for_user": return "candidate_unbound_waiting_for_user"
+    case "waiting_for_dependency": return "candidate_unbound_waiting_for_dependency"
+    case "completed": return "candidate_unbound_completed"
+    case "failed": return "candidate_unbound_failed"
+    case "interrupted": return "candidate_unbound_interrupted"
+    default: return "candidate_unbound_other"
+  }
+}
 
 function invalid(): never { throw new Error("root_step_budget_history_invalid") }
 function exactAnchor(row: Row, anchor: Anchor): boolean {
@@ -72,6 +99,7 @@ export async function readRootContinuationLedger(client: QueryClient, input: Inp
   if (!Number.isSafeInteger(input.activeTaskRows) || input.activeTaskRows < 0 || !Number.isSafeInteger(input.totalTaskRows)
     || input.totalTaskRows < input.activeTaskRows) return invalid()
   const { owner, anchor } = input
+  reportContinuationLedgerStage("wait_rows_entered")
   const rows = await client.query<Row>(`SELECT wait.*, step."id" AS "waitStepId", step."taskId" AS "waitStepTaskId",
       step."attempt" AS "waitStepAttempt", step."ordinal" AS "waitStepOrdinal", step."status" AS "waitStepStatus"
     FROM "agent_root_budget_waits" AS wait JOIN "agent_steps" AS step ON step."id" = wait."stepId"
@@ -81,6 +109,7 @@ export async function readRootContinuationLedger(client: QueryClient, input: Inp
         AND wait."anchorStepId" = $7 AND wait."anchorStepOrdinal" = $8 AND wait."anchorRevision" IS NOT DISTINCT FROM $9))
     ORDER BY wait."createdAt", wait."id"`, [owner.userId, owner.sessionId, owner.turnId, owner.rootTaskId,
     anchor.kind, anchor.receiptEventId, anchor.stepId, anchor.stepOrdinal, anchor.revision])
+  reportContinuationLedgerStage("wait_rows_returned")
   if (rows.rows.length > 1) return invalid()
   const row = rows.rows[0]
   if (!row) {
@@ -92,19 +121,29 @@ export async function readRootContinuationLedger(client: QueryClient, input: Inp
   const waitOrdinal = safeOrdinal(row.waitStepOrdinal), candidateId = usableId(row.id) ? rootBudgetWaitCandidateStepId(row.id) : null
   if (row.protocolVersion !== 1 || !usableId(row.id) || row.idempotencyKey !== row.id || !targetIds || !candidateId
     || row.stepId !== row.waitStepId || row.waitStepTaskId !== owner.rootTaskId || Number(row.waitStepAttempt) !== 1
-    || waitOrdinal === null || waitOrdinal <= anchor.stepOrdinal || !await validateRootBudgetWaitAnchor(client, wait)) return invalid()
+    || waitOrdinal === null || waitOrdinal <= anchor.stepOrdinal) return invalid()
+  reportContinuationLedgerStage("wait_shape_validated")
+  reportContinuationLedgerStage("wait_anchor_entered")
+  const anchorValid = await validateRootBudgetWaitAnchor(client, wait)
+  reportContinuationLedgerStage("wait_anchor_returned")
+  if (!anchorValid) return invalid()
+  reportContinuationLedgerStage("wait_anchor_validated")
   if (row.status !== "waiting") outcomeFromRootBudgetWaitRow(wait)
   if (row.status === "interrupted" || row.status === "closed") {
     if (row.consumedAt != null) return invalid()
     return { remaining: 0, phase: "stopped", waitId: String(row.id) }
   }
   if (!["waiting", "ready", "timed_out", "scope_conflict"].includes(String(row.status))) return invalid()
+  reportContinuationLedgerStage("candidate_rows_entered")
   const candidateRows = await client.query<Row>(`SELECT "id", "taskId", "attempt", "ordinal", "status" FROM "agent_steps"
     WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3`, [candidateId, owner.sessionId, owner.turnId])
+  reportContinuationLedgerStage("candidate_rows_returned")
   if (candidateRows.rows.length > 1) return invalid()
+  reportContinuationLedgerStage("binding_rows_entered")
   const bindingRows = await client.query<Row>(`SELECT "waitId" FROM "agent_root_budget_wait_bindings"
     WHERE "waitId" = $1 AND "userId" = $2 AND "sessionId" = $3 AND "turnId" = $4 AND "rootTaskId" = $5`,
   [row.id, owner.userId, owner.sessionId, owner.turnId, owner.rootTaskId])
+  reportContinuationLedgerStage("binding_rows_returned")
   if (bindingRows.rows.length > 1) return invalid()
   const candidate = candidateRows.rows[0]
   if (!candidate) {
@@ -114,9 +153,19 @@ export async function readRootContinuationLedger(client: QueryClient, input: Inp
   }
   const ordinal = safeOrdinal(candidate.ordinal), bound = bindingRows.rows.length === 1
   if (candidate.id !== candidateId || candidate.taskId !== owner.rootTaskId || Number(candidate.attempt) !== 1 || ordinal === null
-    || ordinal <= waitOrdinal || bound !== (row.consumedAt != null)) return invalid()
+    || ordinal <= waitOrdinal) return invalid()
+  reportContinuationLedgerStage("candidate_identity_validated")
+  if (bound !== (row.consumedAt != null)) return invalid()
+  reportContinuationLedgerStage("binding_consumption_validated")
   if (bound) {
-    if (!await hasExactRootBudgetWaitBinding(client, wait)) return invalid()
-  } else if (row.status === "waiting" || candidate.status !== "queued") return invalid()
+    reportContinuationLedgerStage("exact_binding_entered")
+    const bindingValid = await hasExactRootBudgetWaitBinding(client, wait)
+    reportContinuationLedgerStage("exact_binding_returned")
+    if (!bindingValid) return invalid()
+  } else if (row.status === "waiting" || candidate.status !== "queued") {
+    reportContinuationLedgerStage(unboundCandidateFailureStage(row.status, candidate.status))
+    return invalid()
+  }
+  reportContinuationLedgerStage("candidate_accepted")
   return { remaining: 0, phase: "wake_candidate", waitId: String(row.id), stepId: candidateId }
 }

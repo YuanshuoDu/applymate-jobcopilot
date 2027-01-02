@@ -53,6 +53,7 @@ import {
 import { taskGraphItemId } from "./subagents/task-graph-receipt-keys.js"
 import { ROOT_TASK_HISTORY_CERTIFIED_READER_VERSION } from "./context/root-task-history-certified-candidates.js"
 import { ROOT_TASK_HISTORY_SEARCH_FOOTPRINT_OBSERVATION_ID, type RootTaskHistorySearchFootprintContext } from "./context/root-task-history-search-footprint-context.js"
+import { rootBudgetWaitContextInputFromOutcome } from "./subagents/root-budget-wait-model-request.js"
 
 type RootHistoryAuthorizedWork = (client: pg.PoolClient, authorization: RootTaskHistorySessionAuthorization,
   historyReadAllowed: boolean, searchFootprintReadAllowed?: boolean) => Promise<unknown>
@@ -514,6 +515,10 @@ describe("canonical Turn context builder", () => {
   })
 
   it("adds the frozen Persona projection ephemerally to ordinary planning context after the base build", async () => {
+    const rootBudgetWait = rootBudgetWaitContextInputFromOutcome({ protocol: "agent.root-budget-wait.v1", waitId: "wait-a",
+      status: "timed_out", errorCode: null, deadlineAt: "2026-09-01T17:00:00.000Z", targetTaskIds: ["child-a"],
+      matchedTaskIds: [], tasks: [{ taskId: "child-a", status: "running", role: "scout", subtreeComplete: false,
+        pendingDescendantCount: 0, resultSummary: null, failureReason: null }] })!
     const projection = { schemaVersion: "applymate.discovery-persona-projection.v1" as const, purpose: "discovery" as const,
       facts: [{ factId: "persona-fact-1", key: "preferred_location", label: "Preferred location", category: "preferences",
         source: "manual", value: "PRIVATE_EPHEMERAL_FACT_SENTINEL", normalizedValue: "private_ephemeral_fact_sentinel", updatedAt: "2026-10-24T12:00:00.000Z" }] }
@@ -534,10 +539,11 @@ describe("canonical Turn context builder", () => {
       planningEnabled: true, selectedJobMode: false, discoveryPersonaMemoryEnabled: true,
       rootTaskHistoryDirectReader: { load: async () => [] }, currentRootBudgetReader: async () => unavailableBudget,
     })
-    const context = await builder.build({ scope, sessionId: lease.sessionId, turnId: lease.turnId, stepId: "step-memory", snapshot: genericSnapshot })
+    const context = await builder.build({ scope, sessionId: lease.sessionId, turnId: lease.turnId, stepId: "step-memory",
+      snapshot: genericSnapshot, rootBudgetWait })
 
     expect(discoveryPersona.load).toHaveBeenCalledWith(expect.anything(), {
-      scope, lease, rootTaskId: "root-a", rootAttemptCount: 4, stepId: "step-memory",
+      scope, lease, rootTaskId: "root-a", rootAttemptCount: 4, stepId: "step-memory", rootBudgetWait,
     })
     expect(JSON.stringify(baseSnapshot)).not.toContain("PRIVATE_EPHEMERAL_FACT_SENTINEL")
     expect(JSON.stringify(baseSnapshot)).not.toContain("persona-fact-1")
@@ -558,6 +564,10 @@ describe("canonical Turn context builder", () => {
   })
 
   it("adds objective-planning facts only to ephemeral StepContext, never to its input snapshot", async () => {
+    const rootBudgetWait = rootBudgetWaitContextInputFromOutcome({ protocol: "agent.root-budget-wait.v1", waitId: "wait-a",
+      status: "timed_out", errorCode: null, deadlineAt: "2026-09-01T17:00:00.000Z", targetTaskIds: ["child-a"],
+      matchedTaskIds: [], tasks: [{ taskId: "child-a", status: "running", role: "scout", subtreeComplete: false,
+        pendingDescendantCount: 0, resultSummary: null, failureReason: null }] })!
     let baseSnapshot: StepContextRequest["snapshot"] | undefined
     const snapshot: StepContextRequest["snapshot"] = { system: [], profile: [], steerHistory: [], businessRefs: [], toolObservations: [] }
     const baseBuilder = { build: vi.fn(async (request: StepContextRequest): Promise<StepContext> => {
@@ -575,10 +585,11 @@ describe("canonical Turn context builder", () => {
       rootTaskHistoryDirectReader: { load: async () => [] }, currentRootBudgetReader: async () => unavailableBudget,
     })
 
-    const context = await builder.build({ scope, sessionId: lease.sessionId, turnId: lease.turnId, stepId: "objective-step", snapshot })
+    const context = await builder.build({ scope, sessionId: lease.sessionId, turnId: lease.turnId, stepId: "objective-step",
+      snapshot, rootBudgetWait })
 
     expect(objectivePersona.load).toHaveBeenCalledWith(expect.anything(), { scope, lease, rootTaskId: "root-objective",
-      rootAttemptCount: 2, stepId: "objective-step" })
+      rootAttemptCount: 2, stepId: "objective-step", rootBudgetWait })
     expect(JSON.stringify(baseSnapshot)).not.toContain("PRIVATE_OBJECTIVE_STEP_CONTEXT_SENTINEL")
     expect(JSON.stringify(snapshot)).not.toContain("PRIVATE_OBJECTIVE_STEP_CONTEXT_SENTINEL")
     const objectiveBlocks = objectivePlanningPersonaContextBlocks({ schemaVersion: "applymate.objective-planning-persona-projection.v1",

@@ -128,6 +128,7 @@ model User {
   agentRootUsageReservations  AgentRootUsageReservation[]
   agentRootBudgetWaits        AgentRootBudgetWait[]
   agentRootBudgetWaitBindings AgentRootBudgetWaitBinding[]
+  agentChildStepReservations  AgentChildStepReservation[]
   harnessMetricEvents         HarnessMetricEvent[]         @relation("HarnessMetricEventUser")
   usageEvents                 UsageEvent[]                 @relation("UsageEventUser")
   jobApiUsageEvents           JobApiUsageEvent[]           @relation("JobApiUsageUser")
@@ -1971,6 +1972,7 @@ model AgentSession {
   rootUsageReservations AgentRootUsageReservation[]
   rootBudgetWaits       AgentRootBudgetWait[]
   rootBudgetWaitBindings AgentRootBudgetWaitBinding[]
+  childStepReservations AgentChildStepReservation[]
   nativeSemanticRejections AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionSession")
   mailboxHydrationCheckpoints AgentMailboxHydrationCheckpoint[]
   execution          AgentExecution?
@@ -2042,6 +2044,7 @@ model AgentTurn {
   rootUsageReservations AgentRootUsageReservation[] @relation("AgentRootUsageReservationTurn")
   rootBudgetWaits AgentRootBudgetWait[] @relation("AgentRootBudgetWaitTurn")
   rootBudgetWaitBindings AgentRootBudgetWaitBinding[] @relation("AgentRootBudgetWaitBindingTurn")
+  childStepReservations AgentChildStepReservation[] @relation("AgentChildStepReservationTurn")
   mailboxHydrationCheckpoints AgentMailboxHydrationCheckpoint[]
   nativeSemanticRejections AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionTurn")
 
@@ -2105,6 +2108,7 @@ model AgentStep {
   rootBudgetWaits AgentRootBudgetWait[] @relation("AgentRootBudgetWaitStep")
   rootBudgetWaitAnchors AgentRootBudgetWait[] @relation("AgentRootBudgetWaitAnchorStep")
   rootBudgetWaitBindings AgentRootBudgetWaitBinding[] @relation("AgentRootBudgetWaitBindingStep")
+  childStepReservations AgentChildStepReservation[] @relation("AgentChildStepReservationPlanStep")
   mailboxHydrationCheckpoints AgentMailboxHydrationCheckpoint[]
   nativeSemanticRejections AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionStep")
 
@@ -2240,6 +2244,7 @@ model AgentEvent {
   session AgentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
   turn    AgentTurn    @relation(fields: [turnId], references: [id], onDelete: Cascade)
   item    AgentItem?   @relation(fields: [itemId], references: [id], onDelete: SetNull)
+  childStepReservations AgentChildStepReservation[] @relation("AgentChildStepReservationReceipt")
 
   @@unique([sessionId, sequence])
   @@unique([sessionId, idempotencyKey])
@@ -2326,6 +2331,8 @@ model SubAgentTask {
   rootBudgetWaitBindingsAsRoot AgentRootBudgetWaitBinding[] @relation("AgentRootBudgetWaitBindingRootTask")
   nativeSemanticRejectionsAsRoot AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionRootTask")
   nativeSemanticRejectionsAsControl AgentNativeSemanticRejection[] @relation("AgentNativeSemanticRejectionControlTask")
+  childStepReservationsAsRoot AgentChildStepReservation[] @relation("AgentChildStepReservationRootTask")
+  childStepReservationsAsTask AgentChildStepReservation[] @relation("AgentChildStepReservationTask")
 
   @@index([sessionId, status])
   @@index([status, nextAttemptAt, updatedAt])
@@ -2411,6 +2418,47 @@ model AgentRootUsageReservation {
   @@index([userId, sessionId, turnId, rootTaskId, status])
   @@index([rootTaskId, status, createdAt])
   @@map("agent_root_usage_reservations")
+}
+
+// A bounded, durable minimum Step allowance for one verified TaskGraph Scout attempt.
+model AgentChildStepReservation {
+  id              String   @id
+  userId          String
+  sessionId       String
+  turnId          String
+  rootTaskId       String
+  taskId           String
+  attempt          Int
+  policyVersion    Int
+  policy           String
+  reservedSteps    Int
+  state            String   @default("reserved")
+  claimedAt        DateTime? @db.Timestamp(3)
+  terminalAt       DateTime? @db.Timestamp(3)
+  terminalStatus   String?
+  heldAt           DateTime? @db.Timestamp(3)
+  heldReason       String?
+  receiptEventId   String
+  receiptSequence  BigInt
+  graphItemId      String
+  graphRevision    Int
+  nodeKey          String
+  planStepId       String
+  planFingerprint  String
+  createdAt        DateTime @default(now()) @db.Timestamp(3)
+
+  user     User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session  AgentSession @relation(fields: [sessionId, userId], references: [id, userId], onDelete: Cascade)
+  turn     AgentTurn   @relation("AgentChildStepReservationTurn", fields: [turnId, sessionId, userId], references: [id, sessionId, userId], onDelete: Cascade)
+  rootTask SubAgentTask @relation("AgentChildStepReservationRootTask", fields: [rootTaskId, sessionId, turnId], references: [id, sessionId, turnId], onDelete: Cascade)
+  task     SubAgentTask @relation("AgentChildStepReservationTask", fields: [taskId, sessionId, turnId], references: [id, sessionId, turnId], onDelete: Cascade)
+  receipt  AgentEvent  @relation("AgentChildStepReservationReceipt", fields: [receiptEventId], references: [id], onDelete: Cascade)
+  planStep AgentStep   @relation("AgentChildStepReservationPlanStep", fields: [planStepId], references: [id], onDelete: Cascade)
+
+  @@unique([taskId, attempt], map: "agent_child_step_reservations_task_attempt_key")
+  @@index([userId, sessionId, turnId, rootTaskId, state], map: "agent_child_step_reservations_scope_state_idx")
+  @@index([taskId, state, attempt], map: "agent_child_step_reservations_task_state_idx")
+  @@map("agent_child_step_reservations")
 }
 
 // Immutable Root wait manifest plus a bounded mutable outcome. It is separate

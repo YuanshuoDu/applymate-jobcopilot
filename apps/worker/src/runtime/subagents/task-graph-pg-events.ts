@@ -10,7 +10,8 @@ import type { TaskGraphState } from "../planning/task-graph.js"
 import { enforceRootStepBudget } from "../turns/turn-engine-root-budget.js"
 import { rootChildSharedStepBudgetEnabled } from "../turns/turn-engine-root-step-reservations.js"
 import { assertPendingRootTaskGraphPlanReceipt, closePendingRootTaskGraphPlanBudget,
-  type PendingRootTaskGraphPlanBudgetAuthority } from "../turns/root-task-graph-pending-plan-budget.js"
+  pendingRootTaskGraphChildStepBindings, type PendingRootTaskGraphPlanBudgetAuthority } from "../turns/root-task-graph-pending-plan-budget.js"
+import { recordInitialChildStepReservations } from "../turns/turn-engine-child-step-reservation-ledger.js"
 
 type Queryable = Pick<pg.PoolClient, "query">
 type Row = Record<string, unknown>
@@ -119,11 +120,20 @@ export async function writePlanReceiptWithIdentity(client: Queryable, input: {
     const payload = { kind: "proposal", fingerprint, receipt, revision: state.revision, item,
       ...(input.operationKey ? { operationKey: input.operationKey } : {}),
       ...(input.observedRevision === undefined ? {} : { observedRevision: input.observedRevision }) }
-    return await appendTaskGraphReceiptWithIdentity(client, {
+    const identity = await appendTaskGraphReceiptWithIdentity(client, {
       scope, itemId: stored.itemId, taskId: scope.parentTaskId,
       type: expectedRevision === 0 ? "item.started" : "item.delta", idempotencyKey, causationId: scope.stepId,
       payload: expectedRevision === 0 ? payload : { ...payload, content: snapshot }, outbox: true,
     })
+    if (input.pendingPlanBudgetAuthority) {
+      const bindings = await pendingRootTaskGraphChildStepBindings(client, input.pendingPlanBudgetAuthority, {
+        userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId,
+      })
+      await recordInitialChildStepReservations(client, {
+        userId: scope.userId, sessionId: scope.sessionId, turnId: scope.turnId, rootTaskId: scope.rootTaskId,
+      }, identity, scope.stepId ?? "", fingerprint, bindings)
+    }
+    return identity
   } finally { closePendingRootTaskGraphPlanBudget(client, input.pendingPlanBudgetAuthority) }
 }
 
