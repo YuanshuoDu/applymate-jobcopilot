@@ -76,10 +76,12 @@ describe("settled approved Fill completion caller", () => {
     expect(m.commit).toHaveBeenCalledOnce()
     expect(f.checkCompletion).toHaveBeenCalledTimes(2)
     expect(m.commit.mock.calls[0]?.[3]).toMatchObject({ approvedFillResumeStep: expect.any(Object) })
-    const groundedResponse = buildGroundedTaskGraphFinalResponse(binding)
+    const groundedResponse = buildGroundedTaskGraphFinalResponse(binding, "settled_submission_verified")
     const terminal = m.commit.mock.calls[0]?.[1] as { finalContent: { text: string; final: { response: string } }; response: string }
     expect(terminal.finalContent).toMatchObject({ text: groundedResponse, final: { response: groundedResponse } })
     expect(JSON.parse(terminal.response)).toMatchObject({ response: groundedResponse })
+    expect(groundedResponse).toContain("ApplyMate's durable records verify that this application was submitted. Employer receipt is not confirmed.")
+    expect(m.copies.mock.calls[0]?.[5]).toBe("settled_submission_verified")
   })
 
   it("revalidates completed Sessions only inside the settled completion path", async () => {

@@ -11,11 +11,13 @@ const MAX_RESPONSE_BYTES = 4_096
 const MAX_ARTIFACT_ROWS = TASK_GRAPH_LIMITS.maxPersistedNodes * 102
 const SAFE_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(?![\s\S])/
 const LIMITATION = "These are structured task reports, not independent verification. Prepared materials do not confirm that an application was submitted or received by an employer."
+const VERIFIED_SUBMISSION_LIMITATION = "These are structured task reports, not independent verification. ApplyMate's durable records verify that this application was submitted. Employer receipt is not confirmed."
 const REPORTED_STATUSES = ["completed", "partial"] as const
 const REVIEW_STATUSES = ["passed", "needs_revision", "rejected", "stale"] as const
+export type TaskGraphFinalResponseOutcome = "settled_submission_verified"
 
 /** Renders only deterministic facts from the current private TaskGraph binding. */
-export function buildGroundedTaskGraphFinalResponse(binding: TaskGraphFinalSummaryBinding): string {
+export function buildGroundedTaskGraphFinalResponse(binding: TaskGraphFinalSummaryBinding, outcome?: TaskGraphFinalResponseOutcome): string {
   const summary = binding?.summary
   if (!summary || !Number.isSafeInteger(binding.graphRevision) || binding.graphRevision < 0 || summary.graphRevision !== binding.graphRevision
     || hasObjectiveTailorFinalOutcome(binding) && !readBoundObjectiveTailorFinalOutcome(binding)) {
@@ -40,7 +42,7 @@ export function buildGroundedTaskGraphFinalResponse(binding: TaskGraphFinalSumma
   if (reviewDetail) lines.push(reviewDetail)
   lines.push(artifactDetail(summary.counts?.artifactReferences, artifacts))
   lines.push(...renderTaskGraphFinalOutcomeLines(summary.taskOutcomes, readResolvedRepairTaskIds(binding), readFinalExecutionFailureOutcomes(binding)))
-  lines.push(LIMITATION)
+  lines.push(outcome === "settled_submission_verified" ? VERIFIED_SUBMISSION_LIMITATION : LIMITATION)
   return appendTaskGraphFollowUpSuggestions(boundLines(lines), reduceTaskGraphFollowUpSuggestions(hasObjectiveTailorFinalOutcome(binding) ? Object.fromEntries(Object.entries(binding).filter(([key]) => key !== "objectiveTailorFinalOutcome")) as unknown as TaskGraphFinalSummaryBinding : binding))
 }
 
@@ -184,9 +186,10 @@ const SUGGESTION_REVIEW_LABELS = { needs_revision: "needs revision", rejected: "
 
 export function appendTaskGraphFollowUpSuggestions(factualResponse: string, suggestions: readonly TaskGraphFollowUpSuggestion[]): string {
   if (!suggestions.length) return factualResponse
-  const hasFooter = factualResponse.endsWith(LIMITATION)
-  const prefix = hasFooter ? factualResponse.slice(0, -LIMITATION.length - 1) : factualResponse
-  const suffix = hasFooter ? `\n${LIMITATION}` : ""
+  const footer = factualResponse.endsWith(LIMITATION) ? LIMITATION
+    : factualResponse.endsWith(VERIFIED_SUBMISSION_LIMITATION) ? VERIFIED_SUBMISSION_LIMITATION : null
+  const prefix = footer ? factualResponse.slice(0, -footer.length - 1) : factualResponse
+  const suffix = footer ? `\n${footer}` : ""
   const lines: string[] = []
   let response = factualResponse
   for (const suggestion of suggestions.slice(0, 3)) {

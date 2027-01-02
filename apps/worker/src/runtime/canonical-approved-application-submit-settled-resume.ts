@@ -50,7 +50,7 @@ export async function prepareCanonicalApprovedApplicationSubmitSettledResume(inp
   const step = Object.freeze({ id: approvedFillResumeTerminalStepId(lease, resume.nextOrdinal), ordinal: resume.nextOrdinal,
     inputThroughSequence: resume.inputThroughSequence })
   const finalItemId = `turn:${lease.turnId}:item:final:${step.id}`
-  const message = buildGroundedTaskGraphFinalResponse(binding)
+  const message = buildGroundedTaskGraphFinalResponse(binding, "settled_submission_verified")
   const evidenceRef = "approved-application-submit-settled"
   const verification = verifyCandidateFinal({ goal: state.goal, candidate: { text: message, finishReason: "stop", evidenceRefs: [evidenceRef] },
     evidence: [{ id: evidenceRef, status: "verified" }] })
@@ -77,7 +77,7 @@ export async function prepareCanonicalApprovedApplicationSubmitSettledResume(inp
     const latestBinding = checked.ok ? checked[TASK_GRAPH_FINAL_SUMMARY_BINDING] : undefined
     return !signal.aborted && latestBinding && matchesFillGraph(latestBinding, latest)
       && taskGraphFinalSummaryCopiesMatch(candidate[TASK_GRAPH_FINAL_SUMMARY_BINDING], latestBinding,
-        candidate.finalContent, candidate.response, candidate.finalItemId) ? { ok: true } : DENIED
+        candidate.finalContent, candidate.response, candidate.finalItemId, "settled_submission_verified") ? { ok: true } : DENIED
   }
   return Object.freeze({ step, async commit() {
     if (signal.aborted) throw new Error("approved_application_fill_settled_interrupted")
