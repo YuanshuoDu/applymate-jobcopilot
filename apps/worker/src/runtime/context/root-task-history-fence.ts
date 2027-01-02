@@ -4,7 +4,6 @@ import type pg from "pg"
 import type { TurnLease } from "../turns/lease.js"
 import { lockTaskGraphScope, type GraphScope } from "../subagents/task-graph-pg-state.js"
 import type { RootBudgetWaitContextInput } from "../subagents/root-budget-wait-model-request.js"
-import { lockRootBudgetWakeStep } from "./root-budget-wake-step-fence.js"
 import { digestNativeVerificationValue } from "../subagents/native-verification-contract.js"
 import { isScheduledAutomationTurn, scheduledAutomationCriteria, type ScheduledAutomationCriteria } from "../subagents/scheduled-automation-snapshot.js"
 import { resolveRootTaskObjective, resolveRootTaskSponsorshipTargetCountry, resolveRootTaskVerificationRequirements } from "./root-task-objective.js"
@@ -176,6 +175,7 @@ export async function readRootTaskHistoryFence(
   }
   const root = await lockTaskGraphScope(client, scope, false)
   if (!validRoot(root, input)) throw new Error("root_task_history_current_root_fenced")
+  const { lockRootBudgetWakeStep } = await import("./root-budget-wake-step-fence.js")
   await lockRootBudgetWakeStep(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId,
     rootTaskId: input.rootTaskId, rootAttemptCount: input.rootAttemptCount, stepId: input.stepId,
     ...(input.rootBudgetWait ? { rootBudgetWait: input.rootBudgetWait } : {}) })
