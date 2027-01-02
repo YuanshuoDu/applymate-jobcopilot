@@ -538,29 +538,6 @@ async function safeScoutSearchSourceProjection(pool: Pool, input: Readonly<{
   } catch { return "fixture_count_unavailable_reader_unavailable" }
 }
 
-/** Failure-only projection of the exact fixture row and production read adapter result. */
-async function safeScoutSearchSourceProjection(pool: Pool, input: Readonly<{
-  userId: string; jobId: string; target: string; location: string
-}>): Promise<string> {
-  try {
-    const row = await pool.query<{ count: unknown; ownerMatches: unknown; targetMatches: unknown; locationMatches: unknown; sourceMatches: unknown }>(`SELECT
-      COUNT(*)::int AS "count", COALESCE(BOOL_AND("userId" = $2), false) AS "ownerMatches",
-      COALESCE(BOOL_AND("role" ILIKE '%' || $3 || '%' OR "company" ILIKE '%' || $3 || '%' OR "description" ILIKE '%' || $3 || '%'), false) AS "targetMatches",
-      COALESCE(BOOL_AND("location" ILIKE '%' || $4 || '%'), false) AS "locationMatches",
-      COALESCE(BOOL_AND("source" = 'greenhouse'), false) AS "sourceMatches"
-      FROM "Job" WHERE "id" = $1`, [input.jobId, input.userId, input.target, input.location])
-    const fixture = row.rows[0]
-    const search = await createPostgresReadToolDataSource(pool).searchJobs(input.userId, {
-      target: input.target, location: input.location, page: 1, limit: 10,
-    })
-    return `fixture_count_${safeCount(fixture?.count)}_owner_${yesNo(fixture?.ownerMatches)}`
-      + `_target_${yesNo(fixture?.targetMatches)}_location_${yesNo(fixture?.locationMatches)}`
-      + `_source_${yesNo(fixture?.sourceMatches)}_reader_count_${safeCount(search.jobs.length)}`
-      + `_reader_expected_${yesNo(search.jobs.some(job => job.id === input.jobId))}`
-      + `_page_one_${yesNo(search.page === 1)}_has_more_false_${yesNo(search.hasMore === false)}`
-  } catch { return "fixture_count_unavailable_reader_unavailable" }
-}
-
 /** Read the exact Scout task before outer Root failure cleanup can rewrite it as cancelled. */
 async function scoutFailureProjection(pool: Pool, input: Readonly<{
   userId: string; sessionId: string; turnId: string; rootTaskId: string; taskId: string; workerId: string; managerResult?: unknown
