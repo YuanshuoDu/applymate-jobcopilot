@@ -894,8 +894,8 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       await waitForExit(workerTwo, "Worker two graceful shutdown", 20_000)
       expect(workerTwo.exitCode).toBe(0)
     } catch (error) {
-      if (workerTwoFailureSource && workerTwoFailureSource.exitCode !== null
-        && safeFixtureErrorCategory(workerTwoFailureSource.errors) === "turn_terminal"
+      if (workerTwoFailureSource
+        && workerTwoFailureSource.output.some(line => line.startsWith("CHILD_MODEL_REQUEST "))
         && !workerTwoFailureSource.output.includes("ROOT_WAIT_CONTEXT_VERIFIED")) {
         testFailure = new Error(`${fixtureFailureDiagnostic(workerTwoFailureSource)}; ${await safeWorkerTwoTerminalSnapshot(ids)}`)
       } else testFailure = error
