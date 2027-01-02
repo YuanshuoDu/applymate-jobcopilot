@@ -16,10 +16,11 @@ import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-pro
 import { turnJobId } from "./recovery-scanner-common.js"
 import { parseTurnJobPayload, renewTurnLease } from "./lease.js"
 import { sameRootBudgetWaitJsonSnapshot } from "./root-budget-wait-wake-store.js"
+import { snapshotRootBudgetWaitModelRequest } from "./root-budget-wait-binding-store.js"
 import { toRepositoryJson } from "./turn-engine-types.js"
 import { createPgRootTaskStore } from "../subagents/root-task-store.js"
 // @ts-expect-error The test-only MJS fixture helper has no TypeScript declaration file.
-import { rootBudgetWaitResumeErrorNameCategory, rootBudgetWaitResumeFailureCategory, rootBudgetWaitStateLoadQueryPhase } from "../../queue/root-budget-wait-process-restart.fixture-support.mjs"
+import { rootBudgetWaitRequestSnapshotProjection, rootBudgetWaitResumeErrorNameCategory, rootBudgetWaitResumeFailureCategory, rootBudgetWaitStateLoadQueryPhase } from "../../queue/root-budget-wait-process-restart.fixture-support.mjs"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const fixturePath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture.mjs", import.meta.url))
@@ -396,6 +397,16 @@ function safeRootWaitStateLoadPhase(output: readonly string[]): string {
   return phase && SAFE_ROOT_STATE_LOAD_PHASES.has(phase) ? phase : "unavailable"
 }
 
+const SAFE_REQUEST_SNAPSHOT_STATUSES = new Set(["absent", "invalid", "unavailable", "valid"])
+function safeRootWaitRequestSnapshotProjection(output: readonly string[]): string {
+  const marker = output.filter(line => line.startsWith("ROOT_WAIT_REQUEST_SNAPSHOT ")).at(-1)
+  if (!marker) return "none"
+  const projection = marker.slice("ROOT_WAIT_REQUEST_SNAPSHOT ".length)
+  const match = /^request_shape=(invalid|unavailable|valid);signal=(absent|invalid|valid);metadata=(absent|invalid|valid);messages=(absent|invalid|valid);tools=(absent|invalid|valid);capabilities=(absent|invalid|valid);outputSchema=(absent|invalid|valid);toolChoice=(absent|invalid|valid);continuation=(absent|invalid|valid);maxOutputTokens=(absent|invalid|valid)$/.exec(projection)
+  if (!match || match.slice(1).some(value => !SAFE_REQUEST_SNAPSHOT_STATUSES.has(value!))) return "unavailable"
+  return projection
+}
+
 const SAFE_ROOT_STATE_QUERY_PHASES = new Set(["client_release", "session", "turn", "steps", "root_candidate", "root_wait", "root_binding", "waits", "items",
   "events", "inputs", "snapshot", "transaction", "session_config", "advisory_lock", "unavailable"])
 function safeRootWaitStateQueryTrace(output: readonly string[]): string {
@@ -440,6 +451,7 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const stateLoadFailure = safeRootWaitStateLoadFailure(child.output)
   const stateLoadFailureHistory = safeRootWaitStateLoadFailureHistory(child.output)
   const stateLoadPhase = safeRootWaitStateLoadPhase(child.output)
+  const requestSnapshot = safeRootWaitRequestSnapshotProjection(child.output)
   const stateQueryTrace = safeRootWaitStateQueryTrace(child.output)
   const candidateStepUpdateHistory = safeRootCandidateStepUpdateHistory(child.output)
   const resumeProofOperationStage = safeRootBudgetWaitResumeOperationStage(child.errors)
@@ -456,6 +468,7 @@ function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
     + (stateLoadFailure === "none" ? "" : `; stateLoadFailure=${stateLoadFailure}`)
     + (stateLoadFailureHistory === "none" ? "" : `; stateLoadFailureHistory=${stateLoadFailureHistory}`)
     + (stateLoadPhase === "none" ? "" : `; stateLoadPhase=${stateLoadPhase}`)
+    + (requestSnapshot === "none" ? "" : `; requestSnapshot=${requestSnapshot}`)
     + (stateQueryTrace === "none" ? "" : `; stateQueryTrace=${stateQueryTrace}`)
 }
 
@@ -1198,6 +1211,27 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(bindingInputFailure).toContain("postProofFailure=binding_input/type_error")
     const requestSnapshotFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_POST_PROOF_FAILURE request_snapshot error"], errors: [] })
     expect(requestSnapshotFailure).toContain("postProofFailure=request_snapshot/error")
+    const request = ({ schemaVersion: "agent-harness.v2", provider: "fixture", model: "fixture-model", messages: [], tools: [],
+      capabilities: { nativeTools: true, structuredOutput: true, streaming: true, continuationCursor: false }, signal: new AbortController().signal,
+      metadata: { sessionId: "fixture-session", turnId: "fixture-turn", stepId: "fixture-step", taskId: "fixture-task" } } as Parameters<typeof snapshotRootBudgetWaitModelRequest>[0])
+    expect(rootBudgetWaitRequestSnapshotProjection(snapshotRootBudgetWaitModelRequest, request))
+      .toBe("request_shape=valid;signal=valid;metadata=valid;messages=valid;tools=valid;capabilities=valid;outputSchema=absent;toolChoice=absent;continuation=absent;maxOutputTokens=absent")
+    const unsafeTool = ({ ...request, tools: [{ name: "private-tool", parameters: { properties: { secret: { type: "string", description: undefined } } } }] } as Parameters<typeof snapshotRootBudgetWaitModelRequest>[0])
+    const unsafeToolProjection = rootBudgetWaitRequestSnapshotProjection(snapshotRootBudgetWaitModelRequest, unsafeTool)
+    expect(unsafeToolProjection).toContain(";tools=invalid;")
+    expect(unsafeToolProjection).not.toContain("private-tool")
+    expect(rootBudgetWaitRequestSnapshotProjection(snapshotRootBudgetWaitModelRequest, { ...request, signal: {} }))
+      .toContain("signal=invalid")
+    expect(rootBudgetWaitRequestSnapshotProjection(snapshotRootBudgetWaitModelRequest, { ...request,
+      metadata: { ...request.metadata, privateExtra: "private-value" } })).toContain("metadata=invalid")
+    const projectedRequestFailure = fixtureFailureDiagnostic({ output: [
+      "ROOT_WAIT_POST_PROOF_FAILURE request_snapshot error",
+      "ROOT_WAIT_REQUEST_SNAPSHOT request_shape=valid;signal=valid;metadata=valid;messages=valid;tools=invalid;capabilities=valid;outputSchema=absent;toolChoice=absent;continuation=absent;maxOutputTokens=absent",
+    ], errors: [] })
+    expect(projectedRequestFailure).toContain("requestSnapshot=request_shape=valid;signal=valid;metadata=valid;messages=valid;tools=invalid")
+    const unrecognizedRequestFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_REQUEST_SNAPSHOT request_shape=valid;signal=valid;private-id"], errors: [] })
+    expect(unrecognizedRequestFailure).toContain("requestSnapshot=unavailable")
+    expect(unrecognizedRequestFailure).not.toContain("private-id")
     const ownerFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_POST_PROOF_FAILURE owner_invalid error"], errors: [] })
     expect(ownerFailure).toContain("postProofFailure=owner_invalid/error")
     const databasePostProofFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_POST_PROOF_FAILURE database_lock_unavailable error"], errors: [] })

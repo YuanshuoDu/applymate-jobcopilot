@@ -1,3 +1,5 @@
+import { types as nodeTypes } from "node:util"
+
 const PROFILE = {
   provider: "fixture", model: "fixture-model", nativeTools: true, structuredOutput: true, streaming: true,
   continuationCursor: false, supportsParallelTools: false, supportsStreamingToolArgs: true,
@@ -71,6 +73,38 @@ export function rootBudgetWaitResumeErrorNameCategory(error) {
     const value = typeof ownValue === "string" ? ownValue : inheritedName && "value" in inheritedName ? inheritedName.value : undefined
     return typeof value === "string" ? ROOT_WAIT_RESUME_ERROR_NAMES.get(value) ?? "other" : "other"
   } catch { return "other" }
+}
+
+const ROOT_WAIT_REQUEST_KEYS = new Set(["schemaVersion", "provider", "model", "messages", "tools", "capabilities", "outputSchema", "toolChoice", "continuation", "maxOutputTokens", "signal", "metadata"])
+const ROOT_WAIT_REQUEST_REQUIRED = ["schemaVersion", "provider", "model", "messages", "tools", "capabilities", "signal", "metadata"]
+const ROOT_WAIT_REQUEST_JSON_FIELDS = ["messages", "tools", "capabilities", "outputSchema", "toolChoice", "continuation", "maxOutputTokens"]
+
+function rootWaitRequestIsDataRecord(value, allowed) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || nodeTypes.isProxy(value)) return false
+  const prototype = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null) return false
+  return Reflect.ownKeys(value).every(key => typeof key === "string" && allowed.has(key)
+    && Object.getOwnPropertyDescriptor(value, key)?.enumerable === true
+    && Object.hasOwn(Object.getOwnPropertyDescriptor(value, key) ?? {}, "value"))
+}
+
+export function rootBudgetWaitRequestSnapshotProjection(snapshotRequest, value) {
+  try {
+    if (typeof snapshotRequest !== "function" || !rootWaitRequestIsDataRecord(value, ROOT_WAIT_REQUEST_KEYS)
+      || !ROOT_WAIT_REQUEST_REQUIRED.every(key => Object.hasOwn(value, key))) return "request_shape=invalid"
+    const baseline = { schemaVersion: "agent-harness.v2", provider: "fixture", model: "fixture-model", messages: [], tools: [],
+      capabilities: {}, signal: new AbortController().signal,
+      metadata: { sessionId: "fixture", turnId: "fixture", stepId: "fixture", taskId: "fixture" } }
+    const probe = (key, optional = false) => {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key)
+      if (!descriptor) return optional ? "absent" : "invalid"
+      if (!Object.hasOwn(descriptor, "value") || !descriptor.enumerable) return "invalid"
+      if (optional && descriptor.value === undefined) return "absent"
+      try { snapshotRequest({ ...baseline, [key]: descriptor.value }); return "valid" } catch { return "invalid" }
+    }
+    return `request_shape=valid;signal=${probe("signal")};metadata=${probe("metadata")}`
+      + `;${ROOT_WAIT_REQUEST_JSON_FIELDS.map(key => `${key}=${probe(key, !ROOT_WAIT_REQUEST_REQUIRED.includes(key))}`).join(";")}`
+  } catch { return "request_shape=unavailable" }
 }
 
 const ROOT_STATE_LOAD_QUERY_TABLES = [

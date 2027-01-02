@@ -5,6 +5,7 @@ import { createPgTurnEngineStore } from "../runtime/turns/turn-engine-store.ts"
 import { ROOT_CHILD_STEP_BUDGET_ENABLED_ENV } from "../runtime/turns/turn-engine-root-step-reservations.ts"
 import { createPgRootTaskStore } from "../runtime/subagents/root-task-store.ts"
 import { createProductionChildExecutor } from "../runtime/subagents/production-child-runtime.ts"
+import { snapshotRootBudgetWaitModelRequest } from "../runtime/turns/root-budget-wait-binding-store.ts"
 import { createPgTaskGraphCommandPort } from "../runtime/subagents/pg-task-graph-command-port.ts"
 import { TASK_GRAPH_TEMPLATES } from "../runtime/subagents/task-graph-template-definitions.ts"
 import { TASK_GRAPH_VERIFICATION_SCHEMA_VERSION, validateTaskGraphVerificationContract } from "../runtime/planning/task-graph-verification.ts"
@@ -12,7 +13,8 @@ import { postgresRootBudgetWaitScanCapability, startRootBudgetWaitResolver } fro
 import { startProductionAgentRuntime as startProductionAgentRuntimeHelper } from "./production-bootstrap.ts"
 import { startProductionWorkerRuntime } from "./production-worker-runtime.ts"
 import { assertRootWaitContext, createProcessFixtureIO, fixtureModelAdapter, rootBudgetPlanFailureCategory,
-  rootBudgetWaitResumeErrorNameCategory, rootBudgetWaitResumeFailureCategory, rootBudgetWaitStateLoadQueryPhase } from "./root-budget-wait-process-restart.fixture-support.mjs"
+  rootBudgetWaitRequestSnapshotProjection, rootBudgetWaitResumeErrorNameCategory, rootBudgetWaitResumeFailureCategory,
+  rootBudgetWaitStateLoadQueryPhase } from "./root-budget-wait-process-restart.fixture-support.mjs"
 
 const [, , mode, rawIds] = process.argv
 const ids = JSON.parse(rawIds)
@@ -142,7 +144,14 @@ function observedRootWaitStore(pool, terminalGuard, storeOptions, baseFactory) {
     ...(typeof store.bindRootBudgetWakeCandidate === "function" ? { async bindRootBudgetWakeCandidate(input) {
       resumeStage("wake_binding_entered")
       try { const result = await store.bindRootBudgetWakeCandidate(input); resumeStage("wake_binding_returned"); return result }
-      catch (error) { resumeFailure(error); throw error }
+      catch (error) {
+        resumeFailure(error)
+        if (rootBudgetWaitResumeFailureCategory(error, SAFE_RESUME_FAILURES) === "request_snapshot") {
+          try { say(`ROOT_WAIT_REQUEST_SNAPSHOT ${rootBudgetWaitRequestSnapshotProjection(snapshotRootBudgetWaitModelRequest, input.preparedRequest)}`) }
+          catch { say("ROOT_WAIT_REQUEST_SNAPSHOT request_shape=unavailable") }
+        }
+        throw error
+      }
     } } : {}),
     ...(typeof store.updateStep === "function" ? { async updateStep(input) {
       if (!wakeCandidateStepId || input?.stepId !== wakeCandidateStepId) return store.updateStep(input)
