@@ -92,11 +92,34 @@ function safeFixtureErrorNameCategory(errors: readonly string[]): string {
   return category && SAFE_FIXTURE_ERROR_NAME_CATEGORIES.has(category) ? category : "unavailable"
 }
 
+const SAFE_BOOTSTRAP_NODE_ERROR_CODES = new Map([
+  ["ERR_MODULE_NOT_FOUND", "module_not_found"], ["ERR_PACKAGE_PATH_NOT_EXPORTED", "package_export"],
+  ["ERR_PACKAGE_IMPORT_NOT_DEFINED", "package_import"], ["ERR_UNKNOWN_FILE_EXTENSION", "file_extension"],
+  ["ERR_UNSUPPORTED_DIR_IMPORT", "directory_import"], ["ERR_INVALID_PACKAGE_CONFIG", "package_config"],
+  ["ERR_REQUIRE_ESM", "require_esm"], ["ERR_INVALID_MODULE_SPECIFIER", "module_specifier"],
+])
+const SAFE_BOOTSTRAP_ERROR_NAMES = new Map([
+  ["TypeError", "type_error"], ["SyntaxError", "syntax_error"], ["ReferenceError", "reference_error"],
+  ["RangeError", "range_error"], ["AggregateError", "aggregate_error"], ["Error", "error"],
+])
+
+function safeFixtureBootstrapErrorCategory(errors: readonly string[]): string {
+  for (const line of errors.slice(0, 12)) {
+    const nodeCode = /^Error \[(ERR_[A-Z0-9_]+)\]:/.exec(line)?.[1]
+    if (nodeCode) return SAFE_BOOTSTRAP_NODE_ERROR_CODES.get(nodeCode) ?? "node_error_other"
+    const name = /^([A-Za-z]+Error):/.exec(line)?.[1]
+    if (name) return SAFE_BOOTSTRAP_ERROR_NAMES.get(name) ?? "error_other"
+  }
+  return "none"
+}
+
 function fixtureFailureDiagnostic(child: FixtureDiagnosticSource): string {
   const stages = safeFixtureProgress(child.output)
   const nameCategory = safeFixtureErrorNameCategory(child.errors)
+  const bootstrapCategory = safeFixtureBootstrapErrorCategory(child.errors)
   return `phase=${safeFixturePhase(stages)}; stages=${stages}; category=${safeFixtureErrorCategory(child.errors)}`
-    + `${nameCategory === "none" ? "" : `; errorName=${nameCategory}`}; stderrLines=${child.errors.length}`
+    + `${nameCategory === "none" ? "" : `; errorName=${nameCategory}`}`
+    + `${bootstrapCategory === "none" ? "" : `; bootstrapError=${bootstrapCategory}`}; stderrLines=${child.errors.length}`
 }
 
 const SAFE_TERMINAL_STATUSES = new Set([
@@ -408,6 +431,12 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(fixtureFailureDiagnostic({ output: [], errors: ["root_budget_fixture_unclassified_error",
       "ROOT_BUDGET_FIXTURE_ERROR_NAME type_error"] }))
       .toBe("phase=bootstrap; stages=none; category=other; errorName=type_error; stderrLines=2")
+    const loaderDiagnostic = fixtureFailureDiagnostic({ output: [], errors: [
+      "node:internal/modules/esm/resolve:690", "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'private' from '/private/root'"] })
+    expect(loaderDiagnostic).toContain("bootstrapError=module_not_found")
+    expect(loaderDiagnostic).not.toContain("private")
+    expect(safeFixtureBootstrapErrorCategory(["TypeError: private message"])).toBe("type_error")
+    expect(safeFixtureBootstrapErrorCategory(["Error [ERR_PRIVATE_CODE]: private message"])).toBe("node_error_other")
     expect(fixtureFailureDiagnostic({ output: ["WORKER_READY one"], errors: [] }))
       .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; stderrLines=0")
     const snapshot = projectSafeTerminalSnapshot({ turnStatus: "failed", turnError: "private error text",
