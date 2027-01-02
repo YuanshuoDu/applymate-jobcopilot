@@ -1920,8 +1920,8 @@ jobs:
             "projects only fixed process progress and error categories",
             "maps unknown process errors and output to bounded placeholders",
             "round-trips model profile snapshots through PostgreSQL JSONB with key-order-independent equality",
-            "rechecks the locked Turn lease after a two-connection lock wait before expiry",
-            "rechecks the locked Turn lease after a two-connection lock wait after expiry",
+            "rechecks the locked Turn lease after a two-connection lock wait 'before expiry'",
+            "rechecks the locked Turn lease after a two-connection lock wait 'after expiry'",
             "distinguishes child failure without structured output from TaskGraph rejection of a completed result",
             "restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once",
           ])
