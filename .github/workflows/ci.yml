@@ -1923,6 +1923,7 @@ jobs:
             "rechecks the locked Turn lease after a two-connection lock wait 'before expiry'",
             "rechecks the locked Turn lease after a two-connection lock wait 'after expiry'",
             "distinguishes child failure without structured output from TaskGraph rejection of a completed result",
+            "preserves the Root wake slot when a four-Step budget cannot finish a two-Step child",
             "restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once",
           ])
           const suites = Array.isArray(report?.testResults) ? report.testResults : []
@@ -1933,12 +1934,12 @@ jobs:
           const titles = assertions.map(test => test?.title)
           const passed = assertions.length === expected.size && titles.every(title => expected.has(title))
             && new Set(titles).size === expected.size && assertions.every(test => test?.status === "passed")
-          if (report?.success !== true || !passed || report.numPassedTests !== 11
+          if (report?.success !== true || !passed || report.numPassedTests !== expected.size
             || report.numFailedTests !== 0 || report.numPendingTests !== 0) {
             console.error("Root budget process restart witnesses did not all execute and pass without skips.")
             process.exit(1)
           }
-          console.log("Verified all eleven Root budget process restart witnesses passed without skips.")
+          console.log("Verified all twelve Root budget process restart witnesses passed without skips.")
           NODE
 
   sponsorship-private-context-postgres:
