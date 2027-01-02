@@ -13,7 +13,7 @@ import { postgresRootBudgetWaitScanCapability, startRootBudgetWaitResolver } fro
 import { startProductionAgentRuntime as startProductionAgentRuntimeHelper } from "./production-bootstrap.ts"
 import { startProductionWorkerRuntime } from "./production-worker-runtime.ts"
 import { assertRootWaitContext, createProcessFixtureIO, createRootBudgetWaitChildFixture, fixtureModelAdapter,
-  rootBudgetPlanFailureCategory, rootBudgetWaitRequestSnapshotProjection, rootBudgetWaitResumeErrorNameCategory,
+  rootBudgetPlanFailureCategory, rootBudgetWaitRequestSnapshotProjection, rootBudgetWaitResumeErrorCodeCategory, rootBudgetWaitResumeErrorNameCategory,
   rootBudgetWaitResumeFailureCategory, rootBudgetWaitStateLoadQueryPhase } from "./root-budget-wait-process-restart.fixture-support.mjs"
 
 const [, , mode, rawIds] = process.argv
@@ -509,6 +509,7 @@ try {
   const message = error instanceof Error && /^[a-z0-9_]{1,96}$/.test(error.message) ? error.message : "root_budget_fixture_unclassified_error"
   process.stderr.write(`${message}\n`)
   process.stderr.write(`ROOT_BUDGET_FIXTURE_ERROR_NAME ${rootBudgetWaitResumeErrorNameCategory(error)}\n`)
+  process.stderr.write(`ROOT_BUDGET_FIXTURE_ERROR_CODE ${rootBudgetWaitResumeErrorCodeCategory(error)}\n`)
   process.exitCode = 1
 } finally {
   io.close()

@@ -20,7 +20,7 @@ import { snapshotRootBudgetWaitModelRequest } from "./root-budget-wait-binding-s
 import { toRepositoryJson } from "./turn-engine-types.js"
 import { createPgRootTaskStore } from "../subagents/root-task-store.js"
 // @ts-expect-error The test-only MJS fixture helper has no TypeScript declaration file.
-import { rootBudgetWaitRequestSnapshotProjection, rootBudgetWaitResumeErrorNameCategory, rootBudgetWaitResumeFailureCategory, rootBudgetWaitStateLoadQueryPhase } from "../../queue/root-budget-wait-process-restart.fixture-support.mjs"
+import { rootBudgetWaitRequestSnapshotProjection, rootBudgetWaitResumeErrorCodeCategory, rootBudgetWaitResumeErrorNameCategory, rootBudgetWaitResumeFailureCategory, rootBudgetWaitStateLoadQueryPhase } from "../../queue/root-budget-wait-process-restart.fixture-support.mjs"
 
 const DATABASE_NAME = "applymate_agent_brain_ci"
 const fixturePath = fileURLToPath(new URL("../../queue/root-budget-wait-process-restart.fixture.mjs", import.meta.url))
@@ -470,9 +470,15 @@ const SAFE_BOOTSTRAP_ERROR_NAMES = new Map([
   ["TypeError", "type_error"], ["SyntaxError", "syntax_error"], ["ReferenceError", "reference_error"],
   ["RangeError", "range_error"], ["AggregateError", "aggregate_error"], ["Error", "error"],
 ])
+const SAFE_BOOTSTRAP_ERROR_CODE_CATEGORIES = new Set([
+  "module_not_found", "package_export", "package_import", "file_extension", "directory_import", "package_config",
+  "require_esm", "module_specifier", "no_code", "other", "non_error",
+])
 
 function safeFixtureBootstrapErrorCategory(errors: readonly string[]): string {
   for (const line of errors.slice(0, 12)) {
+    const codeCategory = /^ROOT_BUDGET_FIXTURE_ERROR_CODE ([a-z_]+)$/.exec(line)?.[1]
+    if (codeCategory) return SAFE_BOOTSTRAP_ERROR_CODE_CATEGORIES.has(codeCategory) ? codeCategory : "error_code_other"
     const nodeCode = /^Error \[(ERR_[A-Z0-9_]+)\]:/.exec(line)?.[1]
     if (nodeCode) return SAFE_BOOTSTRAP_NODE_ERROR_CODES.get(nodeCode) ?? "node_error_other"
     if (/^SyntaxError:/.test(line) && /(?:not valid JSON|property name .* JSON|in JSON at position)/i.test(line)) return "json_parse"
@@ -1448,6 +1454,9 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(rootBudgetWaitResumeErrorNameCategory(new Error("private message"))).toBe("error")
     expect(rootBudgetWaitResumeErrorNameCategory(new TypeError("private message"))).toBe("type_error")
     expect(rootBudgetWaitResumeErrorNameCategory({ name: "PrivateError" })).toBe("other")
+    expect(rootBudgetWaitResumeErrorCodeCategory(Object.assign(new Error("private error"), { code: "ERR_MODULE_NOT_FOUND" })))
+      .toBe("module_not_found")
+    expect(rootBudgetWaitResumeErrorCodeCategory(new Error("private error"))).toBe("no_code")
     expect(rootBudgetWaitResumeFailureCategory(Object.assign(new Error("private database text"), { code: "55P03" }), safeErrors))
       .toBe("database_lock_unavailable")
     expect(rootBudgetWaitResumeFailureCategory(Object.assign(new Error("private database text"), { code: "XY999" }), safeErrors))
@@ -1464,6 +1473,7 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(loaderDiagnostic).not.toContain("private")
     expect(safeFixtureBootstrapErrorCategory(["TypeError: private message"])).toBe("type_error")
     expect(safeFixtureBootstrapErrorCategory(["Error [ERR_PRIVATE_CODE]: private message"])).toBe("node_error_other")
+    expect(safeFixtureBootstrapErrorCategory(["ROOT_BUDGET_FIXTURE_ERROR_CODE module_not_found"])).toBe("module_not_found")
     expect(safeFixtureBootstrapErrorCategory(["SyntaxError: Expected property name in JSON at position 1: {private}"])).toBe("json_parse")
     expect(safeFixtureBootstrapErrorCategory(["SyntaxError: The requested module 'private-path' does not provide an export named 'private-export'"]))
       .toBe("missing_export")
