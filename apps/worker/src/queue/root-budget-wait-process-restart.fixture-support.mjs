@@ -16,6 +16,7 @@ const ROOT_WAIT_RESUME_ERROR_NAMES = new Map([
   ["PreparedQuestionRetryError", "prepared_question_retry"], ["OrphanPauseUsageRecoveredError", "orphan_pause_usage_recovered"],
 ])
 const ROOT_WAIT_RESUME_ERROR_CODES = new Map([
+  ["MODULE_NOT_FOUND", "module_not_found"],
   ["ERR_MODULE_NOT_FOUND", "module_not_found"], ["ERR_PACKAGE_PATH_NOT_EXPORTED", "package_export"],
   ["ERR_PACKAGE_IMPORT_NOT_DEFINED", "package_import"], ["ERR_UNKNOWN_FILE_EXTENSION", "file_extension"],
   ["ERR_UNSUPPORTED_DIR_IMPORT", "directory_import"], ["ERR_INVALID_PACKAGE_CONFIG", "package_config"],
