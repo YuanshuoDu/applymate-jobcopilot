@@ -472,12 +472,39 @@ async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
     values: [input.sessionId, input.turnId, uniqueTaskIds, [...FRESH_CHILD_DIAGNOSTIC_EVENTS], input.rootTaskId, input.userId],
     query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
   }
-  const [taskRows, stepRows, eventRows] = await Promise.all([
+  const itemsQuery: QueryConfig<unknown[]> & { query_timeout: number } = {
+    text: `SELECT item."taskId",
+        COUNT(*) FILTER (WHERE item."type" = 'tool_call')::text AS "toolCallItems",
+        COUNT(*) FILTER (WHERE item."type" = 'tool_call' AND item."content"->>'toolName' = 'jobs.get')::text AS "jobsGetCalls",
+        COUNT(*) FILTER (WHERE item."type" = 'tool_call' AND item."content"->>'toolName' = 'jobs.get' AND item."status" = 'completed')::text AS "jobsGetCompleted",
+        COUNT(*) FILTER (WHERE item."type" = 'tool_call' AND item."content"->>'toolName' = 'jobs.get' AND item."status" = 'failed')::text AS "jobsGetFailed",
+        COUNT(*) FILTER (WHERE item."type" = 'tool_call' AND item."content"->>'toolName' = 'jobs.get' AND item."content" ? 'output')::text AS "jobsGetOutputPresent",
+        COUNT(*) FILTER (WHERE item."type" = 'tool_result')::text AS "toolResultItems",
+        COUNT(*) FILTER (WHERE item."type" = 'tool_result' AND item."status" = 'completed')::text AS "toolResultCompleted",
+        COUNT(*) FILTER (WHERE item."type" = 'tool_result' AND item."status" = 'failed')::text AS "toolResultFailed",
+        COUNT(*) FILTER (WHERE item."type" = 'message')::text AS "messageItems",
+        COUNT(*) FILTER (WHERE item."type" = 'message' AND item."status" = 'completed')::text AS "messageCompleted",
+        COUNT(*) FILTER (WHERE item."type" = 'message' AND item."status" = 'failed')::text AS "messageFailed"
+      FROM "agent_items" AS item
+      JOIN "agent_sessions" AS session ON session."id" = item."sessionId" AND session."userId" = $5
+      JOIN "agent_turns" AS turn ON turn."id" = item."turnId" AND turn."sessionId" = item."sessionId" AND turn."userId" = $5
+      WHERE item."sessionId" = $1 AND item."turnId" = $2 AND item."taskId" = ANY($3::text[])
+        AND turn."rootTaskId" = $4 AND item."type" = ANY($6::text[])
+      GROUP BY item."taskId" LIMIT 4`,
+    values: [input.sessionId, input.turnId, uniqueTaskIds, input.rootTaskId, input.userId,
+      ["tool_call", "tool_result", "message"]],
+    query_timeout: ROOT_DIAGNOSTIC_QUERY_TIMEOUT_MS,
+  }
+  const [taskRows, stepRows, eventRows, itemRows] = await Promise.all([
     pool.query<{ id: string; role: string; status: string; failureReason: string | null; result: unknown }, unknown[]>(taskRowsQuery),
     pool.query<{ taskId: string; status: string; errorCode: string | null; finishReason: string | null }, unknown[]>(stepsQuery),
     pool.query<{ taskId: string; type: string }, unknown[]>(eventsQuery),
+    pool.query<Row, unknown[]>(itemsQuery),
   ])
   const taskById = new Map(taskRows.rows.map(task => [task.id, task]))
+  const itemSummaryByTaskId = new Map(itemRows.rows.map(row => [String(row.taskId), row]))
+  const itemCount = (value: unknown): number | null => typeof value === "string" && /^(0|[1-9][0-9]{0,3})$/.test(value)
+    ? Math.min(16, Number(value)) : null
   return {
     available: true,
     graphPresent: graph !== null,
@@ -490,6 +517,7 @@ async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
       const result = record(task?.result)
       const report = record(result?.taskGraphVerificationReport ?? result?.verificationReport)
       const childSteps = taskId ? stepRows.rows.filter(step => step.taskId === taskId).slice(0, 3) : []
+      const itemSummary = taskId ? itemSummaryByTaskId.get(taskId) : undefined
       const eventCounts = Object.fromEntries(FRESH_CHILD_DIAGNOSTIC_EVENTS.map(type => [type,
         Math.min(FRESH_CHILD_DIAGNOSTIC_EVENT_LIMIT, eventRows.rows.filter(event => event.taskId === taskId && event.type === type).length),
       ]))
@@ -516,6 +544,14 @@ async function freshChildFailureDiagnostic(pool: Pool, input: Readonly<{
           errorCode: safeDiagnosticEnum(step.errorCode, ROOT_DIAGNOSTIC_ERROR_CODES),
           finishReason: safeDiagnosticEnum(step.finishReason, ROOT_DIAGNOSTIC_FINISH_REASONS),
         })),
+        durableItems: itemSummary ? {
+          toolCalls: itemCount(itemSummary.toolCallItems), jobsGetCalls: itemCount(itemSummary.jobsGetCalls),
+          jobsGetCompleted: itemCount(itemSummary.jobsGetCompleted), jobsGetFailed: itemCount(itemSummary.jobsGetFailed),
+          jobsGetOutputPresent: itemCount(itemSummary.jobsGetOutputPresent), toolResults: itemCount(itemSummary.toolResultItems),
+          toolResultsCompleted: itemCount(itemSummary.toolResultCompleted), toolResultsFailed: itemCount(itemSummary.toolResultFailed),
+          messages: itemCount(itemSummary.messageItems), messagesCompleted: itemCount(itemSummary.messageCompleted),
+          messagesFailed: itemCount(itemSummary.messageFailed),
+        } : { available: false },
         eventCounts,
         eventWindowCapped: eventRows.rows.length === FRESH_CHILD_DIAGNOSTIC_EVENT_LIMIT,
       }
