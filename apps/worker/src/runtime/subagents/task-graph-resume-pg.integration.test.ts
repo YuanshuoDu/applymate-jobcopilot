@@ -17828,12 +17828,14 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
       expect(record(originalWait.rows[0]?.content)?.output).toMatchObject({
         status: "waiting", taskIds: [scout.rows[0]!.id], matchedTaskIds: [],
       })
-      const initialDispatch = await pool!.query<{ id: string; publishedAt: Date | null }>(
-        `SELECT "id", "publishedAt" FROM "agent_outbox" WHERE "aggregateId"=$1 AND "topic"=$2 AND "idempotencyKey"=$3 LIMIT 2`,
+      const initialDispatch = await pool!.query<{ id: string; publishedAt: Date | null; payload: unknown }>(
+        `SELECT "id", "publishedAt", "payload" FROM "agent_outbox" WHERE "aggregateId"=$1 AND "topic"=$2 AND "idempotencyKey"=$3 LIMIT 2`,
         [value.sessionId, turnDispatch.TURN_DISPATCH_TOPIC, turnDispatch.turnDispatchKey(value.turnId)],
       )
       expect(initialDispatch.rows).toHaveLength(1)
       expect(initialDispatch.rows[0]?.publishedAt).toBeInstanceOf(Date)
+      const initialDispatchOwnerId = record(initialDispatch.rows[0]?.payload)?.ownerId
+      if (initialDispatchOwnerId !== `web:${value.turnId}`) throw new Error("ObjectiveStart durable dispatch owner was invalid")
       const firstExit = waitForProcessExit(workerOne)
       noteFixtureSigkillTurnJob(workerOne, TURN_QUEUE_NAME, turnDispatch.turnJobId(value.turnId, 0))
       expect(workerOne.kill("SIGKILL")).toBe(true)
@@ -17864,13 +17866,17 @@ describeWithServices("production TaskGraph lifecycle and root resume (disposable
         modelStartedPersisted: false,
       })
       expect(workerTwo.output.filter(line => line.startsWith("P3_OBJECTIVE_ROOT_MODEL_STREAM "))).toHaveLength(0)
-      const checkpointOwnerId = `p3-process-restart-discovery-wait-resolver-${workerTwo.pid}`
+      const checkpointOwnerId = initialDispatchOwnerId
       const checkpoint = await pool!.query<{
         rootTaskId: string | null; leaseOwnerId: string | null; leaseVersion: number; leaseExpiresAt: Date | null
-      }>(`SELECT "rootTaskId", "leaseOwnerId", "leaseVersion", "leaseExpiresAt" FROM "agent_turns"
-          WHERE "id"=$1 AND "sessionId"=$2 AND "userId"=$3`, [value.turnId, value.sessionId, value.userId])
+        rootLeaseOwnerId: string | null
+      }>(`SELECT turn."rootTaskId", turn."leaseOwnerId", turn."leaseVersion", turn."leaseExpiresAt",
+          root."leaseOwner" AS "rootLeaseOwnerId"
+        FROM "agent_turns" AS turn JOIN "sub_agent_tasks" AS root
+          ON root."id"=turn."rootTaskId" AND root."sessionId"=turn."sessionId" AND root."turnId"=turn."id"
+        WHERE turn."id"=$1 AND turn."sessionId"=$2 AND turn."userId"=$3`, [value.turnId, value.sessionId, value.userId])
       expect(checkpoint.rows).toHaveLength(1)
-      expect(checkpoint.rows[0]).toMatchObject({ rootTaskId, leaseOwnerId: checkpointOwnerId,
+      expect(checkpoint.rows[0]).toMatchObject({ rootTaskId, leaseOwnerId: checkpointOwnerId, rootLeaseOwnerId: checkpointOwnerId,
         leaseVersion: expect.any(Number), leaseExpiresAt: expect.any(Date) })
       expect(checkpoint.rows[0]!.leaseVersion).toBeGreaterThan(waiting.rows[0]!.leaseVersion)
       expect(checkpoint.rows[0]!.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now())
