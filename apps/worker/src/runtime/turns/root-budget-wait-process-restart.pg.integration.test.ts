@@ -255,7 +255,7 @@ const SAFE_ROOT_WAIT_POST_PROOF_FAILURES = new Set([
   "turn_not_owned", "lease_lost", "lease_not_available", "state_objective_invalid", "agenda_resume_invalid", "agenda_commit_unconfirmed", "question_recovery_invalid", "root_terminal", "terminal_receipt", "history_projection",
   "wait_ambiguous", "wait_invalid", "step_start_missing", "candidate_input", "candidate_identity", "candidate_wait", "candidate_step",
   "candidate_consumed", "candidate_ordinal", "candidate_insert", "candidate_outcome", "candidate_cause", "remaining_steps",
-  "context_invalid", "binding_input", "input_fence", "binding_scope", "candidate_fence", "candidate_root", "binding_outcome", "context_mismatch", "binding_replay", "binding_consumed",
+  "context_invalid", "binding_input", "input_fence", "request_snapshot", "binding_scope", "candidate_fence", "candidate_root", "binding_outcome", "context_mismatch", "binding_replay", "binding_consumed",
   "binding_insert", "consume_conflict", "wait_step_complete", "candidate_start", "step_intent", "session_fenced", "step_corrupt",
   "resume_accounting_invalid", "wait_graph_snapshot_invalid",
   "wait_stopped", "deadline_scope", "deadline_invalid", "target_deadline", "target_limit", "step_replay", "step_ordinal", "cause_missing",
@@ -1196,6 +1196,8 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(leaseFailure).toContain("postProofFailure=lease_lost/error")
     const bindingInputFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_POST_PROOF_FAILURE binding_input type_error"], errors: [] })
     expect(bindingInputFailure).toContain("postProofFailure=binding_input/type_error")
+    const requestSnapshotFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_POST_PROOF_FAILURE request_snapshot error"], errors: [] })
+    expect(requestSnapshotFailure).toContain("postProofFailure=request_snapshot/error")
     const databasePostProofFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_POST_PROOF_FAILURE database_lock_unavailable error"], errors: [] })
     expect(databasePostProofFailure).toContain("postProofFailure=database_lock_unavailable/error")
     const unknownPostProofFailure = fixtureFailureDiagnostic({ output: ["ROOT_WAIT_POST_PROOF_FAILURE private-error-id private-name"], errors: [] })
@@ -1309,6 +1311,7 @@ describe("Root budget disposable queue pause ownership", () => {
     const safeErrors = new Map([
       ["root_budget_wait_candidate_fence_invalid", "candidate_fence"],
       ["root_budget_wait_binding_input_invalid", "binding_input"], ["root_budget_wait_input_fence_invalid", "input_fence"],
+      ["root_budget_wait_request_snapshot_invalid", "request_snapshot"],
       ["root_budget_wait_candidate_root_invalid", "candidate_root"],
       ["root_task_lease_snapshot_invalid", "root_lease_snapshot"],
       ["root_turn_not_owned", "turn_not_owned"], ["root_task_terminal", "root_terminal"], ["root_task_terminal_receipt_conflict", "terminal_receipt"],
