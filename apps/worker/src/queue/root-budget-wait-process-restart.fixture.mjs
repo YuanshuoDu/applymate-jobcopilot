@@ -37,6 +37,7 @@ const SAFE_RESUME_FAILURES = new Map([
   ["turn_not_owned", "turn_not_owned"], ["lease_lost", "lease_lost"], ["lease_not_available", "lease_not_available"],
   ["root_budget_wait_context_invalid", "context_invalid"], ["root_budget_wait_binding_scope_invalid", "binding_scope"],
   ["root_budget_wait_candidate_fence_invalid", "candidate_fence"], ["root_budget_wait_binding_outcome_invalid", "binding_outcome"],
+  ["root_budget_wait_binding_input_invalid", "binding_input"], ["root_budget_wait_input_fence_invalid", "input_fence"],
   ["root_budget_wait_candidate_root_invalid", "candidate_root"],
   ["root_budget_wait_context_mismatch", "context_mismatch"], ["root_budget_wait_binding_replay_mismatch", "binding_replay"],
   ["root_budget_wait_binding_already_consumed", "binding_consumed"], ["root_budget_wait_binding_insert_conflict", "binding_insert"],
@@ -86,7 +87,7 @@ const SAFE_RESUME_FAILURES = new Map([
 function resumeStage(stage) { if (resumeDiagnostics) say(`ROOT_WAIT_POST_PROOF_STAGE ${stage}`) }
 function resumeFailure(error) {
   if (!resumeDiagnostics) return
-  say(`ROOT_WAIT_POST_PROOF_FAILURE ${rootBudgetWaitResumeFailureCategory(error, SAFE_RESUME_FAILURES)}`)
+  say(`ROOT_WAIT_POST_PROOF_FAILURE ${rootBudgetWaitResumeFailureCategory(error, SAFE_RESUME_FAILURES)} ${rootBudgetWaitResumeErrorNameCategory(error)}`)
 }
 function observedRootWaitStore(pool, terminalGuard, storeOptions, baseFactory) {
   const store = baseFactory ? baseFactory(pool, terminalGuard, storeOptions) : createPgTurnEngineStore(pool, terminalGuard, storeOptions)
