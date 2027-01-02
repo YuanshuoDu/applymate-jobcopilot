@@ -66,6 +66,7 @@ async function startFixtureRuntime(workerId, productionFlags, runtimeOptions, bo
 }
 
 async function acceptMessage() {
+  say("COMMAND_ACCEPTANCE_STARTED")
   const databaseUrl = process.env.AGENT_RUNTIME_PG_TEST_URL
   if (!databaseUrl) throw new Error("root_budget_command_acceptance_requires_disposable_postgres")
   process.env.DATABASE_URL = databaseUrl
@@ -73,6 +74,7 @@ async function acceptMessage() {
     import("../../../web/src/lib/db.ts"),
     import("../../../web/src/lib/agent/control-plane/commands/agent-command-service.ts"),
   ])
+  say("COMMAND_ACCEPTANCE_IMPORTS_READY")
   const command = {
     sessionId: ids.sessionId, userId: ids.userId,
     clientMessageId: `root-budget-restart-message:${ids.suffix}`,
@@ -81,8 +83,11 @@ async function acceptMessage() {
   }
   try {
     const service = new AgentCommandService(db)
+    say("COMMAND_ACCEPTANCE_SERVICE_READY")
     const accepted = await service.message(command)
+    say("COMMAND_ACCEPTANCE_FIRST_CALL_COMPLETE")
     const duplicate = await service.message(command)
+    say("COMMAND_ACCEPTANCE_REPLAY_COMPLETE")
     say(`COMMAND_ACCEPTED ${JSON.stringify({ accepted, duplicate })}`)
   } finally { await db.$disconnect() }
 }

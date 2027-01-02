@@ -29,6 +29,11 @@ type PauseOwnership = { mayBePausedByTest: boolean }
 type FixtureDiagnosticSource = Pick<WorkerChild, "output" | "errors">
 
 const FIXTURE_PROGRESS_MARKERS = new Map<string, string>([
+  ["COMMAND_ACCEPTANCE_STARTED", "command_acceptance_started"],
+  ["COMMAND_ACCEPTANCE_IMPORTS_READY", "command_acceptance_imports_ready"],
+  ["COMMAND_ACCEPTANCE_SERVICE_READY", "command_acceptance_service_ready"],
+  ["COMMAND_ACCEPTANCE_FIRST_CALL_COMPLETE", "command_acceptance_first_call_complete"],
+  ["COMMAND_ACCEPTANCE_REPLAY_COMPLETE", "command_acceptance_replay_complete"],
   ["WORKER_READY one", "worker_ready_one"], ["WORKER_READY two", "worker_ready_two"],
   ["ROOT_WAIT_PERSISTED", "root_wait_persisted"], ["ROOT_WAIT_CONTEXT_VERIFIED", "root_wait_context_verified"],
   ["ROOT_TURN_COMPLETED", "root_turn_completed"],
@@ -63,6 +68,7 @@ function safeFixtureProgress(output: readonly string[]): string {
 }
 
 function safeFixturePhase(progress: string): string {
+  if (progress.includes("command_acceptance_")) return "command_acceptance"
   if (progress.includes("root_turn_completed")) return "completed"
   if (progress.includes("root_wait_context_verified")) return "post_restart_evaluation"
   if (progress.includes("root_wait_persisted")) return "parked_wait"
@@ -453,6 +459,9 @@ describe("Root budget disposable queue pause ownership", () => {
     expect(safeFixtureBootstrapErrorCategory(["SyntaxError: Unexpected token 'private'"])).toBe("syntax_parse")
     expect(fixtureFailureDiagnostic({ output: ["WORKER_READY one"], errors: [] }))
       .toBe("phase=turn_queue_dispatch; stages=worker_ready_one; category=none; stderrLines=0")
+    expect(fixtureFailureDiagnostic({ output: ["COMMAND_ACCEPTANCE_STARTED", "COMMAND_ACCEPTANCE_IMPORTS_READY"],
+      errors: ["root_budget_fixture_unclassified_error", "ROOT_BUDGET_FIXTURE_ERROR_NAME error"] }))
+      .toBe("phase=command_acceptance; stages=command_acceptance_started>command_acceptance_imports_ready; category=other; errorName=error; stderrLines=2")
     const snapshot = projectSafeTerminalSnapshot({ turnStatus: "failed", turnError: "private error text",
       rootStatus: "waiting", rootFailure: null, childStatus: "running",
       childFailure: "task_graph_verification_failed", childVerificationReport: {
