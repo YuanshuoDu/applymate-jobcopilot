@@ -177,8 +177,8 @@ async function readAgenda(client: Client, scope: SteeringReconciliationScope, st
 
 async function readSteeringReconciliationStateInternal(client: Client, scope: SteeringReconciliationScope, admission?: SessionTerminalAdmission): Promise<SteeringReconciliationState> {
   if (!validSteeringReconciliationScope(scope)) throw new Error("steering_reconciliation_scope_invalid")
-  const admissionKind = admission ? sessionTerminalAdmissionKindFor(admission, client, scope) : null
-  await lockTaskGraphScope(client, scope, admissionKind !== "derived_fill")
+  const admissionKind = admission ? await sessionTerminalAdmissionKindFor(admission, client, scope) : null
+  await lockTaskGraphScope(client, scope, admissionKind !== "derived_fill" && admissionKind !== "approved_fill")
   const rootId = await readOriginalInputId(client, scope, scope.rootInputId)
   const candidates = readInputCandidates(client, scope, rootId)
   const graph = await client.query<Row>(`SELECT item."revision" FROM "agent_items" AS item WHERE item."id" = $1 AND item."sessionId" = $2 AND item."turnId" = $3 AND item."taskId" = $4 AND item."type" = 'task_graph'`,

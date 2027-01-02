@@ -26,11 +26,17 @@ import { parsePlanLedger, projectPlanLedger } from "@jobcopilot/agent-protocol"
 
 const [, , mode, rawIds] = process.argv, ids = JSON.parse(rawIds)
 const SCOUT_POOL_NONCE_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_NONCE"
+const SCOUT_POOL_PROCESS_ENV = "AGENT_RUNTIME_PG_TEST_SCOUT_POOL_PROCESS"
 const SCOUT_POOL_NONCE_PATTERN = /^[a-f0-9]{12}$/
 const SCOUT_POOL_ROLES = Object.freeze({ parent: "fixture_parent", worker: "fixture_worker", diagnostic: "fixture_diagnostic" })
-function scoutPoolApplicationName(role) {
+const SCOUT_POOL_WORKER_PROCESSES = Object.freeze(["worker_one", "worker_two", "worker_three"])
+function scoutPoolApplicationName(role, workerProcess = process.env[SCOUT_POOL_PROCESS_ENV]) {
   const nonce = process.env[SCOUT_POOL_NONCE_ENV]
   if (!Object.hasOwn(SCOUT_POOL_ROLES, role) || typeof nonce !== "string" || !SCOUT_POOL_NONCE_PATTERN.test(nonce)) return null
+  if (role === "worker" && workerProcess !== undefined) {
+    if (!SCOUT_POOL_WORKER_PROCESSES.includes(workerProcess)) return null
+    return `applymate-p3-worker-${nonce}-${workerProcess}`
+  }
   return `applymate-p3-${role}-${nonce}`
 }
 function scoutBlockerPoolOrigin(applicationName, nonce = process.env[SCOUT_POOL_NONCE_ENV]) {
@@ -38,6 +44,9 @@ function scoutBlockerPoolOrigin(applicationName, nonce = process.env[SCOUT_POOL_
     || typeof nonce !== "string" || !SCOUT_POOL_NONCE_PATTERN.test(nonce)) return "unattributed"
   for (const [role, origin] of Object.entries(SCOUT_POOL_ROLES)) {
     if (applicationName === `applymate-p3-${role}-${nonce}`) return origin
+  }
+  for (const workerProcess of SCOUT_POOL_WORKER_PROCESSES) {
+    if (applicationName === `applymate-p3-worker-${nonce}-${workerProcess}`) return `fixture_${workerProcess}`
   }
   return "unattributed"
 }
@@ -48,9 +57,13 @@ function scoutClaimPoolOriginSelfTest() {
   return scoutBlockerPoolOrigin(scoutPoolApplicationName("parent"), nonce) === "fixture_parent"
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker"), nonce) === "fixture_worker"
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("diagnostic"), nonce) === "fixture_diagnostic"
+    && SCOUT_POOL_WORKER_PROCESSES.every(workerProcess =>
+      scoutPoolApplicationName("worker", workerProcess) === `applymate-p3-worker-${nonce}-${workerProcess}`
+      && scoutBlockerPoolOrigin(`applymate-p3-worker-${nonce}-${workerProcess}`, nonce) === `fixture_${workerProcess}`)
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("worker"), foreignNonce) === "unattributed"
     && scoutBlockerPoolOrigin("unrecognized-application", nonce) === "unattributed"
     && scoutPoolApplicationName("foreign") === null
+    && scoutPoolApplicationName("worker", "unrecognized") === null
     && scoutBlockerPoolOrigin(scoutPoolApplicationName("parent"), "invalid") === "unattributed"
 }
 const sourceGoal = "Read the durable TaskGraph source", dependentGoal = "Summarize the restored TaskGraph source"

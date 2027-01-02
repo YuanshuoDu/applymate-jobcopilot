@@ -4,8 +4,9 @@ import type { TurnEngineCompletionGateResult } from "../turns/turn-execution-typ
 import type { TurnLease } from "../turns/lease.js"
 import type { PgSubagentPool, SubagentTaskRecord, SubagentTaskStatus } from "./types.js"
 import { rootTaskStatusFromTurnResult } from "./root-task-status.js"
-import { parseInteractiveDiscoveryShortlist, type InteractiveDiscoveryShortlistProjection } from "../interactive-discovery-contract.js"
+import type { InteractiveDiscoveryShortlistProjection } from "../interactive-discovery-contract.js"
 import { parseRootTaskFinishMetadata, parseTerminalRootResult, type RootTaskTerminalReconciliation } from "./root-task-terminal-result.js"
+import { assertCompletedRootReplay, assertRootReviewedWaitSettlement, rootFinishStatusPredicate } from "../wait-settlement.js"
 import { cleanupFailedRootTaskGraph } from "./task-graph-pg-root-failure-cleanup.js"
 import { checkTaskGraphTerminalVerification } from "../turns/turn-execution-completion-gate.js"
 import { assertPlanningRootCanFinish } from "./pg-store-create.js"
@@ -178,35 +179,30 @@ export function createPgRootTaskStore(pool: PgSubagentPool): RootTaskStore {
       const now = input.now ?? new Date()
       const next = rootTaskStatusFromTurnResult(input.result)
       const discoveryShortlist = parseRootTaskFinishMetadata(input.metadata, input.result.status)
-      // A user wait transitions the Turn before this root settlement runs.
-      // Keep every other result fenced to the active in-progress state.
-      const waitState = input.result.status === "waiting_for_user"
+      const reviewedApprovalWait = input.result.status === "waiting_for_approval"
       const result = JSON.stringify({ status: input.result.status, stepCount: input.result.stepCount, toolCallCount: input.result.toolCallCount, finalItemId: input.result.finalItemId ?? null, waitId: input.result.waitId ?? null,
         ...(discoveryShortlist ? { structuredResult: { interactiveDiscoveryShortlist: discoveryShortlist } } : {}) })
       await rootTaskTransaction(pool, input.lease.userId, async (client) => {
         await lockOpenRootTaskSession(client, input.lease)
-        const ownedTurn = await client.query(
-           `SELECT "id", "rootTaskId" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3
+        const statusPredicate = rootFinishStatusPredicate(input.result.status)
+        const ownedTurn = await client.query<Row>(
+           `SELECT "id", "rootTaskId", "status", "input", "source", "executionMode", "revision" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3
              AND "leaseOwnerId" = $4 AND "leaseVersion" = $5 AND "rootTaskId" = $6 AND "leaseExpiresAt" > CURRENT_TIMESTAMP
-             AND ${waitState ? `"status" IN ('in_progress', 'waiting_for_user')` : `"status" = 'in_progress'`} FOR UPDATE`,
+             AND ${statusPredicate} FOR UPDATE`,
            [input.lease.turnId, input.lease.sessionId, input.lease.userId, input.lease.ownerId, input.lease.leaseVersion, input.rootTaskId],
         )
+        if (ownedTurn.rows[0] && reviewedApprovalWait) {
+          const turn = ownedTurn.rows[0]
+          await assertRootReviewedWaitSettlement(client, { identity: { userId: input.lease.userId,
+            sessionId: input.lease.sessionId, turnId: input.lease.turnId }, turn: {
+            status: String(turn.status), source: String(turn.source), executionMode: typeof turn.executionMode === "string" ? turn.executionMode : null,
+            input: turn.input, revision: turn.revision,
+          }, waitId: input.result.waitId ?? null })
+        }
         if (!ownedTurn.rows[0]) {
-          const completedTurn = input.result.status === "completed" ? await client.query<Row>(`SELECT "id" FROM "agent_turns"
-            WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "rootTaskId" = $5 AND "leaseVersion" = $4
-              AND "status" = 'completed' AND "leaseOwnerId" IS NULL AND "leaseExpiresAt" IS NULL FOR UPDATE`,
-          [input.lease.turnId, input.lease.sessionId, input.lease.userId, input.lease.leaseVersion, input.rootTaskId]) : { rows: [] }
-          if (!completedTurn.rows[0]) throw new Error("root_turn_fenced")
-          const settled = await client.query<Row>(`SELECT "status", "result", "failureReason" FROM "sub_agent_tasks"
-            WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 AND "rootTaskId" = $1 FOR UPDATE`, [input.rootTaskId, input.lease.sessionId, input.lease.turnId])
-          const saved = record(settled.rows[0]?.result)
-          const savedShortlist = discoveryShortlist
-            ? parseInteractiveDiscoveryShortlist(record(saved.structuredResult).interactiveDiscoveryShortlist)
-            : undefined
-          if (settled.rows[0]?.status !== next || settled.rows[0]?.failureReason !== null || saved.status !== "completed"
-            || Number(saved.stepCount) !== input.result.stepCount || Number(saved.toolCallCount) !== input.result.toolCallCount
-            || (saved.finalItemId ?? null) !== (input.result.finalItemId ?? null) || (saved.waitId ?? null) !== null
-            || (discoveryShortlist && JSON.stringify(savedShortlist) !== JSON.stringify(discoveryShortlist))) throw new Error("root_task_terminal_receipt_conflict")
+          await assertCompletedRootReplay(client, { userId: input.lease.userId, sessionId: input.lease.sessionId,
+            turnId: input.lease.turnId, rootTaskId: input.rootTaskId, leaseVersion: input.lease.leaseVersion,
+            result: input.result, nextStatus: next, discoveryShortlist })
           return
         }
         if (input.result.status === "completed") await assertPlanningRootCanFinish(client, input.lease, input.rootTaskId)

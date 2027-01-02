@@ -1,5 +1,7 @@
 import type pg from "pg"
-import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, TurnIntentSchema, validate, type TenantScope, type RepositoryJsonValue, type TurnIntent, type TurnSource } from "@jobcopilot/agent-protocol"
+import { OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT, REVIEWED_APPLICATION_REVIEW_INTENT, SELECTED_JOB_BATCH_PREPARATION_INTENT, TurnIntentSchema, validate, type TenantScope, type RepositoryJsonValue, type TurnSource } from "@jobcopilot/agent-protocol"
+import { INTERACTIVE_DISCOVERY_INTENT, parseCanonicalTurnIntent, type CanonicalTurnIntent } from "./canonical-turn-intent.js"
+import { loadReviewedApplicationReviewState } from "./canonical-reviewed-application-review-dispatch.js"
 import { loadCanonicalTurnSnapshot } from "./context/canonical-turn-snapshot-loader.js"
 import type { SelectedJobMemoryRecord } from "./context/selected-job-memory.js"
 import type { StepContextSnapshot } from "./context/step-context-builder.js"
@@ -26,11 +28,10 @@ import { TASK_GRAPH_DENIAL_CHECKPOINT_EVENT_TYPE } from "./turns/task-graph-deni
 import { prepareCanonicalTurnResumeState, resolveCanonicalTurnResumeScopes } from "./canonical-turn-resume-scope.js"
 import { rootChildSharedStepBudgetEnabled } from "./turns/turn-engine-root-step-reservations.js"
 export type CanonicalTurnState = {
-  readonly scope: TenantScope; readonly source?: TurnSource; readonly ordinaryObjectiveContextBinding?: true
+  readonly scope: TenantScope; readonly source?: TurnSource; readonly executionMode?: "canonical_task_graph"; readonly ordinaryObjectiveContextBinding?: true
   readonly automationRunMode?: "scheduled" | "manual"; readonly goal: string
   /** Original persisted Turn payload for canonical objective resolution only; never model context. */
-  readonly turnInput?: unknown; readonly modelProfileSnapshot: RepositoryJsonValue; readonly toolPolicySnapshot: unknown
-  readonly budgetSnapshot: unknown; readonly rootTaskId?: string; readonly rootInputId?: string
+  readonly turnInput?: unknown; readonly modelProfileSnapshot: RepositoryJsonValue; readonly toolPolicySnapshot: unknown; readonly budgetSnapshot: unknown; readonly rootTaskId?: string; readonly rootInputId?: string
   /** Exact server-owned supported intent restored from the Turn envelope. */
   readonly intent?: CanonicalTurnIntent
   /** Loaded Turns always provide this; optional for existing injected stateLoader fixtures. */
@@ -43,8 +44,8 @@ export type CanonicalTurnState = {
   readonly resume?: TurnResumeState
   readonly recoveredWaitControl?: import("./turns/turn-execution-wait.js").RecoveredArchivedWaitControl
 }
-export type CanonicalTurnIntent = TurnIntent; type Row = Record<string, unknown>; export const INTERACTIVE_DISCOVERY_INTENT: Extract<TurnIntent, { kind: "interactive_discovery_shortlist" }> = Object.freeze({ kind: "interactive_discovery_shortlist", version: 1 })
-// The flat server-owned ObjectiveStart envelope does not carry a preparation or automation binding.
+export type { CanonicalTurnIntent }; type Row = Record<string, unknown>
+export { INTERACTIVE_DISCOVERY_INTENT }
 function turnSource(value: unknown): TurnSource | undefined { return value === "user" || value === "automation" || value === "system" ? value : undefined }
 function automationRunMode(value: unknown): "scheduled" | "manual" | undefined { return value === "scheduled" || value === "manual" ? value : undefined }
 function object(value: unknown): Row { return value && typeof value === "object" && !Array.isArray(value) ? value as Row : {} }
@@ -57,15 +58,6 @@ function json(value: unknown): RepositoryJsonValue {
 function turnGoal(value: unknown): string { const root = object(value), input = object(root.input), source = Object.keys(input).length > 0 ? input : root, goal = source.goal ?? source.content
   if (typeof goal !== "string" || !goal.trim()) throw new Error("turn_goal_missing")
   return goal.trim()
-}
-function turnIntent(value: unknown): CanonicalTurnIntent | undefined {
-  const root = object(value), input = object(root.input), source = Object.keys(input).length > 0 ? input : root
-  if (!Object.hasOwn(source, "intent")) return undefined
-  const intent = source.intent; if (!validate(TurnIntentSchema, intent)) throw new Error("turn_intent_invalid")
-  const parsed = intent as TurnIntent; if (parsed.kind === INTERACTIVE_DISCOVERY_INTENT.kind) return INTERACTIVE_DISCOVERY_INTENT
-  if (parsed.kind === OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT.kind) return OBJECTIVE_TASK_GRAPH_EXECUTION_INTENT
-  if (parsed.kind === SELECTED_JOB_BATCH_PREPARATION_INTENT.kind) return SELECTED_JOB_BATCH_PREPARATION_INTENT
-  throw new Error("turn_intent_invalid")
 }
 export type CanonicalTurnStateLoadDiagnosticPhase = "turn_lock" | "turn_lease" | "root_steps" | "root_candidate" | "wait_consumption" | "turn_projection" | "context_snapshot" | "intent_projection" | "question_context" | "historical_advisories" | "archived_wait_control" | "resume_accounting" | "agenda_resume" | "commit" | "post_commit"
 export type CanonicalTurnStateLoadOptions = { readonly consumeWaitOutcomes?: boolean; readonly durableWaitControlReader?: import("./tools/coordination-types.js").DurableWaitControlReader; readonly onAgendaResumeRejected?: (reason: import("./turns/turn-committed-agenda-resume.js").CommittedAgendaResumeRejection) => void; readonly onTestDiagnosticPhase?: (phase: CanonicalTurnStateLoadDiagnosticPhase) => void }
@@ -95,6 +87,13 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     if (Object.hasOwn(persistedInput, "verifiedShortlistSelection")) {
       const intent = object(persistedInput.intent)
       if (!validate(TurnIntentSchema, intent) || intent.kind !== SELECTED_JOB_BATCH_PREPARATION_INTENT.kind || intent.version !== SELECTED_JOB_BATCH_PREPARATION_INTENT.version) throw new Error("turn_intent_invalid")
+    }
+    const intent = parseCanonicalTurnIntent(turn.input)
+    if (intent?.kind === REVIEWED_APPLICATION_REVIEW_INTENT.kind) {
+      const review = await loadReviewedApplicationReviewState({ client, lease, turn, intent, goal: turnGoal(turn.input), source: turnSource(turn.source) })
+      await client.query("COMMIT")
+      committed = true
+      return review
     }
     diagnosticPhase = "root_steps"
     const stepsResult = await client.query<Row>(
@@ -218,8 +217,9 @@ export async function loadCanonicalTurnState(pool: Pick<pg.Pool, "connect">, lea
     const resume = baseResume && { ...baseResume, ...(restoredAgenda ? { cognitiveAgendaReceipt: restoredAgenda, ...(staged ? { preAgendaStep: staged.proof } : {}), ...(retired ? { retiredAgendaStep: retired.proof } : {}), ...(retiredSuccessor ? { retiredAgendaStep: retiredSuccessor.proof } : {}) } : {}),
       ...(denial?.recovery ? { taskGraphRepairRecovery: denial.recovery } : {}) }
     if (resume?.finalEvidenceRecoveryUsed) snapshot = applyCompletionRecovery(snapshot, "resume", FINAL_EVIDENCE_RECOVERY_FEEDBACK)
-    const intent = turnIntent(turn.input), result = {
-      scope, goal, turnInput: turn.input, ...(source ? { source } : {}), ...(ordinaryEnvelope ? { ordinaryObjectiveContextBinding: true as const } : {}), ...(runMode ? { automationRunMode: runMode } : {}), modelProfileSnapshot: json(turn.modelProfileSnapshot), toolPolicySnapshot: turn.toolPolicySnapshot ?? {}, budgetSnapshot: turn.budgetSnapshot ?? {},
+    const result = {
+      scope, goal, turnInput: turn.input, ...(source ? { source } : {}), ...(turn.executionMode === "canonical_task_graph" ? { executionMode: "canonical_task_graph" as const } : {}),
+      ...(ordinaryEnvelope ? { ordinaryObjectiveContextBinding: true as const } : {}), ...(runMode ? { automationRunMode: runMode } : {}), modelProfileSnapshot: json(turn.modelProfileSnapshot), toolPolicySnapshot: turn.toolPolicySnapshot ?? {}, budgetSnapshot: turn.budgetSnapshot ?? {},
       ...(intent ? { intent } : {}),
       contextSnapshotPinned: turn.contextSnapshotId !== null && turn.contextSnapshotId !== undefined,
       steeringMarkers, ...(restoredAgenda && agendaScope === "current" ? { cognitiveAgendaReceipt: restoredAgenda } : {}), ...(restored.pending.length ? { pendingToolCalls: restored.pending } : {}), ...(rootTaskId ? { rootTaskId } : {}),
