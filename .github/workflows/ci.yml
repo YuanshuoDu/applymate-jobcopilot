@@ -1923,7 +1923,7 @@ jobs:
             "rechecks the locked Turn lease after a two-connection lock wait 'before expiry'",
             "rechecks the locked Turn lease after a two-connection lock wait 'after expiry'",
             "distinguishes child failure without structured output from TaskGraph rejection of a completed result",
-            "preserves the Root wake slot when a four-Step budget cannot finish a two-Step child",
+            "rejects a four-Step plan atomically when its child and Root wake reservations cannot fit",
             "restarts at a durable Root Wait, runs the real child lifecycle, binds one candidate, and dispatches once",
           ])
           const suites = Array.isArray(report?.testResults) ? report.testResults : []

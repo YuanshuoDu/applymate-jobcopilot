@@ -405,7 +405,7 @@ async function workerOne(usePreWaitBarrier = true) {
         adapter: fixtureModelAdapter("root-budget-worker-one-model", async function* (request) {
           modelCalls += 1
           say(`ROOT_PLAN_MODEL_REQUEST ${modelCalls}`)
-          if (modelCalls > (usePreWaitBarrier ? 2 : 1)) throw new Error("root_budget_worker_one_unexpected_model_request")
+          if (modelCalls > 2) throw new Error("root_budget_worker_one_unexpected_model_request")
           if (modelCalls === 1) {
             const names = request.tools.flatMap(tool => typeof tool?.name === "string" ? [tool.name] : [])
             if (!names.includes("agent.plan")) throw new Error("root_budget_plan_tool_unavailable")
@@ -417,7 +417,12 @@ async function workerOne(usePreWaitBarrier = true) {
             yield { type: "completed", finishReason: "tool_calls" }
             return
           }
-          if (!usePreWaitBarrier || modelCalls !== 2) throw new Error("root_budget_worker_one_unexpected_model_request")
+          if (modelCalls !== 2) throw new Error("root_budget_worker_one_unexpected_model_request")
+          if (!usePreWaitBarrier) {
+            yield { type: "text_delta", text: "The proposed child plan did not fit the remaining Step budget, so no child work was started." }
+            yield { type: "completed", finishReason: "stop" }
+            return
+          }
           say("ROOT_PRE_WAIT_MODEL_BARRIER")
           await waitForCommand("continue-root")
           yield { type: "text_delta", text: "The child plan is durably accepted." }
@@ -437,7 +442,8 @@ async function workerOne(usePreWaitBarrier = true) {
     },
   })
   say("WORKER_READY one")
-  await waitForPersistedWait()
+  if (usePreWaitBarrier) await waitForPersistedWait()
+  else await waitForTurnCompletion()
   await waitForCommand("shutdown")
 }
 

@@ -2198,7 +2198,7 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
     }
   }, 15_000)
 
-  it("preserves the Root wake slot when a four-Step budget cannot finish a two-Step child", withRootChildStepBudgetEnabled(async () => {
+  it("rejects a four-Step plan atomically when its child and Root wake reservations cannot fit", withRootChildStepBudgetEnabled(async () => {
     const suffix = randomUUID()
     const ids: FixtureIds = { suffix, userId: `root-budget-restart-user-${suffix}`, sessionId: `root-budget-restart-session-${suffix}`,
       jobId: randomUUID() }
@@ -2206,7 +2206,6 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
     let testFailure: unknown
     let hasTestFailure = false
     let workerOneFailureSource: WorkerChild | undefined
-    let workerTwoFailureSource: WorkerChild | undefined
     try {
       await pool!.query(`INSERT INTO "User" ("id", "email", "updatedAt") VALUES ($1, $2, CURRENT_TIMESTAMP)`,
         [ids.userId, `${ids.userId}@example.invalid`])
@@ -2241,92 +2240,68 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       const workerOne = startFixtureProcess("worker-one-negative", ids)
       workerOneFailureSource = workerOne
       await waitForLine(workerOne, "WORKER_READY one", 20_000)
-      await waitForLine(workerOne, "ROOT_WAIT_PERSISTED", workerOneWaitTimeoutMs)
-      const wait = await waitForPersistedWait(ids, 10_000)
-      ids.waitId = wait.waitId
-      ids.rootTaskId = wait.rootTaskId
-      ids.childTaskId = wait.childTaskId
-      const candidateId = rootBudgetWaitCandidateStepId(wait.waitId)
-      if (!candidateId) throw new Error("Root Wait did not produce its deterministic candidate ID")
-
-      const plannedChildren = await pool!.query<{ id: string; role: string; taskType: string; status: string; attemptCount: number }>(`SELECT "id", "role", "taskType", "status", "attemptCount"
-        FROM "sub_agent_tasks" WHERE "sessionId" = $1 AND "turnId" = $2 AND "rootTaskId" = $3 AND "parentTaskId" = $3`,
-      [ids.sessionId, ids.turnId, wait.rootTaskId])
-      expect(plannedChildren.rows).toEqual([{ id: wait.childTaskId, role: "scout", taskType: "job_discovery", status: "queued", attemptCount: 0 }])
-      const ledger = await readRootStepReservations(pool!, { kind: "turn", userId: ids.userId, sessionId: ids.sessionId,
-        turnId: ids.turnId!, taskId: wait.rootTaskId, rootTaskId: wait.rootTaskId })
-      expect({ stepLimit: ledger.stepLimit, usedSteps: ledger.usedSteps, childFirstSteps: ledger.childFirstSteps,
-        rootContinuations: ledger.rootContinuations, rootContinuationPhase: ledger.rootContinuationPhase,
-        rootRemaining: ledger.rootRemaining }).toEqual({ stepLimit: 4, usedSteps: 2, childFirstSteps: 1,
-        rootContinuations: 1, rootContinuationPhase: "wait_pending", rootRemaining: 1 })
-      const physicalSteps = await pool!.query<{ taskId: string; count: number }>(`SELECT "taskId", COUNT(*)::int AS "count"
-        FROM "agent_steps" WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" IN ($3, $4) GROUP BY "taskId"`,
-      [ids.sessionId, ids.turnId, wait.rootTaskId, wait.childTaskId])
-      expect({ root: physicalSteps.rows.find(row => row.taskId === wait.rootTaskId)?.count ?? 0,
-        child: physicalSteps.rows.find(row => row.taskId === wait.childTaskId)?.count ?? 0 }).toEqual({ root: 2, child: 0 })
-      await waitForQueueJob(subagentQueue!, subagentJobId!(wait.childTaskId), 15_000)
-      const planDispatch = await subagentQueue!.getJob(subagentJobId!(wait.childTaskId))
-      expect(planDispatch).toBeDefined()
-      expect(await planDispatch!.getState()).toMatch(/^(waiting|paused)$/)
-      const candidateBeforeRestart = await pool!.query(`SELECT 1 FROM "agent_steps" WHERE "id" = $1`, [candidateId])
-      expect(candidateBeforeRestart.rowCount).toBe(0)
-      expect(await pool!.query(`SELECT 1 FROM "agent_root_budget_wait_bindings" WHERE "waitId" = $1`, [wait.waitId])).toMatchObject({ rowCount: 0 })
+      await waitForLine(workerOne, "ROOT_PLAN_MODEL_REQUEST 2", workerOneWaitTimeoutMs)
+      await waitForLine(workerOne, "ROOT_TURN_COMPLETED", workerTwoTerminalTimeoutMs)
+      workerOne.stdin?.write("shutdown\n")
+      await waitForExit(workerOne, "Worker one graceful rejection completion", 20_000)
+      expect(workerOne.exitCode).toBe(0)
       expect(workerOne.output.filter(line => line.startsWith("ROOT_PLAN_MODEL_REQUEST "))).toEqual([
         "ROOT_PLAN_MODEL_REQUEST 1",
+        "ROOT_PLAN_MODEL_REQUEST 2",
       ])
-
-      if (!workerOne.pid) throw new Error("Worker one did not expose its owned child PID")
-      const workerOnePid = workerOne.pid
-      const workerOneExit = waitForExit(workerOne, "Worker one SIGKILL restart boundary", childTimeoutMs)
-      const killed = workerOne.kill("SIGKILL")
-      expect(killed).toBe(true)
-      await workerOneExit
-      expect({ pid: workerOne.pid, signalCode: workerOne.signalCode }).toEqual({ pid: workerOnePid, signalCode: "SIGKILL" })
-      const parked = await pool!.query<{ status: string; leaseOwnerId: string | null }>(`SELECT "status", "leaseOwnerId" FROM "agent_turns"
+      const completedTurn = await pool!.query<{ status: string; rootTaskId: string | null }>(`SELECT "status", "rootTaskId" FROM "agent_turns"
         WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`, [ids.turnId, ids.sessionId, ids.userId])
-      expect(parked.rows).toEqual([{ status: "waiting_for_dependency", leaseOwnerId: null }])
-      expect(await pool!.query(`SELECT 1 FROM "agent_steps" WHERE "id" = $1`, [candidateId])).toMatchObject({ rowCount: 0 })
+      expect(completedTurn.rows).toHaveLength(1)
+      expect(completedTurn.rows[0]?.status).toBe("completed")
+      const rootTaskId = completedTurn.rows[0]?.rootTaskId
+      if (typeof rootTaskId !== "string") throw new Error("root_budget_negative_root_task_missing")
+      ids.rootTaskId = rootTaskId
 
-      await resumeOwnedTestQueue(subagentQueue!, queuePauseOwnership)
-      expect(await subagentQueue!.isPaused()).toBe(false)
-      const workerTwo = startFixtureProcess("worker-two", ids)
-      workerTwoFailureSource = workerTwo
-      await waitForLine(workerTwo, "WORKER_READY two", 25_000)
-      await waitForLine(workerTwo, "CHILD_MODEL_REQUEST 1", workerTwoCompletionTimeoutMs)
-      await waitForTurnFailure(ids, workerTwoTerminalTimeoutMs)
-      await waitForExit(workerTwo, "Worker two expected fail-closed budget boundary", 20_000)
-      expect(workerTwo.exitCode).toBe(1)
-      expect(workerTwo.output.filter(line => line.startsWith("CHILD_MODEL_REQUEST "))).toEqual(["CHILD_MODEL_REQUEST 1"])
-      expect(workerTwo.output.filter(line => line.startsWith("ROOT_EVALUATION_MODEL_REQUEST "))).toEqual([])
-      expect(workerTwo.output).not.toContain("ROOT_WAIT_CONTEXT_VERIFIED")
-      const bounded = await safeWorkerTwoTerminalSnapshot(ids)
-      expect(bounded).toContain("turn:failed/")
-      expect(bounded).toContain("child:failed/verification_unverified")
-      expect(bounded).toContain("childBoundary=failed_without_structured_result")
-      expect(bounded).toContain("childFields=finalText:no,structuredResult:no")
-      expect(bounded).toContain("rootWait=ready;waitConsumed=no;waitTargetsChild=yes")
-      expect(bounded).toContain("bindingPresent=no;bindingMatchesCandidate=no;candidate=no/missing")
-      expect(bounded).toContain("rootSteps=completed:1/none,waiting_for_dependency:1/none")
-      expect(bounded).toContain("childSteps=completed:1/none;childPhysicalSteps=1")
-      expect(bounded).toContain("childEvents=modelCompleted:1,modelStarted:1,modelUsage:1,stepCompleted:1,stepStarted:1")
-      const failedLedger = await readRootStepReservations(pool!, { kind: "turn", userId: ids.userId, sessionId: ids.sessionId,
-        turnId: ids.turnId!, taskId: wait.rootTaskId, rootTaskId: wait.rootTaskId })
-      expect({ stepLimit: failedLedger.stepLimit, usedSteps: failedLedger.usedSteps, childFirstSteps: failedLedger.childFirstSteps,
-        rootContinuations: failedLedger.rootContinuations, rootContinuationPhase: failedLedger.rootContinuationPhase,
-        rootRemaining: failedLedger.rootRemaining }).toEqual({ stepLimit: 4, usedSteps: 3, childFirstSteps: 0,
-        rootContinuations: 1, rootContinuationPhase: "wake_pending", rootRemaining: 1 })
+      const proposalKey = taskGraphProposalKey(rootTaskId, 0)
+      if (!proposalKey) throw new Error("root_budget_negative_plan_key_unavailable")
+      const planReceipt = await readPlanReceiptDiagnostic(pool!, ids, rootTaskId, taskGraphItemId(rootTaskId), proposalKey)
+      expect(planReceipt).toContain("plan_calls=1")
+      expect(planReceipt).toContain("completed_calls=1;failed_calls=0")
+      expect(planReceipt).toContain("failed_results=1")
+      expect(planReceipt).toContain("accepted_results=0")
+      expect(planReceipt).toContain("proposal_events=0;accepted_proposals=0;proposal_started=0;proposal_delta=0")
+      expect(planReceipt).toContain("failure_category=continuation_budget")
+
+      const writes = await pool!.query<{ childTasks: number; graphSnapshots: number; childDispatches: number; waits: number }>(`SELECT
+        (SELECT COUNT(*)::int FROM "sub_agent_tasks" AS child WHERE child."sessionId" = $1 AND child."turnId" = $2
+          AND child."rootTaskId" = $3 AND child."parentTaskId" = $3) AS "childTasks",
+        (SELECT COUNT(*)::int FROM "agent_items" AS item WHERE item."sessionId" = $1 AND item."turnId" = $2
+          AND item."taskId" = $3 AND item."type" = $4) AS "graphSnapshots",
+        (SELECT COUNT(*)::int FROM "agent_outbox" AS outbox WHERE outbox."aggregateId" = $1
+          AND outbox."topic" = 'agent.subagent.dispatch') AS "childDispatches",
+        (SELECT COUNT(*)::int FROM "agent_root_budget_waits" AS wait WHERE wait."sessionId" = $1
+          AND wait."turnId" = $2 AND wait."rootTaskId" = $3) AS "waits"`,
+      [ids.sessionId, ids.turnId, rootTaskId, TASK_GRAPH_ITEM_TYPE])
+      expect(writes.rows).toEqual([{ childTasks: 0, graphSnapshots: 0, childDispatches: 0, waits: 0 }])
+
+      const root = await pool!.query<{ status: string; role: string; taskType: string }>(`SELECT root."status", root."role", root."taskType"
+        FROM "sub_agent_tasks" AS root
+        JOIN "agent_sessions" AS session ON session."id" = root."sessionId" AND session."userId" = $2
+        JOIN "agent_turns" AS turn ON turn."id" = root."turnId" AND turn."sessionId" = root."sessionId"
+          AND turn."userId" = session."userId" AND turn."rootTaskId" = root."id"
+        WHERE root."id" = $1 AND root."sessionId" = $3 AND root."turnId" = $4 AND root."rootTaskId" = root."id"
+          AND root."parentTaskId" IS NULL`, [rootTaskId, ids.userId, ids.sessionId, ids.turnId])
+      expect(root.rows).toEqual([{ status: "completed", role: "orchestrator", taskType: "root" }])
+      const rootSteps = await pool!.query<{ status: string; count: number }>(`SELECT "status", COUNT(*)::int AS "count" FROM "agent_steps"
+        WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 GROUP BY "status"`, [ids.sessionId, ids.turnId, rootTaskId])
+      expect(rootSteps.rows).toEqual([{ status: "completed", count: 2 }])
+      const ledger = await readRootStepReservations(pool!, { kind: "turn", userId: ids.userId, sessionId: ids.sessionId,
+        turnId: ids.turnId!, taskId: rootTaskId, rootTaskId })
+      expect({ stepLimit: ledger.stepLimit, usedSteps: ledger.usedSteps, childFirstSteps: ledger.childFirstSteps,
+        rootContinuations: ledger.rootContinuations, rootContinuationPhase: ledger.rootContinuationPhase,
+        rootRemaining: ledger.rootRemaining }).toEqual({ stepLimit: 4, usedSteps: 2, childFirstSteps: 0,
+        rootContinuations: 0, rootContinuationPhase: "none", rootRemaining: 2 })
+      expect(await subagentQueue!.isPaused()).toBe(true)
     } catch (error) {
       if (workerOneFailureSource
-        && ["pre_wait_budget_check", "post_plan_wait"].includes(safeFixturePhase(safeFixtureProgress(workerOneFailureSource.output)))
-        && !workerOneFailureSource.output.includes("ROOT_WAIT_PERSISTED")) {
+        && !workerOneFailureSource.output.includes("ROOT_TURN_COMPLETED")) {
         const admissionSnapshot = await safeWorkerOneBudgetAdmissionSnapshot(ids)
-        const waitSnapshot = safeFixturePhase(safeFixtureProgress(workerOneFailureSource.output)) === "pre_wait_budget_check"
-          ? await safeWorkerOneWaitSnapshot(ids) : "wait_snapshot=not_yet_persisted"
-        testFailure = new Error(`${fixtureFailureDiagnostic(workerOneFailureSource)}; waitFailure=${safeWorkerOneWaitFailureCategory(error)}; ${admissionSnapshot}; ${waitSnapshot}`)
-      } else if (workerTwoFailureSource
-        && workerTwoFailureSource.output.some(line => line.startsWith("CHILD_MODEL_REQUEST "))
-        && !workerTwoFailureSource.output.includes("ROOT_WAIT_CONTEXT_VERIFIED")) {
-        testFailure = new Error(`${fixtureFailureDiagnostic(workerTwoFailureSource)}; ${await safeWorkerTwoTerminalSnapshot(ids)}`)
+        testFailure = new Error(`${fixtureFailureDiagnostic(workerOneFailureSource)}; ${admissionSnapshot}; turnCompletion=${safeWorkerOneWaitFailureCategory(error)}`)
       } else testFailure = error
       hasTestFailure = true
     }
