@@ -2265,8 +2265,8 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       [ids.userId, ids.sessionId, ids.turnId, wait.rootTaskId, wait.waitId])
       expect(binding.rows).toHaveLength(1)
       expect(binding.rows[0]).toMatchObject({ waitId: wait.waitId, stepId: candidateId })
-      expect(binding.rows[0]?.outcomeDigest).toMatch(/^sha256:[a-f0-9]{64}$/)
-      expect(binding.rows[0]?.contextDigest).toMatch(/^sha256:[a-f0-9]{64}$/)
+      expect(binding.rows[0]?.outcomeDigest).toMatch(/^[a-f0-9]{64}$/)
+      expect(binding.rows[0]?.contextDigest).toMatch(/^[a-f0-9]{64}$/)
       const candidateEvents = await pool!.query<{ type: string; count: number }>(`SELECT "type", COUNT(*)::int AS "count" FROM "agent_events"
         WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 AND "correlationId" = $4
           AND "type" IN ('step.started', 'model.started', 'model.completed', 'model.usage', 'step.completed') GROUP BY "type"`,
