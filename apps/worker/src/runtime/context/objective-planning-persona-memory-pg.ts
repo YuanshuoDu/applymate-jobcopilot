@@ -4,6 +4,8 @@ import type { TenantScope, RepositoryJsonValue } from "@jobcopilot/agent-protoco
 import { matchesAgentOutboxIdentity, type AgentOutboxIdentity, type AgentOutboxPayload } from "../outbox-identity.js"
 import { TurnLeaseError, type TurnLease } from "../turns/lease.js"
 import { TurnEngineError, toRepositoryJson } from "../turns/turn-engine-output.js"
+import type { RootBudgetWaitContextInput } from "../subagents/root-budget-wait-model-request.js"
+import { lockRootBudgetWakeStep } from "./root-budget-wake-step-fence.js"
 import { estimateObjectivePlanningPersonaContextTokens } from "./objective-planning-persona-memory.js"
 import { projectObjectivePlanningPersonaFacts, projectObjectivePlanningPersonaSnapshot } from "@jobcopilot/shared"
 import {
@@ -21,7 +23,7 @@ const ORIGIN_V2_WRITE_FLAG = "ENABLE_OBJECTIVE_PLANNING_PERSONA_ORIGIN_V2"
 type Row = Record<string, unknown>
 type EventRow = Row & { id: string; sessionId: string; turnId: string; taskId: string; sequence: string | number | bigint; type: string; payload: unknown }
 type OwnerInput = Readonly<{ scope: Pick<TenantScope, "userId">; lease: TurnLease; rootTaskId: string; rootAttemptCount: number }>
-type Input = OwnerInput & Readonly<{ stepId: string }>
+type Input = OwnerInput & Readonly<{ stepId: string; rootBudgetWait?: RootBudgetWaitContextInput }>
 export type ObjectivePlanningPersonaSnapshotResult =
   | { readonly kind: "accepted"; readonly projection: ObjectivePlanningPersonaProjection }
   | { readonly kind: "overflow"; readonly reason: "fact_limit" | "byte_limit"; readonly observedFactCount: number; readonly canonicalUtf8Bytes: number | null }
@@ -44,10 +46,10 @@ function sequence(value: unknown): string | null {
 
 async function assertCurrentOwner(client: pg.PoolClient, input: Input): Promise<void> {
   await assertCurrentRootOwner(client, input)
-  const { lease, rootTaskId, rootAttemptCount, stepId } = input
-  const step = await client.query<Row>(`SELECT "id" FROM "agent_steps" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3
-    AND "taskId"=$4 AND "attempt"=$5 AND "status"='streaming' FOR UPDATE`, [stepId, lease.sessionId, lease.turnId, rootTaskId, rootAttemptCount])
-  if (!step.rows[0]) throw new TurnLeaseError("lease_lost", "Turn step is no longer active")
+  const { lease } = input
+  await lockRootBudgetWakeStep(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId,
+    rootTaskId: input.rootTaskId, rootAttemptCount: input.rootAttemptCount, stepId: input.stepId,
+    ...(input.rootBudgetWait ? { rootBudgetWait: input.rootBudgetWait } : {}) })
 }
 
 async function assertCurrentRootOwner(client: pg.PoolClient, input: OwnerInput): Promise<void> {

@@ -5,6 +5,8 @@ import {
   ROOT_TASK_HISTORY_MEMORY_SNAPSHOT_EVENT_TYPE, ROOT_TASK_HISTORY_SESSION_AUTHORIZATION_EVENT_TYPE,
   withRootTaskHistorySessionAuthorization, type RootTaskHistorySessionAuthorizationInput,
 } from "./root-task-history-session-memory.js"
+import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
+import { rootBudgetWaitContextInputFromOutcome } from "../subagents/root-budget-wait-model-request.js"
 
 const key = (sessionId: string) => `root-task-history-session-authorization:${sessionId}:v1`
 const eventId = (value: string) => `agent-root-task-history-${createHash("sha256").update(value).digest("hex")}`
@@ -29,7 +31,7 @@ type Outbox = { id: string; topic: string; aggregateId: string; idempotencyKey: 
 type FakeOptions = Readonly<{
   enabled?: boolean; version?: number; gate?: boolean; event?: Event | null; outbox?: Outbox | null
   searchEnabled?: boolean; searchVersion?: number; snapshotEnabled?: boolean; snapshotVersion?: number
-  orphanOutbox?: Outbox | null; failOwner?: boolean; failStep?: boolean
+  orphanOutbox?: Outbox | null; failOwner?: boolean; failStep?: boolean; rootWakeRow?: Record<string, unknown>
 }>
 
 function fakePool(options: FakeOptions = {}) {
@@ -45,6 +47,7 @@ function fakePool(options: FakeOptions = {}) {
       ? { id: values[0], rootTaskId: values[3], parentTaskId: null, role: "orchestrator", taskType: "root", status: "running",
         leaseOwner: values[5], attemptCount: values[6], interruptRequestedAt: null }
       : { id: values[0] }] }
+    if (sql.includes('FROM "agent_root_budget_waits" AS wait')) return { rows: options.rootWakeRow ? [options.rootWakeRow] : [] }
     if (sql.includes('FROM "agent_steps"')) return { rows: options.failStep ? [] : [{ id: values[0] }] }
     if (sql.includes("WITH wall_clock")) return { rows: [{ turnLeaseValid: true, parentLeaseValid: true }] }
     if (sql.includes('FROM "agent_events"')) return { rows: event ? [event] : [] }
@@ -95,6 +98,30 @@ function retainedOutbox(event: Event): Outbox {
 }
 
 describe("root task history Session authorization", () => {
+  it("admits a queued candidate only with the exact server-owned Root Wait proof", async () => {
+    const outcome = { protocol: "agent.root-budget-wait.v1", waitId: "wait-a", status: "timed_out", errorCode: null,
+      deadlineAt: "2026-09-01T17:00:00.000Z", targetTaskIds: ["child-a"], matchedTaskIds: [],
+      tasks: [{ taskId: "child-a", status: "running", role: "scout", subtreeComplete: false,
+        pendingDescendantCount: 0, resultSummary: null, failureReason: null }] }
+    const rootBudgetWait = rootBudgetWaitContextInputFromOutcome(outcome)!, candidateId = rootBudgetWaitCandidateStepId(rootBudgetWait.waitId)!
+    const fake = fakePool({ failStep: true, rootWakeRow: { id: rootBudgetWait.waitId, userId: input.lease.userId,
+      sessionId: input.lease.sessionId, turnId: input.lease.turnId, rootTaskId: input.rootTaskId, stepId: "wait-step",
+      protocolVersion: 1, status: "timed_out", errorCode: null, deadlineAt: new Date(outcome.deadlineAt),
+      targetTaskIds: outcome.targetTaskIds, matchedTaskIds: outcome.matchedTaskIds, result: outcome,
+      resolvedAt: new Date("2026-09-01T17:00:02.000Z"), suspendedAt: new Date("2026-09-01T16:59:59.000Z"), consumedAt: null,
+      waitStepRowId: "wait-step", waitStepTaskId: input.rootTaskId, waitStepAttempt: 1, waitStepOrdinal: 2,
+      waitStepStatus: "waiting_for_dependency", candidateId, candidateTaskId: input.rootTaskId, candidateAttempt: 1,
+      candidateOrdinal: 4, candidateStatus: "queued" } })
+
+    const result = await withRootTaskHistorySessionAuthorization(fake.client,
+      { ...input, stepId: candidateId, rootBudgetWait }, async () => "wake context")
+
+    expect(result.historyReadAllowed).toBe(true)
+    expect(fake.calls.some(call => call.sql.includes('FOR UPDATE OF wait, wait_step, candidate'))).toBe(true)
+    expect(fake.calls.find(call => call.sql.includes('FROM "agent_root_budget_waits" AS wait'))?.values)
+      .toEqual([rootBudgetWait.waitId, input.lease.userId, input.lease.sessionId, input.lease.turnId, input.rootTaskId, candidateId])
+  })
+
   it("pins consent under the shared advisory lock, current owner fence, and same transaction", async () => {
     const fake = fakePool(), work = vi.fn(async () => "history")
     const result = await withRootTaskHistorySessionAuthorization(fake.client, input, async (client, authorization, allowed) => {

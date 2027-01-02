@@ -3,6 +3,8 @@ import { createHash } from "node:crypto"
 import type pg from "pg"
 import type { TurnLease } from "../turns/lease.js"
 import { lockTaskGraphScope, type GraphScope } from "../subagents/task-graph-pg-state.js"
+import type { RootBudgetWaitContextInput } from "../subagents/root-budget-wait-model-request.js"
+import { lockRootBudgetWakeStep } from "./root-budget-wake-step-fence.js"
 import { digestNativeVerificationValue } from "../subagents/native-verification-contract.js"
 import { isScheduledAutomationTurn, scheduledAutomationCriteria, type ScheduledAutomationCriteria } from "../subagents/scheduled-automation-snapshot.js"
 import { resolveRootTaskObjective, resolveRootTaskSponsorshipTargetCountry, resolveRootTaskVerificationRequirements } from "./root-task-objective.js"
@@ -18,6 +20,7 @@ export type RootTaskHistoryFenceInput = Readonly<{
   rootTaskId: string
   rootAttemptCount: number
   stepId: string
+  rootBudgetWait?: RootBudgetWaitContextInput
   now: Date
   crossSessionRootTaskHistoryEnabled?: boolean
   /** Set by the native certified reader only once its Objective coverage domain is wired. */
@@ -171,17 +174,11 @@ export async function readRootTaskHistoryFence(
     parentTaskId: input.rootTaskId, turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
     parentLeaseOwner: lease.ownerId, parentAttemptCount: input.rootAttemptCount,
   }
-  const root = await lockTaskGraphScope(client, { ...scope, stepId: input.stepId }, false)
+  const root = await lockTaskGraphScope(client, scope, false)
   if (!validRoot(root, input)) throw new Error("root_task_history_current_root_fenced")
-
-  const step = await client.query<Row>(`SELECT "id", "sessionId", "turnId", "taskId", "attempt", "status"
-    FROM "agent_steps" WHERE "id" = $1 AND "sessionId" = $2 AND "turnId" = $3 FOR UPDATE`,
-  [input.stepId, lease.sessionId, lease.turnId])
-  const currentStep = step.rows[0]
-  if (step.rows.length !== 1 || !currentStep || currentStep.taskId !== input.rootTaskId
-    || Number(currentStep.attempt) !== 1 || currentStep.status !== "streaming") {
-    throw new Error("root_task_history_current_step_fenced")
-  }
+  await lockRootBudgetWakeStep(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId,
+    rootTaskId: input.rootTaskId, rootAttemptCount: input.rootAttemptCount, stepId: input.stepId,
+    ...(input.rootBudgetWait ? { rootBudgetWait: input.rootBudgetWait } : {}) })
 
   const turn = await client.query<Row>(`SELECT "id", "sessionId", "userId", "rootTaskId", "status", "source", "input", "executionMode"
     FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3 AND "rootTaskId" = $4

@@ -8,6 +8,8 @@ import { OBJECTIVE_PLANNING_PERSONA_OVERFLOW_EVENT, OBJECTIVE_PLANNING_PERSONA_S
   readObjectivePlanningPersonaSnapshotForCompaction } from "./objective-planning-persona-memory-pg.js"
 import { objectivePlanningPersonaContextBlocks, projectObjectivePlanningPersonaFacts, type ObjectivePlanningPersonaFactRow } from "./objective-planning-persona-memory.js"
 import { estimateObjectivePlanningPersonaContextTokens } from "./objective-planning-persona-memory.js"
+import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
+import { rootBudgetWaitContextInputFromOutcome } from "../subagents/root-budget-wait-model-request.js"
 
 const lease: TurnLease = { userId: "user-a", sessionId: "session-a", turnId: "turn-a", ownerId: "worker-a", leaseVersion: 2,
   leaseStartedAt: new Date("2026-10-24T12:00:00.000Z"), leaseExpiresAt: new Date("2026-10-24T12:05:00.000Z") }
@@ -20,7 +22,8 @@ beforeEach(() => vi.stubEnv(originV2WriteFlag, undefined))
 afterEach(() => vi.unstubAllEnvs())
 
 function fakePool(options: { failEventInsert?: boolean; failOutboxInsert?: boolean; emptyFacts?: boolean; facts?: readonly ObjectivePlanningPersonaFactRow[];
-  retainedOverflow?: Record<string, unknown>; retainedSnapshot?: EventFixture; retainedSnapshotOutbox?: Record<string, unknown> } = {}) {
+  retainedOverflow?: Record<string, unknown>; retainedSnapshot?: EventFixture; retainedSnapshotOutbox?: Record<string, unknown>;
+  missingStreamingStep?: boolean; rootWakeRow?: Record<string, unknown> } = {}) {
   const statements: string[] = []
   const eventKeys: unknown[] = []
   const client = {
@@ -37,7 +40,8 @@ function fakePool(options: { failEventInsert?: boolean; failOutboxInsert?: boole
       if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: lease.sessionId }], rowCount: 1 }
       if (sql.includes('FROM "agent_turns"')) return { rows: [{ id: lease.turnId }], rowCount: 1 }
       if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ id: "root-a" }], rowCount: 1 }
-      if (sql.includes('FROM "agent_steps"')) return { rows: [{ id: "step-a" }], rowCount: 1 }
+      if (sql.includes('FROM "agent_root_budget_waits" AS wait')) return { rows: options.rootWakeRow ? [options.rootWakeRow] : [], rowCount: options.rootWakeRow ? 1 : 0 }
+      if (sql.includes('FROM "agent_steps"')) return { rows: options.missingStreamingStep ? [] : [{ id: "step-a" }], rowCount: options.missingStreamingStep ? 0 : 1 }
       if (sql.includes('FROM "persona_facts"')) return options.emptyFacts ? { rows: [], rowCount: 0 }
         : { rows: options.facts ? [...options.facts] : [fact], rowCount: options.facts?.length ?? 1 }
       if (sql.includes('FROM "agent_outbox"')) return options.retainedSnapshotOutbox
@@ -144,6 +148,32 @@ function noWritesOrFactReads(queries: readonly { sql: string }[]): void {
 }
 
 describe("objective-planning persona snapshot transaction boundary", () => {
+  it("admits only its exact queued Root wake candidate with a matching durable Wait proof", async () => {
+    const outcome = { protocol: "agent.root-budget-wait.v1", waitId: "wait-a", status: "timed_out", errorCode: null,
+      deadlineAt: "2026-09-01T17:00:00.000Z", targetTaskIds: ["child-a"], matchedTaskIds: [],
+      tasks: [{ taskId: "child-a", status: "running", role: "scout", subtreeComplete: false,
+        pendingDescendantCount: 0, resultSummary: null, failureReason: null }] }
+    const rootBudgetWait = rootBudgetWaitContextInputFromOutcome(outcome)!, candidateId = rootBudgetWaitCandidateStepId(rootBudgetWait.waitId)!
+    const fake = fakePool({ missingStreamingStep: true, emptyFacts: true, rootWakeRow: { id: rootBudgetWait.waitId, userId: lease.userId,
+      sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: input.rootTaskId, stepId: "wait-step", protocolVersion: 1,
+      status: "timed_out", errorCode: null, deadlineAt: new Date(outcome.deadlineAt), targetTaskIds: outcome.targetTaskIds,
+      matchedTaskIds: outcome.matchedTaskIds, result: outcome, resolvedAt: new Date("2026-09-01T17:00:02.000Z"),
+      suspendedAt: new Date("2026-09-01T16:59:59.000Z"), consumedAt: null, waitStepRowId: "wait-step",
+      waitStepTaskId: input.rootTaskId, waitStepAttempt: 1, waitStepOrdinal: 2, waitStepStatus: "waiting_for_dependency",
+      candidateId, candidateTaskId: input.rootTaskId, candidateAttempt: 1, candidateOrdinal: 4, candidateStatus: "queued" } })
+
+    await expect(loadOrCreateObjectivePlanningPersonaSnapshot(fake.pool, { ...input, stepId: candidateId, rootBudgetWait }))
+      .resolves.toMatchObject({ kind: "accepted" })
+    expect(fake.statements.some(statement => statement.includes('FOR UPDATE OF wait, wait_step, candidate'))).toBe(true)
+  })
+
+  it("rejects a queued Root wake candidate without its durable Wait proof before reading Persona facts", async () => {
+    const candidateId = rootBudgetWaitCandidateStepId("wait-a")!, fake = fakePool({ missingStreamingStep: true })
+    await expect(loadOrCreateObjectivePlanningPersonaSnapshot(fake.pool, { ...input, stepId: candidateId }))
+      .rejects.toMatchObject({ code: "lease_lost" })
+    noWritesOrFactReads(fake.statements.map(sql => ({ sql })))
+  })
+
   it("keeps the original v1 instruction snapshot payload and key by default", async () => {
     const sourceId = "123e4567-e89b-42d3-a456-426614174012"
     const instruction: ObjectivePlanningPersonaFactRow = { ...fact, id: "default-v1-instruction", key: "objective_planning_instruction:default",

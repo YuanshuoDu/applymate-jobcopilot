@@ -7,6 +7,8 @@ import { DISCOVERY_PERSONA_OVERFLOW_EVENT, DISCOVERY_PERSONA_SNAPSHOT_EVENT, loa
   readDiscoveryPersonaSnapshotForCompaction } from "./discovery-persona-facts-pg.js"
 import { projectDiscoveryPersonaFacts, type DiscoveryPersonaFactRow } from "./discovery-persona-facts.js"
 import { estimateDiscoveryPersonaContextTokens } from "./discovery-persona-context-blocks.js"
+import { rootBudgetWaitCandidateStepId } from "../subagents/root-budget-wait-protocol.js"
+import { rootBudgetWaitContextInputFromOutcome } from "../subagents/root-budget-wait-model-request.js"
 
 const lease: TurnLease = { userId: "user-a", sessionId: "session-a", turnId: "turn-a", ownerId: "worker-a", leaseVersion: 2,
   leaseStartedAt: new Date("2026-10-24T12:00:00.000Z"), leaseExpiresAt: new Date("2026-10-24T12:05:00.000Z") }
@@ -14,7 +16,8 @@ const input = { scope: { userId: lease.userId }, lease, rootTaskId: "root-a", ro
 const fact: DiscoveryPersonaFactRow = { id: "fact-secret-id", key: "preferred_location", category: "preferences", value: "Dublin",
   normalizedValue: "dublin", source: "manual", evidence: { label: "Preferred location" }, updatedAt: new Date("2026-10-24T12:00:00.000Z") }
 
-function fakePool(options: { failEventInsert?: boolean; retainedOverflow?: Record<string, unknown> } = {}) {
+function fakePool(options: { failEventInsert?: boolean; retainedOverflow?: Record<string, unknown>; missingStreamingStep?: boolean;
+  rootWakeRow?: Record<string, unknown> } = {}) {
   const statements: string[] = []
   const eventKeys: unknown[] = []
   const client = {
@@ -30,7 +33,8 @@ function fakePool(options: { failEventInsert?: boolean; retainedOverflow?: Recor
       if (sql.includes('FROM "agent_sessions"')) return { rows: [{ id: lease.sessionId }], rowCount: 1 }
       if (sql.includes('FROM "agent_turns"')) return { rows: [{ id: lease.turnId }], rowCount: 1 }
       if (sql.includes('FROM "sub_agent_tasks"')) return { rows: [{ id: "root-a" }], rowCount: 1 }
-      if (sql.includes('FROM "agent_steps"')) return { rows: [{ id: "step-a" }], rowCount: 1 }
+      if (sql.includes('FROM "agent_root_budget_waits" AS wait')) return { rows: options.rootWakeRow ? [options.rootWakeRow] : [], rowCount: options.rootWakeRow ? 1 : 0 }
+      if (sql.includes('FROM "agent_steps"')) return { rows: options.missingStreamingStep ? [] : [{ id: "step-a" }], rowCount: options.missingStreamingStep ? 0 : 1 }
       if (sql.includes('FROM "persona_facts"')) return { rows: [fact], rowCount: 1 }
       if (sql.includes('UPDATE "agent_sessions"')) return { rows: [{ eventSequence: "1" }], rowCount: 1 }
       if (sql.includes('INSERT INTO "agent_events"') && options.failEventInsert) throw new Error("private database failure")
@@ -131,6 +135,31 @@ function noWritesOrFactReads(queries: readonly { sql: string }[]): void {
 }
 
 describe("discovery persona snapshot transaction boundary", () => {
+  it("admits only its exact queued Root wake candidate with a matching durable Wait proof", async () => {
+    const outcome = { protocol: "agent.root-budget-wait.v1", waitId: "wait-a", status: "timed_out", errorCode: null,
+      deadlineAt: "2026-09-01T17:00:00.000Z", targetTaskIds: ["child-a"], matchedTaskIds: [],
+      tasks: [{ taskId: "child-a", status: "running", role: "scout", subtreeComplete: false,
+        pendingDescendantCount: 0, resultSummary: null, failureReason: null }] }
+    const rootBudgetWait = rootBudgetWaitContextInputFromOutcome(outcome)!, candidateId = rootBudgetWaitCandidateStepId(rootBudgetWait.waitId)!
+    const fake = fakePool({ missingStreamingStep: true, rootWakeRow: { id: rootBudgetWait.waitId, userId: lease.userId,
+      sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId: input.rootTaskId, stepId: "wait-step", protocolVersion: 1,
+      status: "timed_out", errorCode: null, deadlineAt: new Date(outcome.deadlineAt), targetTaskIds: outcome.targetTaskIds,
+      matchedTaskIds: outcome.matchedTaskIds, result: outcome, resolvedAt: new Date("2026-09-01T17:00:02.000Z"),
+      suspendedAt: new Date("2026-09-01T16:59:59.000Z"), consumedAt: null, waitStepRowId: "wait-step",
+      waitStepTaskId: input.rootTaskId, waitStepAttempt: 1, waitStepOrdinal: 2, waitStepStatus: "waiting_for_dependency",
+      candidateId, candidateTaskId: input.rootTaskId, candidateAttempt: 1, candidateOrdinal: 4, candidateStatus: "queued" } })
+
+    await expect(loadOrCreateDiscoveryPersonaSnapshot(fake.pool, { ...input, stepId: candidateId, rootBudgetWait }))
+      .resolves.toMatchObject({ kind: "accepted" })
+    expect(fake.statements.some(statement => statement.includes('FOR UPDATE OF wait, wait_step, candidate'))).toBe(true)
+  })
+
+  it("rejects a queued Root wake candidate without its durable Wait proof before reading Persona facts", async () => {
+    const candidateId = rootBudgetWaitCandidateStepId("wait-a")!, fake = fakePool({ missingStreamingStep: true })
+    await expect(loadOrCreateDiscoveryPersonaSnapshot(fake.pool, { ...input, stepId: candidateId })).rejects.toMatchObject({ code: "lease_lost" })
+    noWritesOrFactReads(fake.statements.map(sql => ({ sql })))
+  })
+
   it("rolls back a partially-written snapshot and returns only a safe persistence error", async () => {
     const fake = fakePool({ failEventInsert: true })
     await expect(loadOrCreateDiscoveryPersonaSnapshot(fake.pool, input)).rejects.toMatchObject({

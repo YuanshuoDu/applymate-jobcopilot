@@ -5,6 +5,8 @@ import { matchesAgentOutboxIdentity, type AgentOutboxIdentity, type AgentOutboxP
 import { lockTaskGraphScope } from "../subagents/task-graph-pg-state.js"
 import { TurnLeaseError, type TurnLease } from "../turns/lease.js"
 import { TurnEngineError, toRepositoryJson } from "../turns/turn-engine-output.js"
+import type { RootBudgetWaitContextInput } from "../subagents/root-budget-wait-model-request.js"
+import { lockRootBudgetWakeStep } from "./root-budget-wake-step-fence.js"
 
 export const ROOT_TASK_HISTORY_SESSION_AUTHORIZATION_EVENT_TYPE = "agent.plan.root_task_history_session_authorization"
 export const ROOT_TASK_HISTORY_MEMORY_SNAPSHOT_EVENT_TYPE = "agent.plan.root_task_history_memory_snapshot"
@@ -28,6 +30,7 @@ export type RootTaskHistorySessionAuthorizationInput = Readonly<{
   rootTaskId: string
   rootAttemptCount: number
   stepId: string
+  rootBudgetWait?: RootBudgetWaitContextInput
   environmentGateEnabled: boolean
 }>
 
@@ -104,19 +107,15 @@ async function lockCurrentOwner(client: pg.PoolClient, input: RootTaskHistorySes
   const root = await lockTaskGraphScope(client, {
     userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId, rootTaskId,
     parentTaskId: rootTaskId, turnLeaseOwner: lease.ownerId, turnLeaseVersion: lease.leaseVersion,
-    parentLeaseOwner: lease.ownerId, parentAttemptCount: rootAttemptCount, stepId: input.stepId,
+    parentLeaseOwner: lease.ownerId, parentAttemptCount: rootAttemptCount,
   })
   if (root.id !== rootTaskId || root.rootTaskId !== rootTaskId || root.parentTaskId !== null
     || root.role !== "orchestrator" || root.taskType !== "root" || root.status !== "running"
     || root.leaseOwner !== lease.ownerId || Number(root.attemptCount) !== rootAttemptCount || root.interruptRequestedAt != null) {
     throw new TurnLeaseError("lease_lost", "Turn root is no longer active")
   }
-  const step = await client.query<Row>(`SELECT "id" FROM "agent_steps" WHERE "id"=$1 AND "sessionId"=$2 AND "turnId"=$3
-    AND "taskId"=$4 AND "attempt"=$5 AND "status"='streaming' FOR UPDATE`,
-  [input.stepId, lease.sessionId, lease.turnId, rootTaskId, rootAttemptCount])
-  if (step.rows.length !== 1 || step.rows[0]?.id !== input.stepId) {
-    throw new TurnLeaseError("lease_lost", "Turn step is no longer active")
-  }
+  await lockRootBudgetWakeStep(client, { userId: lease.userId, sessionId: lease.sessionId, turnId: lease.turnId,
+    rootTaskId, rootAttemptCount, stepId: input.stepId, ...(input.rootBudgetWait ? { rootBudgetWait: input.rootBudgetWait } : {}) })
 }
 async function readEvent(client: pg.PoolClient, key: string): Promise<EventRow | null> {
   const id = idempotencyId(key)
