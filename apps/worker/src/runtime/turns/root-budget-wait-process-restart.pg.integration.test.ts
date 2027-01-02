@@ -2241,18 +2241,19 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       workerOneFailureSource = workerOne
       await waitForLine(workerOne, "WORKER_READY one", 20_000)
       await waitForLine(workerOne, "ROOT_PLAN_MODEL_REQUEST 2", workerOneWaitTimeoutMs)
-      await waitForLine(workerOne, "ROOT_TURN_COMPLETED", workerTwoTerminalTimeoutMs)
+      await waitForLine(workerOne, "ROOT_TURN_FAILED", workerTwoTerminalTimeoutMs)
       workerOne.stdin?.write("shutdown\n")
       await waitForExit(workerOne, "Worker one graceful rejection completion", 20_000)
       expect(workerOne.exitCode).toBe(0)
       expect(workerOne.output.filter(line => line.startsWith("ROOT_PLAN_MODEL_REQUEST "))).toEqual([
         "ROOT_PLAN_MODEL_REQUEST 1",
         "ROOT_PLAN_MODEL_REQUEST 2",
+        "ROOT_PLAN_MODEL_REQUEST 3",
       ])
-      const completedTurn = await pool!.query<{ status: string; rootTaskId: string | null }>(`SELECT "status", "rootTaskId" FROM "agent_turns"
+      const completedTurn = await pool!.query<{ status: string; error: string | null; rootTaskId: string | null }>(`SELECT "status", "error", "rootTaskId" FROM "agent_turns"
         WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`, [ids.turnId, ids.sessionId, ids.userId])
       expect(completedTurn.rows).toHaveLength(1)
-      expect(completedTurn.rows[0]?.status).toBe("completed")
+      expect(completedTurn.rows[0]).toMatchObject({ status: "failed", error: "evidence_missing" })
       const rootTaskId = completedTurn.rows[0]?.rootTaskId
       if (typeof rootTaskId !== "string") throw new Error("root_budget_negative_root_task_missing")
       ids.rootTaskId = rootTaskId
@@ -2286,20 +2287,20 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
           AND turn."userId" = session."userId" AND turn."rootTaskId" = root."id"
         WHERE root."id" = $1 AND root."sessionId" = $3 AND root."turnId" = $4 AND root."rootTaskId" = root."id"
           AND root."parentTaskId" IS NULL`, [rootTaskId, ids.userId, ids.sessionId, ids.turnId])
-      expect(root.rows).toEqual([{ status: "completed", role: "orchestrator", taskType: "root" }])
+      expect(root.rows).toEqual([{ status: "failed", role: "orchestrator", taskType: "root" }])
       const rootSteps = await pool!.query<{ status: string; count: number }>(`SELECT "status", COUNT(*)::int AS "count" FROM "agent_steps"
-        WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 GROUP BY "status"`, [ids.sessionId, ids.turnId, rootTaskId])
-      expect(rootSteps.rows).toEqual([{ status: "completed", count: 2 }])
+        WHERE "sessionId" = $1 AND "turnId" = $2 AND "taskId" = $3 GROUP BY "status" ORDER BY "status"`, [ids.sessionId, ids.turnId, rootTaskId])
+      expect(rootSteps.rows).toEqual([{ status: "completed", count: 2 }, { status: "failed", count: 1 }])
       const ledger = await readRootStepReservations(pool!, { kind: "turn", userId: ids.userId, sessionId: ids.sessionId,
         turnId: ids.turnId!, taskId: rootTaskId, rootTaskId })
       expect({ stepLimit: ledger.stepLimit, usedSteps: ledger.usedSteps, childFirstSteps: ledger.childFirstSteps,
         rootContinuations: ledger.rootContinuations, rootContinuationPhase: ledger.rootContinuationPhase,
-        rootRemaining: ledger.rootRemaining }).toEqual({ stepLimit: 4, usedSteps: 2, childFirstSteps: 0,
-        rootContinuations: 0, rootContinuationPhase: "none", rootRemaining: 2 })
+        rootRemaining: ledger.rootRemaining }).toEqual({ stepLimit: 4, usedSteps: 3, childFirstSteps: 0,
+        rootContinuations: 0, rootContinuationPhase: "none", rootRemaining: 1 })
       expect(await subagentQueue!.isPaused()).toBe(true)
     } catch (error) {
       if (workerOneFailureSource
-        && !workerOneFailureSource.output.includes("ROOT_TURN_COMPLETED")) {
+        && !workerOneFailureSource.output.includes("ROOT_TURN_FAILED")) {
         const admissionSnapshot = await safeWorkerOneBudgetAdmissionSnapshot(ids)
         testFailure = new Error(`${fixtureFailureDiagnostic(workerOneFailureSource)}; ${admissionSnapshot}; turnCompletion=${safeWorkerOneWaitFailureCategory(error)}`)
       } else testFailure = error

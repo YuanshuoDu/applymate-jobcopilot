@@ -405,7 +405,7 @@ async function workerOne(usePreWaitBarrier = true) {
         adapter: fixtureModelAdapter("root-budget-worker-one-model", async function* (request) {
           modelCalls += 1
           say(`ROOT_PLAN_MODEL_REQUEST ${modelCalls}`)
-          if (modelCalls > 2) throw new Error("root_budget_worker_one_unexpected_model_request")
+          if (modelCalls > 3) throw new Error("root_budget_worker_one_unexpected_model_request")
           if (modelCalls === 1) {
             const names = request.tools.flatMap(tool => typeof tool?.name === "string" ? [tool.name] : [])
             if (!names.includes("agent.plan")) throw new Error("root_budget_plan_tool_unavailable")
@@ -417,15 +417,20 @@ async function workerOne(usePreWaitBarrier = true) {
             yield { type: "completed", finishReason: "tool_calls" }
             return
           }
-          if (modelCalls !== 2) throw new Error("root_budget_worker_one_unexpected_model_request")
-          if (!usePreWaitBarrier) {
+          if (modelCalls === 2 && !usePreWaitBarrier) {
             yield { type: "text_delta", text: "The proposed child plan did not fit the remaining Step budget, so no child work was started." }
             yield { type: "completed", finishReason: "stop" }
             return
           }
-          say("ROOT_PRE_WAIT_MODEL_BARRIER")
-          await waitForCommand("continue-root")
-          yield { type: "text_delta", text: "The child plan is durably accepted." }
+          if (modelCalls === 2) {
+            say("ROOT_PRE_WAIT_MODEL_BARRIER")
+            await waitForCommand("continue-root")
+            yield { type: "text_delta", text: "The child plan is durably accepted." }
+            yield { type: "completed", finishReason: "stop" }
+            return
+          }
+          if (usePreWaitBarrier) throw new Error("root_budget_worker_one_unexpected_model_request")
+          yield { type: "text_delta", text: "The rejected plan cannot produce verifiable evidence." }
           yield { type: "completed", finishReason: "stop" }
         }),
         registry: {}, candidates: [],
@@ -443,17 +448,18 @@ async function workerOne(usePreWaitBarrier = true) {
   })
   say("WORKER_READY one")
   if (usePreWaitBarrier) await waitForPersistedWait()
-  else await waitForTurnCompletion()
+  else await waitForTurnCompletion(workerTwoRuntimeTimeoutMs, true)
   await waitForCommand("shutdown")
 }
 
-async function waitForTurnCompletion(timeoutMs = workerTwoRuntimeTimeoutMs) {
+async function waitForTurnCompletion(timeoutMs = workerTwoRuntimeTimeoutMs, allowFailure = false) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const result = await pool.query(`SELECT "status" FROM "agent_turns" WHERE "id" = $1 AND "sessionId" = $2 AND "userId" = $3`,
       [ids.turnId, ids.sessionId, ids.userId])
     const status = result.rows[0]?.status
     if (status === "completed") { say("ROOT_TURN_COMPLETED"); return }
+    if (status === "failed" && allowFailure) { say("ROOT_TURN_FAILED"); return }
     if (["failed", "interrupted", "cancelled", "closed"].includes(String(status))) throw new Error("root_budget_worker_two_turn_terminal_failure")
     await sleep(20)
   }
