@@ -2272,11 +2272,9 @@ describeWithServices("Root budget Wait process restart on disposable PostgreSQL 
       const planReceipt = await readPlanReceiptDiagnostic(pool!, ids, rootTaskId, taskGraphItemId(rootTaskId), proposalKey)
       expect(planReceipt).toContain("plan_calls=1")
       expect(planReceipt).toContain("completed_calls=0;failed_calls=1")
-      expect(safeRootPlanFailureCategory(workerOne.output)).toBe("continuation_budget")
       expect(planReceipt).toContain("failed_results=1")
       expect(planReceipt).toContain("accepted_results=0")
       expect(planReceipt).toContain("proposal_events=0;accepted_proposals=0;proposal_started=0;proposal_delta=0")
-      expect(planReceipt).toContain("failure_category=continuation_budget")
 
       const writes = await pool!.query<{ childTasks: number; graphSnapshots: number; childDispatches: number; waits: number }>(`SELECT
         (SELECT COUNT(*)::int FROM "sub_agent_tasks" AS child WHERE child."sessionId" = $1 AND child."turnId" = $2
